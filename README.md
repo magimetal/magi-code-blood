@@ -9,6 +9,7 @@
   <a href="docs/usage.md">Usage</a> ·
   <a href="docs/code-mode.md">Code mode</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
+  <a href="#reusable-blood-packages">Packages</a> ·
   <a href="docs/development.md">Development</a>
 </p>
 
@@ -92,6 +93,8 @@ The [usage guide](docs/usage.md) has the rest: settings, files, project rules an
 
 ## How it works
 
+The terminal and desktop apps render the same `Stage` and forward input to it. `packages/core` owns the agent loop and sessions. `packages/app` owns the behavior shared by both front ends.
+
 ```mermaid
 flowchart LR
     T[Terminal app] --> S[Shared stage and scene]
@@ -105,13 +108,17 @@ flowchart LR
 
 The script process has no file, network or process access of its own. It asks magi-code to run each function, and a script that crashes the engine cannot take the app down with it.
 
-Three packages do not depend on the app, so you can use them in your own Blood project:
+## Reusable Blood packages
+
+These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.22 and pin the library to a Git commit from this repository. Each package README has a manifest you can copy, the required capability grants, and an example you can run.
 
 | Package | What it does |
 | --- | --- |
-| [`codemode`](packages/codemode) | Runs JavaScript in a child process and answers its function calls |
-| [`codex`](packages/codex) | Signs in with a ChatGPT subscription and streams replies |
-| [`gore`](packages/gore) | Simulates blood and paints it into RGBA pixels |
+| [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and lets the caller answer named host functions. Blood fetches the vendored PsychoScript engine from the same Git commit. |
+| [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. The caller provides the HTTP services. Blood's native TLS is unaudited. |
+| [`gore`](packages/gore/README.md) | Simulates blood and paints it into RGBA pixels for a renderer. It needs no capabilities or other packages. |
+
+Before sharing a commit, run `sh scripts/check-package-distribution.sh HEAD`. It installs each library from Git into a separate temporary project and runs its README example without credentials. See [the development guide](docs/development.md#check-packages-before-sharing) for details.
 
 ## Status
 

@@ -15,14 +15,14 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | Package | Job | Reusable |
 | --- | --- | --- |
 | `packages/core` | Events, state, agent loop, sessions | No |
-| `packages/codex` | ChatGPT subscription login, token refresh, Responses streaming | Yes |
-| `packages/codemode` | Runs JavaScript in a child process with host functions | Yes |
+| [`codex`](../packages/codex/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
+| [`codemode`](../packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
-| `packages/gore` | Blood simulation, and a painter that turns it into pixels | Yes |
+| [`gore`](../packages/gore/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
 | `packages/app` | Everything that both front ends share | No |
 | `packages/tui` | Terminal front end on `tui` | No |
 | `packages/desktop` | Desktop front end on `ui` and `ui.app` | No |
-| `vendor/psychoscript` | JavaScript engine, see its `VENDOR.md` | Upstream |
+| [`ps`](../vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
 
 ## Flow
 
@@ -45,7 +45,7 @@ Every program that uses `codemode` must first test whether argument 0 is `codemo
 
 ### PsychoScript is vendored
 
-Its manifest names `regex` as a workspace sibling, so `blood pkg add` refuses it as a Git dependency. The vendored copy changes that one line. Drop the copy when upstream can be fetched directly.
+`codemode` fetches the vendored engine from the same Git revision. The vendored package is named `ps` to match its public namespace, and it takes `regex` from the Blood release. See [the vendor notes](../vendor/psychoscript/VENDOR.md) for local changes. Drop the copy when upstream can be fetched directly.
 
 ### Native TLS
 

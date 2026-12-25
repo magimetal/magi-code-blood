@@ -1,13 +1,7 @@
-/// `psychoscript`: pure-Blood ECMAScript bytecode VM, GC, compiler, and portable snapshots.
-///
-/// Zero runtime capabilities and zero FFI. Callers that only run sandboxed scripts (`ps.run_pure*`)
-/// or compile bytecode (`ps.compile_*`) depend on this package alone. Wire `psychoscript.host` for
-/// `std.sys.*` OS-backed `ps.run*`, `psychoscript.ffi` for the C11 shared library,
-/// and `psychoscript-cli` for the command-line runner.
+/// Vendored PsychoScript ECMAScript engine. The package name matches its public namespace.
 Package {
-    name: "psychoscript"
+    name: "ps"
     src: "src"
     deps: [Dep { name: "regex", source: .Blood, caps: [] }]
-    caps: []
-    test_caps: [.Clock]
+    caps: [.Clock]
 }

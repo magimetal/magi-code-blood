@@ -98,7 +98,7 @@ priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs 
         defer std.sys.Net.close_quiet(move conn)
         match read_callback(request_target(conn, cancel), login.state) {
             .Code { code } => {
-                answer(conn, "200 OK", "The pact is sealed. Return to magi-code.")
+                answer(conn, "200 OK", "You can close this tab. Return to the app to finish signing in.")
                 return code
             }
             .Denied { reason } => {

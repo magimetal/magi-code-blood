@@ -33,19 +33,14 @@ Run the narrowest relevant tests as you edit. Before you finish, run the workspa
 
 Each `package.blood` lists what its code may reach, such as files or the network. Keep these lists short. Explain a new capability or native function in the change that adds it.
 
-## Use the blood in another program
+## Check packages before sharing
 
-`gore` needs no capabilities. `Wall` covers a large area:
+[`codex`](../packages/codex/README.md), [`codemode`](../packages/codemode/README.md), and [`gore`](../packages/gore/README.md) can be fetched from Git without either app. Their READMEs contain the dependency grants and examples that consumers need.
 
-```blood
-let wall = gore.Wall.new(7)
-wall.fit(980.0, 720.0)
-// Each frame: 33 milliseconds at working speed.
-wall.step(33, 1.0)
-// 3 pixels along each side of a cell. Below 110 points the light falls to 42%.
-if wall.paint(3, 110.0, 0.42) {
-    // wall.rgba changed. Its size is wall.width by wall.height.
-}
+Run the distribution check against the commit you plan to share:
+
+```sh
+sh scripts/check-package-distribution.sh HEAD
 ```
 
-The flow is 0 at rest, 1 at work and more during a surge. The same seed gives the same blood.
+The check installs each package from a local Git clone into a separate temporary project, then builds and runs its README example. It tests the specified commit, not uncommitted edits. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.

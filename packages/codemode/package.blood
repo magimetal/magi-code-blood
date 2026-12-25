@@ -4,6 +4,8 @@
 /// parent names. A script that crashes the engine ends the child, not the parent.
 Package {
     name: "codemode"
-    deps: [Dep { name: "psychoscript", caps: [] }]
+    version: "0.1.0"
+    // The Git fetch resolves this sibling from the same revision.
+    deps: [Dep { name: "ps", caps: [.Clock] }]
     caps: [.Process, .Clock, .Scheduler, .Stdio]
 }

@@ -511,15 +511,6 @@ pub fn rt_register_bench_tools(mut rt: Runtime) {
     rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
 }
 
-pub fn rt_write_outcome_line(rt: Runtime) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if rt.last_outcome_json.len() > 0u64 {
-        std.sys.Stdio.write_out(rt.last_outcome_json)?
-    } else {
-        std.sys.Stdio.write_out(rt_outcome_envelope(rt))?
-    }
-    std.sys.Stdio.write_out("\n")?
-}
-
 pub fn bench_vm_init_once() -> u64 needs { std.sys.Clock } {
     let lim: VmLimits = diag_limits_default()
     let vm: Vm = vm_new(lim, diag_translate_default())

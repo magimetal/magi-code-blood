@@ -1,6 +1,15 @@
 # magi-code agent guide
 
-Blood coding agent with two binaries: `magi.tui.main` and `magi.desktop.main`. Shared behavior belongs in `packages/core` and `packages/app`; both front ends draw the shared stage and forward input.
+Blood coding agent with two binaries: `magi.tui.main` and `magi.desktop.main`.
+
+## Architecture and packages
+
+- Keep agent behavior in `packages/core` and shared front-end behavior in `packages/app`. Both front ends render the shared `Stage` and forward input. Keep agent logic out of the binaries.
+- Blood's package ecosystem is young. When a component has a clear use outside magi-code, design it as a standalone Blood package. Keep magi-code-specific behavior in its owning package.
+- Keep reusable packages independent of magi-code internals. Keep public APIs small and declare dependencies in `package.blood`.
+- Before sharing a package, document how to add and use it, which Blood versions it supports, and any required capabilities. Verify that a separate Blood workspace can add and use it.
+
+See [architecture](docs/architecture.md) for package boundaries and the [README](README.md) for a project overview.
 
 ## Verify
 
@@ -27,4 +36,3 @@ Build affected binaries with `blood build <entry> --release` and exercise change
 - Workers own execution. Never block the UI thread; bound tool and process work. `code_mode` is the only model-facing tool, and its host tools are not a sandbox.
 - JSONL sessions are the durable record. Keep old sessions readable and UI state out of history and provider payloads.
 - Keep credentials out of logs and fixtures. Blood TLS and crypto are unaudited; do not use them in production.
-- See [architecture](docs/architecture.md) for boundaries; the README is an overview.
