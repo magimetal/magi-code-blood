@@ -2,6 +2,9 @@
 
 ## Sign in
 
+> [!WARNING]
+> This describes the sign-in flow, not a preview setup step. Do not use real ChatGPT credentials: Blood's TLS and cryptography are unaudited. Use the [offline Quick Start](../README.md#quick-start) instead.
+
 Type `/login`. magi-code opens the ChatGPT sign-in page in your browser and also shows its address. The browser returns to port 1455 on your computer, so that port must be free. Press Esc to cancel.
 
 `/logout` deletes the saved sign-in.

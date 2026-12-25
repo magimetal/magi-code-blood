@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    name: Blood checks
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_TOOLCHAIN_AUTO: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_dir=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXX")
+          archive="$install_dir/blood.tar.gz"
+          curl --disable --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' --output "$archive" \
+            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz
+          printf '%s  %s\n' c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$install_dir"
+          "$install_dir/blood" --version
+          printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Test, check, and lint
+        run: |
+          blood pkg fetch
+          blood test packages
+          blood check
+          blood lint packages
+          git diff --exit-code -- package.lock
+
+      - name: Build both front ends
+        run: |
+          blood build magi.tui.main --release -o "$RUNNER_TEMP/magi-code-blood"
+          blood build magi.desktop.main --release -o "$RUNNER_TEMP/magi-code-blood-desktop"
+
+      - name: Verify standalone packages
+        run: sh scripts/check-package-distribution.sh HEAD

@@ -1,0 +1,17 @@
+# Security
+
+magi-code: Blood Edition is an experimental preview. It is not for production use. Send reports for the current `main` branch, or include the older revision where you found the issue.
+
+## Report a vulnerability
+
+Use [GitHub's private vulnerability reporting form](https://github.com/magimetal/magi-code-blood/security/advisories/new). If the form is not available, open an issue asking for a private contact. Do not include the vulnerability details in that issue.
+
+In a private report, include the affected commit, Blood version, operating system, and steps to reproduce the issue in a disposable project. Remove access tokens, authorization callback URLs, and any private session contents from logs or screenshots. Do not attach `auth.json` or full session files.
+
+## Known limitations
+
+- The JavaScript child process isolates engine crashes. It does not sandbox the host tools. The tools run with your privileges, can access files outside the project, and do not ask for approval.
+- Blood's native TLS and cryptography are [unaudited](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). Do not use real account credentials in the preview.
+- Sessions store prompts, scripts, and tool results in plain text. Treat session files as private.
+
+Use the [offline Quick Start](README.md#quick-start) to try the project without credentials.
