@@ -118,4 +118,10 @@ Blood Edition is young. Not tested yet: Linux, Windows, and input method text in
 
 ## License
 
-No license is chosen yet. The JavaScript engine in `vendor/psychoscript` is [MIT licensed](vendor/psychoscript/LICENSE).
+Copyright (C) 2026 magimetal and contributors.
+
+| Part | License |
+| --- | --- |
+| [`codemode`](packages/codemode/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](packages/gore/LICENSE) | `Apache-2.0` |
+| [`vendor/psychoscript`](vendor/psychoscript/LICENSE) | `MIT` |
+| Everything else, including both apps | [`AGPL-3.0-or-later`](LICENSE) |
