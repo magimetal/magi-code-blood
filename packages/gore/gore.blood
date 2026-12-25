@@ -1,0 +1,148 @@
+namespace gore
+
+/// Blood that hangs from the top edge. A bead swells at its end, sags, and lets go of a drop.
+/// `x` and `length` are parts of the area, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Drip {
+    pub x: f32
+    pub length: f32
+    /// From 0 (thin) to 1 (heavy).
+    pub size: f32
+    /// How full the bead is, from 0 to 1.
+    pub bead: f32
+    /// How far the last drop has wet the wall, and how fresh that trail is, both from 0 to 1.
+    pub trail: f32 = 0.0
+    pub fresh: f32 = 0.0
+    priv swell: f32
+    priv rest: f32
+    priv reach: f32
+    /// Part of a bead that fills in one second.
+    priv pace: f32
+}
+
+/// A falling drop.
+@derive(Copy, Eq, Show)
+pub struct Drop {
+    pub y: f32
+    /// The drip that it left.
+    pub from: u64
+    priv speed: f32
+}
+
+/// Longest step in seconds. After a pause the blood goes on where it was.
+const MAX_STEP: f32 = 0.1
+const GRAVITY: f32 = 1.9
+/// Seconds of one breath.
+const BREATH: f32 = 5.0
+/// Seconds until a trail is dry. It is shorter than the time that any bead needs to fill.
+const DRYING: f32 = 14.0
+
+@derive(Eq, Show)
+pub struct Pool {
+    pub drips: Vec<Drip>
+    pub drops: Vec<Drop> = []
+    /// Follows the heat slowly, so nothing starts or stops with a jerk.
+    priv flow: f32 = 0.0
+    priv surge: f32 = 0.0
+    /// Seconds of flow. Waves and breath follow it, so they stop with the flow.
+    priv time: f32 = 0.0
+    priv seed: u64
+}
+
+/// Creates `count` drips, spread over the width. The same seed gives the same blood.
+pub fn Pool.new(seed: u64, count: u64) -> Pool {
+    let p = Pool { drips: [], seed: seed | 1 }
+    let turn = 6.28 * p.random()
+    for i in 0..count {
+        let even = (i.to_f32() + 0.1 + 0.8 * p.random()) / count.to_f32()
+        // Blood gathers in some places and leaves others bare.
+        let x = std.num.clamp<f32>(even + 0.030 * (even * 19.0 + turn).sin() + 0.014 * (even * 47.0 + 2.0 * turn).sin(), 0.003, 0.997)
+        // Many thin drips and few heavy ones.
+        let size = p.random() * p.random()
+        let drip = Drip { x, length: 0.0, size, bead: 0.0, swell: 0.0, rest: 0.0, reach: 0.0, pace: 0.0 }
+        p.refill(mut drip)
+        drip.swell = 0.9 * p.random()
+        drip.bead = drip.swell
+        drip.length = sag(drip)
+        p.drips.push(drip)
+    }
+    p
+}
+
+/// A number from 0 up to 1.
+@overflow(wrap)
+priv fn Pool.random(mut p: Pool) -> f32 {
+    let s = p.seed
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    p.seed = s
+    (s >> 44).to_f32() / 1048576.0
+}
+
+priv fn Pool.refill(mut p: Pool, mut drip: Drip) {
+    drip.swell = 0.0
+    drip.rest = 0.12 + 0.2 * p.random() + 0.22 * drip.size
+    drip.reach = 0.12 + 0.3 * p.random()
+    drip.pace = 1.0 / (16.0 + 26.0 * p.random())
+}
+
+/// The length that a drip tends to. It gives way slowly at first and faster at the end.
+priv fn sag(drip: Drip) -> f32 { drip.rest + drip.reach * drip.swell * drip.swell * drip.swell }
+
+/// Whether the next step changes anything. A front end can stop its timer when this is false.
+pub fn Pool.moves(p: Pool, heat: f32) -> bool {
+    if heat > 0.0 || p.flow > 0.0 || !p.drops.is_empty() { return true }
+    for drip in p.drips { if drip.length != sag(drip) || drip.bead != drip.swell { return true } }
+    false
+}
+
+/// Moves on by `ms` milliseconds. `heat` is from 0 (at rest) to 1 (hard at work).
+pub fn Pool.step(mut p: Pool, ms: u64, heat: f32) {
+    if !p.moves(heat) { return }
+    let dt = std.num.min<f32>(ms.to_f32() / 1000.0, MAX_STEP)
+    let warmth = std.num.clamp<f32>(heat, 0.0, 1.0)
+    p.surge = std.num.max<f32>(p.surge - 0.4 * dt, 0.0)
+    p.flow += (warmth * (1.0 + 2.0 * p.surge) - p.flow) * 3.0 * dt
+    if warmth == 0.0 && p.flow < 0.02 { p.flow = 0.0 }
+    p.time += p.flow * dt
+    for i in 0..p.drips.len() {
+        let drip = p.drips[i]
+        drip.fresh = std.num.max<f32>(drip.fresh - p.flow * dt / DRYING, 0.0)
+        drip.swell += drip.pace * p.flow * dt
+        if drip.swell >= 1.0 {
+            p.drops.push(Drop { y: drip.length, from: i, speed: 0.05 })
+            p.refill(mut drip)
+            // The drop takes the bead with it.
+            drip.bead = 0.0
+            drip.trail = drip.length
+            drip.fresh = 1.0
+        }
+        // Surface tension pulls the rest back up without a jump.
+        drip.length = ease(drip.length, sag(drip), 2.2 * dt)
+        drip.bead = ease(drip.bead, drip.swell, 3.5 * dt)
+        p.drips[i] = drip
+    }
+    for drop in mut p.drops {
+        drop.speed += GRAVITY * dt
+        drop.y += drop.speed * dt
+        p.drips[drop.from].trail = std.num.min<f32>(drop.y, 1.0)
+    }
+    p.drops.retain({ o => o.y < 1.2 })
+}
+
+priv fn ease(from: f32, to: f32, part: f32) -> f32 {
+    let far = to - from
+    if far < 0.0005 && far > -0.0005 { to } else { from + far * part }
+}
+
+/// Makes the blood run faster for about two seconds.
+pub fn Pool.gush(mut p: Pool) { p.surge = 1.0 }
+
+/// How fast the blood runs: 0 at rest, 1 at work, and up to 3 after a gush.
+pub fn Pool.pace(p: Pool) -> f32 { p.flow }
+
+/// A slow breath from 0 to 1. It is 0 at rest.
+pub fn Pool.breath(p: Pool) -> f32 {
+    std.num.min<f32>(p.flow, 1.0) * (0.5 - 0.5 * (p.time / BREATH * 6.2831853 + 1.5707963).sin())
+}

@@ -1,0 +1,56 @@
+namespace bcode.app
+
+/// The scene and the prompt under it. Every front end sends its keys here, so all of them obey the same keys.
+pub struct Stage {
+    pub scene: Scene
+    pub input: tui.TextInputState
+}
+
+pub fn Stage.new(seed: u64, drips: u64) -> Stage { Stage { scene: Scene.new(seed, drips), input: tui.TextInputState.multiline() } }
+
+/// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
+pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+    let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
+    if ctrl && code == 'c' {
+        // The first press clears or stops. With nothing left to stop, it quits.
+        if !s.input.is_empty() {
+            s.input.clear()
+            return .Stay
+        }
+        if s.scene.picking || s.scene.state.running || !s.scene.state.sign_in_url.is_empty() {
+            s.scene.escape(engine)
+            return .Stay
+        }
+        return .Quit
+    }
+    if ctrl && code == 'o' {
+        s.scene.opened = !s.scene.opened
+        return .Stay
+    }
+    if s.scene.picking {
+        if code == ui.tokens.KEY_UP { s.scene.move_pick(false) }
+        if code == ui.tokens.KEY_DOWN { s.scene.move_pick(true) }
+        if code == ui.tokens.KEY_ENTER { s.scene.choose(engine) }
+        if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
+        return .Stay
+    }
+    if code == ui.tokens.KEY_PAGE_UP || code == ui.tokens.KEY_PAGE_DOWN {
+        s.scene.scroll(code == ui.tokens.KEY_PAGE_UP, 10)
+        return .Stay
+    }
+    match s.input.handle_key(tui.KeyEvent { code, mods }) {
+        .Submit => {
+            let line = s.input.text()
+            s.input.clear()
+            s.scene.submit(line, engine)
+        }
+        .Cancel => {
+            s.scene.escape(engine)
+            .Stay
+        }
+        .None | .Changed => .Stay
+    }
+}
+
+/// Puts typed or pasted text at the caret. An open list takes no text.
+pub fn Stage.write(mut s: Stage, text: str) { if !s.scene.picking { let _ = s.input.paste(text) } }

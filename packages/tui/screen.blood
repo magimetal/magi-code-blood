@@ -1,0 +1,145 @@
+namespace bcode.tui
+
+const LOGO: [str; 5] = [
+    "\u{2588}\u{2588}\u{2588}\u{2588}\u{2584}  \u{2584}\u{2588}\u{2588}\u{2588}\u{2588} \u{2584}\u{2588}\u{2588}\u{2588}\u{2584} \u{2588}\u{2588}\u{2588}\u{2588}\u{2584}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"
+    "\u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}    \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}   "
+    "\u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  \u{2588}\u{2588}    \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}\u{2588}\u{2588} "
+    "\u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}    \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}   "
+    "\u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  \u{2580}\u{2588}\u{2588}\u{2588}\u{2588} \u{2580}\u{2588}\u{2588}\u{2588}\u{2580} \u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"
+]
+
+/// Most rows of the input box.
+const MAX_INPUT_ROWS: u64 = 8
+
+priv fn row_style(kind: bcode.app.Ink) -> tui.TextOptions {
+    let o = tui.TextOptions { width: .Fill }
+    match kind {
+        .Blank | .Assistant => o.foreground = ink(bcode.app.BONE)
+        .User => {
+            o.foreground = ink(bcode.app.BONE)
+            o.background = ink(bcode.app.CLOT)
+            o.bold = true
+        }
+        .Heading => {
+            o.foreground = ink(bcode.app.ARTERY)
+            o.bold = true
+        }
+        .Code => o.foreground = ink(bcode.app.GOLD)
+        .Thought => {
+            o.foreground = ink(bcode.app.ASH)
+            o.italic = true
+        }
+        .Call => {
+            o.foreground = ink(bcode.app.BLOOD)
+            o.bold = true
+        }
+        .Step | .Output => o.foreground = ink(bcode.app.ASH)
+        .Failure | .Notice => o.foreground = ink(bcode.app.ARTERY)
+    }
+    o
+}
+
+priv fn draw_welcome(mut v: tui.View<bcode.app.Beat>, scene: bcode.app.Scene) {
+    v.col(tui.Box { width: .Fill, height: .Fill, align: .Center, justify: .Center }) { mut v =>
+        for line in LOGO { v.text(line, .{ foreground: ink(bcode.app.BLOOD) }) }
+        v.text(" ")
+        for help in bcode.app.slash_commands() { v.text("${help.name}  ${help.about}", .{ foreground: ink(bcode.app.ASH) }) }
+        if !scene.state.cwd.is_empty() {
+            v.text(" ")
+            v.text_untrusted(scene.state.cwd, .{ foreground: ink(bcode.app.SCAB) })
+        }
+    }
+}
+
+priv fn draw_status(mut v: tui.View<bcode.app.Beat>, scene: bcode.app.Scene, width: u64) {
+    let t = scene.state
+    let heart = tui.Color.tint(ink(bcode.app.BLOOD), ink(bcode.app.ARTERY), (scene.pool.breath() * 255.0).to_u8())
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, padding: .x(1), gap: 1 }) { mut v =>
+        v.text("\u{2665}", .{ foreground: heart, bold: true })
+        v.text_untrusted(scene.whisper(), .{ foreground: ink(bcode.app.BONE), width: .Fill })
+        if scene.waiting > 0 && t.running { v.text("${scene.waiting} waiting", .{ foreground: ink(bcode.app.GOLD) }) }
+        // A narrow terminal keeps the words and drops the numbers.
+        if width >= 72 {
+            v.text_untrusted("${t.model} ${t.effort}".trim(), .{ foreground: ink(bcode.app.ASH) })
+            v.text("${t.input_tokens} in ${t.output_tokens} out", .{ foreground: ink(bcode.app.SCAB) })
+        }
+    }
+}
+
+priv fn draw_sessions(mut v: tui.View<bcode.app.Beat>, scene: bcode.app.Scene, height: u64) {
+    v.overlay("sessions", tui.Overlay {
+        background: ink(bcode.app.CLOT), border_color: ink(bcode.app.BLOOD), border: .Double,
+        padding: .x(1), width: .Percent { percent: 80 }, backdrop_alpha: 120,
+    }) { mut v =>
+        v.text("THE BURIED  up/down, enter raises, esc leaves", .{ foreground: ink(bcode.app.ARTERY), bold: true })
+        if scene.state.sessions.is_empty() { v.text("No session is buried here.", .{ foreground: ink(bcode.app.ASH) }) }
+        let fit = std.num.max<u64>(height.saturating_sub(6), 1)
+        let first = (scene.picked + 1).saturating_sub(fit)
+        for i in first..std.num.min<u64>(first + fit, scene.state.sessions.len()) {
+            let saved = scene.state.sessions[i]
+            let marked = i == scene.picked
+            let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
+            v.text_untrusted("${if marked { ">" } else { " " }} $title  [${saved.cwd}]", .{
+                foreground: ink(if marked { bcode.app.BONE } else { bcode.app.ASH }),
+                background: if marked { ink(bcode.app.SCAB) } else { tui.Color {} },
+                width: .Fill,
+            })
+        }
+    }
+}
+
+priv fn draw(mut s: bcode.app.Stage, mut v: tui.View<bcode.app.Beat>) {
+    let width = v.width().to_u64()
+    let height = v.height().to_u64()
+    let blood_rows: u64 = if height >= 24 { 4 } else if height >= 14 { 2 } else { 0 }
+    let input_rows = std.num.clamp<u64>(s.input.line_count(), 1, MAX_INPUT_ROWS)
+    let link = s.scene.state.sign_in_url.clone()
+    let link_rows = if link.is_empty() { 0 } else { link.len() / std.num.max<u64>(width, 1) + 2 }
+    let room = height.saturating_sub(blood_rows + input_rows + 3 + link_rows)
+    s.input.sync_scroll(width.saturating_sub(4).to_u16(), input_rows.to_u16())
+
+    v.col(tui.Box { width: .Fill, height: .Fill, background: ink(bcode.app.NIGHT) }) { mut v =>
+        draw_blood(mut v, s.scene.pool, width, blood_rows)
+        v.col(tui.Box { width: .Fill, height: .Fixed { cells: room.to_u16() }, clip: true }) { mut v =>
+            let (from, to) = s.scene.window(width, room)
+            if to == 0 { draw_welcome(mut v, s.scene) }
+            for i in from..to {
+                let row = s.scene.book.rows[i]
+                v.text_untrusted(if row.text.is_empty() { " " } else { row.text }, row_style(row.ink))
+            }
+        }
+        if !link.is_empty() {
+            v.text("Open this page to seal the pact:", .{ foreground: ink(bcode.app.GOLD) })
+            v.text_untrusted(link, .{ foreground: ink(bcode.app.BONE), wrap: true, width: .Fill })
+        }
+        draw_status(mut v, s.scene, width)
+        let glow = (s.scene.pool.breath() * 255.0).to_u8()
+        tui.text_input(mut v, "input", mut s.input, "Whisper a task...", tui.TextInputOptions {
+            foreground: ink(bcode.app.BONE), background: ink(bcode.app.CLOT), placeholder_color: ink(bcode.app.ASH),
+            border: .Rounded, border_color: tui.Color.tint(ink(bcode.app.SCAB), ink(bcode.app.BLOOD), glow),
+            padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
+        })
+        if s.scene.picking { draw_sessions(mut v, s.scene, height) }
+    }
+}
+
+priv fn on_event(mut s: bcode.app.Stage, engine: bcode.app.Engine, event: terminal.Event, raw: [u8]) -> tui.Action {
+    match event {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if s.press(engine, code, mods) == .Quit { .Quit } else { .Redraw }
+        }
+        .Paste { span } => {
+            let from = span.off.to_u64()
+            let _ = s.input.paste(std.text.from_utf8_lossy(raw[from..from + span.len.to_u64()]))
+            .Redraw
+        }
+        .Mouse { kind, .. } => if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+            s.scene.scroll(kind == terminal.MOUSE_SCROLL_UP, 3)
+            .Redraw
+        } else {
+            .None
+        }
+        _ => .None
+    }
+}

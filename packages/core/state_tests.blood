@@ -1,0 +1,28 @@
+namespace bcode.core
+
+test "streamed text gives way to the final message" {
+    let s = State.new()
+    s.receive(.Fact { event: .TurnStarted })
+    s.receive(.Stream { flow: .Text { delta: "dr" } })
+    s.receive(.Stream { flow: .Text { delta: "ip" } })
+    assert s.running
+    assert s.live_text == "drip"
+    s.receive(.Fact { event: .Said { role: .Assistant, text: "drip" } })
+    assert s.live_text == ""
+    assert s.blocks == [Block.Assistant { text: "drip" }]
+}
+
+test "a call collects its steps and its result" {
+    let s = State.new()
+    s.receive(.Fact { event: .Called { id: "a", name: "code_mode", args: "{}" } })
+    s.receive(.Stream { flow: .Step { call_id: "a", tool: "read", detail: "x.txt" } })
+    s.receive(.Fact { event: .Returned { id: "a", output: "ok", ok: true } })
+    assert s.blocks == [Block.Call { index: 0 }]
+    assert s.calls[0].steps == [Step { tool: "read", detail: "x.txt" }]
+    assert s.calls[0].result == Option.Some(Outcome { output: "ok", ok: true })
+}
+
+test "a replayed session is never running" {
+    let s = State.replay([Event.TurnStarted, Event.Said { role: .User, text: "hi" }])
+    assert !s.running
+}

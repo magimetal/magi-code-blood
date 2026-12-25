@@ -1,0 +1,134 @@
+namespace bcode.app
+
+/// The palette, as `0xRRGGBB`.
+pub const NIGHT: u32 = 0x0f0507
+pub const CLOT: u32 = 0x260a0e
+pub const SCAB: u32 = 0x5a1219
+pub const BLOOD: u32 = 0xa3101b
+pub const ARTERY: u32 = 0xf0303c
+pub const BONE: u32 = 0xeadcc8
+pub const ASH: u32 = 0x947a74
+pub const GOLD: u32 = 0xc9a24b
+
+/// Everything a front end draws, and what its input does. It is the same for every front end.
+pub struct Scene {
+    pub state: bcode.core.State
+    pub pool: gore.Pool
+    /// The list of saved sessions is open.
+    pub picking: bool = false
+    pub picked: u64 = 0
+    /// Show scripts and their results in full.
+    pub opened: bool = false
+    pub book: Book = Book {}
+    /// Rows between the end of the transcript and the bottom of the screen.
+    pub back: u64 = 0
+    /// Prompts that wait for the running turn.
+    pub waiting: u64 = 0
+    priv warmth: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Next { Stay, Quit }
+
+pub fn Scene.new(seed: u64, drips: u64) -> Scene {
+    Scene { state: bcode.core.State.new(), pool: gore.Pool.new(seed, drips) }
+}
+
+pub fn Scene.hear(mut s: Scene, beat: Beat) {
+    match beat {
+        .Tick => {
+            let fall = TICK_MS.to_f32() / 3000.0
+            s.warmth = if s.state.running { 1.0 } else { std.num.max<f32>(0.0, s.warmth - fall) }
+            s.pool.step(TICK_MS, s.warmth)
+        }
+        .Signal { signal } => {
+            match signal {
+                .Fact { event: .TurnStarted } => {
+                    s.waiting = s.waiting.saturating_sub(1)
+                    s.pool.gush()
+                }
+                .Fact { event: .Returned { ok: false, .. } } => s.pool.gush()
+                .Switched { .. } => {
+                    s.warmth = 1.0
+                    s.back = 0
+                    s.book.reset()
+                }
+                _ => {}
+            }
+            s.state.receive(signal)
+            s.picked = std.num.min<u64>(s.picked, s.state.sessions.len().saturating_sub(1))
+        }
+    }
+}
+
+/// Lays out the transcript and returns the rows from first to last that fit a screen of `width` by `height` cells.
+pub fn Scene.window(mut s: Scene, width: u64, height: u64) -> (u64, u64) {
+    let before = s.book.rows.len()
+    s.book.lay(s.state, width, s.opened)
+    let count = s.book.rows.len()
+    // Someone who reads old text keeps the place while new text arrives.
+    if s.back > 0 && count > before && before > 0 { s.back += count - before }
+    s.back = std.num.min<u64>(s.back, count.saturating_sub(height))
+    let last = count - s.back
+    (last.saturating_sub(height), last)
+}
+
+/// Scrolls by `rows`. The next layout stops at the ends.
+pub fn Scene.scroll(mut s: Scene, up: bool, rows: u64) { s.back = if up { s.back + rows } else { s.back.saturating_sub(rows) } }
+
+/// Handles one submitted line.
+pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
+    if line.trim().is_empty() { return .Stay }
+    s.back = 0
+    match read_entry(line) {
+        .Run { command } => {
+            if command is .Send { .. } { s.waiting += 1 }
+            engine.send(command)
+        }
+        .ShowSessions => {
+            s.picking = true
+            s.picked = 0
+        }
+        .Quit => return .Quit
+        .Wrong { text } => s.state.receive(.Problem { text })
+    }
+    .Stay
+}
+
+/// Closes the list, or else stops what runs.
+pub fn Scene.escape(mut s: Scene, engine: Engine) {
+    if s.picking { s.picking = false } else { engine.send(.Stop) }
+}
+
+pub fn Scene.move_pick(mut s: Scene, down: bool) {
+    let last = s.state.sessions.len().saturating_sub(1)
+    s.picked = if down { std.num.min<u64>(s.picked + 1, last) } else { s.picked.saturating_sub(1) }
+}
+
+/// Opens the marked session.
+pub fn Scene.choose(mut s: Scene, engine: Engine) {
+    s.picking = false
+    if s.picked < s.state.sessions.len() { engine.send(.Open { id: s.state.sessions[s.picked].id.clone() }) }
+}
+
+/// One line about what happens now.
+pub fn Scene.whisper(s: Scene) -> str {
+    let t = s.state
+    if !t.sign_in_url.is_empty() { return "waiting for your mark in the browser" }
+    if !t.running { return if t.signed_in { "the altar waits" } else { "no pact yet: type /login" } }
+    if !t.calls.is_empty() {
+        let call = t.calls[t.calls.len() - 1]
+        if call.result is .None {
+            if call.steps.is_empty() { return "sharpening the blade" }
+            let step = call.steps[call.steps.len() - 1]
+            return "cutting: ${step.tool} ${step.detail.split("\n")[0]}"
+        }
+    }
+    if !t.live_text.is_empty() { "it speaks" } else if !t.live_thought.is_empty() { "something stirs in the dark" } else { "listening for a pulse" }
+}
+
+/// The script of a call, or the raw arguments when there is none.
+pub fn script_of(call: bcode.core.Call) -> str {
+    let code: Option<str> = try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
+    if code is .Some(text) { text } else { call.args.clone() }
+}

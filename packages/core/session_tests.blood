@@ -1,0 +1,22 @@
+namespace bcode.core
+
+test "a torn last line is cut off and later events stay readable" {
+    provide { std.sys.MemFs } {
+        let good = std.json.encode(Event.TurnStarted)
+        std.sys.write_text("/t.jsonl", "$good\n{\"Sai")?
+        let first = load_session("/t.jsonl")?
+        assert first.torn
+        assert first.events == [Event.TurnStarted]
+        provide { Journal.File("/t.jsonl") } { Journal.append(.TurnEnded { end: .Done })? }
+        let second = load_session("/t.jsonl")?
+        assert !second.torn
+        assert second.events == [Event.TurnStarted, Event.TurnEnded { end: .Done }]
+    }
+}
+
+test "damage before the last line is reported" {
+    let good = std.json.encode(Event.TurnStarted)
+    let bad = try parse_session("$good\nrot\n$good\n")
+    let .Err(damage) = bad else { assert false; return }
+    assert damage == Damaged { line: 2 }
+}

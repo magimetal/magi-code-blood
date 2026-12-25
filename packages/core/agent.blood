@@ -1,0 +1,110 @@
+namespace bcode.core
+
+/// Why the model gave no usable reply. `message` is shown to the user.
+@derive(Eq, Show)
+pub enum ModelError {
+    Cancelled,
+    Failed { message: str },
+}
+
+@derive(Eq, Show)
+pub struct SaveError { pub message: str }
+
+/// Turns the history into the next reply. Progress goes to `out`; the reply holds the finished events.
+pub service Model {
+    fn reply(history: [Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Vec<Event> fails { ModelError };
+}
+
+/// Runs one tool call. A failed call is an `Outcome`, because the model must see it.
+pub shareable service Tools {
+    fn run(id: str, name: str, args: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Outcome;
+}
+
+/// Saves events in order.
+pub shareable service Journal {
+    fn append(event: Event) fails { SaveError };
+}
+
+/// Text sent as the result of a call that never finished.
+pub const INTERRUPTED: str = "Interrupted before this call finished."
+
+/// A runaway model stops here.
+const MAX_STEPS: u64 = 200
+
+priv fn record(mut history: Vec<Event>, move event: Event, out: std.sync.Sink<Signal>) needs { Journal } fails { SaveError } {
+    Journal.append(event)?
+    // A closed front end does not stop the turn from being saved.
+    let _ = out.send(.Fact { event: event.clone() })
+    history.push(move event)
+}
+
+/// Results for calls that have none. Providers refuse a history with an unanswered call.
+pub fn unanswered(history: [Event]) -> Vec<Event> {
+    let open: Vec<str> = []
+    for event in history {
+        match event {
+            .Called { id, .. } => open.push(id.clone())
+            .Returned { id, .. } => open.retain({ o => o != id })
+            _ => {}
+        }
+    }
+    let out: Vec<Event> = []
+    for id in move open { out.push(.Returned { id, output: INTERRUPTED, ok: false }) }
+    out
+}
+
+/// Runs one user turn until the model stops calling tools.
+pub fn run_turn(
+    mut history: Vec<Event>,
+    prompt: str,
+    cancel: std.tasks.CancelToken,
+    out: std.sync.Sink<Signal>,
+) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks } {
+    let end = try { steps(mut history, prompt, cancel, out)? } catch {
+        SaveError { message } => TurnEnd.Failed { message: "Session not saved: $message" }
+    }
+    let closing = unanswered(history)
+    closing.push(.TurnEnded { end: end.clone() })
+    for event in move closing {
+        let shown = event.clone()
+        try { record(mut history, move event, out)? } catch {
+            SaveError { .. } => {
+                // Disk failed. Keep memory and screen correct for this process.
+                let _ = out.send(.Fact { event: shown.clone() })
+                history.push(move shown)
+            }
+        }
+    }
+    end
+}
+
+priv fn steps(
+    mut history: Vec<Event>,
+    prompt: str,
+    cancel: std.tasks.CancelToken,
+    out: std.sync.Sink<Signal>,
+) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks } fails { SaveError } {
+    record(mut history, .TurnStarted, out)?
+    record(mut history, .Said { role: .User, text: prompt.clone() }, out)?
+    for _ in 0..MAX_STEPS {
+        if cancel.is_cancelled() { return .Cancelled }
+        let reply = match (try Model.reply(history, cancel, out)) {
+            .Ok(events) => events
+            .Err(.Cancelled) => return .Cancelled
+            .Err(.Failed { message }) => return .Failed { message }
+        }
+        let first = history.len()
+        for event in move reply { record(mut history, move event, out)? }
+        let calls: Vec<(str, str, str)> = []
+        for i in first..history.len() {
+            if history[i] is .Called { id, name, args } { calls.push((id.clone(), name.clone(), args.clone())) }
+        }
+        if calls.is_empty() { return .Done }
+        for call in move calls {
+            if cancel.is_cancelled() { return .Cancelled }
+            let result = Tools.run(call.0, call.1, call.2, cancel, out)
+            record(mut history, .Returned { id: call.0.clone(), output: result.output.clone(), ok: result.ok }, out)?
+        }
+    }
+    .Failed { message: "Stopped after $MAX_STEPS model steps." }
+}

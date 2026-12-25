@@ -1,0 +1,64 @@
+namespace bcode.app
+
+test "text goes to the model and known words are commands" {
+    assert read_entry(" hello ") == Entry.Run { command: .Send { text: "hello" } }
+    assert read_entry("/etc/hosts is odd") == Entry.Run { command: .Send { text: "/etc/hosts is odd" } }
+    assert read_entry("/new") == Entry.Run { command: .New }
+    assert read_entry("/model  gpt-5.6-luna high") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "high" } }
+    assert read_entry("/model") is .Wrong { .. }
+    assert read_entry("/bleed") is .Wrong { .. }
+}
+
+test "provider output survives the way into a session and back" {
+    let answer = codex.Answer {
+        items: [
+            .Raw { json: "{\"type\":\"reasoning\"}" }
+            .Thought { text: "hm" }
+            .Assistant { text: "yes" }
+            .Call { id: "c1", name: "code_mode", args: "{}" }
+        ],
+        usage: codex.Usage { input: 7, cached: 3, output: 2 },
+    }
+    let events = to_events(answer)
+    assert events[4] == bcode.core.Event.Used { input: 7, cached: 3, output: 2 }
+    let items = to_items(events)
+    // Readable reasoning stays here.
+    assert items == [answer.items[0].clone(), answer.items[2].clone(), answer.items[3].clone()]
+}
+
+test "the book wraps finished blocks once and hides long results" {
+    let state = bcode.core.State.new()
+    state.apply(.TurnStarted)
+    state.apply(.Said { role: .User, text: "one two three" })
+    state.apply(.Called { id: "c", name: "code_mode", args: "{\"code\":\"return 1\"}" })
+    let book = Book {}
+    book.lay(state, 9, false)
+    assert book.rows[0] == Row { text: "> one two", ink: .User }
+    assert book.rows[1] == Row { text: "  three", ink: .User }
+    assert book.rows[3] == Row { text: "+ cutting", ink: .Call }
+    assert book.done_blocks == 1
+
+    state.apply(.Returned { id: "c", output: "1\n2\n3\n4\n5\n6\n7", ok: true })
+    state.apply(.TurnEnded { end: .Done })
+    book.lay(state, 40, false)
+    assert book.done_blocks == 2
+    assert book.rows[book.rows.len() - 1].text == "  | ... 3 more rows"
+    book.lay(state, 40, true)
+    assert book.rows[book.rows.len() - 1].text == "  | 7"
+}
+
+test "scrolled text stays in place while new text arrives" {
+    let scene = Scene.new(1, 4)
+    for i in 0..20 { scene.hear(.Signal { signal: .Problem { text: "$i" } }) }
+    let (_, end) = scene.window(20, 5)
+    assert end == 39
+    scene.scroll(true, 10)
+    let (from, _) = scene.window(20, 5)
+    scene.hear(.Signal { signal: .Problem { text: "new" } })
+    assert scene.window(20, 5).0 == from
+}
+
+test "the tool list is valid JSON" {
+    let tools = std.json.Value.parse(tool_list())?
+    assert tools.len() == 1
+}

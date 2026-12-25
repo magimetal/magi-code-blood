@@ -1,0 +1,64 @@
+namespace gore
+
+test "the same seed gives the same blood" {
+    let a = Pool.new(7, 12)
+    let b = Pool.new(7, 12)
+    for _ in 0..200 {
+        a.step(16, 1.0)
+        b.step(16, 1.0)
+    }
+    assert a == b
+    assert a != Pool.new(8, 12)
+}
+
+test "blood at rest does not move" {
+    let p = Pool.new(3, 8)
+    let before = p.clone()
+    assert !p.moves(0.0)
+    p.step(16, 0.0)
+    assert p == before
+}
+
+test "after work ends the blood comes to rest" {
+    let p = Pool.new(3, 8)
+    for _ in 0..300 { p.step(33, 1.0) }
+    assert p.moves(0.0)
+    for _ in 0..150 { p.step(33, 0.0) }
+    assert !p.moves(0.0)
+    assert p.breath() == 0.0
+}
+
+test "nothing jumps or flashes, and drops fall" {
+    let p = Pool.new(99, 20)
+    let fell = false
+    for i in 0..3000 {
+        let before = p.clone()
+        if i % 500 == 0 { p.gush() }
+        p.step(33, 1.0)
+        for k in 0..p.drips.len() {
+            let moved = p.drips[k].length - before.drips[k].length
+            assert moved < 0.06 && moved > -0.06
+            assert p.drips[k].length >= 0.0 && p.drips[k].length <= 1.0
+        }
+        let change = p.breath() - before.breath()
+        assert change < 0.08 && change > -0.08
+        assert p.breath() >= 0.0 && p.breath() <= 1.0
+        if !p.drops.is_empty() { fell = true }
+    }
+    assert fell
+}
+
+test "the picture is wet at the top and shows the ground below" {
+    let p = Pool.new(5, 4)
+    let c = Canvas.new()
+    c.paint(p, 200, 50, 400.0, 100.0, 0x010203)
+    assert c.rgba.len() == 200 * 50 * 4
+    assert c.rgba[0] > 30
+    let last: u64 = 199 + 49 * 200
+    let ground: [u8; 3] = [1, 2, 3]
+    for i in 0..3 { assert c.rgba[last * 4 + i] == ground[i] }
+    // Another size and an empty one are safe.
+    c.paint(p, 3, 1, 24.0, 17.0, 0)
+    c.paint(p, 0, 0, 0.0, 0.0, 0)
+    assert c.rgba.is_empty()
+}

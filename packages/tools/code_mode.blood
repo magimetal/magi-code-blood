@@ -1,0 +1,95 @@
+namespace bcode.tools
+
+/// Longest result that goes to the model.
+const MAX_RESULT_BYTES: u64 = 65_536
+
+pub const TOOL_NAME: str = "code_mode"
+
+pub const TOOL_DESCRIPTION: str = "Runs a JavaScript function body and returns its `return` value and console output. Every file and shell action happens through these functions:\n- read(path, { offset, limit }?) returns text. offset is the first line, from 1.\n- edit(path, old, new, { all }?) replaces old, which must occur exactly once unless all is true. Returns the number of changes.\n- write(path, content) creates or replaces a file and its parent directories.\n- bash(command, { timeout_ms }?) returns { code, output, timed_out, dropped }. dropped counts bytes missing from the start of a very long output. A nonzero code does not throw.\nRelative paths start at the working directory. Failed functions throw. Do related work in one script, and return only what you need: long results are cut in the middle. Modules, network and timers are not available."
+
+/// JSON Schema of the arguments.
+pub const TOOL_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript function body\"}},\"required\":[\"code\"],\"additionalProperties\":false}"
+
+/// Keeps the start and the end of a long text.
+pub fn shorten(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let head = std.text.floor_char_boundary(text, max / 2)
+    let tail = std.text.floor_char_boundary(text, text.len() - max / 2)
+    "${text[0..head]}\n[... ${tail - head} bytes cut ...]\n${text[tail..text.len()]}"
+}
+
+priv fn first_line(text: str) -> str {
+    let trimmed = text.trim()
+    let end = std.text.find(trimmed, "\n") ?? trimmed.len()
+    trimmed[0..end].clone()
+}
+
+priv fn serve(
+    cwd: str,
+    name: str,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+    step: |str, str| -> () from { step },
+) -> codemode.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let args = std.json.Value.parse(args_json)?
+        if name == "bash" {
+            let command = text_arg(args, 0, "command")?
+            step(name, first_line(command))
+            let ran = run_bash(cwd, command, number_option(args, 1, "timeout_ms"), cancel)?
+            return codemode.Reply.value(std.json.encode(ran))
+        }
+        let shown = text_arg(args, 0, "path")?
+        let path = std.path.join(cwd, shown)
+        step(name, shown)
+        match name {
+            "read" => codemode.Reply.text(read_file(path, number_option(args, 1, "offset"), number_option(args, 1, "limit"))?)
+            "write" => {
+                write_file(path, text_arg(args, 1, "content")?)?
+                codemode.Reply.value("null")
+            }
+            "edit" => {
+                let count = edit_file(path, text_arg(args, 1, "old")?, text_arg(args, 2, "new")?, flag_option(args, 3, "all"))?
+                codemode.Reply.value("$count")
+            }
+            _ => codemode.Reply.error("unknown function $name")
+        }
+    } catch {
+        Refused { message } => codemode.Reply.error("$name: $message")
+        std.json.Bad { .. } => codemode.Reply.error("$name: invalid arguments")
+        std.sys.IoError { .. } => codemode.Reply.error("$name: the process could not run")
+    }
+}
+
+priv fn report(logs: Vec<str>, last: str) -> str {
+    let parts = logs.clone()
+    if !last.is_empty() { parts.push(last.clone()) }
+    if parts.is_empty() { return "(no output)" }
+    shorten(std.text.join(parts, "\n"), MAX_RESULT_BYTES)
+}
+
+/// A returned string is shown as text. Everything else is shown as JSON.
+priv fn readable(json: str) -> str {
+    if (try std.json.decode<str>(json)) is .Ok(text) { text } else { json.clone() }
+}
+
+/// Runs scripts with `cwd` as the working directory. `program` is as in `codemode.Options`.
+pub layer CodeMode(cwd: str, program: str): bcode.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(id: str, name: str, args: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) -> bcode.core.Outcome {
+        if name != TOOL_NAME { return bcode.core.Outcome { output: "Unknown tool $name. Use $TOOL_NAME.", ok: false } }
+        let code = try { std.json.Cursor.new(args).field("code")?.as_str()? } catch {
+            std.json.Bad { .. } => return bcode.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
+        }
+        let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
+        let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
+            serve(cwd, function, values, cancel, { (tool: str, detail: str) -> () =>
+                let _ = out.send(.Stream { flow: .Step { call_id: id.clone(), tool: tool.clone(), detail: detail.clone() } })
+            })
+        })
+        match end {
+            .Done { value, logs } => bcode.core.Outcome { output: report(logs, readable(value)), ok: true }
+            .Failed { message, logs } => bcode.core.Outcome { output: report(logs, message), ok: false }
+            .Cancelled => bcode.core.Outcome { output: "Stopped by the user.", ok: false }
+        }
+    }
+}

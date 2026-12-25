@@ -1,0 +1,16 @@
+/// `bcode.app`: the engine behind every front end. Commands go in, signals come out.
+Package {
+    name: "bcode.app"
+    deps: [
+        Dep { name: "bcode.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "bcode.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio] }
+        Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "gore" }
+        Dep { name: "ui.tokens", source: .Blood }
+        // Only the text editor of the prompt. It draws nothing here.
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+}

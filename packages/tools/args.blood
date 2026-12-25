@@ -1,0 +1,25 @@
+namespace bcode.tools
+
+/// Why a function refused its call. The script gets `message` as an exception.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+priv fn text_arg(args: std.json.Value, index: u64, name: str) -> str fails { Refused } {
+    if args.at_view(index) is .Some(value) {
+        if value.as_str() is .Some(text) { return text }
+    }
+    fail Refused { message: "argument ${index + 1} (`$name`) must be a string" }
+}
+
+priv fn number_option(args: std.json.Value, index: u64, name: str) -> Option<u64> {
+    let .Some(options) = args.at_view(index) else { return .None }
+    let .Some(value) = options.get_view(name) else { return .None }
+    let .Some(n) = value.as_f64() else { return .None }
+    if n >= 0.0 { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn flag_option(args: std.json.Value, index: u64, name: str) -> bool {
+    let .Some(options) = args.at_view(index) else { return false }
+    let .Some(value) = options.get_view(name) else { return false }
+    value.as_bool() ?? false
+}

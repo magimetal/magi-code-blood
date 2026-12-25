@@ -1,0 +1,7 @@
+/// `gore`: two small blood simulations. The caller gives them time and shows the RGBA pixels that they paint.
+///
+/// `Wall` pours blood down a large area. `Pool` and `Canvas` draw a short row of drips for a small screen.
+Package {
+    name: "gore"
+    caps: []
+}

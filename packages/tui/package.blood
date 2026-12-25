@@ -1,0 +1,17 @@
+/// `bcode.tui`: bcode in a terminal.
+Package {
+    name: "bcode.tui"
+    entry: "bcode.tui.main"
+    deps: [
+        Dep { name: "bcode.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
+        Dep { name: "bcode.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
+        Dep { name: "gore" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    // The terminal is reached through C calls of the system library.
+    ffi: Ffi {}
+}

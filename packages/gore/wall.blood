@@ -1,0 +1,599 @@
+namespace gore
+
+/// Points per cell of the height map.
+pub const CELL: f32 = 4.0
+
+/// Height that stands for a dry wall. Heights from here to 0 say how far away the edge of the liquid is.
+const DRY: f32 = -8.0
+/// Height of a drop at its middle for each point of its half width.
+const STEEP: f32 = 0.42
+/// Half width below which a run hangs still until more blood reaches it.
+const HOLD: f32 = 7.5
+/// Half width of the track for each point of half width of the head.
+const NECK: f32 = 0.50
+/// Height of the flat wet track that a head leaves.
+const FLAT: f32 = 1.2
+/// Cells along one side of a tile. Only tiles that changed are painted again.
+const TILE: u64 = 8
+
+/// The way down that blood takes from one place at the top.
+struct Track {
+    /// Place across the wall for each row that blood has reached.
+    xs: Vec<f32> = []
+    start: f32
+    /// The track that this one joined. Below the last row the blood follows that one.
+    host: Option<u64> = .None
+    /// How heavy this place bleeds.
+    size: f32
+    /// Seconds until the next run.
+    wait: f32
+    /// The next run takes a new place.
+    renew: bool = false
+}
+
+/// A heavy head of blood that runs down a track.
+@derive(Copy)
+struct Head {
+    track: u64
+    y: f32
+    /// Half width.
+    size: f32
+    /// Half width as it shows. It follows the size smoothly.
+    shown: f32
+    /// Half width that it still grows to at the top.
+    grow: f32
+    speed: f32 = 0.0
+    /// The rows above this one already carry the track.
+    laid: u64 = 0
+    /// It ran into another head and sinks into it.
+    fused: bool = false
+    done: bool = false
+}
+
+/// Blood that runs down a wall. Heavy heads lay wet tracks, follow old ones, run together, and hang still
+/// when they get too light. The picture is lit from a true height map.
+pub struct Wall {
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    /// Picture of the last `paint`: red, green, blue and straight alpha.
+    pub rgba: Vec<u8> = []
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Height of the blood that lies on the wall, in points, without the heads.
+    priv film: Vec<f32> = []
+    priv scene: Vec<f32> = []
+    /// Heights that the picture shows.
+    priv drawn: Vec<f32> = []
+    priv stale: Vec<bool> = []
+    /// How far the pool at the top reaches down.
+    priv reach: Vec<f32> = []
+    priv tracks: Vec<Track> = []
+    priv heads: Vec<Head> = []
+    priv lattice: Vec<f32> = []
+    priv seed: u64
+    priv time: f32 = 0.0
+    /// Detail, clear height and dim light of the last picture.
+    priv look: (u64, f32, f32)
+}
+
+pub fn Wall.new(seed: u64) -> Wall {
+    let w = Wall { seed: seed | 1, look: (0, 0.0, 0.0) }
+    for _ in 0..4096 {
+        let r = w.random()
+        w.lattice.push(r)
+    }
+    w
+}
+
+@overflow(wrap)
+priv fn Wall.random(mut w: Wall) -> f32 {
+    let s = w.seed
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    w.seed = s
+    (s >> 44).to_f32() / 1048576.0
+}
+
+/// Smooth noise from 0 to 1. `x` and `y` must not be negative.
+priv fn Wall.noise(w: Wall, x: f32, y: f32) -> f32 {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let top = (iy % 64) * 64
+    let low = ((iy + 1) % 64) * 64
+    let left = ix % 64
+    let right = (ix + 1) % 64
+    let a = w.lattice[top + left]
+    let c = w.lattice[low + left]
+    (a + (w.lattice[top + right] - a) * ux) * (1.0 - uy) + (c + (w.lattice[low + right] - c) * ux) * uy
+}
+
+/// Fits the wall to an area in points. Blood that is still inside stays.
+pub fn Wall.fit(mut w: Wall, wide: f32, high: f32) {
+    let cols = (wide / CELL).ceil().to_u64()
+    let rows = (high / CELL).ceil().to_u64()
+    if cols == w.cols && rows == w.rows { return }
+    let film: Vec<f32> = []
+    w.scene = []
+    w.drawn = []
+    for y in 0..rows {
+        for x in 0..cols {
+            film.push(if x < w.cols && y < w.rows { w.film[y * w.cols + x] } else { DRY })
+            w.scene.push(DRY)
+            w.drawn.push(DRY)
+        }
+    }
+    w.film = move film
+    if w.reach.len() < cols {
+        w.reach.reserve(cols - w.reach.len())
+        while w.reach.len() < cols { w.reach.push(0.0) }
+    }
+    w.cols = cols
+    w.rows = rows
+    w.look = (0, 0.0, 0.0)
+    let count = (wide / 88.0).ceil().to_u64()
+    while w.tracks.len() < count {
+        let at = w.tracks.len()
+        w.tracks.push(Track { start: 0.0, size: 0.0, wait: 0.0 })
+        w.restart(at)
+    }
+}
+
+/// Gives a track a new place at the top.
+priv fn Wall.restart(mut w: Wall, at: u64) {
+    let wide = w.cols.to_f32() * CELL
+    let best: f32 = 0.0
+    let room: f32 = -1.0
+    // Of two random places the one with more room wins, so the runs stay uneven but do not pile up.
+    for turn in 0..10 {
+        if turn >= 2 && room > 56.0 { break }
+        let x = w.random() * wide
+        let near: f32 = 1.0e6
+        for i in 0..w.tracks.len() {
+            if i != at { near = std.num.min<f32>(near, (w.tracks[i].start - x).abs()) }
+        }
+        if near > room {
+            room = near
+            best = x
+        }
+    }
+    let heavy = w.random()
+    let wait = w.random()
+    w.tracks[at] = Track { start: best, size: 9.0 + 3.0 * w.random() + 9.0 * heavy * heavy * heavy, wait: 0.2 + 5.0 * wait * wait }
+}
+
+/// Place across the wall where a track ends so far.
+priv fn Wall.tip(w: Wall, track: u64) -> f32 {
+    let count = w.tracks[track].xs.len()
+    if count == 0 { w.tracks[track].start } else { w.tracks[track].xs[count - 1] }
+}
+
+/// Place of a track across the wall at a row. Below its end it follows the track that it joined.
+fn Wall.across(w: Wall, track: u64, row: u64) -> f32 {
+    let at = track
+    for _ in 0..w.tracks.len() {
+        if row < w.tracks[at].xs.len() { return w.tracks[at].xs[row] }
+        if w.tracks[at].host is .Some(next) { at = next } else { break }
+    }
+    w.tip(at)
+}
+
+/// Leads a track down to `row`. It wavers, and it bends into a track that runs close by.
+priv fn Wall.lead(mut w: Wall, track: u64, row: u64) {
+    let at = track
+    while w.tracks[at].host is .Some(next) { at = next }
+    while w.tracks[at].xs.len() <= row {
+        let here = w.tracks[at].xs.len()
+        let x = w.tip(at)
+        let y = here.to_f32() * CELL
+        let own = at.to_f32() * 5.37 + w.tracks[at].start * 0.031
+        x += CELL * (0.42 * (w.noise(y / 95.0, own) - 0.5) + 0.30 * (w.noise(y / 31.0, own + 9.0) - 0.5))
+        let pull: f32 = 0.0
+        let near: f32 = 30.0
+        let joined: Option<u64> = .None
+        for i in 0..w.tracks.len() {
+            if i == at || w.tracks[i].xs.len() <= here || here < 8 { continue }
+            let gap = w.tracks[i].xs[here] - x
+            if gap.abs() >= near { continue }
+            near = gap.abs()
+            pull = std.num.clamp<f32>(gap * 0.07, -1.3, 1.3)
+            joined = if near < 1.6 { .Some(i) } else { .None }
+        }
+        if joined is .Some(next) {
+            w.tracks[at].host = .Some(next)
+            at = next
+            continue
+        }
+        w.tracks[at].xs.push(x + pull)
+    }
+}
+
+/// Moves on by `ms` milliseconds. `flow` is 0 at rest, 1 at work and more during a surge.
+pub fn Wall.step(mut w: Wall, ms: u64, flow: f32) {
+    if w.cols < 4 || w.rows < 4 || flow <= 0.0 { return }
+    // Time itself eases with the flow, so the blood slows down and sets instead of stopping dead.
+    let dt = std.num.min<f32>(ms.to_f32() / 1000.0, 0.05) * std.num.min<f32>(flow, 1.0)
+    let surge = std.num.clamp<f32>(flow - 1.0, 0.0, 1.5)
+    w.time += dt
+    w.settle(dt)
+    w.pool(dt, surge)
+    w.bleed(dt, surge)
+    w.run(dt)
+    w.compose()
+}
+
+/// Lying blood drains: thick places fast, thin ones slowly. Notches between runs fill up.
+priv fn Wall.settle(mut w: Wall, dt: f32) {
+    let cols = w.cols
+    let fill = std.num.min<f32>(5.0 * dt, 0.2)
+    for y in 1..w.rows - 1 {
+        let row = y * cols
+        for x in 1..cols - 1 {
+            let here = w.film[row + x]
+            if here <= -3.0 { continue }
+            let bend = w.film[row + x - 1] + w.film[row + x + 1] + w.film[row + x - cols] + w.film[row + x + cols] - 4.0 * here
+            if bend > 0.0 { here += fill * std.num.min<f32>(bend, 4.0) }
+            if here > 0.0 {
+                here -= here * dt * (0.028 * here * here + 0.026)
+                if here < 0.03 { here = -0.5 }
+            }
+            w.film[row + x] = here
+        }
+    }
+}
+
+/// The pool along the top edge. It swells down during a surge and draws back slowly.
+priv fn Wall.pool(mut w: Wall, dt: f32, surge: f32) {
+    for x in 0..w.cols {
+        let at = x.to_f32() * CELL
+        let small = w.noise(at / 44.0 + 17.0, w.time * 0.10 + 23.0)
+        let fine = w.noise(at / 15.0 + 41.0, w.time * 0.05 + 2.0)
+        // Each track has its own source. A surge makes every source swell.
+        let want = -14.0 + 7.0 * fine
+        for k in 0..w.tracks.len() {
+            let off = (at - w.tracks[k].start) / (w.tracks[k].size * 1.6)
+            if off.abs() < 2.5 { want += w.tracks[k].size * (2.2 + small) * (1.0 + 0.7 * surge) * (0.0 - off * off).exp() }
+        }
+        let ease = if want > w.reach[x] { 1.6 } else { 0.25 }
+        w.reach[x] += (want - w.reach[x]) * std.num.min<f32>(ease * dt, 1.0)
+    }
+    let last = w.cols - 1
+    for x in 0..w.cols {
+        let deep = w.reach[x]
+        let lean = (w.reach[std.num.min<u64>(x + 1, last)] - w.reach[x.saturating_sub(1)]) / (2.0 * CELL)
+        let square = 1.0 / (1.0 + lean * lean).sqrt()
+        for y in 0..w.rows {
+            let inside = (deep - (y.to_f32() + 0.5) * CELL) * square
+            let high = if inside > 0.0 { 6.5 * (1.0 - (0.0 - 2.0 * STEEP * inside / 6.5).exp()) } else { 2.0 * STEEP * inside }
+            if high <= DRY { break }
+            let i = y * w.cols + x
+            if high > w.film[i] { w.film[i] = high }
+        }
+    }
+}
+
+/// Starts new runs at the top.
+priv fn Wall.bleed(mut w: Wall, dt: f32, surge: f32) {
+    for i in 0..w.tracks.len() {
+        w.tracks[i].wait -= dt * (1.0 + 3.0 * surge)
+        if w.tracks[i].wait > 0.0 { continue }
+        if w.tracks[i].renew {
+            w.tracks[i].renew = false
+            let used = false
+            for k in 0..w.tracks.len() {
+                if w.tracks[k].host is .Some(host) { if host == i { used = true } }
+            }
+            // A track with a moving head keeps its place.
+            for k in 0..w.heads.len() { if w.heads[k].track == i { used = true } }
+            if !used { w.restart(i) }
+        }
+        let x = w.tracks[i].start
+        let col = std.num.min<u64>((x / CELL).to_u64(), w.cols - 1)
+        let size = w.tracks[i].size * (0.75 + 0.5 * w.random()) + 3.0 * surge
+        let top = std.num.max<f32>(w.reach[col] - 8.0, 0.0)
+        w.heads.push(Head { track: i, y: top, size: 3.0, shown: 3.0, grow: size, laid: (top / CELL).to_u64() })
+        let r = w.random()
+        w.tracks[i].wait = 2.5 + 11.0 * r
+    }
+}
+
+priv fn length(size: f32) -> f32 { 4.2 * size }
+
+/// Moves the heads, lays their tracks and lets heads run together.
+priv fn Wall.run(mut w: Wall, dt: f32) {
+    let high = w.rows.to_f32() * CELL
+    // Runs move faster and reach farther on a taller wall.
+    let tall = std.num.clamp<f32>(high / 720.0, 0.5, 2.5)
+    for i in 0..w.heads.len() {
+        let track = w.heads[i].track
+        let y = w.heads[i].y
+        let row = (y / CELL).to_u64()
+        w.lead(track, row + 12)
+        if w.heads[i].fused {
+            w.heads[i].shown -= w.heads[i].shown * std.num.min<f32>(4.0 * dt, 1.0)
+            if w.heads[i].shown < 3.0 { w.heads[i].done = true }
+            continue
+        }
+        if w.heads[i].size < w.heads[i].grow {
+            w.heads[i].size = std.num.min<f32>(w.heads[i].size + dt * w.heads[i].grow * 0.9, w.heads[i].grow)
+            if w.heads[i].size >= w.heads[i].grow { w.heads[i].grow = 0.0 }
+        }
+        let size = w.heads[i].size
+        // A wet track carries a head faster and takes less from it.
+        let ahead = ((y + size) / CELL).to_u64() + 2
+        let wet = false
+        if ahead < w.rows {
+            let col = std.num.clamp<f32>(w.across(track, ahead) / CELL, 0.0, (w.cols - 1).to_f32()).to_u64()
+            wet = w.film[ahead * w.cols + col] > 0.0
+        }
+        let over = std.num.max<f32>(size - HOLD, 0.0)
+        let rough = 0.45 + 1.1 * w.noise(y / 48.0 + 2.0, track.to_f32() * 3.7 + 1.0)
+        let want = (3.0 * over + 0.55 * over * over) * rough * (if wet { 1.9 } else { 1.0 }) * tall
+        w.heads[i].speed += (std.num.min<f32>(want, 420.0 * tall) - w.heads[i].speed) * std.num.min<f32>(3.5 * dt, 1.0)
+        let way = w.heads[i].speed * dt
+        w.heads[i].y = y + way
+        w.heads[i].size = std.num.max<f32>(size - way / tall * (if wet { 0.003 } else { 0.012 }), 4.0)
+        w.heads[i].shown += (w.heads[i].size - w.heads[i].shown) * std.num.min<f32>(5.0 * dt, 1.0)
+        w.lay(i, w.heads[i].y - length(w.heads[i].shown))
+        if y - length(size) > high {
+            w.heads[i].done = true
+            w.tracks[track].renew = w.random() < 0.4
+        }
+    }
+    for i in 0..w.heads.len() {
+        for k in 0..w.heads.len() {
+            if i == k || w.heads[i].fused || w.heads[k].fused || w.heads[i].done || w.heads[k].done || w.heads[i].y > w.heads[k].y { continue }
+            if w.heads[i].grow > 0.0 { continue }
+            let reach = 0.8 * (w.heads[i].shown + w.heads[k].shown)
+            if w.heads[k].y - w.heads[i].y > reach { continue }
+            let a = w.across(w.heads[i].track, (w.heads[i].y / CELL).to_u64())
+            let b = w.across(w.heads[k].track, (w.heads[k].y / CELL).to_u64())
+            if (a - b).abs() > 0.6 * reach { continue }
+            // The upper head runs into the lower one, which grows and starts again.
+            let p = w.heads[i].size
+            let q = w.heads[k].size
+            w.heads[k].size = std.num.min<f32>((p * p * p + q * q * q).pow(1.0 / 3.0), 24.0)
+            w.heads[k].speed = std.num.max<f32>(w.heads[k].speed, 0.6 * w.heads[i].speed)
+            let laid = w.heads[i].laid
+            w.lay(i, w.heads[i].y)
+            w.heads[i].laid = laid
+            w.heads[i].fused = true
+        }
+    }
+    w.heads.retain({ h => !h.done })
+}
+
+/// Height at `off` points from the middle of a drop with half width `half`.
+priv fn dome(off: f32, half: f32) -> f32 {
+    if off < half {
+        let u = off / half
+        STEEP * half * (1.0 - u * u)
+    } else { 2.0 * STEEP * (half - off) }
+}
+
+/// Lays the track behind a head down to `to`.
+priv fn Wall.lay(mut w: Wall, head: u64, to: f32) {
+    let size = w.heads[head].shown
+    let end = std.num.max<f32>(to / CELL, 0.0).to_u64()
+    while w.heads[head].laid < std.num.min<u64>(end, w.rows) {
+        let row = w.heads[head].laid
+        // Noise varies the width of the track along its length.
+        let own = w.heads[head].track.to_f32() * 4.3 + 2.0
+        let vary = 0.62 + 0.75 * w.noise(row.to_f32() * CELL / 88.0, own)
+        w.line(row, w.across(w.heads[head].track, row), 0.0, NECK * size * vary, FLAT, true)
+        w.heads[head].laid = row + 1
+    }
+}
+
+/// Raises one row to a drop shape around `x`. `below` is the way down from the middle of the drop.
+/// No place gets much higher than `most`.
+priv fn Wall.line(mut w: Wall, row: u64, x: f32, below: f32, half: f32, most: f32, keep: bool) {
+    let side = half + 10.0
+    let first = std.num.max<f32>((x - side) / CELL, 0.0).to_u64()
+    let end = std.num.min<u64>(std.num.max<f32>((x + side) / CELL, 0.0).to_u64() + 1, w.cols)
+    for c in first..end {
+        let dx = (c.to_f32() + 0.5) * CELL - x
+        let high = dome((dx * dx + below * below).sqrt(), half)
+        if high > 0.0 { high = most * (1.0 - (0.0 - high / most).exp()) }
+        let i = row * w.cols + c
+        if keep {
+            if high > w.film[i] { w.film[i] = high }
+        } else if high > w.scene[i] { w.scene[i] = high }
+    }
+}
+
+/// Draws a head as a teardrop: blunt below and drawn out into its track above.
+priv fn Wall.stamp(mut w: Wall, head: u64, keep: bool) {
+    let y = w.heads[head].y
+    let size = w.heads[head].shown
+    let track = w.heads[head].track
+    let long = length(size)
+    let end = std.num.min<u64>(((y + size + 10.0) / CELL).to_u64() + 1, w.rows)
+    for row in w.heads[head].laid..end {
+        let down = (row.to_f32() + 0.5) * CELL - y
+        let x = w.across(track, row)
+        if down > 0.0 {
+            w.line(row, x, down * 1.12, size, 14.0, keep)
+        } else {
+            let t = std.num.min<f32>((0.0 - down) / long, 1.0)
+            let slim = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t)
+            w.line(row, x, 0.0, size * (NECK + (1.0 - NECK) * slim), FLAT + (14.0 - FLAT) * slim * slim, keep)
+        }
+    }
+}
+
+/// Puts the heads over the lying blood and marks the tiles that look different now.
+priv fn Wall.compose(mut w: Wall) {
+    for i in 0..w.film.len() { w.scene[i] = w.film[i] }
+    for i in 0..w.heads.len() { w.stamp(i, false) }
+    let across = (w.cols + TILE - 1) / TILE
+    let down = (w.rows + TILE - 1) / TILE
+    if w.stale.len() != across * down {
+        w.stale = []
+        for _ in 0..across * down { w.stale.push(true) }
+    }
+    for y in 0..w.rows {
+        for x in 0..w.cols {
+            let i = y * w.cols + x
+            if (w.scene[i] - w.drawn[i]).abs() < 0.07 { continue }
+            w.drawn[i] = w.scene[i]
+            // The smooth surface reaches two cells far.
+            let y0 = y.saturating_sub(2) / TILE
+            let y1 = std.num.min<u64>((y + 2) / TILE, down - 1)
+            let x0 = x.saturating_sub(2) / TILE
+            let x1 = std.num.min<u64>((x + 2) / TILE, across - 1)
+            w.stale[y0 * across + x0] = true
+            w.stale[y0 * across + x1] = true
+            w.stale[y1 * across + x0] = true
+            w.stale[y1 * across + x1] = true
+        }
+    }
+}
+
+priv fn rise(v: f32, low: f32, high: f32) -> f32 {
+    let t = std.num.clamp<f32>((v - low) / (high - low), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Weights of a smooth curve through four cells, and of its slope.
+priv fn weights(f: f32) -> ([f32; 4], [f32; 4]) {
+    let g = 1.0 - f
+    (
+        [g * g * g / 6.0, (3.0 * f * f * f - 6.0 * f * f + 4.0) / 6.0, (3.0 * f * f - 3.0 * f * f * f + 3.0 * f + 1.0) / 6.0, f * f * f / 6.0],
+        [0.0 - g * g / 2.0, (3.0 * f * f - 4.0 * f) / 2.0, (2.0 * f - 3.0 * f * f + 1.0) / 2.0, f * f / 2.0],
+    )
+}
+
+/// Paints the wall with `detail` by `detail` pixels per cell. Below `clear` points the light falls to `dim`
+/// (from 0 to 1), so that text stays readable there. Returns false when the picture did not change.
+pub fn Wall.paint(mut w: Wall, detail: u64, clear: f32, dim: f32) -> bool {
+    if w.cols < 4 || w.rows < 4 || detail == 0 { return false }
+    let width = w.cols * detail
+    let height = w.rows * detail
+    let (d, c, l) = w.look
+    if d != detail || c != clear || l != dim || w.width != width || w.height != height {
+        w.look = (detail, clear, dim)
+        w.width = width
+        w.height = height
+        w.rgba = []
+        for _ in 0..width * height * 4 { w.rgba.push(0) }
+        w.stale = []
+        w.compose()
+    }
+    let table: Vec<([f32; 4], [f32; 4])> = []
+    for k in 0..detail {
+        let f = (k.to_f32() + 0.5) / detail.to_f32() + 0.5
+        table.push(weights(if f >= 1.0 { f - 1.0 } else { f }))
+    }
+    let across = (w.cols + TILE - 1) / TILE
+    let changed = false
+    for t in 0..w.stale.len() {
+        if !w.stale[t] { continue }
+        w.stale[t] = false
+        changed = true
+        w.tile((t % across) * TILE, (t / across) * TILE, detail, table)
+    }
+    changed
+}
+
+priv fn Wall.tile(mut w: Wall, left: u64, top: u64, detail: u64, table: Vec<([f32; 4], [f32; 4])>) {
+    let cols = w.cols
+    let rows = w.rows
+    let (_, clear, dim) = w.look
+    let step = CELL / detail.to_f32()
+    let level: [f32; 12] = [0.0; 12]
+    let slope: [f32; 12] = [0.0; 12]
+    for py in top * detail..std.num.min<u64>(top + TILE, rows) * detail {
+        let cy = py / detail + (if (py % detail) * 2 + 1 >= detail { 1 } else { 0 })
+        let (wy, dy) = table[py % detail]
+        let r0 = std.num.min<u64>(cy.saturating_sub(2), rows - 1) * cols
+        let r1 = std.num.min<u64>(cy.saturating_sub(1), rows - 1) * cols
+        let r2 = std.num.min<u64>(cy, rows - 1) * cols
+        let r3 = std.num.min<u64>(cy + 1, rows - 1) * cols
+        // The tile with two cells more at each side.
+        for k in 0..TILE + 4 {
+            let x = std.num.min<u64>((left + k).saturating_sub(2), cols - 1)
+            let a = w.drawn[r0 + x]
+            let b = w.drawn[r1 + x]
+            let c = w.drawn[r2 + x]
+            let d = w.drawn[r3 + x]
+            level[k] = a * wy[0] + b * wy[1] + c * wy[2] + d * wy[3]
+            slope[k] = a * dy[0] + b * dy[1] + c * dy[2] + d * dy[3]
+        }
+        let y = (py.to_f32() + 0.5) * step
+        let light = 1.0 - (1.0 - dim) * rise(y, clear, clear + 90.0)
+        for px in left * detail..std.num.min<u64>(left + TILE, cols) * detail {
+            let k = px / detail - left + (if (px % detail) * 2 + 1 >= detail { 1 } else { 0 })
+            let at = (py * w.width + px) * 4
+            let (wx, dx) = table[px % detail]
+            let high = level[k] * wx[0] + level[k + 1] * wx[1] + level[k + 2] * wx[2] + level[k + 3] * wx[3]
+            if high < -2.0 {
+                w.rgba[at + 3] = 0
+                continue
+            }
+            let gx = (level[k] * dx[0] + level[k + 1] * dx[1] + level[k + 2] * dx[2] + level[k + 3] * dx[3]) / CELL
+            let gy = (slope[k] * wx[0] + slope[k + 1] * wx[1] + slope[k + 2] * wx[2] + slope[k + 3] * wx[3]) / CELL
+            let (r, g, b, a) = w.light((px.to_f32() + 0.5) * step, y, high, gx, gy, step)
+            w.rgba[at] = (r * light).to_u8()
+            w.rgba[at + 1] = (g * light).to_u8()
+            w.rgba[at + 2] = (b * light).to_u8()
+            w.rgba[at + 3] = (a * 255.0).to_u8()
+        }
+    }
+}
+
+/// Color and cover of one place. The eye looks straight at the wall. A narrow lamp stands at the upper left.
+priv fn Wall.light(w: Wall, x: f32, y: f32, raw: f32, gx: f32, gy: f32, step: f32) -> (f32, f32, f32, f32) {
+    // The grain of the wall frays thin blood. Thick blood covers it.
+    let high = raw
+    if raw < 3.5 {
+        let grain = 0.5 * w.noise(x / 5.0 + 11.0, y / 9.0 + 3.0) + w.noise(x / 13.0 + 2.0, y / 57.0 + 7.0) + 0.4 * w.noise(x / 2.3 + 5.0, y / 3.1 + 1.0) - 0.95
+        high += grain * 0.9 * (1.0 - rise(raw, 0.8, 3.5))
+    }
+    let grade = (gx * gx + gy * gy).sqrt()
+    let cover = std.num.clamp<f32>(high / (grade * step + 0.02) + 0.5, 0.0, 1.0)
+    if cover <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    let body = std.num.max<f32>(high, 0.0)
+    // Small unevenness of the surface breaks the reflections up.
+    let wave = 0.34 * rise(body, 0.4, 4.0)
+    let sx = gx * 1.25
+    let sy = gy * 1.25
+    if wave > 0.0 {
+        let n0 = w.noise(x / 13.0, y / 42.0)
+        sx += wave * (w.noise(x / 13.0 + 0.3, y / 42.0) - n0)
+        sy += wave * (w.noise(x / 13.0, y / 42.0 + 0.3) - n0)
+    }
+    let nz = 1.0 / (1.0 + sx * sx + sy * sy).sqrt()
+    let nx = 0.0 - sx * nz
+    let ny = 0.0 - sy * nz
+    let rx = 2.0 * nz * nx
+    let ry = 2.0 * nz * ny
+
+    // The lamp is a narrow upright panel; a weak one stands far at the right.
+    let u = (rx + 0.52) / 0.12
+    let v = (ry + 0.30) / 0.42
+    // The skin of the blood is uneven, so the shine comes in short pieces.
+    let thick = rise(body, 1.2, 3.6)
+    let lamp: f32 = 0.0
+    if thick > 0.0 && u.abs() < 1.6 && v.abs() < 1.6 {
+        let broken = rise(w.noise(x / 17.0 + 5.0, y / 29.0 + 9.0), 0.42, 0.68)
+        lamp = (0.0 - u * u * u * u - v * v * v * v).exp() * broken * thick
+    }
+    let s = (rx - 0.78) / 0.10
+    let far = if thick > 0.0 { (0.0 - s * s - ry * ry * 3.0).exp() * thick } else { 0.0 }
+    let lit = std.num.max<f32>(0.74 * nz - 0.40 * nx - 0.54 * ny, 0.0)
+
+    // Thin blood is scarlet and lets light through. Thick blood swallows it.
+    let thin = (0.0 - 0.62 * body).exp()
+    // Light that goes through a drop gathers at the side away from the lamp.
+    let glow = rise(0.55 * nx + 0.8 * ny, 0.12, 0.6) * (0.0 - 0.20 * body).exp()
+    let shade = 0.30 + 0.95 * lit
+    let r = (74.0 + 112.0 * thin) * shade + 70.0 * glow + 205.0 * lamp + 34.0 * far
+    let g = (2.0 + 12.0 * thin) * shade + 6.0 * glow + 158.0 * lamp + 10.0 * far
+    let b = (7.0 + 8.0 * thin) * shade + 5.0 * glow + 150.0 * lamp + 12.0 * far
+    (std.num.min<f32>(r, 255.0), std.num.min<f32>(g, 255.0), std.num.min<f32>(b, 255.0), cover * (1.0 - (0.0 - 0.85 * body - 0.12).exp()))
+}

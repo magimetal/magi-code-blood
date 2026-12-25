@@ -1,0 +1,13 @@
+namespace bcode.core
+
+test "an event survives a round trip through JSON" {
+    let event = Event.Said { role: .User, text: "drip\n\"drop\"" }
+    let line = std.json.encode(event)
+    assert !line.contains("\n")
+    assert std.json.decode<Event>(line)? == event
+}
+
+test "a nested outcome survives a round trip through JSON" {
+    let event = Event.TurnEnded { end: .Failed { message: "clot" } }
+    assert std.json.decode<Event>(std.json.encode(event))? == event
+}

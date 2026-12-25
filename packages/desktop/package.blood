@@ -1,0 +1,18 @@
+/// `bcode.desktop`: bcode in a window.
+Package {
+    name: "bcode.desktop"
+    entry: "bcode.desktop.main"
+    deps: [
+        Dep { name: "bcode.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "bcode.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
+        Dep { name: "gore" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    // The one call of the window host that another thread may make: it wakes the window.
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+}

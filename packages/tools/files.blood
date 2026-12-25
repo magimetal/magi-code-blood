@@ -1,0 +1,61 @@
+namespace bcode.tools
+
+const MAX_FILE_BYTES: u64 = 16_777_216
+
+priv fn why(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .IsDir => "is a directory"
+        .NotDir => "a parent is not a directory"
+        .Invalid => "not a regular file, or larger than $MAX_FILE_BYTES bytes"
+        _ => "input or output error"
+    }
+}
+
+priv fn load(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?.to_str()? } catch {
+        std.sys.IoError { path: at, kind } => fail Refused { message: "cannot read $path: ${why(std.sys.IoError { path: at.clone(), kind })}" }
+        std.Malformed { .. } => fail Refused { message: "cannot read $path: not UTF-8 text" }
+    }
+}
+
+priv fn save(path: str, content: str) needs { std.sys.Fs } fails { Refused } {
+    try {
+        // A write replaces the entry at the path, so a link must be followed first.
+        let real = std.sys.Fs.resolve(path)?
+        std.sys.write_text(real, content)?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail Refused { message: "cannot write $path: ${why(std.sys.IoError { path: at.clone(), kind })}" }
+    }
+}
+
+/// `offset` is the first line, counted from 1. Without options the exact text is returned.
+pub fn read_file(path: str, offset: Option<u64>, limit: Option<u64>) -> str needs { std.sys.Fs } fails { Refused } {
+    let text = load(path)?
+    if offset is .None && limit is .None { return text }
+    let lines = text.split("\n")
+    let from = std.num.min(std.num.max(offset ?? 1, 1u64) - 1, lines.len())
+    let count = std.num.min(limit ?? lines.len(), lines.len() - from)
+    std.text.join(lines.slice(from, from + count), "\n")
+}
+
+pub fn write_file(path: str, content: str) needs { std.sys.Fs } fails { Refused } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { .. } => fail Refused { message: "cannot create directory $dir" }
+        }
+    }
+    save(path, content)?
+}
+
+/// Replaces `old`. It must occur exactly once unless `all` is set. Returns the number of changes.
+pub fn edit_file(path: str, old: str, new: str, all: bool) -> u64 needs { std.sys.Fs } fails { Refused } {
+    if old.is_empty() { fail Refused { message: "`old` must not be empty" } }
+    let text = load(path)?
+    let found = std.text.count(text, old)
+    if found == 0 { fail Refused { message: "`old` does not occur in $path" } }
+    if found > 1 && !all { fail Refused { message: "`old` occurs $found times in $path; add context or pass { all: true }" } }
+    save(path, std.text.replace(text, old, new))?
+    found
+}

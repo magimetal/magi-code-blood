@@ -1,0 +1,66 @@
+namespace codex
+
+priv fn jwt(claims: str) -> str { "h.${std.enc.base64_str(claims, .UrlNoPad)}.s" }
+
+test "the account comes from the token" {
+    let token = jwt("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acc\"}}")
+    let got = parse_tokens("{\"access_token\":\"$token\",\"expires_in\":10}", "old", 1000)?
+    assert got.account_id == "acc"
+    assert got.refresh == "old"
+    assert got.expires_at_ms == 11_000
+    assert account_of("not a token") is .None
+}
+
+test "a sign-in address with the wrong state is ignored" {
+    let good = "/auth/callback?code=a%2Fb&state=s"
+    assert read_callback(good, "s") == Callback.Code { code: "a/b" }
+    assert read_callback("http://localhost:1455$good", "s") == Callback.Code { code: "a/b" }
+    assert read_callback(good, "other") == Callback.Other
+    assert read_callback("/favicon.ico", "s") == Callback.Other
+    assert read_callback("/auth/callback?error=access_denied&state=s", "s") == Callback.Denied { reason: "access_denied" }
+}
+
+test "the request body is valid JSON without readable reasoning" {
+    let r = Request { model: "m", effort: "high", instructions: "say \"hi\"", thread: "t", items: [
+        Item.User { text: "a\nb" },
+        Item.Thought { text: "secret plan" },
+        Item.Raw { json: "{\"type\":\"reasoning\"}" },
+        Item.Call { id: "c", name: "code_mode", args: "{\"code\":\"1\"}" },
+        Item.Output { id: "c", text: "1" },
+    ] }
+    let root = std.json.Value.parse(r.body())?
+    let .Some(input) = root.get_view("input") else { assert false; return }
+    assert input.len() == 4
+    assert !r.body().contains("secret plan")
+}
+
+test "a stream becomes ordered items" {
+    let a = Answer {}
+    let seen = ""
+    let done = false
+    for data in [
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"x\",\"summary\":[{\"text\":\"why\"}],\"encrypted_content\":\"e\"}}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"n\",\"arguments\":\"{}\"}}",
+        "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":2}}}",
+    ] {
+        done = take_event(mut a, data, { (u: Update) -> () => if u is .Text { delta } { seen.push(delta) } })?
+    }
+    assert done
+    assert seen == "hi"
+    assert a.usage == Usage { input: 9, cached: 4, output: 2 }
+    assert a.items == [
+        Item.Thought { text: "why" },
+        Item.Raw { json: "{\"type\":\"reasoning\",\"summary\":[{\"text\":\"why\"}],\"encrypted_content\":\"e\"}" },
+        Item.Assistant { text: "hi" },
+        Item.Call { id: "c", name: "n", args: "{}" },
+    ]
+}
+
+test "a failed reply gives the reason" {
+    let a = Answer {}
+    let got = try take_event(mut a, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"dry\"}}}", { (_u: Update) -> () => () })
+    let .Err(e) = got else { assert false; return }
+    assert e == Failure.Reply { message: "dry" }
+}

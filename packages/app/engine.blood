@@ -1,0 +1,237 @@
+namespace bcode.app
+
+bundle Machine = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+
+/// Newest sessions in the list.
+const LISTED: u64 = 50
+
+/// What `Stop` and `close` reach while the engine is busy.
+priv struct Gate {
+    priv source: std.tasks.CancelSource
+    priv closing: bool = false
+    /// Work that was sent and has not begun.
+    priv unbegun: u64 = 0
+    /// `Stop` came before the work that it was meant for.
+    priv stop_next: bool = false
+    priv busy: bool = false
+}
+
+/// The connection between a front end and the engine task. Its fields make it linear, so it must be
+/// released. The word `linear` is absent because the compiler then refuses to lend it to a `fork`.
+pub struct Engine {
+    priv commands: std.sync.Channel<Command>
+    priv gate: std.sync.Shared<std.sync.Mutex<Gate>>
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        commands: std.sync.Channel.unbounded(),
+        gate: std.sync.Shared.new_mutex(Gate { source: std.tasks.CancelSource.new() }),
+    }
+}
+
+/// Never blocks. `Stop` acts at once. Other commands run in order.
+pub fn Engine.send(e: Engine, command: Command) {
+    if command is .Stop {
+        e.gate.with_mutex { mut g =>
+            g.source.cancel()
+            if !g.busy && g.unbegun > 0 { g.stop_next = true }
+        }
+        return
+    }
+    if command is .Send { .. } || command is .SignIn { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    // Only a closed engine refuses, and then nobody waits for the answer.
+    let _ = e.commands.send(command.clone())
+}
+
+/// Stops the current work and ends `serve`.
+pub fn Engine.close(e: Engine) {
+    e.gate.with_mutex { mut g =>
+        g.closing = true
+        g.source.cancel()
+    }
+    e.commands.close()
+}
+
+pub fn Engine.release(move e: Engine) {
+    let Engine { commands, gate } = move e
+    std.sync.Channel.release(move commands)
+    std.sync.Shared.release_mutex_with(move gate, { move g =>
+        let Gate { source, .. } = move g
+        std.tasks.CancelSource.close(move source)
+    })
+}
+
+/// A handle that `Stop` cancels, or `None` when the engine closes.
+priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
+    e.gate.with_mutex { mut g =>
+        if g.closing { return .None }
+        let old = std.mem.replace(mut g.source, std.tasks.CancelSource.new())
+        std.tasks.CancelSource.close(move old)
+        if g.stop_next { g.source.cancel() }
+        g.stop_next = false
+        g.unbegun = g.unbegun.saturating_sub(1)
+        g.busy = true
+        .Some(g.source.share())
+    }
+}
+
+priv fn Engine.rest(e: Engine) { e.gate.with_mutex { mut g => g.busy = false } }
+
+test "a stop that comes before the work cancels that work only" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    // With no work, a stop has no later effect.
+    e.send(.Stop)
+    e.send(.Send { text: "one" })
+    let .Some(first) = e.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move first)
+    assert !first.is_cancelled()
+    e.rest()
+
+    e.send(.Send { text: "two" })
+    e.send(.Stop)
+    let .Some(second) = e.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move second)
+    assert second.is_cancelled()
+    e.rest()
+
+    e.send(.Send { text: "three" })
+    let .Some(third) = e.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move third)
+    assert !third.is_cancelled()
+    // A stop during the work reaches it at once.
+    e.send(.Stop)
+    assert third.is_cancelled()
+}
+
+/// The session on the screen.
+priv struct Desk {
+    priv history: Vec<bcode.core.Event>
+    priv id: str
+    priv cwd: str
+    /// The first event is on disk. An unused session leaves no file.
+    priv saved: bool
+}
+
+priv fn Desk.fresh(cwd: str) -> Desk needs { std.sys.Clock, std.sys.Random } {
+    let at_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    // Without randomness the time alone still separates sessions of one user.
+    let tail = if (try std.sys.Random.bytes(4)) is .Ok(bytes) { std.enc.hex_str(bytes) } else { "0" }
+    let id = "$at_ms-$tail"
+    Desk { history: [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }], id, cwd: cwd.clone(), saved: false }
+}
+
+priv fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
+    let loaded: Option<bcode.core.Loaded> = try bcode.core.load_session(bcode.core.session_path(setup.sessions(), id))
+    let .Some(found) = move loaded else { return .None }
+    let cwd = setup.cwd.clone()
+    if !found.events.is_empty() && found.events[0] is .Opened { cwd: old, .. } { cwd = old.clone() }
+    let history = found.events.clone()
+    // The last turn may have ended with the process.
+    for event in bcode.core.unanswered(history) { history.push(event.clone()) }
+    .Some(Desk { history, id: id.clone(), cwd, saved: true })
+}
+
+priv fn tell(out: std.sync.Sink<bcode.core.Signal>, signal: bcode.core.Signal) {
+    // A closed front end needs no signals.
+    let _ = out.send(signal.clone())
+}
+
+/// `serve` with the DNS and TLS of Blood. Run it in its own task.
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signal>) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.tls.Live } { e.serve(setup, out) }
+}
+
+/// Runs commands until `close`. It holds the task that calls it.
+pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signal>) needs { Machine } {
+    if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
+        tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
+    }
+    let choice = setup.load_choice()
+    let desk = Desk.fresh(setup.cwd)
+    tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+    tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
+    tell(out, .Switched { events: desk.history.clone() })
+    tell(out, .Sessions { list: bcode.core.list_sessions(setup.sessions(), LISTED) })
+    loop {
+        let .Ok(command) = try e.commands.recv() else { return }
+        match command {
+            .Send { text } => {
+                let .Some(source) = e.begin() else { return }
+                defer std.tasks.CancelSource.close(move source)
+                e.turn(setup, choice, mut desk, text, source.token(), out)
+                e.rest()
+                tell(out, .Sessions { list: bcode.core.list_sessions(setup.sessions(), LISTED) })
+            }
+            .Stop => {}
+            .New => {
+                desk = Desk.fresh(setup.cwd)
+                tell(out, .Switched { events: desk.history.clone() })
+            }
+            .Open { id } => match Desk.load(setup, id) {
+                .Some(found) => {
+                    desk = move found
+                    tell(out, .Switched { events: desk.history.clone() })
+                }
+                .None => tell(out, .Problem { text: "Session $id cannot be read." })
+            }
+            .SignIn => {
+                let .Some(source) = e.begin() else { return }
+                defer std.tasks.CancelSource.close(move source)
+                sign_in(setup, source.token(), out)
+                e.rest()
+            }
+            .SignOut => {
+                if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
+                tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
+            }
+            .Use { model, effort } => {
+                choice = Choice { model, effort }
+                if (try std.sys.Fs.write_atomic(setup.settings(), std.json.encode(choice))) is .Err(_) {
+                    tell(out, .Problem { text: "The model choice is not saved." })
+                }
+                tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+            }
+        }
+    }
+}
+
+priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) needs { Machine } {
+    let path = bcode.core.session_path(setup.sessions(), desk.id)
+    provide {
+        bcode.core.Journal.File(path)
+        bcode.tools.CodeMode(desk.cwd.clone(), setup.program.clone())
+        Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd), desk.id.clone())
+    } {
+        if !desk.saved {
+            if (try bcode.core.Journal.append(desk.history[0])) is .Err(e) { tell(out, .Problem { text: "Session not saved: ${e.message}" }) } else { desk.saved = true }
+        }
+        let _ = bcode.core.run_turn(mut desk.history, text, cancel, out)
+    }
+}
+
+priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) needs { Machine } {
+    let login = match (try setup.client.start_login()) {
+        .Ok(l) => l
+        .Err(failure) => {
+            tell(out, .Problem { text: failure.text() })
+            return
+        }
+    }
+    tell(out, .Account { signed_in: false, url: login.url.clone() })
+    if setup.open_browser { show_page(login.url) }
+    if (try setup.client.finish_login(login, cancel)) is .Err(failure) && !(failure is .Cancelled) {
+        tell(out, .Problem { text: failure.text() })
+    }
+    tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
+}
+
+/// Opens the browser. Failure is harmless, because the address is on the screen.
+priv fn show_page(url: str) needs { std.sys.Process } {
+    for program in ["/usr/bin/open", "/usr/bin/xdg-open"] {
+        let cmd = std.sys.command(program)
+        cmd.args = [url.clone()]
+        if (try std.sys.Process.run_status(cmd)) is .Ok(_) { return }
+    }
+}

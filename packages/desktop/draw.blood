@@ -1,0 +1,179 @@
+namespace bcode.desktop
+
+priv fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn mono(faces: Faces, bold: bool) -> ui.Font { ui.Font.sized(TEXT_PT, if bold { faces.bold } else { faces.plain }) }
+
+priv fn text_style(mut v: ui.View<Msg>, faces: Faces, hex: u32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink(hex)), font: mono(faces, bold), skip_text_measure: true })
+}
+
+/// One row of text that already fits.
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.StyleId) {
+    v.text_box(key, if text.is_empty() { " " } else { text }, .Fixed(width), .Fixed(LINE), style)
+}
+
+priv fn row_look(kind: bcode.app.Ink) -> (u32, bool) {
+    match kind {
+        .Blank | .Assistant => (bcode.app.BONE, false)
+        .User => (bcode.app.BONE, true)
+        .Heading => (bcode.app.ARTERY, true)
+        .Code => (bcode.app.GOLD, false)
+        .Thought | .Step | .Output => (bcode.app.ASH, false)
+        .Call => (bcode.app.BLOOD, true)
+        .Failure | .Notice => (bcode.app.ARTERY, false)
+    }
+}
+
+/// Pixels of the picture along one side of a cell. The renderer smooths them.
+const BLOOD_DETAIL: u64 = 3
+/// Light of the blood behind the text, from 0 to 1.
+const BLOOD_DIM: f32 = 0.42
+
+/// Paints the blood and gives it to the renderer. Call it between two turns.
+priv fn upload_blood(mut d: Desk, mut w: ui.Window) needs { ui.WindowHost } {
+    d.blood.fit(d.width, d.height)
+    if !d.blood.paint(BLOOD_DETAIL, blood_height(d), BLOOD_DIM) { return }
+    d.blood_image = w.replace_image(d.blood_image, d.blood.rgba.view_of(), d.blood.width, d.blood.height)
+}
+
+priv fn draw_welcome(mut v: ui.View<Msg>, d: Desk, height: f32) {
+    let state = d.stage.scene.state
+    v.col("welcome", ui.Box { h: .Fixed(height), align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        let title = v.style(ui.Style { color: .Some(ink(bcode.app.BLOOD)), font: ui.Font.sized(76.0, ui.FACE_BOLD) })
+        v.text("title", "BCODE", title)
+        let quiet = v.style(ui.Style { color: .Some(ink(bcode.app.ASH)), font: mono(d.faces, false) })
+        let name = v.style(ui.Style { color: .Some(ink(bcode.app.ARTERY)), font: mono(d.faces, true) })
+        let commands = bcode.app.slash_commands()
+        for i in 0..commands.len() {
+            v.row_ix(i, ui.Box { w: .Fixed(355.0) }) { mut v =>
+                v.text_box("name", commands[i].name, .Fixed(110.0), .Fixed(LINE), name)
+                v.text_box("about", commands[i].about, .Fixed(245.0), .Fixed(LINE), quiet)
+            }
+        }
+        let place = v.style(ui.Style { color: .Some(ink(bcode.app.ASH)), font: mono(d.faces, false) })
+        v.text("cwd", state.cwd, place)
+    }
+}
+
+priv fn draw_status(mut v: ui.View<Msg>, d: Desk) {
+    let scene = d.stage.scene
+    let t = scene.state
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+        let beat = scene.pool.breath()
+        let heart = v.style(ui.Style { color: .Some(ui.Color.mix_srgb(ink(bcode.app.BLOOD), ink(bcode.app.ARTERY), beat)), font: ui.Font.sized(TEXT_PT + 3.0, ui.FACE_REGULAR) })
+        let said = v.style(ui.Style { color: .Some(ink(bcode.app.BONE)), font: mono(d.faces, false) })
+        let quiet = v.style(ui.Style { color: .Some(ink(bcode.app.ASH)), font: mono(d.faces, false) })
+        v.text("heart", "\u{2665}", heart)
+        v.text_box("whisper", scene.whisper(), .Fill, .Fixed(LINE), said)
+        if scene.waiting > 0 && t.running {
+            let gold = v.style(ui.Style { color: .Some(ink(bcode.app.GOLD)), font: mono(d.faces, false) })
+            v.text("waiting", "${scene.waiting} waiting", gold)
+        }
+        // A narrow window keeps the words and drops the numbers.
+        if d.width >= 640.0 {
+            v.text("model", "${t.model} ${t.effort}".trim(), quiet)
+            v.text("tokens", "${t.input_tokens} in ${t.output_tokens} out", quiet)
+        }
+    }
+}
+
+priv fn draw_prompt(mut v: ui.View<Msg>, d: Desk) {
+    let rows = shown_prompt_rows(d)
+    let first = (d.prompt.row + 1).saturating_sub(rows)
+    let glow = ui.Color.mix_srgb(ink(bcode.app.SCAB), ink(bcode.app.BLOOD), d.stage.scene.pool.breath())
+    let frame = v.style(ui.Style { bg: .Some(ink(bcode.app.CLOT)), border: .Some(glow), border_w: 1.5, radius: 9.0 })
+    let wide = d.width - 2.0 * EDGE - 2.0 * PROMPT_PAD - 3.0
+    v.col("prompt-edge", ui.Box { pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: EDGE } }) { mut v =>
+        v.stack("prompt", ui.Box { h: .Fixed(rows.to_f32() * LINE + 2.0 * PROMPT_PAD), style: frame, pad: ui.Insets.all(PROMPT_PAD) }) { mut v =>
+            // The caret stands in the gap before a letter, not on it.
+            v.col("rows", ui.Box { pad: ui.Insets { left: 3.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let empty = d.stage.input.is_empty() && d.composing.is_empty()
+                let style = text_style(mut v, d.faces, if empty { bcode.app.ASH } else { bcode.app.BONE }, false)
+                for i in first..std.num.min<u64>(first + rows, d.prompt.rows.len()) {
+                    v.row_ix(i, ui.Box {}) { mut v => line(mut v, "t", if empty { "Whisper a task..." } else { d.prompt.rows[i] }, wide, style) }
+                }
+            }
+            let place = ui.Insets { left: d.prompt.column.to_f32() * d.cell, top: (d.prompt.row - first).to_f32() * LINE + 1.0, right: 0.0, bottom: 0.0 }
+            v.col("caret-place", ui.Box { pad: place }) { mut v =>
+                let caret = v.style(ui.Style { bg: .Some(ink(bcode.app.ARTERY)) })
+                v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE - 3.0), style: caret })
+            }
+        }
+    }
+}
+
+priv fn draw_sessions(mut v: ui.View<Msg>, d: Desk) {
+    let scene = d.stage.scene
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(bcode.app.NIGHT, 0.72)) })
+    v.col("shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        let sheet = v.style(ui.Style { bg: .Some(ink(bcode.app.CLOT)), border: .Some(ink(bcode.app.BLOOD)), border_w: 2.0, radius: 12.0 })
+        let wide = d.width * 0.8
+        v.col("sessions", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(16.0), gap: 2.0 }) { mut v =>
+            let inner = wide - 32.0
+            let head = text_style(mut v, d.faces, bcode.app.ARTERY, true)
+            line(mut v, "head", "THE BURIED", inner, head)
+            let hint = text_style(mut v, d.faces, bcode.app.ASH, false)
+            line(mut v, "hint", "up/down, enter raises, esc leaves", inner, hint)
+            let count = scene.state.sessions.len()
+            if count == 0 {
+                let quiet = text_style(mut v, d.faces, bcode.app.ASH, false)
+                line(mut v, "none", "No session is buried here.", inner, quiet)
+            }
+            let fit = std.num.max<f32>((d.height * 0.7) / (LINE + 8.0), 1.0).to_u64()
+            let first = (scene.picked + 1).saturating_sub(fit)
+            let cells = ((inner - 12.0) / d.cell).to_u64()
+            for i in first..std.num.min<u64>(first + fit, count) {
+                let saved = scene.state.sessions[i]
+                let marked = i == scene.picked
+                let back = v.style(ui.Style { bg: if marked { .Some(ink(bcode.app.SCAB)) } else { .None }, hover_bg: .Some(ink(bcode.app.SCAB)), radius: 5.0 })
+                v.row_ix(i, ui.Box { h: .Fixed(LINE + 6.0), align: .Center, style: back, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    v.on_click(.Raise { index: i })
+                    let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
+                    let whole = "$title  [${saved.cwd}]".replace("\n", " ")
+                    let style = text_style(mut v, d.faces, if marked { bcode.app.BONE } else { bcode.app.ASH }, marked)
+                    line(mut v, "t", whole[..ui.tokens.wrap_break(whole, 0, whole.len(), cells).end], inner - 12.0, style)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw(d: Desk, mut v: ui.View<Msg>) {
+    let scene = d.stage.scene
+    let night = v.style(ui.Style { bg: .Some(ink(bcode.app.NIGHT)) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: night }) { mut v =>
+        // The blood runs down the whole window behind the page.
+        v.image("blood", ui.Size { w: d.blood.cols.to_f32() * gore.CELL, h: d.blood.rows.to_f32() * gore.CELL }, d.blood_image)
+        v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: blood_height(d), right: 0.0, bottom: 0.0 } }) { mut v =>
+            let room = transcript_height(d)
+            if d.to == 0 {
+                draw_welcome(mut v, d, room)
+            } else {
+                let wide = d.width - 2.0 * EDGE
+                v.col("book", ui.Box { h: .Fixed(room), pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+                    for i in d.from..d.to {
+                        let row = scene.book.rows[i]
+                        let (hex, bold) = row_look(row.ink)
+                        let back = if row.ink == .User { v.style(ui.Style { bg: .Some(ink(bcode.app.CLOT)) }) } else { ui.StyleId.none() }
+                        let style = text_style(mut v, d.faces, hex, bold)
+                        v.row_ix(i - d.from, ui.Box { h: .Fixed(LINE), style: back }) { mut v => line(mut v, "t", row.text, wide, style) }
+                    }
+                }
+            }
+            if !d.link.is_empty() {
+                let wide = d.width - 2.0 * EDGE
+                v.col("link", ui.Box { pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+                    let gold = text_style(mut v, d.faces, bcode.app.GOLD, false)
+                    let bone = text_style(mut v, d.faces, bcode.app.BONE, false)
+                    line(mut v, "head", "Open this page to seal the pact (Command-C copies it):", wide, gold)
+                    for i in 0..d.link.len() { v.row_ix(i, ui.Box {}) { mut v => line(mut v, "t", d.link[i], wide, bone) } }
+                }
+            }
+            draw_status(mut v, d)
+            draw_prompt(mut v, d)
+        }
+        if scene.picking { draw_sessions(mut v, d) }
+    }
+    v.on_input({ move e => on_input(move e) })
+}

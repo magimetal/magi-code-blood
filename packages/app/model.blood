@@ -1,0 +1,70 @@
+namespace bcode.app
+
+/// Which model answers. `effort` is empty for the default of the model.
+@derive(Eq, Show, std.Json)
+pub struct Choice { pub model: str = "gpt-5.6-sol", pub effort: str = "" }
+
+/// Turns the history into what the provider reads.
+priv fn to_items(history: [bcode.core.Event]) -> Vec<codex.Item> {
+    let items: Vec<codex.Item> = []
+    for event in history {
+        match event {
+            .Said { role: .User, text } => items.push(.User { text: text.clone() })
+            .Said { role: .Assistant, text } => items.push(.Assistant { text: text.clone() })
+            .Kept { json } => items.push(.Raw { json: json.clone() })
+            .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
+            .Returned { id, output, .. } => items.push(.Output { id: id.clone(), text: output.clone() })
+            .Opened { .. } | .TurnStarted | .Thought { .. } | .Used { .. } | .TurnEnded { .. } => {}
+        }
+    }
+    items
+}
+
+priv fn to_events(answer: codex.Answer) -> Vec<bcode.core.Event> {
+    let events: Vec<bcode.core.Event> = []
+    for item in answer.items {
+        match item {
+            .User { .. } | .Output { .. } => {}
+            .Assistant { text } => events.push(.Said { role: .Assistant, text: text.clone() })
+            .Thought { text } => events.push(.Thought { text: text.clone() })
+            .Raw { json } => events.push(.Kept { json: json.clone() })
+            .Call { id, name, args } => events.push(.Called { id: id.clone(), name: name.clone(), args: args.clone() })
+        }
+    }
+    events.push(.Used { input: answer.usage.input, cached: answer.usage.cached, output: answer.usage.output })
+    events
+}
+
+priv fn tool_list() -> str {
+    let name = std.json.encode(bcode.tools.TOOL_NAME)
+    let about = std.json.encode(bcode.tools.TOOL_DESCRIPTION)
+    "[{\"type\":\"function\",\"name\":$name,\"description\":$about,\"parameters\":${bcode.tools.TOOL_SCHEMA},\"strict\":false}]"
+}
+
+/// Answers with a ChatGPT subscription.
+priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): bcode.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    fn reply(history: [bcode.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) -> Vec<bcode.core.Event> fails { bcode.core.ModelError } {
+        let request = codex.Request {
+            model: choice.model.clone(),
+            effort: choice.effort.clone(),
+            instructions: instructions.clone(),
+            thread: thread.clone(),
+            items: to_items(history),
+            tools: tool_list(),
+        }
+        let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
+            let flow: bcode.core.Flow = match update {
+                .Text { delta } => .Text { delta: delta.clone() }
+                .Thought { delta } => .Thought { delta: delta.clone() }
+                .Restart => .Restart
+            }
+            let _ = out.send(.Stream { flow })
+        })
+        match got {
+            .Ok(answer) => to_events(answer)
+            .Err(.Cancelled) => fail bcode.core.ModelError.Cancelled
+            .Err(.SignedOut) => fail bcode.core.ModelError.Failed { message: "Not signed in. Type /login." }
+            .Err(e) => fail bcode.core.ModelError.Failed { message: e.text() }
+        }
+    }
+}

@@ -1,0 +1,77 @@
+namespace codemode
+
+/// Argument that makes a program act as the script child. `main` must check it first.
+pub const CHILD_ARG: str = "__codemode-child"
+
+/// Forwards every function call to the parent and waits for the answer.
+priv layer Remote: ps.Host needs { std.sys.Stdio } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        let json = ""
+        push_list(mut json, args, 0)
+        let reply = try { ask(.Call { name: name.clone(), args: json })? } catch {
+            // Without a parent there is nobody to run for.
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return ps.Return.Interrupt
+        }
+        if !reply.ok { return ps.Return.Fail { failure: ps.failure("ToolError", reply.json) } }
+        match (try std.json.Value.parse(reply.json)) {
+            .Ok(value) => ps.Return.Value { value: from_json(value) }
+            .Err(_) => ps.Return.Fail { failure: ps.failure("ToolError", "$name returned invalid JSON") }
+        }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { ps.Resolved.Missing { failure: ps.failure("NotFound", "not available") } }
+    fn module(_name: str) -> ps.ModuleSource { ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "modules are not available") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn send(message: Message) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.json.encode(message)
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Reads one line. The parent never sends a second line before it gets an answer.
+priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut line)? == 0 { break }
+        if line.view_of()[line.len() - 1] == '\n' { break }
+    }
+    line.to_str()?
+}
+
+priv fn ask(message: Message) -> Reply needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    send(message)?
+    std.json.decode<Reply>(receive()?)?
+}
+
+priv fn evaluate(job: Job) -> Message needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let spec = ps.run_spec_default()
+    for name in job.functions { spec.globals.push(ps.Global.HostFn { name: name.clone() }) }
+    spec.limits.max_heap_bytes = .Some(job.max_heap_bytes)
+    let outcome = ps.run_pure(spec, ps.Script { name: "script.js", code: job.code.clone() })
+    let logs = outcome.logs.clone()
+    match outcome.result {
+        ps.RunResult.Done { value } => {
+            if value is ps.Value.Undefined { return .Done { value: "", logs } }
+            let json = ""
+            push_json(mut json, value, 0)
+            .Done { value: json, logs }
+        }
+        ps.RunResult.Failed { error } => {
+            let at = if error.located { " (line ${error.line})" } else { "" }
+            .Failed { message: "${error.kind}: ${error.message}$at", logs }
+        }
+    }
+}
+
+/// Body of the script child. Returns the process exit status.
+pub fn child_main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        let job = std.json.decode<Job>(receive()?)?
+        let result = provide { Remote, ps.InternalSecrets } { evaluate(job) }
+        send(result)?
+        0
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => 1 }
+}

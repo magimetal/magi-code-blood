@@ -1,0 +1,91 @@
+namespace codemode
+
+pub struct Options {
+    /// Program that calls `child_main` when its first argument is `CHILD_ARG`. Empty means this program.
+    pub program: str = ""
+    /// Names that the script can call.
+    pub functions: Vec<str> = []
+    /// Time that the script itself may use. Time inside function calls is free.
+    pub compute_ms: u64 = 10_000
+    pub max_heap_bytes: u64 = 268_435_456
+    /// Longest single message from the child.
+    pub max_message_bytes: u64 = 16_777_216
+}
+
+@derive(Eq, Show)
+pub enum End {
+    /// `value` is JSON, or empty when the script returned nothing.
+    Done { value: str, logs: Vec<str> },
+    /// The script threw, or broke a limit.
+    Failed { message: str, logs: Vec<str> },
+    Cancelled,
+}
+
+priv fn failed(message: str) -> End { .Failed { message: message.clone(), logs: [] } }
+
+/// Runs `code` and answers its calls through `serve`, which gets a function name and a JSON array.
+pub fn run(
+    code: str,
+    options: Options,
+    cancel: std.tasks.CancelToken,
+    serve: |str, str| -> Reply from { serve },
+) -> End needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    try { run_child(code, options, cancel, { (name: str, args: str) -> Reply => serve(name, args) })? } catch {
+        std.sys.IoError { .. } => failed("the script process could not run")
+    }
+}
+
+priv fn run_child(
+    code: str,
+    options: Options,
+    cancel: std.tasks.CancelToken,
+    serve: |str, str| -> Reply from { serve },
+) -> End needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let program = if options.program.is_empty() { std.sys.Process.self_path()? } else { options.program.clone() }
+    let cmd = std.sys.command(program)
+    cmd.args = [CHILD_ARG]
+    // The script must not see secrets in the user's environment.
+    cmd.env = .Some([])
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd, pipes)?
+    defer std.sys.IoChild.abort(move child)
+
+    let job = std.json.encode(Job { code: code.clone(), functions: options.functions.clone(), max_heap_bytes: options.max_heap_bytes })
+    job.push("\n")
+    child.write_all(job)?
+
+    let left_ns = options.compute_ms * 1_000_000
+    let line = std.bytes.Bytes.new()
+    loop {
+        if cancel.is_cancelled() { return .Cancelled }
+        if left_ns == 0 { return failed("the script ran longer than ${options.compute_ms} ms") }
+        if line.len() > options.max_message_bytes { return failed("the script sent more than ${options.max_message_bytes} bytes") }
+        let start = std.sys.Clock.now()
+        let got = try child.read_stdout_within(mut line, std.num.min(left_ns, 50_000_000u64))
+        let spent = std.sys.Clock.now() - start
+        left_ns = if spent < left_ns { left_ns - spent } else { 0 }
+        match got {
+            .Ok(0) => return failed("the script engine crashed")
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is .TimedOut { continue }
+                fail e.clone()
+            }
+        }
+        if line.view_of()[line.len() - 1] != '\n' { continue }
+        let message = try { std.json.decode<Message>(line.to_str()?)? } catch {
+            std.Malformed { .. } | std.json.Bad { .. } => return failed("the script process sent an invalid message")
+        }
+        line.clear()
+        match message {
+            .Done { value, logs } => return .Done { value: value.clone(), logs: logs.clone() }
+            .Failed { message: why, logs } => return .Failed { message: why.clone(), logs: logs.clone() }
+            .Call { name, args } => {
+                let answer = std.json.encode(serve(name, args))
+                answer.push("\n")
+                child.write_all(answer)?
+            }
+        }
+    }
+}

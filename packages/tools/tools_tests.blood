@@ -1,0 +1,39 @@
+namespace bcode.tools
+
+test "read returns exact text, or the lines asked for" {
+    provide { std.sys.MemFs } {
+        write_file("/d/a.txt", "one\ntwo\nthree\n")?
+        assert read_file("/d/a.txt", .None, .None)? == "one\ntwo\nthree\n"
+        assert read_file("/d/a.txt", .Some(2), .Some(1))? == "two"
+        assert read_file("/d/a.txt", .Some(99), .None)? == ""
+    }
+}
+
+test "edit refuses missing and ambiguous text and leaves the file alone" {
+    provide { std.sys.MemFs } {
+        write_file("/a.txt", "x y x")?
+        assert (try edit_file("/a.txt", "z", "q", false)).is_err()
+        assert (try edit_file("/a.txt", "x", "q", false)).is_err()
+        assert (try edit_file("/a.txt", "", "q", false)).is_err()
+        assert read_file("/a.txt", .None, .None)? == "x y x"
+        assert edit_file("/a.txt", "y", "z", false)? == 1
+        assert edit_file("/a.txt", "x", "q", true)? == 2
+        assert read_file("/a.txt", .None, .None)? == "q z q"
+    }
+}
+
+test "a missing file says so" {
+    provide { std.sys.MemFs } {
+        let .Err(e) = try read_file("/none", .None, .None) else { assert false; return }
+        assert e.message == "cannot read /none: not found"
+    }
+}
+
+test "a long result keeps both ends and whole characters" {
+    let text = "\u{e9}".repeat(100)
+    let short = shorten(text, 21)
+    assert short.starts_with("\u{e9}")
+    assert short.ends_with("\u{e9}")
+    assert short.contains("bytes cut")
+    assert shorten("ok", 21) == "ok"
+}

@@ -1,0 +1,85 @@
+namespace codemode
+
+/// Deepest nesting that crosses between a script and its parent.
+const MAX_DEPTH: u64 = 64
+
+/// Appends `value` as JSON. What JSON cannot hold becomes `null`, as in `JSON.stringify`.
+priv fn push_json(mut out: str, value: ps.Value, depth: u64) {
+    if depth > MAX_DEPTH {
+        out.push("null")
+        return
+    }
+    match value {
+        ps.Value.Bool { value: b } => out.push(if b { "true" } else { "false" })
+        ps.Value.Number { value: n } => push_number(mut out, n)
+        ps.Value.Str { value: text, .. } => out.push(std.json.encode(text))
+        ps.Value.Array { items } => push_list(mut out, items, depth)
+        ps.Value.Set { items } => push_list(mut out, items, depth)
+        ps.Value.Object { keys, values } => {
+            out.push("{")
+            let first = true
+            for i in 0..keys.len() {
+                if values[i] is ps.Value.Undefined | ps.Value.Function { continue }
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(keys[i]))
+                out.push(":")
+                push_json(mut out, values[i], depth + 1)
+            }
+            out.push("}")
+        }
+        ps.Value.Error { name, message, .. } => out.push(std.json.encode("$name: $message"))
+        ps.Value.Labeled { value: inner, .. } => push_json(mut out, inner, depth + 1)
+        _ => out.push("null")
+    }
+}
+
+/// Largest whole number below which every whole `f64` is exact.
+const MAX_SAFE: f64 = 9007199254740991.0
+
+/// Writes whole numbers without a fraction, as JavaScript does. JSON has no NaN or infinity.
+priv fn push_number(mut out: str, n: f64) {
+    if n >= -MAX_SAFE && n <= MAX_SAFE {
+        let whole = n.to_i64()
+        if whole.to_f64() == n {
+            std.text.push_i64(mut out, whole)
+            return
+        }
+    }
+    // Infinity minus itself, and NaN, never equal zero.
+    if n - n != 0.0 { out.push("null") } else { out.push(std.json.Value.from_f64(n).encode()) }
+}
+
+priv fn push_list(mut out: str, items: Vec<ps.Value>, depth: u64) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        push_json(mut out, items[i], depth + 1)
+    }
+    out.push("]")
+}
+
+priv fn from_json(value: std.json.Value) -> ps.Value {
+    match value {
+        .Null => ps.Value.Null
+        .Bool { value: b } => ps.Value.Bool { value: b }
+        .Number { .. } => ps.num(value.as_f64() ?? 0.0)
+        .Str { value: text } => ps.str(text)
+        .List { .. } => {
+            let items: Vec<ps.Value> = []
+            for i in 0..value.len() {
+                if value.at_view(i) is .Some(item) { items.push(from_json(item)) }
+            }
+            ps.Value.Array { items }
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let fields: Vec<ps.Value> = []
+            for i in 0..value.len() {
+                names.push(keys[i].clone())
+                fields.push(from_json(values[i]))
+            }
+            ps.Value.Object { keys: names, values: fields }
+        }
+    }
+}

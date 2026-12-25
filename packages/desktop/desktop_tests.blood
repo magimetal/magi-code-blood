@@ -1,0 +1,88 @@
+namespace bcode.desktop
+
+test "the prompt wraps, and the caret follows" {
+    assert lay_prompt("", 0, 10) == Prompt { rows: [""] }
+    assert lay_prompt("abcdef", 6, 4) == Prompt { rows: ["abcd", "ef"], row: 1, column: 2 }
+    assert lay_prompt("ab\ncd", 2, 10) == Prompt { rows: ["ab", "cd"], row: 0, column: 2 }
+    assert lay_prompt("ab\n", 3, 10) == Prompt { rows: ["ab", ""], row: 1, column: 0 }
+    // A wide character does not split.
+    assert lay_prompt("a\u{8840}b", 5, 2) == Prompt { rows: ["a", "\u{8840}", "b"], row: 2, column: 1 }
+}
+
+priv fn poke(host: u64, kind: u32, a: i64, b: i64) needs { WakeSys } { assert WakeSys.post_event(host, kind.to_u64(), 0, a, b) == 1 }
+
+priv fn click(host: u64, x: i64, y: i64) needs { WakeSys } {
+    poke(host, ui.engine.EV_MOVE, x * 16, y * 16)
+    poke(host, ui.engine.EV_DOWN, x * 16, y * 16)
+    poke(host, ui.engine.EV_UP, x * 16, y * 16)
+}
+
+priv fn type_letter(host: u64, letter: u32) needs { WakeSys } { poke(host, ui.engine.EV_TEXT, 0, letter.to_i64()) }
+
+test "a click raises a session, and the keys still reach the prompt" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = bcode.app.Engine.new()
+        defer bcode.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let desk = Desk { stage: bcode.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut desk, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        for name in ["first", "second"] {
+            desk.stage.scene.state.sessions.push(bcode.core.Saved { id: name.clone(), cwd: "/w", at_ms: 1, title: name.clone() })
+        }
+        desk.stage.scene.picking = true
+        r.invalidate(ui.app.MAIN)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        click(host, 490, 394)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert !desk.stage.scene.picking
+        assert desk.stage.scene.picked == 1
+        type_letter(host, 'a')
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.input.text() == "a"
+        // A click on empty space keeps the keys too.
+        click(host, 300, 300)
+        type_letter(host, 'b')
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.input.text() == "ab"
+    }
+}
+
+test "chords reach the clipboard and the details, not the prompt" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = bcode.app.Engine.new()
+        defer bcode.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let desk = Desk { stage: bcode.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut desk, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        // The host numbers its modifiers in its own way: 1 is Command and 8 is Control.
+        let chords: [(u64, u32); 3] = [(1, 'v'), (1, 'c'), (8, 'o')]
+        let clips: [Clip; 3] = [.Paste, .Copy, .Idle]
+        for i in 0..3 {
+            desk.clip = .Idle
+            assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), chords[i].0, chords[i].1.to_i64(), 0) == 1
+            for _ in 0..3 {
+                r.wake_now()
+                assert turn(mut r, mut desk, engine)
+            }
+            assert desk.clip == clips[i]
+        }
+        assert desk.stage.scene.opened
+        assert desk.stage.input.is_empty()
+    }
+}

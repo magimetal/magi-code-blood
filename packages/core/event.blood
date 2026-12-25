@@ -1,0 +1,59 @@
+namespace bcode.core
+
+/// Who wrote a message.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role { User, Assistant }
+
+/// How a turn ended.
+@derive(Eq, Show, std.Json)
+pub enum TurnEnd {
+    Done,
+    Cancelled,
+    Failed { message: str },
+}
+
+/// One durable fact in a session. A session file holds one event per line.
+@derive(Eq, Show, std.Json)
+pub enum Event {
+    Opened { id: str, cwd: str, at_ms: u64 },
+    TurnStarted,
+    Said { role: Role, text: str },
+    /// Readable summary of the model's reasoning. Shown, never sent back.
+    Thought { text: str },
+    /// Provider output that must be sent back unchanged, such as encrypted reasoning.
+    Kept { json: str },
+    Called { id: str, name: str, args: str },
+    Returned { id: str, output: str, ok: bool },
+    Used { input: u64, cached: u64, output: u64 },
+    TurnEnded { end: TurnEnd },
+}
+
+/// Short-lived progress. It is drawn but not saved, because an `Event` follows with the full content.
+@derive(Eq, Show)
+pub enum Flow {
+    Text { delta: str },
+    Thought { delta: str },
+    /// A script called `read`, `edit`, `write` or `bash`.
+    Step { call_id: str, tool: str, detail: str },
+    /// The reply restarts, so partial text is void.
+    Restart,
+}
+
+/// One saved session, as shown in a list.
+@derive(Eq, Show)
+pub struct Saved { pub id: str, pub cwd: str, pub at_ms: u64, pub title: str }
+
+/// What the agent sends to a front end.
+@derive(Eq, Show)
+pub enum Signal {
+    Fact { event: Event },
+    Stream { flow: Flow },
+    /// Another session is on the screen now. A new one has no events.
+    Switched { events: Vec<Event> },
+    /// `url` is the page to open while a sign-in waits, or empty.
+    Account { signed_in: bool, url: str },
+    Sessions { list: Vec<Saved> },
+    Using { model: str, effort: str },
+    /// Something went wrong outside a turn. It is not saved.
+    Problem { text: str },
+}

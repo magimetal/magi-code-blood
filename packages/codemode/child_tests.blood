@@ -1,0 +1,62 @@
+namespace codemode
+
+/// Answers `echo` with its arguments and refuses everything else.
+priv layer EchoHost: ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "echo" { return ps.Return.Value { value: ps.Value.Array { items: args.clone() } } }
+        ps.Return.Fail { failure: ps.failure("ToolError", "no $name") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { ps.Resolved.Missing { failure: ps.failure("NotFound", "none") } }
+    fn module(_name: str) -> ps.ModuleSource { ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "none") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn eval(code: str) -> Message needs { std.sys.Clock } {
+    provide { EchoHost, ps.InternalSecrets } {
+        evaluate(Job { code: code.clone(), functions: ["echo", "nope"], max_heap_bytes: 67_108_864 })
+    }
+}
+
+test "a returned object becomes JSON" {
+    provide { std.sys.Clock.Live } {
+        let got = eval("return { a: [1, 2.5, 'x\\n'], b: null, c: undefined, d: true }")
+        assert got == Message.Done { value: "{\"a\":[1,2.5,\"x\\n\"],\"b\":null,\"d\":true}", logs: [] }
+    }
+}
+
+test "numbers are written as JavaScript writes them" {
+    provide { std.sys.Clock.Live } {
+        let got = eval("return [-0, -3, 1e15, 0.5, NaN, 1 / 0]")
+        assert got == Message.Done { value: "[0,-3,1000000000000000,0.5,null,null]", logs: [] }
+    }
+}
+
+test "await works on a function result" {
+    provide { std.sys.Clock.Live } {
+        assert eval("const r = await echo(1, 'two'); return r[1]") == Message.Done { value: "\"two\"", logs: [] }
+    }
+}
+
+test "a script can catch a refused call and log it" {
+    provide { std.sys.Clock.Live } {
+        let got = eval("try { nope() } catch (e) { console.log(e.message) }")
+        assert got == Message.Done { value: "", logs: ["no nope"] }
+    }
+}
+
+test "an uncaught error names its line" {
+    provide { std.sys.Clock.Live } {
+        let .Failed { message, .. } = eval("const a = 1\nthrow new Error('burst')") else { assert false; return }
+        assert message.contains("burst")
+        assert message.contains("line 2")
+    }
+}
+
+test "JSON survives the trip into the script and back" {
+    let json = "{\"k\":[1,\"\u{e9}\",{\"z\":false}],\"n\":null}"
+    let out = ""
+    push_json(mut out, from_json(std.json.Value.parse(json)?), 0)
+    assert out == json
+}

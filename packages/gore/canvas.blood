@@ -1,0 +1,223 @@
+namespace gore
+
+/// Width in points of the soft joint between two bodies of blood. It acts as surface tension.
+const JOINT: f32 = 1.7
+/// Drips that stand closer than this many points are left out.
+const CROWD: f32 = 24.0
+
+/// A picture of the blood. Keep it between frames, because it keeps its memory.
+pub struct Canvas {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Opaque pixels, row by row: red, green, blue, 255.
+    pub rgba: Vec<u8> = []
+    /// Sum of all bodies. A place is wet where it is 1 or more.
+    priv field: Vec<f32> = []
+    /// Height of the wet surface over the wall, in points.
+    priv rise: Vec<f32> = []
+    /// Strength of the wet trails on the wall, from 0 to 1.
+    priv trail: Vec<f32> = []
+}
+
+pub fn Canvas.new() -> Canvas { Canvas {} }
+
+/// Radius of the bead of a drip, in points.
+priv fn bead_radius(size: f32, bead: f32, scale: f32) -> f32 { (1.7 + 5.0 * size) * (0.72 + 0.5 * bead) * scale }
+
+/// How far a run has left the straight line at `y` points. It always takes the same way down the wall.
+priv fn bend(x: f32, y: f32) -> f32 {
+    let turn = x * 613.0
+    std.num.min<f32>(y / 14.0, 1.0) * (1.7 * (y * 0.062 + turn).sin() + 0.8 * (y * 0.17 + 2.3 * turn).sin())
+}
+
+/// Adds an oval body with radius `r` in points. `tall` stretches it.
+priv fn Canvas.add_ball(mut c: Canvas, x: f32, y: f32, r: f32, tall: f32, px: f32, py: f32) {
+    let reach = r + 4.0 * JOINT
+    let from_y = (std.num.max<f32>(y - reach * tall, 0.0) / py).to_u64()
+    let to_y = std.num.min<u64>((std.num.max<f32>(y + reach * tall, 0.0) / py).to_u64() + 1, c.height)
+    let from_x = (std.num.max<f32>(x - reach, 0.0) / px).to_u64()
+    let to_x = std.num.min<u64>((std.num.max<f32>(x + reach, 0.0) / px).to_u64() + 1, c.width)
+    let sharp = 1.0 / (2.0 * r * JOINT)
+    let core = r / (2.0 * JOINT)
+    for iy in from_y..to_y {
+        let dy = ((iy.to_f32() + 0.5) * py - y) / tall
+        for ix in from_x..to_x {
+            let dx = (ix.to_f32() + 0.5) * px - x
+            c.field[iy * c.width + ix] += (core - (dx * dx + dy * dy) * sharp).exp()
+        }
+    }
+}
+
+/// Adds the thread between the top edge and the bead.
+priv fn Canvas.add_thread(mut c: Canvas, part: f32, root: f32, length: f32, neck: f32, px: f32, py: f32) {
+    let to_y = std.num.min<u64>((length / py).to_u64(), c.height)
+    for iy in 0..to_y {
+        let y = (iy.to_f32() + 0.5) * py
+        // The root is wide where the blood gathers.
+        let r = neck * (1.0 + 1.5 * (0.0 - y / 6.0).exp() + 0.22 * (y * 0.14 + part * 911.0).sin())
+        let x = root + bend(part, y)
+        let reach = r + 4.0 * JOINT
+        let from_x = (std.num.max<f32>(x - reach, 0.0) / px).to_u64()
+        let to_x = std.num.min<u64>((std.num.max<f32>(x + reach, 0.0) / px).to_u64() + 1, c.width)
+        let sharp = 1.0 / (2.0 * r * JOINT)
+        let core = r / (2.0 * JOINT)
+        for ix in from_x..to_x {
+            let dx = (ix.to_f32() + 0.5) * px - x
+            c.field[iy * c.width + ix] += (core - dx * dx * sharp).exp()
+        }
+    }
+}
+
+/// Adds what a drop left on the wall down to `length`.
+priv fn Canvas.add_trail(mut c: Canvas, part: f32, root: f32, length: f32, half: f32, fresh: f32, px: f32, py: f32) {
+    let to_y = std.num.min<u64>((length / py).to_u64(), c.height)
+    for iy in 0..to_y {
+        let y = (iy.to_f32() + 0.5) * py
+        let x = root + bend(part, y)
+        let r = half * (1.0 + 0.3 * (y * 0.21 + part * 401.0).sin())
+        let from_x = (std.num.max<f32>(x - 2.5 * r, 0.0) / px).to_u64()
+        let to_x = std.num.min<u64>((std.num.max<f32>(x + 2.5 * r, 0.0) / px).to_u64() + 1, c.width)
+        for ix in from_x..to_x {
+            let dx = ((ix.to_f32() + 0.5) * px - x) / r
+            let i = iy * c.width + ix
+            c.trail[i] = std.num.max<f32>(c.trail[i], fresh * (0.0 - dx * dx * dx * dx).exp())
+        }
+    }
+}
+
+/// Paints `pool` with `width` by `height` pixels, for an area of `wide` by `high` points.
+/// `ground` is the color behind the blood, as `0xRRGGBB`.
+pub fn Canvas.paint(mut c: Canvas, pool: Pool, width: u64, height: u64, wide: f32, high: f32, ground: u32) {
+    let count = width * height
+    if c.rgba.len() != count * 4 {
+        c.rgba = []
+        c.field = []
+        c.rise = []
+        c.trail = []
+        for _ in 0..count {
+            c.field.push(0.0)
+            c.rise.push(0.0)
+            c.trail.push(0.0)
+            for _ in 0..4 { c.rgba.push(255) }
+        }
+    }
+    c.width = width
+    c.height = height
+    if count == 0 { return }
+    let px = wide / width.to_f32()
+    let py = high / height.to_f32()
+
+    // The film along the top edge.
+    let film = std.num.clamp<f32>(high * 0.065, 2.5, 7.5)
+    let scale = std.num.clamp<f32>(high / 110.0, 0.55, 1.0)
+    let fall = (0.0 - py / JOINT).exp()
+    for ix in 0..width {
+        let x = (ix.to_f32() + 0.5) * px
+        let wave = 0.55 * (x * 0.013 + 1.3).sin() + 0.35 * (x * 0.047 + pool.time * 0.2).sin() + 0.2 * (x * 0.11 - pool.time * 0.3).sin()
+        let sum = ((film * std.num.max<f32>(1.0 + 0.85 * wave, 0.3) - 0.5 * py) / JOINT).exp()
+        for iy in 0..height {
+            c.field[iy * width + ix] = sum
+            c.trail[iy * width + ix] = 0.0
+            sum *= fall
+        }
+    }
+
+    let stride = std.num.max<u64>((pool.drips.len().to_f32() * CROWD / wide).ceil().to_u64(), 1)
+    for i in 0..pool.drips.len() {
+        if i % stride != 0 { continue }
+        let drip = pool.drips[i]
+        let r = bead_radius(drip.size, drip.bead, scale)
+        let length = drip.length * high
+        let root = drip.x * wide
+        c.add_thread(drip.x, root, length, r * (0.60 - 0.2 * drip.bead), px, py)
+        if drip.fresh > 0.0 { c.add_trail(drip.x, root, drip.trail * high, 0.5 * bead_radius(drip.size, 1.0, scale), drip.fresh, px, py) }
+        c.add_ball(root + bend(drip.x, length), length, r, 1.3, px, py)
+    }
+    for drop in pool.drops {
+        if drop.from % stride != 0 { continue }
+        let drip = pool.drips[drop.from]
+        let y = drop.y * high
+        c.add_ball(drip.x * wide + bend(drip.x, y), y, 0.92 * bead_radius(drip.size, 1.0, scale), 1.25, px, py)
+    }
+    c.lift(pool, px, py)
+    c.shade(px, py, high, ground)
+}
+
+/// Turns the sum of the bodies into the height of a wet surface.
+priv fn Canvas.lift(mut c: Canvas, pool: Pool, px: f32, py: f32) {
+    for iy in 0..c.height {
+        let y = (iy.to_f32() + 0.5) * py
+        for ix in 0..c.width {
+            let i = iy * c.width + ix
+            if c.field[i] <= 1.0 {
+                c.rise[i] = 0.0
+                continue
+            }
+            let deep = JOINT * c.field[i].ln()
+            let round = deep / (1.0 + deep / 7.0)
+            let x = (ix.to_f32() + 0.5) * px
+            let swell = 1.0 + 0.24 * (x * 0.11 + y * 0.09 + pool.time * 0.3).sin() * (x * 0.037 - y * 0.21).sin()
+            c.rise[i] = (11.0 * round).sqrt() * swell
+        }
+    }
+}
+
+/// Lights the surface. Thin blood is bright, thick blood is nearly black, and all of it is wet.
+priv fn Canvas.shade(mut c: Canvas, px: f32, py: f32, high: f32, ground: u32) {
+    let wall_r = ((ground >> 16) & 255).to_f32()
+    let wall_g = ((ground >> 8) & 255).to_f32()
+    let wall_b = (ground & 255).to_f32()
+    let grain = std.num.max<f32>(px, py)
+    let edge = (0.0 - 0.5 * grain / JOINT).exp()
+    let fade = 0.12 * high
+    for iy in 0..c.height {
+        let y = (iy.to_f32() + 0.5) * py
+        let up = if iy == 0 { 0 } else { iy - 1 }
+        let down = std.num.min<u64>(iy + 1, c.height - 1)
+        for ix in 0..c.width {
+            let i = iy * c.width + ix
+            let at = i * 4
+            let low = std.num.clamp<f32>((high - y) / fade, 0.0, 1.0)
+            let stain = 0.8 * c.trail[i] * low
+            let back_r = wall_r + (74.0 - wall_r) * stain
+            let back_g = wall_g + (8.0 - wall_g) * stain
+            let back_b = wall_b + (13.0 - wall_b) * stain
+            if c.field[i] <= edge {
+                c.rgba[at] = back_r.to_u8()
+                c.rgba[at + 1] = back_g.to_u8()
+                c.rgba[at + 2] = back_b.to_u8()
+                continue
+            }
+            let left = if ix == 0 { i } else { i - 1 }
+            let right = if ix + 1 == c.width { i } else { i + 1 }
+            let sx = (c.rise[right] - c.rise[left]) / (2.0 * px)
+            let sy = (c.rise[down * c.width + ix] - c.rise[up * c.width + ix]) / (2.0 * py)
+            let nz = 1.0 / (1.0 + sx * sx + sy * sy).sqrt()
+            let nx = 0.0 - sx * nz
+            let ny = 0.0 - sy * nz
+
+            // The light comes from the upper left.
+            let lit = std.num.max<f32>(0.70 * nz - 0.36 * nx - 0.61 * ny, 0.0)
+            let gloss = std.num.max<f32>(0.922 * nz - 0.195 * nx - 0.331 * ny, 0.0)
+            let g2 = gloss * gloss
+            let g4 = g2 * g2
+            let g8 = g4 * g4
+            let g32 = g8 * g8 * g8 * g8
+            let shine = 0.75 * g32 * g32 + 0.1 * g8
+            // Light that went through the blood leaves on the far side.
+            let through = 0.55 * std.num.max<f32>(0.36 * nx + 0.61 * ny, 0.0)
+
+            let thick = std.num.min<f32>(c.rise[i] / 8.0, 1.0)
+            let body = 0.35 + 0.75 * lit
+            let r = (176.0 - 104.0 * thick) * body + 150.0 * through + 235.0 * shine
+            let g = (14.0 - 11.0 * thick) * body + 8.0 * through + 190.0 * shine
+            let b = (20.0 - 12.0 * thick) * body + 10.0 * through + 185.0 * shine
+
+            let far = 0.0 - JOINT * c.field[i].ln()
+            let wet = std.num.clamp<f32>(0.5 - far / grain, 0.0, 1.0) * low
+            c.rgba[at] = std.num.clamp<f32>(back_r + (r - back_r) * wet, 0.0, 255.0).to_u8()
+            c.rgba[at + 1] = std.num.clamp<f32>(back_g + (g - back_g) * wet, 0.0, 255.0).to_u8()
+            c.rgba[at + 2] = std.num.clamp<f32>(back_b + (b - back_b) * wet, 0.0, 255.0).to_u8()
+        }
+    }
+}

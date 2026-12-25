@@ -1,0 +1,80 @@
+namespace gore
+
+test "the same seed pours the same blood" {
+    let a = Wall.new(7)
+    let b = Wall.new(7)
+    let c = Wall.new(8)
+    a.fit(400.0, 300.0)
+    b.fit(400.0, 300.0)
+    c.fit(400.0, 300.0)
+    for _ in 0..90 {
+        a.step(33, 1.5)
+        b.step(33, 1.5)
+        c.step(33, 1.5)
+    }
+    assert a.paint(2, 100.0, 0.5)
+    assert b.paint(2, 100.0, 0.5)
+    assert c.paint(2, 100.0, 0.5)
+    assert a.rgba == b.rgba
+    assert a.rgba != c.rgba
+}
+
+test "a wall at rest gives no new picture" {
+    let w = Wall.new(3)
+    w.fit(300.0, 200.0)
+    for _ in 0..60 { w.step(33, 1.0) }
+    assert w.paint(2, 50.0, 0.5)
+    let before = w.rgba.clone()
+    w.step(33, 0.0)
+    assert !w.paint(2, 50.0, 0.5)
+    assert w.rgba == before
+}
+
+/// Track, height and place across the wall of every head.
+priv fn places(w: Wall) -> Vec<(u64, f32, f32)> {
+    let all: Vec<(u64, f32, f32)> = []
+    for i in 0..w.heads.len() {
+        let track = w.heads[i].track
+        let y = w.heads[i].y
+        all.push((track, y, w.across(track, (y / CELL).to_u64())))
+    }
+    all
+}
+
+test "heads only run down, and none jumps" {
+    let w = Wall.new(99)
+    w.fit(600.0, 400.0)
+    let low: f32 = 0.0
+    for i in 0..5000 {
+        let before = places(w)
+        w.step(33, if i % 600 < 60 { 2.5 } else { 1.0 })
+        for (track, y, x) in places(w) {
+            low = std.num.max<f32>(low, y)
+            // A new head starts in the pool at the top.
+            let known = y < 120.0
+            for (old, was_y, was_x) in before {
+                if old == track && y >= was_y && y - was_y < 40.0 && (x - was_x).abs() < 20.0 { known = true }
+            }
+            assert known
+        }
+    }
+    assert low > 400.0
+}
+
+test "any size is safe, and a new size keeps the blood" {
+    let w = Wall.new(5)
+    w.step(33, 1.0)
+    assert !w.paint(2, 0.0, 1.0)
+    w.fit(400.0, 300.0)
+    for _ in 0..120 { w.step(33, 2.0) }
+    let wet = w.film[2 * w.cols + 10]
+    w.fit(500.0, 380.0)
+    assert w.film[2 * w.cols + 10] == wet
+    assert w.paint(3, 100.0, 0.5)
+    assert w.rgba.len() == w.width * w.height * 4
+    for size in [3.0f32, 17.0, 90.0, 700.0] {
+        w.fit(size, size)
+        for _ in 0..30 { w.step(33, 2.5) }
+        let _ = w.paint(3, 100.0, 0.5)
+    }
+}

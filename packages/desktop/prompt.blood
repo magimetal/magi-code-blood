@@ -1,0 +1,44 @@
+namespace bcode.desktop
+
+/// The prompt as rows that fit the width, and the place of the caret in them.
+@derive(Eq, Show)
+priv struct Prompt {
+    priv rows: Vec<str> = []
+    priv row: u64 = 0
+    priv column: u64 = 0
+}
+
+/// Breaks `text` into rows of at most `width` cells. `caret` is a byte offset in `text`.
+priv fn lay_prompt(text: str, caret: u64, width: u64) -> Prompt {
+    let p = Prompt {}
+    let start: u64 = 0
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let end = text.next_grapheme(at)
+        let broken = text[at..end] == "\n"
+        let cells = if broken { 0 } else { std.text.str_width(text[at..end]) }
+        if !broken && used > 0 && used + cells > width {
+            p.rows.push(text[start..at].clone())
+            start = at
+            used = 0
+        }
+        if at == caret {
+            p.row = p.rows.len()
+            p.column = used
+        }
+        used += cells
+        at = end
+        if broken {
+            p.rows.push(text[start..at - 1].clone())
+            start = at
+            used = 0
+        }
+    }
+    if caret >= text.len() {
+        p.row = p.rows.len()
+        p.column = used
+    }
+    p.rows.push(text[start..].clone())
+    p
+}

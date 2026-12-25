@@ -1,0 +1,51 @@
+namespace bcode.app
+
+/// Time between two animation steps.
+pub const TICK_MS: u64 = 33
+
+/// The blood keeps moving this long after the work ends. It needs less than this to come to rest.
+const AFTERGLOW_NS: u64 = 8_000_000_000
+
+/// Longest wait while nothing moves.
+const REST_NS: u64 = 3_600_000_000_000
+
+/// What a front end hears.
+@derive(Eq, Show)
+pub enum Beat {
+    Signal { signal: bcode.core.Signal },
+    /// Time to move the blood. It comes only while something moves, so an idle program sleeps.
+    Tick,
+}
+
+/// Passes signals to `show`, with ticks between them, until `signals` closes.
+/// Run it in its own task. `show` puts the beat in the queue of the window and wakes it.
+pub fn pump(signals: std.sync.Channel<bcode.core.Signal>, show: |Beat| -> ()) needs { std.sys.Clock } {
+    let running = false
+    let rest_at = std.sys.Clock.now() + AFTERGLOW_NS
+    let tick_at = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        let moving = running || now < rest_at
+        if moving && now >= tick_at {
+            show(.Tick)
+            tick_at = now + TICK_MS * 1_000_000
+        }
+        let wait = if moving { tick_at.saturating_sub(now) } else { REST_NS }
+        match signals.recv_timeout(wait) {
+            .Ok(signal) => {
+                match signal {
+                    .Fact { event: .TurnStarted } => running = true
+                    .Fact { event: .TurnEnded { .. } } => {
+                        running = false
+                        rest_at = std.sys.Clock.now() + AFTERGLOW_NS
+                    }
+                    .Switched { .. } => rest_at = std.sys.Clock.now() + AFTERGLOW_NS
+                    _ => {}
+                }
+                show(.Signal { signal: signal.clone() })
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+    }
+}

@@ -1,0 +1,118 @@
+namespace bcode.app
+
+/// What a row of the transcript is. A front end gives each one a color.
+@derive(Copy, Eq, Show)
+pub enum Ink { Blank, User, Assistant, Heading, Code, Thought, Call, Step, Output, Failure, Notice }
+
+/// One row of text that already fits the width.
+@derive(Eq, Show)
+pub struct Row { pub text: str, pub ink: Ink }
+
+/// Rows shown of a script or a result while details are closed.
+const PEEK_ROWS: u64 = 4
+
+/// The transcript as rows. Finished blocks are wrapped once, so a long session costs nothing to redraw.
+pub struct Book {
+    pub rows: Vec<Row> = []
+    priv width: u64 = 0
+    priv opened: bool = false
+    /// Blocks that can no longer change, and the rows that they take.
+    priv done_blocks: u64 = 0
+    priv done_rows: u64 = 0
+}
+
+/// Makes the next layout start from nothing.
+pub fn Book.reset(mut b: Book) {
+    b.rows.clear()
+    b.done_blocks = 0
+    b.done_rows = 0
+}
+
+/// Brings the rows up to date with `state` for a screen of `width` cells.
+pub fn Book.lay(mut b: Book, state: bcode.core.State, width: u64, opened: bool) {
+    if b.width != width || b.opened != opened {
+        b.reset()
+        b.width = width
+        b.opened = opened
+    }
+    b.rows.truncate(b.done_rows)
+    let settled = true
+    for i in b.done_blocks..state.blocks.len() {
+        b.add_block(state, state.blocks[i])
+        if state.blocks[i] is .Call { index } && state.calls[index].result is .None && state.running { settled = false }
+        if settled {
+            b.done_blocks = i + 1
+            b.done_rows = b.rows.len()
+        }
+    }
+    if !state.live_thought.is_empty() { b.add("", "~ ", state.live_thought, .Thought) }
+    if !state.live_text.is_empty() { b.add_prose(state.live_text) }
+}
+
+priv fn Book.gap(mut b: Book) {
+    if !b.rows.is_empty() && b.rows[b.rows.len() - 1].ink != .Blank { b.rows.push(Row { text: "", ink: .Blank }) }
+}
+
+/// Wraps `text`. The first row starts with `first` and the others with `rest`.
+priv fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
+    let lead = first.clone()
+    for line in text.split("\n") {
+        let at: u64 = 0
+        loop {
+            let room = std.num.max<u64>(b.width.saturating_sub(std.text.str_width(lead)), 1)
+            let cut = ui.tokens.wrap_break(line, at, line.len(), room)
+            b.rows.push(Row { text: "$lead${line[at..cut.end]}", ink })
+            lead = rest.clone()
+            at = cut.next
+            if at >= line.len() { break }
+        }
+    }
+}
+
+priv fn Book.add(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
+    b.gap()
+    b.wrap(if first.is_empty() { rest } else { first }, rest, text, ink)
+}
+
+/// Like `wrap`, but shows only the start while details are closed.
+priv fn Book.peek(mut b: Book, text: str, ink: Ink) {
+    let from = b.rows.len()
+    b.wrap("  | ", "  | ", text, ink)
+    let count = b.rows.len() - from
+    if b.opened || count <= PEEK_ROWS + 1 { return }
+    b.rows.truncate(from + PEEK_ROWS)
+    b.rows.push(Row { text: "  | ... ${count - PEEK_ROWS} more rows", ink: .Step })
+}
+
+/// Model text, with headings and fenced code marked.
+priv fn Book.add_prose(mut b: Book, text: str) {
+    b.gap()
+    let fenced = false
+    for line in text.trim().split("\n") {
+        if line.trim().starts_with("```") {
+            fenced = !fenced
+            continue
+        }
+        if fenced {
+            b.wrap("  ", "  ", line, .Code)
+        } else {
+            b.wrap("", "", line, if line.starts_with("#") { .Heading } else { .Assistant })
+        }
+    }
+}
+
+priv fn Book.add_block(mut b: Book, state: bcode.core.State, block: bcode.core.Block) {
+    match block {
+        .User { text } => b.add("> ", "  ", text, .User)
+        .Assistant { text } => b.add_prose(text)
+        .Thought { text } => b.add("", "~ ", text, .Thought)
+        .Notice { text } => b.add("! ", "  ", text, .Notice)
+        .Call { index } => {
+            let call = state.calls[index]
+            b.add("+ ", "  ", if call.result is .None { "cutting" } else { "cut" }, .Call)
+            b.peek(script_of(call), .Code)
+            for step in call.steps { b.wrap("  * ", "    ", "${step.tool} ${step.detail.split("\n")[0]}", .Step) }
+            if call.result is .Some(done) { b.peek(done.output, if done.ok { .Output } else { .Failure }) }
+        }
+    }
+}

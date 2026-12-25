@@ -1,0 +1,10 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: ["packages/*", "vendor/psychoscript"]
+    grants: [
+        // The first-party HTTP client reads the clock, the system certificates and the network.
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,93 @@
+namespace codex
+
+/// It has no `Show`, so it cannot be printed by accident.
+@derive(Eq, std.Json)
+pub struct Tokens { pub access: str, pub refresh: str, pub account_id: str, pub expires_at_ms: u64 }
+
+/// Refresh this long before the token expires.
+const LEEWAY_MS: u64 = 60_000
+
+/// The ChatGPT account that a token belongs to.
+priv fn account_of(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() != 3 { return .None }
+    let .Ok(raw) = try std.enc.base64_decode_vec(parts[1], .UrlNoPad) else { return .None }
+    let .Ok(claims) = try std.json.Value.parse_bytes(raw) else { return .None }
+    let .Some(auth) = claims.get_view("https://api.openai.com/auth") else { return .None }
+    text_at(auth, "chatgpt_account_id")
+}
+
+priv fn parse_tokens(body: str, old_refresh: str, now: u64) -> Tokens fails { Failure } {
+    let .Ok(root) = try std.json.Value.parse(body) else { fail Failure.Network { message: "the sign-in server sent invalid JSON" } }
+    let .Some(access) = text_at(root, "access_token") else { fail Failure.Network { message: "the sign-in server sent no access token" } }
+    let account = account_of(access)
+    if account is .None { account = account_of(text_at(root, "id_token") ?? "") }
+    let .Some(account_id) = account else { fail Failure.Network { message: "the sign-in has no ChatGPT account" } }
+    let lifetime = number_at(root, "expires_in")
+    Tokens {
+        access,
+        refresh: text_at(root, "refresh_token") ?? old_refresh.clone(),
+        account_id,
+        expires_at_ms: now + (if lifetime == 0 { 3600 } else { lifetime }) * 1000,
+    }
+}
+
+priv fn encoded(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Component)
+    out
+}
+
+priv fn post_form(c: Client, form: str, old_refresh: str, cancel: std.tasks.CancelToken) -> Tokens needs { Web } fails { Failure } {
+    let built = try http.ClientRequest.post(c.token_url).with_header("content-type", "application/x-www-form-urlencoded")
+    let .Ok(plain) = move built else { fail Failure.Network { message: "invalid sign-in request" } }
+    let stream = open(c, plain.with_text_body(form), cancel)?
+    defer http.HttpStream.close(move stream)
+    let body = body_text(mut stream, cancel)?
+    if !stream.is_ok() { fail Failure.Refused { status: stream.status(), message: error_text(body) } }
+    parse_tokens(body, old_refresh, now_ms())?
+}
+
+pub fn Client.is_signed_in(c: Client) -> bool needs { std.sys.Fs } { (try load_tokens(c)).is_ok() }
+
+priv fn load_tokens(c: Client) -> Tokens needs { std.sys.Fs } fails { Failure } {
+    let stored: Option<str> = try std.sys.Fs.read_text(c.store)
+    let .Some(text) = stored else { fail Failure.SignedOut }
+    let .Ok(tokens) = try std.json.decode<Tokens>(text) else { fail Failure.SignedOut }
+    tokens
+}
+
+priv fn save_tokens(c: Client, tokens: Tokens) needs { std.sys.Fs } fails { Failure } {
+    // `Fs.write` replaces the file in one step and makes it private to the user.
+    if (try std.sys.write_text(c.store, std.json.encode(tokens))) is .Err(_) { fail Failure.Store { message: "cannot write ${c.store}" } }
+}
+
+pub fn Client.sign_out(c: Client) needs { std.sys.Fs } fails { Failure } {
+    if (try std.sys.Fs.remove_tree(c.store)) is .Err(_) { fail Failure.Store { message: "cannot remove ${c.store}" } }
+}
+
+/// Returns a valid token. `rejected` is a token that the server refused, or empty.
+/// A lock stops two processes from using the same refresh token, which works only once.
+priv fn fresh_tokens(c: Client, rejected: str, cancel: std.tasks.CancelToken) -> Tokens needs { Web, std.sys.Fs } fails { Failure } {
+    let current = load_tokens(c)?
+    if usable(current, rejected, now_ms()) { return current }
+    let opened = try std.sys.Fs.open("${c.store}.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)
+    let .Ok(lock) = move opened else { fail Failure.Store { message: "cannot lock the sign-in" } }
+    // Closing the file releases the lock.
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .Exclusive)) is .Err(_) { fail Failure.Store { message: "cannot lock the sign-in" } }
+    let latest = load_tokens(c)?
+    if usable(latest, rejected, now_ms()) { return latest }
+    if latest.refresh.is_empty() { fail Failure.SignedOut }
+    let form = "grant_type=refresh_token&client_id=${encoded(c.client_id)}&refresh_token=${encoded(latest.refresh)}"
+    match (try post_form(c, form, latest.refresh, cancel)) {
+        .Ok(tokens) => {
+            save_tokens(c, tokens)?
+            tokens
+        }
+        .Err(.Refused { status, message }) => if status == 400 || status == 401 { fail Failure.SignedOut } else { fail Failure.Refused { status, message: message.clone() } }
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn usable(t: Tokens, rejected: str, now: u64) -> bool { t.access != rejected && now + LEEWAY_MS < t.expires_at_ms }

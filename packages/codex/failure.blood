@@ -1,0 +1,55 @@
+namespace codex
+
+@derive(Eq, Show)
+pub enum Failure {
+    Cancelled,
+    /// There is no usable sign-in. The user must sign in again.
+    SignedOut,
+    Refused { status: u16, message: str },
+    Network { message: str },
+    /// The model reported an error inside a reply.
+    Reply { message: str },
+    Store { message: str },
+}
+
+/// Text for the user.
+pub fn Failure.text(f: Failure) -> str {
+    match f {
+        .Cancelled => "Stopped."
+        .SignedOut => "Not signed in to ChatGPT."
+        .Refused { status, message } => "Codex refused the request ($status): $message"
+        .Network { message } => "Connection failed: $message"
+        .Reply { message } => "The model failed: $message"
+        .Store { message } => "Sign-in storage failed: $message"
+    }
+}
+
+priv fn from_client(e: http.ClientError) -> Failure {
+    match e {
+        .Request { kind, .. } => if kind is http.RequestError.Cancelled { .Cancelled } else { .Network { message: "$kind" } }
+        .Response { kind, .. } => .Network { message: "$kind" }
+    }
+}
+
+priv fn text_at(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_str()
+}
+
+priv fn number_at(value: std.json.Value, key: str) -> u64 {
+    let .Some(field) = value.get_view(key) else { return 0 }
+    field.as_u64() ?? 0
+}
+
+/// The readable part of an error body.
+priv fn error_text(body: str) -> str {
+    if (try std.json.Value.parse(body)) is .Ok(root) {
+        if text_at(root, "detail") is .Some(text) { return text }
+        if text_at(root, "error_description") is .Some(text) { return text }
+        if root.get_view("error") is .Some(error) {
+            if text_at(error, "message") is .Some(text) { return text }
+        }
+    }
+    let end = std.text.floor_char_boundary(body, std.num.min(body.len(), 300u64))
+    body[0..end].clone()
+}

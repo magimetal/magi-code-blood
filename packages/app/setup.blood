@@ -1,0 +1,41 @@
+namespace bcode.app
+
+/// Where the program keeps its files and how it reaches the provider.
+pub struct Setup {
+    /// Directory for the sign-in, the settings and the sessions.
+    pub home: str
+    /// Working directory for new sessions.
+    pub cwd: str
+    pub client: codex.Client
+    /// Program that runs scripts, as in `codemode.Options`.
+    pub program: str = ""
+    /// Open the sign-in page in the browser. The page address is shown in every case.
+    pub open_browser: bool = true
+}
+
+/// Reads the environment. `BCODE_HOME` replaces `~/.bcode`.
+pub fn Setup.from_env() -> Setup needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("BCODE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".bcode")
+    let cwd = std.sys.Fs.resolve(".")?
+    let store = std.path.join(home, "auth.json")
+    Setup { home, cwd, client: codex.Client { store } }
+}
+
+fn Setup.sessions(s: Setup) -> str { std.path.join(s.home, "sessions") }
+fn Setup.settings(s: Setup) -> str { std.path.join(s.home, "settings.json") }
+
+fn Setup.load_choice(s: Setup) -> Choice needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(s.settings())
+    let .Some(text) = read else { return Choice {} }
+    if (try std.json.decode<Choice>(text)) is .Ok(choice) { choice } else { Choice {} }
+}
+
+/// Longest `AGENTS.md` that is sent.
+const MAX_RULES_BYTES: u64 = 65_536
+
+priv fn instructions(cwd: str) -> str needs { std.sys.Fs } {
+    let out = "You are bcode, a coding agent that works in the user's project.\n\nYou have one tool, code_mode. Do all file and shell work in scripts, and combine related steps in one script. Return only what you need to see. Read a file before you change it. Prefer edit to write for existing files. After a change, run the narrowest check that proves it.\n\nWork until the request is complete. Keep answers short and factual, and say what you could not verify.\n\nWorking directory: $cwd\n"
+    let rules: Option<str> = try std.sys.Fs.read_text(std.path.join(cwd, "AGENTS.md"))
+    if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n${bcode.tools.shorten(text, MAX_RULES_BYTES)}\n") }
+    out
+}

@@ -1,0 +1,73 @@
+namespace bcode.core
+
+/// Replies in order. It fails when the script runs out.
+priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): Model {
+    fn reply(_history: [Event], _cancel: std.tasks.CancelToken, _out: std.sync.Sink<Signal>) -> Vec<Event> fails { ModelError } {
+        let next: Option<Vec<Event>> = std.sync.Shared.with_mutex(replies) { mut r => r.try_remove(0) }
+        let .Some(events) = move next else { fail ModelError.Failed { message: "no reply left" } }
+        events
+    }
+}
+
+priv layer Echo: Tools {
+    fn run(_id: str, name: str, args: str, _cancel: std.tasks.CancelToken, _out: std.sync.Sink<Signal>) -> Outcome {
+        Outcome { output: "$name $args", ok: true }
+    }
+}
+
+priv fn call(id: str) -> Event { .Called { id: id.clone(), name: "code_mode", args: "1" } }
+priv fn say(text: str) -> Event { .Said { role: .Assistant, text: text.clone() } }
+
+priv fn play(move replies: Vec<Vec<Event>>, cancelled: bool) -> (TurnEnd, Vec<Event>, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Damaged } {
+    let shared = std.sync.Shared.new_mutex(move replies)
+    defer std.sync.Shared.release_mutex(move shared)
+    let ch: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    if cancelled { source.cancel() }
+    let history: Vec<Event> = []
+    let end = provide { Scripted(shared), Echo, Journal.File("/s.jsonl") } {
+        run_turn(mut history, "go", source.token(), out)
+    }
+    (end, history, load_session("/s.jsonl")?)
+}
+
+test "a turn runs tools until the model only talks, and saves every event" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (end, history, saved) = play([[call("a")], [say("done")]], false)?
+        assert end == TurnEnd.Done
+        assert history == [
+            Event.TurnStarted,
+            Event.Said { role: .User, text: "go" },
+            call("a"),
+            Event.Returned { id: "a", output: "code_mode 1", ok: true },
+            say("done"),
+            Event.TurnEnded { end: .Done },
+        ]
+        assert saved.events == history
+        assert !saved.torn
+    }
+}
+
+test "a model failure ends the turn with its message" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (end, _, _) = play([], false)?
+        assert end == TurnEnd.Failed { message: "no reply left" }
+    }
+}
+
+test "a cancelled turn asks the model nothing" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (end, history, _) = play([[say("never")]], true)?
+        assert end == TurnEnd.Cancelled
+        assert !history.contains(say("never"))
+    }
+}
+
+test "only calls without a result are answered" {
+    let history = [call("a"), call("b"), Event.Returned { id: "a", output: "x", ok: true }]
+    assert unanswered(history) == [Event.Returned { id: "b", output: INTERRUPTED, ok: false }]
+}

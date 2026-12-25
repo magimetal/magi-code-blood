@@ -1,0 +1,36 @@
+namespace codex
+
+pub struct Client {
+    /// File that holds the sign-in. It is created with mode 0600.
+    pub store: str
+    pub authorize_url: str = "https://auth.openai.com/oauth/authorize"
+    pub token_url: str = "https://auth.openai.com/oauth/token"
+    pub responses_url: str = "https://chatgpt.com/backend-api/codex/responses"
+    pub client_id: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+    pub version: str = "0.177.3"
+    /// Allows a plain HTTP server on this computer. For tests only.
+    pub allow_loopback: bool = false
+}
+
+bundle Web = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+priv fn Client.stream_config(c: Client) -> http.StreamConfig {
+    http.StreamConfig { allow_http: c.allow_loopback, allow_private_ips: c.allow_loopback }
+}
+
+priv fn open(c: Client, req: http.ClientRequest, cancel: std.tasks.CancelToken) -> http.HttpStream needs { Web } fails { Failure } {
+    let opened = try http.HttpStream.open_with_cancel(req, c.stream_config(), cancel)
+    match move opened {
+        .Ok(stream) => stream
+        .Err(e) => fail from_client(e)
+    }
+}
+
+priv fn body_text(mut stream: http.HttpStream, cancel: std.tasks.CancelToken) -> str needs { Web } fails { Failure } {
+    match (try stream.read_all_text_with_cancel(cancel)) {
+        .Ok(text) => text
+        .Err(e) => fail from_client(e)
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64() / 1_000_000 }

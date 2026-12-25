@@ -1,0 +1,9 @@
+/// `codemode`: runs JavaScript in a child process and answers its function calls in the parent.
+///
+/// The script gets no file, network or process access. It can only call the functions that the
+/// parent names. A script that crashes the engine ends the child, not the parent.
+Package {
+    name: "codemode"
+    deps: [Dep { name: "psychoscript", caps: [] }]
+    caps: [.Process, .Clock, .Scheduler, .Stdio]
+}

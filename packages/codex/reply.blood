@@ -1,0 +1,215 @@
+namespace codex
+
+/// One piece of a conversation.
+@derive(Eq, Show)
+pub enum Item {
+    User { text: str },
+    Assistant { text: str },
+    /// Readable reasoning. It is never sent.
+    Thought { text: str },
+    /// Provider JSON that must go back unchanged, such as encrypted reasoning.
+    Raw { json: str },
+    Call { id: str, name: str, args: str },
+    Output { id: str, text: str },
+}
+
+pub struct Request {
+    pub model: str
+    /// `low`, `medium`, `high` and so on. Empty uses the default of the model.
+    pub effort: str = ""
+    pub instructions: str
+    /// Stays the same for one conversation.
+    pub thread: str
+    pub items: Vec<Item>
+    /// JSON array of tools.
+    pub tools: str = "[]"
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage { pub input: u64 = 0, pub cached: u64 = 0, pub output: u64 = 0 }
+
+pub struct Answer { pub items: Vec<Item> = [], pub usage: Usage = Usage {} }
+
+@derive(Eq, Show)
+pub enum Update {
+    Text { delta: str },
+    Thought { delta: str },
+    /// The connection broke and the reply starts again. Earlier text is void.
+    Restart,
+}
+
+priv fn push_item(mut out: str, item: Item) {
+    match item {
+        .User { text } => out.push("{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(text)}}]}")
+        .Assistant { text } => out.push("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(text)}}]}")
+        .Thought { .. } => {}
+        .Raw { json } => out.push(json)
+        .Call { id, name, args } => out.push("{\"type\":\"function_call\",\"call_id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(args)}}")
+        .Output { id, text } => out.push("{\"type\":\"function_call_output\",\"call_id\":${std.json.encode(id)},\"output\":${std.json.encode(text)}}")
+    }
+}
+
+pub fn Request.body(r: Request) -> str {
+    let out = "{\"model\":${std.json.encode(r.model)},\"store\":false,\"stream\":true,\"instructions\":${std.json.encode(r.instructions)},\"input\":["
+    let first = true
+    for item in r.items {
+        if item is .Thought { .. } { continue }
+        if !first { out.push(",") }
+        first = false
+        push_item(mut out, item)
+    }
+    out.push("],\"tools\":${r.tools},\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":${std.json.encode(r.thread)},\"reasoning\":{\"summary\":\"detailed\"")
+    if !r.effort.is_empty() { out.push(",\"effort\":${std.json.encode(r.effort)}") }
+    out.push("}}")
+    out
+}
+
+/// Joins the `text` fields of a list.
+priv fn texts(item: std.json.Value, key: str, gap: str) -> str {
+    let .Some(list) = item.get_view(key) else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(part) {
+            if text_at(part, "text") is .Some(text) { parts.push(text) }
+        }
+    }
+    std.text.join(parts, gap)
+}
+
+/// An item without the fields that the server refuses when they come back.
+priv fn replayable(item: std.json.Value) -> str {
+    let .Object { keys, values } = item else { return item.encode() }
+    let out = "{"
+    for i in 0..item.len() {
+        if keys[i] == "id" || keys[i] == "status" { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(keys[i])}:${values[i].encode()}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn take_item(mut answer: Answer, item: std.json.Value) {
+    match text_at(item, "type") ?? "" {
+        "reasoning" => {
+            let summary = texts(item, "summary", "\n\n")
+            if !summary.is_empty() { answer.items.push(.Thought { text: summary }) }
+            answer.items.push(.Raw { json: replayable(item) })
+        }
+        "message" => {
+            let text = texts(item, "content", "")
+            if !text.is_empty() { answer.items.push(.Assistant { text }) }
+        }
+        "function_call" => answer.items.push(.Call {
+            id: text_at(item, "call_id") ?? "",
+            name: text_at(item, "name") ?? "",
+            args: text_at(item, "arguments") ?? "",
+        })
+        _ => {}
+    }
+}
+
+/// Reads one stream event. Returns true when the reply is complete.
+priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }) -> bool fails { Failure } {
+    let .Ok(event) = try std.json.Value.parse(data) else { return false }
+    match text_at(event, "type") ?? "" {
+        "response.output_text.delta" => on(.Text { delta: text_at(event, "delta") ?? "" })
+        "response.reasoning_summary_text.delta" => on(.Thought { delta: text_at(event, "delta") ?? "" })
+        "response.reasoning_summary_part.added" => if number_at(event, "summary_index") > 0 { on(.Thought { delta: "\n\n" }) }
+        "response.output_item.done" => if event.get_view("item") is .Some(item) { take_item(mut answer, item) }
+        "response.completed" => {
+            if event.get_view("response") is .Some(response) {
+                if response.get_view("usage") is .Some(usage) {
+                    let cached = if usage.get_view("input_tokens_details") is .Some(details) { number_at(details, "cached_tokens") } else { 0 }
+                    answer.usage = Usage { input: number_at(usage, "input_tokens"), cached, output: number_at(usage, "output_tokens") }
+                }
+            }
+            return true
+        }
+        "response.failed" | "response.incomplete" => {
+            let message = "the reply is incomplete"
+            if event.get_view("response") is .Some(response) {
+                if response.get_view("error") is .Some(error) { message = text_at(error, "message") ?? message }
+                if response.get_view("incomplete_details") is .Some(details) {
+                    if text_at(details, "reason") is .Some(reason) { message = "the reply stopped early: $reason" }
+                }
+            }
+            fail Failure.Reply { message }
+        }
+        "error" => fail Failure.Reply { message: text_at(event, "message") ?? error_text(data) }
+        _ => {}
+    }
+    false
+}
+
+priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.post(c.responses_url)
+        .with_bearer(tokens.access)?
+        .with_header("chatgpt-account-id", tokens.account_id)?
+        .with_header("originator", "codex_cli_rs")?
+        .with_header("user-agent", "codex_cli_rs/${c.version}")?
+        .with_header("openai-beta", "responses=experimental")?
+        .with_header("accept", "text/event-stream")?
+        .with_header("session-id", r.thread)?
+        .with_header("thread-id", r.thread)?
+        .with_header("x-codex-routing-hint", "model=${r.model}")?
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
+}
+
+priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web } fails { Failure } {
+    let built = try request(c, tokens, r, body)
+    let .Ok(req) = move built else { fail Failure.Network { message: "invalid request header" } }
+    let stream = open(c, req, cancel)?
+    defer http.HttpStream.close(move stream)
+    if !stream.is_ok() {
+        let status = stream.status()
+        fail Failure.Refused { status, message: error_text(body_text(mut stream, cancel)?) }
+    }
+    let answer = Answer {}
+    let parser = http.SseParser.new()
+    loop {
+        let event = match (try stream.next_sse_with_cancel(mut parser, cancel)) {
+            .Ok(.Some(event)) => event
+            .Ok(.None) => fail Failure.Network { message: "the reply ended early" }
+            .Err(e) => fail from_client(e)
+        }
+        if take_event(mut answer, event.data, { (u: Update) -> () => on(u) })? { break }
+    }
+    answer
+}
+
+const MAX_ATTEMPTS: u64 = 4
+
+/// Whether the same request can work a moment later. A used-up subscription cannot.
+priv fn is_passing(f: Failure) -> bool {
+    match f {
+        .Network { .. } => true
+        .Refused { status, message } => status >= 500 || (status == 429 && !message.contains("limit"))
+        _ => false
+    }
+}
+
+/// Streams one reply. It refreshes the sign-in when needed and repeats after passing faults.
+pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web, std.sys.Fs } fails { Failure } {
+    let body = r.body()
+    let tokens = fresh_tokens(c, "", cancel)?
+    let refreshed = false
+    let tries: u64 = 1
+    loop {
+        let failure = match (try attempt(c, tokens, r, body, cancel, { (u: Update) -> () => on(u) })) {
+            .Ok(answer) => return answer
+            .Err(e) => e.clone()
+        }
+        if failure is .Refused { status: 401, .. } && !refreshed {
+            refreshed = true
+            tokens = fresh_tokens(c, tokens.access, cancel)?
+        } else if is_passing(failure) && tries < MAX_ATTEMPTS {
+            if cancel.wait_timeout((500_000_000u64) << tries) { fail Failure.Cancelled }
+            tries += 1
+        } else {
+            fail failure
+        }
+        on(.Restart)
+    }
+}

@@ -1,0 +1,60 @@
+namespace bcode.app
+
+/// What the user can ask for. Both front ends send the same commands.
+@derive(Eq, Show)
+pub enum Command {
+    Send { text: str },
+    /// Ends the running turn or the waiting sign-in.
+    Stop,
+    New,
+    Open { id: str },
+    SignIn,
+    SignOut,
+    Use { model: str, effort: str },
+}
+
+/// What a line in the input box means.
+@derive(Eq, Show)
+pub enum Entry {
+    Run { command: Command },
+    /// Show the saved sessions.
+    ShowSessions,
+    Quit,
+    Wrong { text: str },
+}
+
+pub struct Help { pub name: str, pub about: str }
+
+/// Every slash command, for menus and help.
+pub fn slash_commands() -> Vec<Help> {
+    [
+        Help { name: "/new", about: "open a fresh vein" },
+        Help { name: "/sessions", about: "raise an old session" },
+        Help { name: "/login", about: "sign the pact with ChatGPT" },
+        Help { name: "/logout", about: "break the pact" },
+        Help { name: "/model", about: "name [effort]: choose the model" },
+        Help { name: "/quit", about: "leave the crypt" },
+    ]
+}
+
+/// Reads one line of input. Text that does not start with a known `/word` goes to the model.
+pub fn read_entry(line: str) -> Entry {
+    let text = line.trim()
+    if !text.starts_with("/") { return .Run { command: .Send { text: text.clone() } } }
+    let words: Vec<str> = []
+    for word in text.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    match words[0] {
+        "/new" => .Run { command: .New }
+        "/sessions" => .ShowSessions
+        "/login" => .Run { command: .SignIn }
+        "/logout" => .Run { command: .SignOut }
+        "/quit" => .Quit
+        "/model" => if words.len() == 2 || words.len() == 3 {
+            .Run { command: .Use { model: words[1].clone(), effort: if words.len() == 3 { words[2].clone() } else { "" } } }
+        } else {
+            .Wrong { text: "Use /model name [effort], for example /model gpt-5.6-sol high." }
+        }
+        // A path such as /etc/hosts is normal text.
+        _ => if words[0][1..].contains("/") { .Run { command: .Send { text: text.clone() } } } else { .Wrong { text: "Unknown command ${words[0]}." } }
+    }
+}

@@ -1,0 +1,23 @@
+namespace codemode
+
+/// The first line that the parent sends.
+@derive(Eq, std.Json)
+priv struct Job { code: str, functions: Vec<str>, max_heap_bytes: u64 }
+
+/// One line from the child.
+@derive(Eq, std.Json)
+priv enum Message {
+    /// `args` is a JSON array.
+    Call { name: str, args: str },
+    /// `value` is JSON, or empty when the script returned nothing.
+    Done { value: str, logs: Vec<str> },
+    Failed { message: str, logs: Vec<str> },
+}
+
+/// The answer to one function call. `json` is the result, or the error text when `ok` is false.
+@derive(Eq, Show, std.Json)
+pub struct Reply { pub ok: bool, pub json: str }
+
+pub fn Reply.value(json: str) -> Reply { Reply { ok: true, json: json.clone() } }
+pub fn Reply.text(text: str) -> Reply { Reply { ok: true, json: std.json.encode(text) } }
+pub fn Reply.error(message: str) -> Reply { Reply { ok: false, json: message.clone() } }
