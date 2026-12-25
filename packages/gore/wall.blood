@@ -70,29 +70,19 @@ pub struct Wall {
     priv tracks: Vec<Track> = []
     priv heads: Vec<Head> = []
     priv lattice: Vec<f32> = []
-    priv seed: u64
+    priv rng: std.rand.Rng
     priv time: f32 = 0.0
     /// Detail, clear height and dim light of the last picture.
     priv look: (u64, f32, f32)
 }
 
 pub fn Wall.new(seed: u64) -> Wall {
-    let w = Wall { seed: seed | 1, look: (0, 0.0, 0.0) }
+    let w = Wall { rng: std.rand.seeded(seed), lattice: Vec.with_capacity(4096), look: (0, 0.0, 0.0) }
     for _ in 0..4096 {
-        let r = w.random()
+        let r = w.rng.unit_f32()
         w.lattice.push(r)
     }
     w
-}
-
-@overflow(wrap)
-priv fn Wall.random(mut w: Wall) -> f32 {
-    let s = w.seed
-    s = s ^ (s << 13)
-    s = s ^ (s >> 7)
-    s = s ^ (s << 17)
-    w.seed = s
-    (s >> 44).to_f32() / 1048576.0
 }
 
 /// Smooth noise from 0 to 1. `x` and `y` must not be negative.
@@ -151,7 +141,7 @@ priv fn Wall.restart(mut w: Wall, at: u64) {
     // Of two random places the one with more room wins, so the runs stay uneven but do not pile up.
     for turn in 0..10 {
         if turn >= 2 && room > 56.0 { break }
-        let x = w.random() * wide
+        let x = w.rng.unit_f32() * wide
         let near: f32 = 1.0e6
         for i in 0..w.tracks.len() {
             if i != at { near = std.num.min<f32>(near, (w.tracks[i].start - x).abs()) }
@@ -161,9 +151,9 @@ priv fn Wall.restart(mut w: Wall, at: u64) {
             best = x
         }
     }
-    let heavy = w.random()
-    let wait = w.random()
-    w.tracks[at] = Track { start: best, size: 9.0 + 3.0 * w.random() + 9.0 * heavy * heavy * heavy, wait: 0.2 + 5.0 * wait * wait }
+    let heavy = w.rng.unit_f32()
+    let wait = w.rng.unit_f32()
+    w.tracks[at] = Track { start: best, size: 9.0 + 3.0 * w.rng.unit_f32() + 9.0 * heavy * heavy * heavy, wait: 0.2 + 5.0 * wait * wait }
 }
 
 /// Place across the wall where a track ends so far.
@@ -293,10 +283,10 @@ priv fn Wall.bleed(mut w: Wall, dt: f32, surge: f32) {
         }
         let x = w.tracks[i].start
         let col = std.num.min<u64>((x / CELL).to_u64(), w.cols - 1)
-        let size = w.tracks[i].size * (0.75 + 0.5 * w.random()) + 3.0 * surge
+        let size = w.tracks[i].size * (0.75 + 0.5 * w.rng.unit_f32()) + 3.0 * surge
         let top = std.num.max<f32>(w.reach[col] - 8.0, 0.0)
         w.heads.push(Head { track: i, y: top, size: 3.0, shown: 3.0, grow: size, laid: (top / CELL).to_u64() })
-        let r = w.random()
+        let r = w.rng.unit_f32()
         w.tracks[i].wait = 2.5 + 11.0 * r
     }
 }
@@ -341,7 +331,7 @@ priv fn Wall.run(mut w: Wall, dt: f32) {
         w.lay(i, w.heads[i].y - length(w.heads[i].shown))
         if y - length(size) > high {
             w.heads[i].done = true
-            w.tracks[track].renew = w.random() < 0.4
+            w.tracks[track].renew = w.rng.unit_f32() < 0.4
         }
     }
     for i in 0..w.heads.len() {

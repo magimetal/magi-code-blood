@@ -15,9 +15,8 @@ priv fn shade(blood: gore.Canvas, x: u64, y: u64) -> tui.Color {
 
 /// Draws the blood that hangs from the top edge. Each cell shows two pixels, one above the other.
 /// The upper pixel is the background of the cell, because a terminal can extend that color into its padding.
-priv fn draw_blood(mut v: tui.View<magi.app.Beat>, pool: gore.Pool, width: u64, height: u64) {
+priv fn draw_blood(mut v: tui.View<magi.app.Beat>, mut blood: gore.Canvas, pool: gore.Pool, width: u64, height: u64) {
     if width == 0 || height == 0 { return }
-    let blood = gore.Canvas.new()
     blood.paint(pool, width, height * 2, width.to_f32() * CELL_W, height.to_f32() * CELL_H, magi.app.NIGHT)
     for y in 0..height {
         v.rich(tui.TextOptions { width: .Fill }) { mut v =>

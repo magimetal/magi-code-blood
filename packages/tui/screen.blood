@@ -1,5 +1,11 @@
 namespace magi.tui
 
+priv struct Screen {
+    priv stage: magi.app.Stage
+    // Keep the painter across redraws so it can reuse its pixel buffers.
+    priv blood: gore.Canvas
+}
+
 const LOGO: [str; 5] = [
     "\u{2588}\u{2588}\u{2584} \u{2584}\u{2588}\u{2588} \u{2584}\u{2588}\u{2588}\u{2588}\u{2584} \u{2584}\u{2588}\u{2588}\u{2588}\u{2588} \u{2588}\u{2588}     \u{2584}\u{2588}\u{2588}\u{2588}\u{2588} \u{2584}\u{2588}\u{2588}\u{2588}\u{2584} \u{2588}\u{2588}\u{2588}\u{2588}\u{2584} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"
     "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588} \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}    \u{2588}\u{2588}     \u{2588}\u{2588}    \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}  \u{2588} \u{2588}\u{2588}   "
@@ -95,7 +101,7 @@ priv fn draw_list(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height:
     }
 }
 
-priv fn draw(mut s: magi.app.Stage, mut v: tui.View<magi.app.Beat>) {
+priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     let blood_rows: u64 = if height >= 24 { 4 } else if height >= 14 { 2 } else { 0 }
@@ -106,7 +112,7 @@ priv fn draw(mut s: magi.app.Stage, mut v: tui.View<magi.app.Beat>) {
     s.input.sync_scroll(width.saturating_sub(4).to_u16(), input_rows.to_u16())
 
     v.col(tui.Box { width: .Fill, height: .Fill, background: ink(magi.app.NIGHT) }) { mut v =>
-        draw_blood(mut v, s.scene.pool, width, blood_rows)
+        draw_blood(mut v, mut blood, s.scene.pool, width, blood_rows)
         v.col(tui.Box { width: .Fill, height: .Fixed { cells: room.to_u16() }, clip: true }) { mut v =>
             let (from, to) = s.scene.window(width, room)
             if to == 0 { draw_welcome(mut v, s.scene, width) }

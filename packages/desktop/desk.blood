@@ -126,36 +126,14 @@ priv fn copied(d: Desk) -> str {
     last
 }
 
-/// The key as `ui.tokens` numbers it, or `None` for a key that magi-code does not use.
-priv fn key_code(key: ui.KeyIn) -> Option<u32> {
-    match key {
-        .Tab => .None
-        .Enter => .Some(ui.tokens.KEY_ENTER)
-        .Escape => .Some(ui.tokens.KEY_ESCAPE)
-        .Backspace => .Some(ui.tokens.KEY_BACKSPACE)
-        .Space => .Some(32)
-        .Delete => .Some(ui.tokens.KEY_DELETE)
-        .Home => .Some(ui.tokens.KEY_HOME)
-        .End => .Some(ui.tokens.KEY_END)
-        .PageUp => .Some(ui.tokens.KEY_PAGE_UP)
-        .PageDown => .Some(ui.tokens.KEY_PAGE_DOWN)
-        .Left => .Some(ui.tokens.KEY_LEFT)
-        .Right => .Some(ui.tokens.KEY_RIGHT)
-        .Up => .Some(ui.tokens.KEY_UP)
-        .Down => .Some(ui.tokens.KEY_DOWN)
-        .F { .. } | .Hotkey { .. } => .None
-        .Char { ch } => .Some(ch)
-    }
-}
-
-priv fn mod_bits(m: ui.Mods) -> u8 {
-    (if m.shift { ui.tokens.MOD_SHIFT } else { 0 }) | (if m.opt { ui.tokens.MOD_ALT } else { 0 })
-        | (if m.ctrl { ui.tokens.MOD_CTRL } else { 0 }) | (if m.cmd { ui.tokens.MOD_SUPER } else { 0 })
-}
-
 priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Key { key, .. } => if key_code(key) is .Some(code) { .Send(.Key { code, mods: mod_bits(e.mods) }) } else { .Pass }
+        .Key { key, .. } => {
+            // Tab and function keys are not bound in the shared editor.
+            if key is .Tab || key is .F { .. } { return .Pass }
+            let .Some(chord) = ui.KeyChord.from_key_in(key, e.mods) else { return .Pass }
+            .Send(.Key { code: chord.key_code, mods: chord.mods.to_u8() })
+        }
         .Text { text } => .Send(.Text { text: text.clone() })
         .Composing { text, .. } => .Send(.Compose { text: text.clone() })
         // One notch of a wheel that counts in lines moves three rows, as in the terminal.

@@ -49,9 +49,7 @@ pub struct Offer { pub name: str, pub efforts: Vec<str> = [] }
 
 /// An empty effort means the default of the model, so every model accepts it.
 pub fn Offer.accepts(o: Offer, effort: str) -> bool {
-    if effort.is_empty() { return true }
-    for known in o.efforts { if known == effort { return true } }
-    false
+    effort.is_empty() || o.efforts.contains(effort)
 }
 
 /// What the agent sends to a front end.

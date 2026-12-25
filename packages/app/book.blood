@@ -56,7 +56,7 @@ priv fn Book.gap(mut b: Book) {
 /// Wraps `text`. The first row starts with `first` and the others with `rest`.
 priv fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
     let lead = first.clone()
-    for line in text.split("\n") {
+    for line in text.split_views("\n") {
         let at: u64 = 0
         loop {
             let room = std.num.max<u64>(b.width.saturating_sub(std.text.str_width(lead)), 1)
@@ -88,8 +88,9 @@ priv fn Book.peek(mut b: Book, text: str, ink: Ink) {
 priv fn Book.add_prose(mut b: Book, text: str) {
     b.gap()
     let fenced = false
-    for line in text.trim().split("\n") {
-        if line.trim().starts_with("```") {
+    let prose = text.trim()
+    for line in prose.split_views("\n") {
+        if line.trim_view().starts_with("```") {
             fenced = !fenced
             continue
         }

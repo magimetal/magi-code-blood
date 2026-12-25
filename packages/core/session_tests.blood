@@ -15,8 +15,49 @@ test "a torn last line is cut off and later events stay readable" {
 }
 
 test "damage before the last line is reported" {
-    let good = std.json.encode(Event.TurnStarted)
-    let bad = try parse_session("$good\nrot\n$good\n")
-    let .Err(damage) = bad else { assert false; return }
-    assert damage == Damaged { line: 2 }
+    provide { std.sys.MemFs } {
+        let good = std.json.encode(Event.TurnStarted)
+        let text = "$good\nrot\n$good\n"
+        std.sys.write_text("/t.jsonl", text)?
+        let damaged = try {
+            let _ = load_session("/t.jsonl")?
+            false
+        } catch {
+            Damaged { line } => line == 2
+            std.sys.IoError { .. } | std.Malformed { .. } => false
+        }
+        assert damaged
+        assert std.sys.Fs.read_text("/t.jsonl")? == text
+    }
+}
+
+test "a torn UTF-8 scalar is ignored and committed bytes stay unchanged" {
+    provide { std.sys.MemFs } {
+        let good = std.json.encode(Event.TurnStarted)
+        let committed = " $good\n"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(committed)
+        bytes.push_str("{\"Said\":\"")
+        bytes.push_byte(0xf0)
+        std.sys.Fs.write_atomic("/t.jsonl", bytes.view_of())?
+        let loaded = load_session("/t.jsonl")?
+        assert loaded.torn
+        assert loaded.events == [Event.TurnStarted]
+        assert std.sys.Fs.read_text("/t.jsonl")? == committed
+    }
+}
+
+test "session listing skips unreadable entries and keeps only the first prompt line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        provide { Journal.File("/sessions/200-a.jsonl") } {
+            Journal.append(.Opened { id: "200-a", cwd: "/new", at_ms: 200 })?
+            Journal.append(.Said { role: .User, text: "  A title\nother text  " })?
+        }
+        provide { Journal.File("/sessions/100-a.jsonl") } {
+            Journal.append(.Opened { id: "100-a", cwd: "/old", at_ms: 100 })?
+        }
+        std.sys.write_text("/sessions/999-a.jsonl", "not a session\n")?
+        assert list_sessions("/sessions", 1) == [Saved { id: "200-a", cwd: "/new", at_ms: 200, title: "A title" }]
+    }
 }

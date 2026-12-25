@@ -20,6 +20,15 @@ test "a sign-in address with the wrong state is ignored" {
     assert read_callback("/auth/callback?error=access_denied&state=s", "s") == Callback.Denied { reason: "access_denied" }
 }
 
+test "the browser callback requires a valid HTTP GET head" {
+    let good = "GET /auth/callback?code=a&state=s HTTP/1.1\r\nHost: localhost:1455\r\n\r\n"
+    let post = "POST /auth/callback?code=a&state=s HTTP/1.1\r\nHost: localhost:1455\r\n\r\n"
+    let malformed = "GET /auth/callback?code=a&state=s not-http\r\n\r\n"
+    assert read_callback(callback_target(good, good.len()), "s") == Callback.Code { code: "a" }
+    assert callback_target(post, post.len()).is_empty()
+    assert callback_target(malformed, malformed.len()).is_empty()
+}
+
 test "the request body is valid JSON without readable reasoning" {
     let r = Request { model: "m", effort: "high", instructions: "say \"hi\"", thread: "t", items: [
         Item.User { text: "a\nb" },

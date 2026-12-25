@@ -49,7 +49,7 @@ Its manifest names `regex` as a workspace sibling, so `blood pkg add` refuses it
 
 ### Native TLS
 
-`http.tls` completes TLS 1.3 handshakes with `auth.openai.com` and `chatgpt.com`. Blood's TLS and cryptography are **unaudited**, and login tokens travel over them. The transport stays behind the `http.Tls` service so that it can be replaced.
+`http.tls` completes TLS 1.3 handshakes with `auth.openai.com` and `chatgpt.com`. Blood's TLS and cryptography are [**unaudited and not for production**](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md), and login tokens travel over them. The transport stays behind the `http.Tls` service so that it can be replaced.
 
 ### Sessions are append-only JSON Lines
 

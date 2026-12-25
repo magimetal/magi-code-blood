@@ -16,8 +16,9 @@ priv fn lay_prompt(text: str, caret: u64, width: u64) -> Prompt {
     let used: u64 = 0
     while at < text.len() {
         let end = text.next_grapheme(at)
-        let broken = text[at..end] == "\n"
-        let cells = if broken { 0 } else { std.text.str_width(text[at..end]) }
+        let cluster = text[at..end]
+        let broken = cluster == "\n" || cluster == "\r\n"
+        let cells = if broken { 0 } else { std.text.grapheme_width(cluster) }
         if !broken && used > 0 && used + cells > width {
             p.rows.push(text[start..at].clone())
             start = at
@@ -28,12 +29,12 @@ priv fn lay_prompt(text: str, caret: u64, width: u64) -> Prompt {
             p.column = used
         }
         used += cells
-        at = end
         if broken {
-            p.rows.push(text[start..at - 1].clone())
-            start = at
+            p.rows.push(text[start..at].clone())
+            start = end
             used = 0
         }
+        at = end
     }
     if caret >= text.len() {
         p.row = p.rows.len()

@@ -4,6 +4,7 @@ test "text goes to the model and known words are commands" {
     assert read_entry(" hello ") == Entry.Run { command: .Send { text: "hello" } }
     assert read_entry("/etc/hosts is odd") == Entry.Run { command: .Send { text: "/etc/hosts is odd" } }
     assert read_entry("/new") == Entry.Run { command: .New }
+    assert read_entry("/model\tgpt-5.6-luna high") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "high" } }
     assert read_entry("/model  gpt-5.6-luna high") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "high" } }
     assert read_entry("/model  gpt-5.6-luna") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "" } }
     assert read_entry("/model") == Entry.ShowModels

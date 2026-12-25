@@ -5,6 +5,7 @@ test "the prompt wraps, and the caret follows" {
     assert lay_prompt("abcdef", 6, 4) == Prompt { rows: ["abcd", "ef"], row: 1, column: 2 }
     assert lay_prompt("ab\ncd", 2, 10) == Prompt { rows: ["ab", "cd"], row: 0, column: 2 }
     assert lay_prompt("ab\n", 3, 10) == Prompt { rows: ["ab", ""], row: 1, column: 0 }
+    assert lay_prompt("ab\r\ncd", 4, 10) == Prompt { rows: ["ab", "cd"], row: 1, column: 0 }
     // A wide character does not split.
     assert lay_prompt("a\u{8840}b", 5, 2) == Prompt { rows: ["a", "\u{8840}", "b"], row: 2, column: 1 }
 }

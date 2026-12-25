@@ -7,15 +7,15 @@ Read [the architecture](architecture.md) first. Its rules decide where code belo
 Run these in the root of the repository. The toolchain version is pinned in `workspace.blood`.
 
 ```sh
-blood check                  # types and capabilities
-blood lint packages/app      # one package and its dependencies
 blood test packages          # every test of our packages
 blood test gore              # tests of one package
+blood check                 # finish gate: types and capabilities, including untested code
+blood lint                  # finish gate: lint the workspace
 ```
 
 `blood lint` also reports findings in downloaded packages. Fix only those in `packages/`.
 
-Before you finish a change, run the check, the lint and the tests. Then build and start the program that you changed. The tests need no network and no sign-in.
+Run the narrowest relevant tests as you edit. Before you finish, run the workspace check and lint, then build and start the affected binaries. For a fresh optimized test run, use `BLOOD_NO_VERDICT_CACHE=1 blood test packages --release --guard`; rerun any deterministic fiber tests it refuses with `blood test --engine vm`. The tests need no network and no sign-in.
 
 ## Where a change belongs
 

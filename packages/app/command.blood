@@ -44,10 +44,9 @@ pub fn slash_commands() -> Vec<Help> {
 
 /// Reads one line of input. Text that does not start with a known `/word` goes to the model.
 pub fn read_entry(line: str) -> Entry {
-    let text = line.trim()
-    if !text.starts_with("/") { return .Run { command: .Send { text: text.clone() } } }
-    let words: Vec<str> = []
-    for word in text.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let text = line.trim_view()
+    if !text.starts_with("/") { return .Run { command: .Send { text: text.to_owned() } } }
+    let words = std.text.words_views(text)
     match words[0] {
         "/new" => .Run { command: .New }
         "/sessions" => .ShowSessions
@@ -56,11 +55,11 @@ pub fn read_entry(line: str) -> Entry {
         "/quit" => .Quit
         "/model" => match words.len() {
             1 => .ShowModels
-            2 => .Run { command: .Use { model: words[1].clone(), effort: "" } }
-            3 => .Run { command: .Use { model: words[1].clone(), effort: words[2].clone() } }
+            2 => .Run { command: .Use { model: words[1].to_owned(), effort: "" } }
+            3 => .Run { command: .Use { model: words[1].to_owned(), effort: words[2].to_owned() } }
             _ => .Wrong { text: "Use /model for the list, or /model name [effort]." }
         }
         // A path such as /etc/hosts is normal text.
-        _ => if words[0][1..].contains("/") { .Run { command: .Send { text: text.clone() } } } else { .Wrong { text: "Unknown command ${words[0]}." } }
+        _ => if words[0][1..].contains("/") { .Run { command: .Send { text: text.to_owned() } } } else { .Wrong { text: "Unknown command ${words[0]}." } }
     }
 }

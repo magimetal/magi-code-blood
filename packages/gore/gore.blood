@@ -46,22 +46,22 @@ pub struct Pool {
     priv surge: f32 = 0.0
     /// Seconds of flow. Waves and breath follow it, so they stop with the flow.
     priv time: f32 = 0.0
-    priv seed: u64
+    priv rng: std.rand.Rng
 }
 
 /// Creates `count` drips, spread over the width. The same seed gives the same blood.
 pub fn Pool.new(seed: u64, count: u64) -> Pool {
-    let p = Pool { drips: [], seed: seed | 1 }
-    let turn = 6.28 * p.random()
+    let p = Pool { drips: Vec.with_capacity(count), rng: std.rand.seeded(seed) }
+    let turn = 6.28 * p.rng.unit_f32()
     for i in 0..count {
-        let even = (i.to_f32() + 0.1 + 0.8 * p.random()) / count.to_f32()
+        let even = (i.to_f32() + 0.1 + 0.8 * p.rng.unit_f32()) / count.to_f32()
         // Blood gathers in some places and leaves others bare.
         let x = std.num.clamp<f32>(even + 0.030 * (even * 19.0 + turn).sin() + 0.014 * (even * 47.0 + 2.0 * turn).sin(), 0.003, 0.997)
         // Many thin drips and few heavy ones.
-        let size = p.random() * p.random()
+        let size = p.rng.unit_f32() * p.rng.unit_f32()
         let drip = Drip { x, length: 0.0, size, bead: 0.0, swell: 0.0, rest: 0.0, reach: 0.0, pace: 0.0 }
         p.refill(mut drip)
-        drip.swell = 0.9 * p.random()
+        drip.swell = 0.9 * p.rng.unit_f32()
         drip.bead = drip.swell
         drip.length = sag(drip)
         p.drips.push(drip)
@@ -69,22 +69,11 @@ pub fn Pool.new(seed: u64, count: u64) -> Pool {
     p
 }
 
-/// A number from 0 up to 1.
-@overflow(wrap)
-priv fn Pool.random(mut p: Pool) -> f32 {
-    let s = p.seed
-    s = s ^ (s << 13)
-    s = s ^ (s >> 7)
-    s = s ^ (s << 17)
-    p.seed = s
-    (s >> 44).to_f32() / 1048576.0
-}
-
 priv fn Pool.refill(mut p: Pool, mut drip: Drip) {
     drip.swell = 0.0
-    drip.rest = 0.12 + 0.2 * p.random() + 0.22 * drip.size
-    drip.reach = 0.12 + 0.3 * p.random()
-    drip.pace = 1.0 / (16.0 + 26.0 * p.random())
+    drip.rest = 0.12 + 0.2 * p.rng.unit_f32() + 0.22 * drip.size
+    drip.reach = 0.12 + 0.3 * p.rng.unit_f32()
+    drip.pace = 1.0 / (16.0 + 26.0 * p.rng.unit_f32())
 }
 
 /// The length that a drip tends to. It gives way slowly at first and faster at the end.

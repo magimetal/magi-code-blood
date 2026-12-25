@@ -26,7 +26,7 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
     let engine = magi.app.Engine.new()
     defer magi.app.Engine.release(move engine)
 
-    let screen = magi.app.Stage.new(std.sys.Clock.now(), 26)
+    let screen = Screen { stage: magi.app.Stage.new(std.sys.Clock.now(), 26), blood: gore.Canvas.new() }
     let waker = wake.waker()
     let status: i32 = 0
     scope {
@@ -34,12 +34,12 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
         let pumper = fork { run_pump(signals, inbox, waker) }
         status = tui.run(
             mut rt, mut screen, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, mut v => draw(mut s.stage, mut s.blood, mut v) },
             { mut s, move beat =>
-                s.scene.hear(beat)
+                s.stage.scene.hear(beat)
                 .Redraw
             },
-            { mut s, event, raw => on_event(mut s, engine, event, raw) },
+            { mut s, event, raw => on_event(mut s.stage, engine, event, raw) },
         )
         engine.close()
         std.tasks.Task.join_ok(move worker)

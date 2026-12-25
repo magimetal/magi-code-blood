@@ -178,7 +178,8 @@ pub fn Scene.whisper(s: Scene) -> str {
         if call.result is .None {
             if call.steps.is_empty() { return "sharpening the blade" }
             let step = call.steps[call.steps.len() - 1]
-            return "cutting: ${step.tool} ${step.detail.split("\n")[0]}"
+            let end = step.detail.find("\n") ?? step.detail.len()
+            return "cutting: ${step.tool} ${step.detail[..end]}"
         }
     }
     if !t.live_text.is_empty() { "it speaks" } else if !t.live_thought.is_empty() { "something stirs in the dark" } else { "listening for a pulse" }

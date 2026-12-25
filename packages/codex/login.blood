@@ -54,19 +54,32 @@ priv fn answer(conn: std.os.Fd, status: str, message: str) needs { std.sys.Net }
     if (try std.sys.Net.send(conn, "HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Length: ${html.len()}\r\nConnection: close\r\n\r\n$html")) is .Err(_) { return }
 }
 
+priv const CALLBACK_HEAD_BYTES: u64 = 16_384
+
+priv fn callback_target(rx: [u8], end: u64) -> str {
+    let .Ok(head) = try http.parse_head(rx, end, http.ConnLimits { max_head: CALLBACK_HEAD_BYTES }) else { return "" }
+    if head.method != .Get { return "" }
+    http.target(rx, head)
+}
+
 priv fn request_target(conn: std.os.Fd, cancel: std.tasks.CancelToken) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) { return "" }
     let start = std.sys.Clock.now()
     let head = std.bytes.Bytes.new()
-    while std.sys.Clock.now() - start < 2_000_000_000 && head.len() < 16_384 {
-        match (try std.sys.Net.recv_upto(conn, mut head, 4096)) {
+    let scanned: u64 = 0
+    while std.sys.Clock.now() - start < 2_000_000_000 && head.len() < CALLBACK_HEAD_BYTES {
+        let room = std.num.min(CALLBACK_HEAD_BYTES - head.len(), 4096u64)
+        match (try std.sys.Net.recv_upto(conn, mut head, room)) {
             .Ok(0) => break
-            .Ok(_) => if std.text.from_utf8_lossy(head.view_of()).contains("\r\n\r\n") { break }
+            .Ok(_) => {
+                if (try http.scan_head(head.view_of(), mut scanned)) is .Ok(end) {
+                    return callback_target(head.view_of(), end)
+                }
+            }
             .Err(_) => if cancel.wait_timeout(10_000_000) { break }
         }
     }
-    let words = std.text.from_utf8_lossy(head.view_of()).split(" ")
-    if words.len() < 2 { "" } else { words[1].clone() }
+    ""
 }
 
 priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
