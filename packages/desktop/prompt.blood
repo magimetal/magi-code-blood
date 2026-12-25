@@ -1,4 +1,4 @@
-namespace bcode.desktop
+namespace magi.desktop
 
 /// The prompt as rows that fit the width, and the place of the caret in them.
 @derive(Eq, Show)

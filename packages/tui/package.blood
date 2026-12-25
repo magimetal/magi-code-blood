@@ -1,10 +1,10 @@
-/// `bcode.tui`: bcode in a terminal.
+/// `magi.tui`: magi-code in a terminal.
 Package {
-    name: "bcode.tui"
-    entry: "bcode.tui.main"
+    name: "magi.tui"
+    entry: "magi.tui.main"
     deps: [
-        Dep { name: "bcode.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
-        Dep { name: "bcode.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
+        Dep { name: "magi.core", caps: [.Fs, .Scheduler] }
         Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
         Dep { name: "gore" }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

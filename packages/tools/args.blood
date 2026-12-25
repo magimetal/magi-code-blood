@@ -1,4 +1,4 @@
-namespace bcode.tools
+namespace magi.tools
 
 /// Why a function refused its call. The script gets `message` as an exception.
 @derive(Eq, Show)

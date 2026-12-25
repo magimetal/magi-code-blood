@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 /// The palette, as `0xRRGGBB`.
 pub const NIGHT: u32 = 0x0f0507
@@ -12,7 +12,7 @@ pub const GOLD: u32 = 0xc9a24b
 
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
-    pub state: bcode.core.State
+    pub state: magi.core.State
     pub pool: gore.Pool
     /// The list of saved sessions is open.
     pub picking: bool = false
@@ -31,7 +31,7 @@ pub struct Scene {
 pub enum Next { Stay, Quit }
 
 pub fn Scene.new(seed: u64, drips: u64) -> Scene {
-    Scene { state: bcode.core.State.new(), pool: gore.Pool.new(seed, drips) }
+    Scene { state: magi.core.State.new(), pool: gore.Pool.new(seed, drips) }
 }
 
 pub fn Scene.hear(mut s: Scene, beat: Beat) {
@@ -128,7 +128,7 @@ pub fn Scene.whisper(s: Scene) -> str {
 }
 
 /// The script of a call, or the raw arguments when there is none.
-pub fn script_of(call: bcode.core.Call) -> str {
+pub fn script_of(call: magi.core.Call) -> str {
     let code: Option<str> = try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
     if code is .Some(text) { text } else { call.args.clone() }
 }

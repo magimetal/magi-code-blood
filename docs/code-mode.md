@@ -40,6 +40,6 @@ Scripts have no modules, network or timers.
 
 ## Safety
 
-Each script runs in its own process with an empty environment. That process cannot open files, use the network or start programs. It sends each function call to bcode, which does the work.
+Each script runs in its own process with an empty environment. That process cannot open files, use the network or start programs. It sends each function call to magi-code, which does the work.
 
-**This does not protect your files.** `bash`, `write` and `edit` run with your privileges, also outside the project, and bcode does not ask first. The separate process protects bcode from scripts that crash or never end. See [the reasons](architecture.md#code-mode-runs-in-a-child-process).
+**This does not protect your files.** `bash`, `write` and `edit` run with your privileges, also outside the project, and magi-code does not ask first. The separate process protects magi-code from scripts that crash or never end. See [the reasons](architecture.md#code-mode-runs-in-a-child-process).

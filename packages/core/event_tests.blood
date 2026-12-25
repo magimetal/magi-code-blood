@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 test "an event survives a round trip through JSON" {
     let event = Event.Said { role: .User, text: "drip\n\"drop\"" }

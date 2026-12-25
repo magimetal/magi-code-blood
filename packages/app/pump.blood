@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 /// Time between two animation steps.
 pub const TICK_MS: u64 = 33
@@ -12,14 +12,14 @@ const REST_NS: u64 = 3_600_000_000_000
 /// What a front end hears.
 @derive(Eq, Show)
 pub enum Beat {
-    Signal { signal: bcode.core.Signal },
+    Signal { signal: magi.core.Signal },
     /// Time to move the blood. It comes only while something moves, so an idle program sleeps.
     Tick,
 }
 
 /// Passes signals to `show`, with ticks between them, until `signals` closes.
 /// Run it in its own task. `show` puts the beat in the queue of the window and wakes it.
-pub fn pump(signals: std.sync.Channel<bcode.core.Signal>, show: |Beat| -> ()) needs { std.sys.Clock } {
+pub fn pump(signals: std.sync.Channel<magi.core.Signal>, show: |Beat| -> ()) needs { std.sys.Clock } {
     let running = false
     let rest_at = std.sys.Clock.now() + AFTERGLOW_NS
     let tick_at = std.sys.Clock.now()

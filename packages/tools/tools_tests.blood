@@ -1,4 +1,4 @@
-namespace bcode.tools
+namespace magi.tools
 
 test "read returns exact text, or the lines asked for" {
     provide { std.sys.MemFs } {

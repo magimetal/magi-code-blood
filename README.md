@@ -1,8 +1,8 @@
-<h1 align="center">🩸 bcode</h1>
+<h1 align="center">🩸 magi-code: Blood Edition</h1>
 
 <p align="center">
   <strong>A coding agent that bleeds while it works.</strong><br>
-  Written in <a href="https://blood-lang.org">Blood</a>, for your terminal and your desktop.
+  <a href="https://magi-code.app">magi-code</a>, remade from the ground up in <a href="https://blood-lang.org">Blood</a> for your terminal and your desktop.
 </p>
 
 <p align="center">
@@ -13,10 +13,24 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop.png" alt="The bcode desktop app after it fixed a failing test, with blood running down the window behind the text" width="850">
+  <img src="docs/images/desktop.png" alt="The magi-code desktop app after it fixed a failing test, with blood running down the window behind the text" width="850">
 </p>
 
-You type a task. The model writes a script, bcode runs it in your project, and the blood runs until the work is done. At rest it sets, and nothing is drawn.
+You type a task. The model writes a script, magi-code runs it in your project, and the blood runs until the work is done. At rest it sets, and nothing is drawn.
+
+## Why a second magi-code?
+
+The [original](https://magi-code.app) is written in Rust and has many features. Blood Edition starts again with an empty directory and takes only the features that matter most today.
+
+| Kept | Left out |
+| --- | --- |
+| Code mode, now the only tool | Separate file, search, web and image tools |
+| Codex sign-in with a ChatGPT subscription | Claude, Antigravity and other providers |
+| Saved sessions | Compaction and rewind |
+| `AGENTS.md` project rules | Skills, hooks, MCP servers and themes |
+| The terminal app | Subagents and the diff review |
+
+The desktop app and the blood are new. Both editions can be installed together, because Blood Edition keeps its files in `~/.magi-code-blood`.
 
 ## Highlights
 
@@ -24,33 +38,33 @@ You type a task. The model writes a script, bcode runs it in your project, and t
 - **Two apps, one core:** the terminal app and the desktop app share the agent, the sessions, the commands and the keys.
 - **Your ChatGPT subscription:** sign in with `/login`. No API key is needed.
 - **Sessions:** each one is a plain JSON Lines file. Close the app, and open the session again later.
-- **Blood all the way down:** the agent, both interfaces, the HTTP client, TLS and the JavaScript engine are written in Blood.
+- **Blood nearly all the way down:** the agent, the terminal app, the HTTP client, TLS and the JavaScript engine are written in Blood. The desktop app is too, but Blood's own `ui` package uses some C to reach the window system.
 - **Real gore:** the desktop blood is a simulation. Heavy drops run down the window, leave tracks and merge. A new turn or a failed tool makes it surge.
 
 > [!WARNING]
-> Scripts and `bash` run with your privileges, and bcode does not ask for approval. Your sign-in tokens travel over Blood's TLS, which is unaudited. Use bcode only in projects where you accept both risks.
+> Scripts and `bash` run with your privileges, and magi-code does not ask for approval. Your sign-in tokens travel over Blood's TLS, which is unaudited. Use magi-code only in projects where you accept both risks.
 
 ## Quick start
 
-You need [Blood](https://blood-lang.org) 0.0.22 and a ChatGPT subscription. bcode has been run only on macOS.
+You need [Blood](https://blood-lang.org) 0.0.22 and a ChatGPT subscription. magi-code has been run only on macOS.
 
 ```sh
 mkdir -p dist
-blood build bcode.tui.main --release -o dist/bcode
-blood build bcode.desktop.main --release -o dist/bcode-desktop
+blood build magi.tui.main --release -o dist/magi-code-blood
+blood build magi.desktop.main --release -o dist/magi-code-blood-desktop
 ```
 
 Start either program in the project that the agent must work in:
 
 ```sh
 cd ~/my-project
-/path/to/dist/bcode
+/path/to/dist/magi-code-blood
 ```
 
 Type `/login`, sign in through the browser, and then type a task.
 
 <p align="center">
-  <img src="docs/images/terminal.png" alt="The same task in the bcode terminal app, with a rail of dripping blood at the top" width="850">
+  <img src="docs/images/terminal.png" alt="The same task in the magi-code terminal app, with a rail of dripping blood at the top" width="850">
 </p>
 
 <p align="center"><sub>In both screenshots, a local stand-in plays the model. The scripts, the edit and the test runs are real.</sub></p>
@@ -88,7 +102,7 @@ flowchart LR
     C -->|read, edit, write, bash| E
 ```
 
-The script process has no file, network or process access of its own. It asks bcode to run each function, and a script that crashes the engine cannot take the app down with it.
+The script process has no file, network or process access of its own. It asks magi-code to run each function, and a script that crashes the engine cannot take the app down with it.
 
 Three packages do not depend on the app, so you can use them in your own Blood project:
 
@@ -100,7 +114,7 @@ Three packages do not depend on the app, so you can use them in your own Blood p
 
 ## Status
 
-bcode is young, and its name is a working name. Not tested yet: Linux, Windows, and input method text in the desktop app.
+Blood Edition is young. Not tested yet: Linux, Windows, and input method text in the desktop app.
 
 ## License
 

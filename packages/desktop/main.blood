@@ -1,4 +1,4 @@
-namespace bcode.desktop
+namespace magi.desktop
 
 /// Of the window host, only this call is safe from another thread. The program provides it at its root.
 pub shareable extern service WakeSys {
@@ -11,8 +11,8 @@ const WAKE_KIND: u64 = 0x4002
 const FIRST_W: f32 = 980.0
 const FIRST_H: f32 = 720.0
 
-priv fn run_pump(signals: std.sync.Channel<bcode.core.Signal>, inbox: std.sync.Channel<bcode.app.Beat>, host: u64) needs { std.sys.Clock, WakeSys } {
-    bcode.app.pump(signals, { (beat: bcode.app.Beat) -> () =>
+priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Channel<magi.app.Beat>, host: u64) needs { std.sys.Clock, WakeSys } {
+    magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
         // The window may have closed already.
         let _ = inbox.send(beat.clone())
         let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0)
@@ -20,7 +20,7 @@ priv fn run_pump(signals: std.sync.Channel<bcode.core.Signal>, inbox: std.sync.C
 }
 
 /// One turn of the window: draw, wait for input, handle it. False when the window is gone.
-priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: bcode.app.Engine) -> bool needs { ui.WindowHost, WakeSys } {
+priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) -> bool needs { ui.WindowHost, WakeSys } {
     if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && (info.w != d.width || info.h != d.height) {
         d.width = info.w
         d.height = info.h
@@ -32,7 +32,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: bcode.
     r.next(
         mut d,
         { _, mut sh =>
-            sh.window_with(ui.app.MAIN, "bcode", ui.app.WindowSpec {
+            sh.window_with(ui.app.MAIN, "magi-code", ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.app.Size.new(FIRST_W, FIRST_H), min: .Some(ui.app.Size.new(420.0, 260.0)) }
                 capacity: 1024
             })
@@ -59,7 +59,7 @@ priv fn use_clipboard(mut d: Desk, host: u64) needs { ui.WindowHost } {
 }
 
 /// Opens the window and gives it the keys. False when there is no screen.
-priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: bcode.app.Engine) -> bool needs { ui.WindowHost, WakeSys } {
+priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) -> bool needs { ui.WindowHost, WakeSys } {
     r.wake_now()
     if !turn(mut r, mut d, engine) || !r.is_open(ui.app.MAIN) { return false }
     let _ = r.with_window(ui.app.MAIN, { mut w =>
@@ -72,26 +72,26 @@ priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: bcode.
 }
 
 /// Shows the window until the user closes it. Returns the process exit status.
-pub fn run(setup: bcode.app.Setup) -> u8 needs {
+pub fn run(setup: magi.app.Setup) -> u8 needs {
     std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio,
     std.tasks.Tasks, ui.WindowHost, WakeSys
 } {
-    let inbox: std.sync.Channel<bcode.app.Beat> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move inbox)
-    let signals: std.sync.Channel<bcode.core.Signal> = std.sync.Channel.unbounded()
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move signals)
     let out = signals.sink()
     defer std.sync.Sink.release(move out)
-    let engine = bcode.app.Engine.new()
-    defer bcode.app.Engine.release(move engine)
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let seed = std.sys.Clock.now()
-    let desk = Desk { stage: bcode.app.Stage.new(seed, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(seed) }
+    let desk = Desk { stage: magi.app.Stage.new(seed, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(seed) }
     desk.stage.scene.pool.gush()
     if !open(mut r, mut desk, engine) {
-        std.sys.Stdio.eprintln("bcode: no window can be opened here")
+        std.sys.Stdio.eprintln("magi-code-blood: no window can be opened here")
         return 1
     }
     let host = r.window_handle(ui.app.MAIN)
@@ -101,7 +101,7 @@ pub fn run(setup: bcode.app.Setup) -> u8 needs {
         loop {
             while (inbox.try_recv()) is .Ok(beat) {
                 desk.stage.scene.hear(beat)
-                if beat is .Tick { desk.blood.step(bcode.app.TICK_MS, desk.stage.scene.pool.pace()) }
+                if beat is .Tick { desk.blood.step(magi.app.TICK_MS, desk.stage.scene.pool.pace()) }
                 r.invalidate(ui.app.MAIN)
             }
             if !turn(mut r, mut desk, engine) { break }
@@ -122,8 +122,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
         if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
         std.sys.Process.ignore_sigpipe()
-        let .Ok(setup) = try bcode.app.Setup.from_env() else {
-            std.sys.Stdio.eprintln("bcode: the working directory cannot be read")
+        let .Ok(setup) = try magi.app.Setup.from_env() else {
+            std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
             return 1
         }
         run(setup)

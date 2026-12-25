@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 /// One tool call that a script made.
 @derive(Eq, Show)

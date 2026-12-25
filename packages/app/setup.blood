@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 /// Where the program keeps its files and how it reaches the provider.
 pub struct Setup {
@@ -13,9 +13,9 @@ pub struct Setup {
     pub open_browser: bool = true
 }
 
-/// Reads the environment. `BCODE_HOME` replaces `~/.bcode`.
+/// Reads the environment. `MAGI_CODE_BLOOD_HOME` replaces `~/.magi-code-blood`.
 pub fn Setup.from_env() -> Setup needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let home = std.sys.Env.var("BCODE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".bcode")
+    let home = std.sys.Env.var("MAGI_CODE_BLOOD_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".magi-code-blood")
     let cwd = std.sys.Fs.resolve(".")?
     let store = std.path.join(home, "auth.json")
     Setup { home, cwd, client: codex.Client { store } }
@@ -34,8 +34,8 @@ fn Setup.load_choice(s: Setup) -> Choice needs { std.sys.Fs } {
 const MAX_RULES_BYTES: u64 = 65_536
 
 priv fn instructions(cwd: str) -> str needs { std.sys.Fs } {
-    let out = "You are bcode, a coding agent that works in the user's project.\n\nYou have one tool, code_mode. Do all file and shell work in scripts, and combine related steps in one script. Return only what you need to see. Read a file before you change it. Prefer edit to write for existing files. After a change, run the narrowest check that proves it.\n\nWork until the request is complete. Keep answers short and factual, and say what you could not verify.\n\nWorking directory: $cwd\n"
+    let out = "You are magi-code, a coding agent that works in the user's project.\n\nYou have one tool, code_mode. Do all file and shell work in scripts, and combine related steps in one script. Return only what you need to see. Read a file before you change it. Prefer edit to write for existing files. After a change, run the narrowest check that proves it.\n\nWork until the request is complete. Keep answers short and factual, and say what you could not verify.\n\nWorking directory: $cwd\n"
     let rules: Option<str> = try std.sys.Fs.read_text(std.path.join(cwd, "AGENTS.md"))
-    if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n${bcode.tools.shorten(text, MAX_RULES_BYTES)}\n") }
+    if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n${magi.tools.shorten(text, MAX_RULES_BYTES)}\n") }
     out
 }

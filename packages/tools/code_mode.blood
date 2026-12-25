@@ -1,4 +1,4 @@
-namespace bcode.tools
+namespace magi.tools
 
 /// Longest result that goes to the model.
 const MAX_RESULT_BYTES: u64 = 65_536
@@ -74,11 +74,11 @@ priv fn readable(json: str) -> str {
 }
 
 /// Runs scripts with `cwd` as the working directory. `program` is as in `codemode.Options`.
-pub layer CodeMode(cwd: str, program: str): bcode.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    fn run(id: str, name: str, args: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) -> bcode.core.Outcome {
-        if name != TOOL_NAME { return bcode.core.Outcome { output: "Unknown tool $name. Use $TOOL_NAME.", ok: false } }
+pub layer CodeMode(cwd: str, program: str): magi.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(id: str, name: str, args: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Outcome {
+        if name != TOOL_NAME { return magi.core.Outcome { output: "Unknown tool $name. Use $TOOL_NAME.", ok: false } }
         let code = try { std.json.Cursor.new(args).field("code")?.as_str()? } catch {
-            std.json.Bad { .. } => return bcode.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
+            std.json.Bad { .. } => return magi.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
         }
         let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
@@ -87,9 +87,9 @@ pub layer CodeMode(cwd: str, program: str): bcode.core.Tools needs { std.sys.Fs,
             })
         })
         match end {
-            .Done { value, logs } => bcode.core.Outcome { output: report(logs, readable(value)), ok: true }
-            .Failed { message, logs } => bcode.core.Outcome { output: report(logs, message), ok: false }
-            .Cancelled => bcode.core.Outcome { output: "Stopped by the user.", ok: false }
+            .Done { value, logs } => magi.core.Outcome { output: report(logs, readable(value)), ok: true }
+            .Failed { message, logs } => magi.core.Outcome { output: report(logs, message), ok: false }
+            .Cancelled => magi.core.Outcome { output: "Stopped by the user.", ok: false }
         }
     }
 }

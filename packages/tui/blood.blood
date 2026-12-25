@@ -1,4 +1,4 @@
-namespace bcode.tui
+namespace magi.tui
 
 priv fn ink(hex: u32) -> tui.Color { tui.Color.hex(hex) }
 
@@ -10,15 +10,15 @@ const CELL_H: f32 = 7.0
 priv fn shade(blood: gore.Canvas, x: u64, y: u64) -> tui.Color {
     let at = (y * blood.width + x) * 4
     let hex = (blood.rgba[at].to_u32() << 16) | (blood.rgba[at + 1].to_u32() << 8) | blood.rgba[at + 2].to_u32()
-    if hex == bcode.app.NIGHT { ink(hex) } else { ink(hex & 0xf8f8f8) }
+    if hex == magi.app.NIGHT { ink(hex) } else { ink(hex & 0xf8f8f8) }
 }
 
 /// Draws the blood that hangs from the top edge. Each cell shows two pixels, one above the other.
 /// The upper pixel is the background of the cell, because a terminal can extend that color into its padding.
-priv fn draw_blood(mut v: tui.View<bcode.app.Beat>, pool: gore.Pool, width: u64, height: u64) {
+priv fn draw_blood(mut v: tui.View<magi.app.Beat>, pool: gore.Pool, width: u64, height: u64) {
     if width == 0 || height == 0 { return }
     let blood = gore.Canvas.new()
-    blood.paint(pool, width, height * 2, width.to_f32() * CELL_W, height.to_f32() * CELL_H, bcode.app.NIGHT)
+    blood.paint(pool, width, height * 2, width.to_f32() * CELL_W, height.to_f32() * CELL_H, magi.app.NIGHT)
     for y in 0..height {
         v.rich(tui.TextOptions { width: .Fill }) { mut v =>
             let x: u64 = 0

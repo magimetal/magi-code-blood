@@ -1,10 +1,10 @@
-/// `bcode.desktop`: bcode in a window.
+/// `magi.desktop`: magi-code in a window.
 Package {
-    name: "bcode.desktop"
-    entry: "bcode.desktop.main"
+    name: "magi.desktop"
+    entry: "magi.desktop.main"
     deps: [
-        Dep { name: "bcode.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
-        Dep { name: "bcode.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "magi.core", caps: [.Fs, .Scheduler] }
         Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
         Dep { name: "gore" }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

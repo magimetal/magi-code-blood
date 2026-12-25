@@ -1,4 +1,4 @@
-namespace bcode.tools
+namespace magi.tools
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000
 const MAX_TIMEOUT_MS: u64 = 3_600_000

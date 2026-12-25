@@ -1,6 +1,6 @@
 # Architecture
 
-bcode is a coding agent harness written in Blood. One core drives two front ends: a terminal app and a desktop app.
+magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.app) in Blood. One core drives two front ends: a terminal app and a desktop app.
 
 ## Rules
 
@@ -57,7 +57,7 @@ One event per line. State is rebuilt by replaying events through the same reduce
 
 ### The desktop window is woken from another thread
 
-`Runner.next` waits for window events. The pump runs in another task, so it posts an empty event through `WakeSys`. This is the only native function that bcode declares itself.
+`Runner.next` waits for window events. The pump runs in another task, so it posts an empty event through `WakeSys`. This is the only native function that magi-code declares itself.
 
 ### The front ends draw different blood
 

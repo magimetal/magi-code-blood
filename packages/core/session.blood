@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 /// A session read from disk.
 pub struct Loaded {

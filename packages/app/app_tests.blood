@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 test "text goes to the model and known words are commands" {
     assert read_entry(" hello ") == Entry.Run { command: .Send { text: "hello" } }
@@ -20,14 +20,14 @@ test "provider output survives the way into a session and back" {
         usage: codex.Usage { input: 7, cached: 3, output: 2 },
     }
     let events = to_events(answer)
-    assert events[4] == bcode.core.Event.Used { input: 7, cached: 3, output: 2 }
+    assert events[4] == magi.core.Event.Used { input: 7, cached: 3, output: 2 }
     let items = to_items(events)
     // Readable reasoning stays here.
     assert items == [answer.items[0].clone(), answer.items[2].clone(), answer.items[3].clone()]
 }
 
 test "the book wraps finished blocks once and hides long results" {
-    let state = bcode.core.State.new()
+    let state = magi.core.State.new()
     state.apply(.TurnStarted)
     state.apply(.Said { role: .User, text: "one two three" })
     state.apply(.Called { id: "c", name: "code_mode", args: "{\"code\":\"return 1\"}" })

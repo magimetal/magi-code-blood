@@ -1,4 +1,4 @@
-namespace bcode.desktop
+namespace magi.desktop
 
 test "the prompt wraps, and the caret follows" {
     assert lay_prompt("", 0, 10) == Prompt { rows: [""] }
@@ -21,15 +21,15 @@ priv fn type_letter(host: u64, letter: u32) needs { WakeSys } { poke(host, ui.en
 
 test "a click raises a session, and the keys still reach the prompt" {
     provide { ui.WindowHost, WakeSys } {
-        let engine = bcode.app.Engine.new()
-        defer bcode.app.Engine.release(move engine)
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
         defer r.close()
-        let desk = Desk { stage: bcode.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let desk = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
         assert open(mut r, mut desk, engine)
         let host = r.window_handle(ui.app.MAIN)
         for name in ["first", "second"] {
-            desk.stage.scene.state.sessions.push(bcode.core.Saved { id: name.clone(), cwd: "/w", at_ms: 1, title: name.clone() })
+            desk.stage.scene.state.sessions.push(magi.core.Saved { id: name.clone(), cwd: "/w", at_ms: 1, title: name.clone() })
         }
         desk.stage.scene.picking = true
         r.invalidate(ui.app.MAIN)
@@ -63,11 +63,11 @@ test "a click raises a session, and the keys still reach the prompt" {
 
 test "chords reach the clipboard and the details, not the prompt" {
     provide { ui.WindowHost, WakeSys } {
-        let engine = bcode.app.Engine.new()
-        defer bcode.app.Engine.release(move engine)
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
         defer r.close()
-        let desk = Desk { stage: bcode.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let desk = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
         assert open(mut r, mut desk, engine)
         let host = r.window_handle(ui.app.MAIN)
         // The host numbers its modifiers in its own way: 1 is Command and 8 is Control.

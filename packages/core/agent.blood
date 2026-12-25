@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 /// Why the model gave no usable reply. `message` is shown to the user.
 @derive(Eq, Show)

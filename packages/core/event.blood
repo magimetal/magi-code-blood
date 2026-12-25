@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 /// Who wrote a message.
 @derive(Copy, Eq, Show, std.Json)

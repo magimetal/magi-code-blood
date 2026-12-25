@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 /// The scene and the prompt under it. Every front end sends its keys here, so all of them obey the same keys.
 pub struct Stage {

@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 bundle Machine = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
@@ -107,7 +107,7 @@ test "a stop that comes before the work cancels that work only" {
 
 /// The session on the screen.
 priv struct Desk {
-    priv history: Vec<bcode.core.Event>
+    priv history: Vec<magi.core.Event>
     priv id: str
     priv cwd: str
     /// The first event is on disk. An unused session leaves no file.
@@ -123,28 +123,28 @@ priv fn Desk.fresh(cwd: str) -> Desk needs { std.sys.Clock, std.sys.Random } {
 }
 
 priv fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
-    let loaded: Option<bcode.core.Loaded> = try bcode.core.load_session(bcode.core.session_path(setup.sessions(), id))
+    let loaded: Option<magi.core.Loaded> = try magi.core.load_session(magi.core.session_path(setup.sessions(), id))
     let .Some(found) = move loaded else { return .None }
     let cwd = setup.cwd.clone()
     if !found.events.is_empty() && found.events[0] is .Opened { cwd: old, .. } { cwd = old.clone() }
     let history = found.events.clone()
     // The last turn may have ended with the process.
-    for event in bcode.core.unanswered(history) { history.push(event.clone()) }
+    for event in magi.core.unanswered(history) { history.push(event.clone()) }
     .Some(Desk { history, id: id.clone(), cwd, saved: true })
 }
 
-priv fn tell(out: std.sync.Sink<bcode.core.Signal>, signal: bcode.core.Signal) {
+priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
     // A closed front end needs no signals.
     let _ = out.send(signal.clone())
 }
 
 /// `serve` with the DNS and TLS of Blood. Run it in its own task.
-pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signal>) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     provide { http.DnsLookup, http.tls.Live } { e.serve(setup, out) }
 }
 
 /// Runs commands until `close`. It holds the task that calls it.
-pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signal>) needs { Machine } {
+pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
@@ -153,7 +153,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signa
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
     tell(out, .Switched { events: desk.history.clone() })
-    tell(out, .Sessions { list: bcode.core.list_sessions(setup.sessions(), LISTED) })
+    tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
     loop {
         let .Ok(command) = try e.commands.recv() else { return }
         match command {
@@ -162,7 +162,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signa
                 defer std.tasks.CancelSource.close(move source)
                 e.turn(setup, choice, mut desk, text, source.token(), out)
                 e.rest()
-                tell(out, .Sessions { list: bcode.core.list_sessions(setup.sessions(), LISTED) })
+                tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
             .Stop => {}
             .New => {
@@ -197,21 +197,21 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<bcode.core.Signa
     }
 }
 
-priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) needs { Machine } {
-    let path = bcode.core.session_path(setup.sessions(), desk.id)
+priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+    let path = magi.core.session_path(setup.sessions(), desk.id)
     provide {
-        bcode.core.Journal.File(path)
-        bcode.tools.CodeMode(desk.cwd.clone(), setup.program.clone())
+        magi.core.Journal.File(path)
+        magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone())
         Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd), desk.id.clone())
     } {
         if !desk.saved {
-            if (try bcode.core.Journal.append(desk.history[0])) is .Err(e) { tell(out, .Problem { text: "Session not saved: ${e.message}" }) } else { desk.saved = true }
+            if (try magi.core.Journal.append(desk.history[0])) is .Err(e) { tell(out, .Problem { text: "Session not saved: ${e.message}" }) } else { desk.saved = true }
         }
-        let _ = bcode.core.run_turn(mut desk.history, text, cancel, out)
+        let _ = magi.core.run_turn(mut desk.history, text, cancel, out)
     }
 }
 
-priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) needs { Machine } {
+priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     let login = match (try setup.client.start_login()) {
         .Ok(l) => l
         .Err(failure) => {

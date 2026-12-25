@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 /// What a row of the transcript is. A front end gives each one a color.
 @derive(Copy, Eq, Show)
@@ -29,7 +29,7 @@ pub fn Book.reset(mut b: Book) {
 }
 
 /// Brings the rows up to date with `state` for a screen of `width` cells.
-pub fn Book.lay(mut b: Book, state: bcode.core.State, width: u64, opened: bool) {
+pub fn Book.lay(mut b: Book, state: magi.core.State, width: u64, opened: bool) {
     if b.width != width || b.opened != opened {
         b.reset()
         b.width = width
@@ -101,7 +101,7 @@ priv fn Book.add_prose(mut b: Book, text: str) {
     }
 }
 
-priv fn Book.add_block(mut b: Book, state: bcode.core.State, block: bcode.core.Block) {
+priv fn Book.add_block(mut b: Book, state: magi.core.State, block: magi.core.Block) {
     match block {
         .User { text } => b.add("> ", "  ", text, .User)
         .Assistant { text } => b.add_prose(text)

@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 test "a torn last line is cut off and later events stay readable" {
     provide { std.sys.MemFs } {

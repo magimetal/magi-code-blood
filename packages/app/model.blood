@@ -1,11 +1,11 @@
-namespace bcode.app
+namespace magi.app
 
 /// Which model answers. `effort` is empty for the default of the model.
 @derive(Eq, Show, std.Json)
 pub struct Choice { pub model: str = "gpt-5.6-sol", pub effort: str = "" }
 
 /// Turns the history into what the provider reads.
-priv fn to_items(history: [bcode.core.Event]) -> Vec<codex.Item> {
+priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
     let items: Vec<codex.Item> = []
     for event in history {
         match event {
@@ -20,8 +20,8 @@ priv fn to_items(history: [bcode.core.Event]) -> Vec<codex.Item> {
     items
 }
 
-priv fn to_events(answer: codex.Answer) -> Vec<bcode.core.Event> {
-    let events: Vec<bcode.core.Event> = []
+priv fn to_events(answer: codex.Answer) -> Vec<magi.core.Event> {
+    let events: Vec<magi.core.Event> = []
     for item in answer.items {
         match item {
             .User { .. } | .Output { .. } => {}
@@ -36,14 +36,14 @@ priv fn to_events(answer: codex.Answer) -> Vec<bcode.core.Event> {
 }
 
 priv fn tool_list() -> str {
-    let name = std.json.encode(bcode.tools.TOOL_NAME)
-    let about = std.json.encode(bcode.tools.TOOL_DESCRIPTION)
-    "[{\"type\":\"function\",\"name\":$name,\"description\":$about,\"parameters\":${bcode.tools.TOOL_SCHEMA},\"strict\":false}]"
+    let name = std.json.encode(magi.tools.TOOL_NAME)
+    let about = std.json.encode(magi.tools.TOOL_DESCRIPTION)
+    "[{\"type\":\"function\",\"name\":$name,\"description\":$about,\"parameters\":${magi.tools.TOOL_SCHEMA},\"strict\":false}]"
 }
 
 /// Answers with a ChatGPT subscription.
-priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): bcode.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
-    fn reply(history: [bcode.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<bcode.core.Signal>) -> Vec<bcode.core.Event> fails { bcode.core.ModelError } {
+priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
         let request = codex.Request {
             model: choice.model.clone(),
             effort: choice.effort.clone(),
@@ -53,7 +53,7 @@ priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread
             tools: tool_list(),
         }
         let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
-            let flow: bcode.core.Flow = match update {
+            let flow: magi.core.Flow = match update {
                 .Text { delta } => .Text { delta: delta.clone() }
                 .Thought { delta } => .Thought { delta: delta.clone() }
                 .Restart => .Restart
@@ -62,9 +62,9 @@ priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread
         })
         match got {
             .Ok(answer) => to_events(answer)
-            .Err(.Cancelled) => fail bcode.core.ModelError.Cancelled
-            .Err(.SignedOut) => fail bcode.core.ModelError.Failed { message: "Not signed in. Type /login." }
-            .Err(e) => fail bcode.core.ModelError.Failed { message: e.text() }
+            .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
+            .Err(.SignedOut) => fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." }
+            .Err(e) => fail magi.core.ModelError.Failed { message: e.text() }
         }
     }
 }

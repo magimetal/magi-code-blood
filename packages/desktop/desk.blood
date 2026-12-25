@@ -1,4 +1,4 @@
-namespace bcode.desktop
+namespace magi.desktop
 
 /// The size of the text in points, and the height of its rows.
 const TEXT_PT: f32 = 13.0
@@ -34,7 +34,7 @@ priv enum Clip { Idle, Paste, Copy }
 
 /// The whole window: the shared stage and its size in cells.
 priv struct Desk {
-    priv stage: bcode.app.Stage
+    priv stage: magi.app.Stage
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -83,7 +83,7 @@ priv fn arrange(mut d: Desk) {
     d.to = to
 }
 
-priv fn act(mut d: Desk, engine: bcode.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Focus => cmds.focus(ui.key("root"))
         .Key { code, mods } => {
@@ -126,7 +126,7 @@ priv fn copied(d: Desk) -> str {
     last
 }
 
-/// The key as `ui.tokens` numbers it, or `None` for a key that bcode does not use.
+/// The key as `ui.tokens` numbers it, or `None` for a key that magi-code does not use.
 priv fn key_code(key: ui.KeyIn) -> Option<u32> {
     match key {
         .Tab => .None

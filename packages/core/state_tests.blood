@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 test "streamed text gives way to the final message" {
     let s = State.new()

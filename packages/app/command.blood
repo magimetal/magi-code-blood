@@ -1,4 +1,4 @@
-namespace bcode.app
+namespace magi.app
 
 /// What the user can ask for. Both front ends send the same commands.
 @derive(Eq, Show)

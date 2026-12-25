@@ -1,7 +1,7 @@
-namespace bcode.tui
+namespace magi.tui
 
-priv fn run_pump(signals: std.sync.Channel<bcode.core.Signal>, inbox: std.sync.Channel<bcode.app.Beat>, waker: terminal.Waker) needs { std.sys.Clock, terminal.TermWakeSys } {
-    bcode.app.pump(signals, { (beat: bcode.app.Beat) -> () =>
+priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Channel<magi.app.Beat>, waker: terminal.Waker) needs { std.sys.Clock, terminal.TermWakeSys } {
+    magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
         // The screen may have closed already.
         let _ = inbox.send(beat.clone())
         let _ = waker.wake()
@@ -9,24 +9,24 @@ priv fn run_pump(signals: std.sync.Channel<bcode.core.Signal>, inbox: std.sync.C
 }
 
 /// Shows the screen until the user quits. Returns the process exit status.
-pub fn run(setup: bcode.app.Setup) -> u8 needs {
+pub fn run(setup: magi.app.Setup) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs,
     std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
-    let config = tui.RunConfig { title: "bcode" }
-    let rt = tui.Runtime.new<bcode.app.Beat>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let config = tui.RunConfig { title: "magi-code" }
+    let rt = tui.Runtime.new<magi.app.Beat>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
-    let inbox: std.sync.Channel<bcode.app.Beat> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move inbox)
-    let signals: std.sync.Channel<bcode.core.Signal> = std.sync.Channel.unbounded()
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move signals)
     let out = signals.sink()
     defer std.sync.Sink.release(move out)
-    let engine = bcode.app.Engine.new()
-    defer bcode.app.Engine.release(move engine)
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
 
-    let screen = bcode.app.Stage.new(std.sys.Clock.now(), 26)
+    let screen = magi.app.Stage.new(std.sys.Clock.now(), 26)
     let waker = wake.waker()
     let status: i32 = 0
     scope {
@@ -53,8 +53,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
         std.sys.Process.ignore_sigpipe()
-        let .Ok(setup) = try bcode.app.Setup.from_env() else {
-            std.sys.Stdio.eprintln("bcode: the working directory cannot be read")
+        let .Ok(setup) = try magi.app.Setup.from_env() else {
+            std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
             return 1
         }
         run(setup)

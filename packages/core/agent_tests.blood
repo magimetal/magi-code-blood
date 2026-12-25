@@ -1,4 +1,4 @@
-namespace bcode.core
+namespace magi.core
 
 /// Replies in order. It fails when the script runs out.
 priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): Model {
