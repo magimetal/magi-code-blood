@@ -64,3 +64,9 @@ test "a failed reply gives the reason" {
     let .Err(e) = got else { assert false; return }
     assert e == Failure.Reply { message: "dry" }
 }
+
+test "the model list keeps visible models and their efforts" {
+    let got = parse_models("{\"models\":[{\"slug\":\"a\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},{\"slug\":\"b\",\"visibility\":\"hide\"},{\"slug\":\"c\",\"visibility\":\"list\"}]}")?
+    assert got == [Model { name: "a", efforts: ["low", "high"] }, Model { name: "c" }]
+    assert (try parse_models("{\"detail\":\"no\"}")).is_err()
+}

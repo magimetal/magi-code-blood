@@ -10,6 +10,9 @@ pub enum Command {
     Open { id: str },
     SignIn,
     SignOut,
+    /// Asks the server which models it offers.
+    ListModels,
+    /// Changes the model when the server offers it.
     Use { model: str, effort: str },
 }
 
@@ -19,6 +22,8 @@ pub enum Entry {
     Run { command: Command },
     /// Show the saved sessions.
     ShowSessions,
+    /// Show the models that the server offers.
+    ShowModels,
     Quit,
     Wrong { text: str },
 }
@@ -32,7 +37,7 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/sessions", about: "raise an old session" },
         Help { name: "/login", about: "sign the pact with ChatGPT" },
         Help { name: "/logout", about: "break the pact" },
-        Help { name: "/model", about: "name [effort]: choose the model" },
+        Help { name: "/model", about: "list models, or name [effort]" },
         Help { name: "/quit", about: "leave the crypt" },
     ]
 }
@@ -49,10 +54,11 @@ pub fn read_entry(line: str) -> Entry {
         "/login" => .Run { command: .SignIn }
         "/logout" => .Run { command: .SignOut }
         "/quit" => .Quit
-        "/model" => if words.len() == 2 || words.len() == 3 {
-            .Run { command: .Use { model: words[1].clone(), effort: if words.len() == 3 { words[2].clone() } else { "" } } }
-        } else {
-            .Wrong { text: "Use /model name [effort], for example /model gpt-5.6-sol high." }
+        "/model" => match words.len() {
+            1 => .ShowModels
+            2 => .Run { command: .Use { model: words[1].clone(), effort: "" } }
+            3 => .Run { command: .Use { model: words[1].clone(), effort: words[2].clone() } }
+            _ => .Wrong { text: "Use /model for the list, or /model name [effort]." }
         }
         // A path such as /etc/hosts is normal text.
         _ => if words[0][1..].contains("/") { .Run { command: .Send { text: text.clone() } } } else { .Wrong { text: "Unknown command ${words[0]}." } }

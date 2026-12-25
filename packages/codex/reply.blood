@@ -142,12 +142,16 @@ priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }
     false
 }
 
-priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
-    http.ClientRequest.post(c.responses_url)
-        .with_bearer(tokens.access)?
+/// Adds the headers that name the account and this client.
+priv fn identified(move r: http.ClientRequest, c: Client, tokens: Tokens) -> http.ClientRequest fails { http.InvalidHeader } {
+    r.with_bearer(tokens.access)?
         .with_header("chatgpt-account-id", tokens.account_id)?
         .with_header("originator", "codex_cli_rs")?
         .with_header("user-agent", "codex_cli_rs/${c.version}")?
+}
+
+priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    identified(http.ClientRequest.post(c.responses_url), c, tokens)?
         .with_header("openai-beta", "responses=experimental")?
         .with_header("accept", "text/event-stream")?
         .with_header("session-id", r.thread)?

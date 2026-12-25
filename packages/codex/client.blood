@@ -6,6 +6,7 @@ pub struct Client {
     pub authorize_url: str = "https://auth.openai.com/oauth/authorize"
     pub token_url: str = "https://auth.openai.com/oauth/token"
     pub responses_url: str = "https://chatgpt.com/backend-api/codex/responses"
+    pub models_url: str = "https://chatgpt.com/backend-api/codex/models"
     pub client_id: str = "app_EMoamEEZ73f0CkXaXp7hrann"
     pub version: str = "0.177.3"
     /// Allows a plain HTTP server on this computer. For tests only.

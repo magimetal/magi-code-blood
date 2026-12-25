@@ -43,6 +43,17 @@ pub enum Flow {
 @derive(Eq, Show)
 pub struct Saved { pub id: str, pub cwd: str, pub at_ms: u64, pub title: str }
 
+/// One model that the user can choose.
+@derive(Eq, Show)
+pub struct Offer { pub name: str, pub efforts: Vec<str> = [] }
+
+/// An empty effort means the default of the model, so every model accepts it.
+pub fn Offer.accepts(o: Offer, effort: str) -> bool {
+    if effort.is_empty() { return true }
+    for known in o.efforts { if known == effort { return true } }
+    false
+}
+
 /// What the agent sends to a front end.
 @derive(Eq, Show)
 pub enum Signal {
@@ -53,6 +64,8 @@ pub enum Signal {
     /// `url` is the page to open while a sign-in waits, or empty.
     Account { signed_in: bool, url: str },
     Sessions { list: Vec<Saved> },
+    /// The models that the provider offers.
+    Models { list: Vec<Offer> },
     Using { model: str, effort: str },
     /// Something went wrong outside a turn. It is not saved.
     Problem { text: str },

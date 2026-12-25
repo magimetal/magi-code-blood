@@ -24,7 +24,7 @@ priv enum Msg {
     /// Text that an input method has not finished.
     Compose { text: str },
     Wheel { points: f32 },
-    /// A click on a session in the list.
+    /// A click on a row of the open list.
     Raise { index: u64 },
 }
 

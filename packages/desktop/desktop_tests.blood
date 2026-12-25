@@ -31,7 +31,7 @@ test "a click raises a session, and the keys still reach the prompt" {
         for name in ["first", "second"] {
             desk.stage.scene.state.sessions.push(magi.core.Saved { id: name.clone(), cwd: "/w", at_ms: 1, title: name.clone() })
         }
-        desk.stage.scene.picking = true
+        desk.stage.scene.picking = .Session
         r.invalidate(ui.app.MAIN)
         for _ in 0..3 {
             r.wake_now()
@@ -42,7 +42,7 @@ test "a click raises a session, and the keys still reach the prompt" {
             r.wake_now()
             assert turn(mut r, mut desk, engine)
         }
-        assert !desk.stage.scene.picking
+        assert desk.stage.scene.picking == .Nothing
         assert desk.stage.scene.picked == 1
         type_letter(host, 'a')
         for _ in 0..3 {

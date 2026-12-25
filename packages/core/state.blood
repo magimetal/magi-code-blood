@@ -45,6 +45,8 @@ pub struct State {
     /// Page to open while a sign-in waits, or empty.
     pub sign_in_url: str = ""
     pub sessions: Vec<Saved> = []
+    /// Empty until the provider was asked.
+    pub models: Vec<Offer> = []
     pub model: str = ""
     pub effort: str = ""
 }
@@ -69,6 +71,7 @@ pub fn State.receive(mut s: State, signal: Signal) {
             next.signed_in = s.signed_in
             next.sign_in_url = s.sign_in_url.clone()
             next.sessions = s.sessions.clone()
+            next.models = s.models.clone()
             next.model = s.model.clone()
             next.effort = s.effort.clone()
             s = move next
@@ -78,6 +81,7 @@ pub fn State.receive(mut s: State, signal: Signal) {
             s.sign_in_url = url.clone()
         }
         .Sessions { list } => s.sessions = list.clone()
+        .Models { list } => s.models = list.clone()
         .Using { model, effort } => {
             s.model = model.clone()
             s.effort = effort.clone()

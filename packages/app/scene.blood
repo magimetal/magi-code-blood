@@ -10,12 +10,15 @@ pub const BONE: u32 = 0xeadcc8
 pub const ASH: u32 = 0x947a74
 pub const GOLD: u32 = 0xc9a24b
 
+@derive(Copy, Eq, Show)
+pub enum Pick { Nothing, Session, Model }
+
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
     pub state: magi.core.State
     pub pool: gore.Pool
-    /// The list of saved sessions is open.
-    pub picking: bool = false
+    /// The list that is open.
+    pub picking: Pick = .Nothing
     pub picked: u64 = 0
     /// Show scripts and their results in full.
     pub opened: bool = false
@@ -53,10 +56,13 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.back = 0
                     s.book.reset()
                 }
+                // The notice is in the transcript, and the list would cover it.
+                .Problem { .. } => if s.picking == .Model { s.picking = .Nothing }
                 _ => {}
             }
+            let marked = if s.picking == .Model && s.picked < s.state.models.len() { s.state.models[s.picked].name.clone() } else { s.state.model.clone() }
             s.state.receive(signal)
-            s.picked = std.num.min<u64>(s.picked, s.state.sessions.len().saturating_sub(1))
+            if s.picking == .Model { s.mark_model(marked) } else { s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1)) }
         }
     }
 }
@@ -86,8 +92,13 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             engine.send(command)
         }
         .ShowSessions => {
-            s.picking = true
+            s.picking = .Session
             s.picked = 0
+        }
+        .ShowModels => {
+            s.picking = .Model
+            s.mark_model(s.state.model.clone())
+            engine.send(.ListModels)
         }
         .Quit => return .Quit
         .Wrong { text } => s.state.receive(.Problem { text })
@@ -97,18 +108,64 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
 
 /// Closes the list, or else stops what runs.
 pub fn Scene.escape(mut s: Scene, engine: Engine) {
-    if s.picking { s.picking = false } else { engine.send(.Stop) }
+    if s.picking != .Nothing { s.picking = .Nothing } else { engine.send(.Stop) }
+}
+
+priv fn Scene.pick_count(s: Scene) -> u64 {
+    match s.picking {
+        .Nothing => 0
+        .Session => s.state.sessions.len()
+        .Model => s.state.models.len()
+    }
+}
+
+/// Marks a model by name, or the first one when the list does not have it.
+priv fn Scene.mark_model(mut s: Scene, name: str) {
+    s.picked = 0
+    for i in 0..s.state.models.len() { if s.state.models[i].name == name { s.picked = i } }
 }
 
 pub fn Scene.move_pick(mut s: Scene, down: bool) {
-    let last = s.state.sessions.len().saturating_sub(1)
+    let last = s.pick_count().saturating_sub(1)
     s.picked = if down { std.num.min<u64>(s.picked + 1, last) } else { s.picked.saturating_sub(1) }
 }
 
-/// Opens the marked session.
+/// Opens the marked session, or uses the marked model.
 pub fn Scene.choose(mut s: Scene, engine: Engine) {
-    s.picking = false
-    if s.picked < s.state.sessions.len() { engine.send(.Open { id: s.state.sessions[s.picked].id.clone() }) }
+    let kind = s.picking
+    let exists = s.picked < s.pick_count()
+    s.picking = .Nothing
+    if !exists { return }
+    match kind {
+        .Nothing => {}
+        .Session => engine.send(.Open { id: s.state.sessions[s.picked].id.clone() })
+        .Model => {
+            let offer = s.state.models[s.picked]
+            // The effort stays when the new model accepts it.
+            let effort = if offer.accepts(s.state.effort) { s.state.effort.clone() } else { "" }
+            engine.send(.Use { model: offer.name.clone(), effort })
+        }
+    }
+}
+
+/// The open list as text.
+pub struct Listing { pub title: str, pub hint: str, pub empty: str, pub rows: Vec<str> }
+
+pub fn Scene.listing(s: Scene) -> Listing {
+    let rows: Vec<str> = []
+    if s.picking == .Model {
+        for offer in s.state.models {
+            let now = if offer.name == s.state.model { "  (in use)" } else { "" }
+            rows.push("${offer.name}  [${std.text.join(offer.efforts, " ")}]$now")
+        }
+        let empty = if s.state.running { "The list comes after this turn." } else { "Asking the server..." }
+        return Listing { title: "THE VOICES", hint: "up/down, enter chooses, esc leaves", empty, rows }
+    }
+    for saved in s.state.sessions {
+        let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
+        rows.push("$title  [${saved.cwd}]".replace("\n", " "))
+    }
+    Listing { title: "THE BURIED", hint: "up/down, enter raises, esc leaves", empty: "No session is buried here.", rows }
 }
 
 /// One line about what happens now.

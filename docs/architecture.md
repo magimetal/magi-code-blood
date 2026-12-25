@@ -26,7 +26,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 
 ## Flow
 
-1. A front end gives each key to `Stage.press`. `Stage` holds the prompt, the transcript layout and the session list.
+1. A front end gives each key to `Stage.press`. `Stage` holds the prompt, the transcript layout and the lists of sessions and models.
 2. `Stage` sends a `Command` to `Engine`. `Engine` runs commands in order in its own task. `Stop` does not wait in that queue.
 3. `Engine` answers with `Signal` values. The pump joins them into beats and drives the animation.
 4. The front end gives each beat to `Scene.hear` and draws again. With no work and no animation, nothing is drawn.

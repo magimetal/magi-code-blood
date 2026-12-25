@@ -74,20 +74,19 @@ priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width
     }
 }
 
-priv fn draw_sessions(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height: u64) {
-    v.overlay("sessions", tui.Overlay {
+priv fn draw_list(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height: u64) {
+    let list = scene.listing()
+    v.overlay("list", tui.Overlay {
         background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
         padding: .x(1), width: .Percent { percent: 80 }, backdrop_alpha: 120,
     }) { mut v =>
-        v.text("THE BURIED  up/down, enter raises, esc leaves", .{ foreground: ink(magi.app.ARTERY), bold: true })
-        if scene.state.sessions.is_empty() { v.text("No session is buried here.", .{ foreground: ink(magi.app.ASH) }) }
+        v.text("${list.title}  ${list.hint}", .{ foreground: ink(magi.app.ARTERY), bold: true })
+        if list.rows.is_empty() { v.text(list.empty, .{ foreground: ink(magi.app.ASH) }) }
         let fit = std.num.max<u64>(height.saturating_sub(6), 1)
         let first = (scene.picked + 1).saturating_sub(fit)
-        for i in first..std.num.min<u64>(first + fit, scene.state.sessions.len()) {
-            let saved = scene.state.sessions[i]
+        for i in first..std.num.min<u64>(first + fit, list.rows.len()) {
             let marked = i == scene.picked
-            let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
-            v.text_untrusted("${if marked { ">" } else { " " }} $title  [${saved.cwd}]", .{
+            v.text_untrusted("${if marked { ">" } else { " " }} ${list.rows[i]}", .{
                 foreground: ink(if marked { magi.app.BONE } else { magi.app.ASH }),
                 background: if marked { ink(magi.app.SCAB) } else { tui.Color {} },
                 width: .Fill,
@@ -127,7 +126,7 @@ priv fn draw(mut s: magi.app.Stage, mut v: tui.View<magi.app.Beat>) {
             border: .Rounded, border_color: tui.Color.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
             padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
         })
-        if s.scene.picking { draw_sessions(mut v, s.scene, height) }
+        if s.scene.picking != .Nothing { draw_list(mut v, s.scene, height) }
     }
 }
 

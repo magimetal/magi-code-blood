@@ -39,7 +39,7 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
-    if command is .Send { .. } || command is .SignIn { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let _ = e.commands.send(command.clone())
 }
@@ -149,6 +149,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
     let choice = setup.load_choice()
+    let offers: Vec<magi.core.Offer> = []
     let desk = Desk.fresh(setup.cwd)
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
@@ -186,8 +187,20 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
                 tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
             }
+            .ListModels => {
+                let .Some(source) = e.begin() else { return }
+                defer std.tasks.CancelSource.close(move source)
+                if (try ask_offers(setup, mut offers, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
+                e.rest()
+            }
             .Use { model, effort } => {
-                choice = Choice { model, effort }
+                let .Some(source) = e.begin() else { return }
+                defer std.tasks.CancelSource.close(move source)
+                let wanted = Choice { model, effort }
+                let offered = is_offered(setup, wanted, mut offers, source.token(), out)
+                e.rest()
+                if !offered { continue }
+                choice = move wanted
                 if (try std.sys.Fs.write_atomic(setup.settings(), std.json.encode(choice))) is .Err(_) {
                     tell(out, .Problem { text: "The model choice is not saved." })
                 }
@@ -209,6 +222,35 @@ priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, mut desk: Desk, te
         }
         let _ = magi.core.run_turn(mut desk.history, text, cancel, out)
     }
+}
+
+/// Asks the server for its models. After a failure the old list stays.
+priv fn ask_offers(setup: Setup, mut offers: Vec<magi.core.Offer>, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } fails { codex.Failure } {
+    let found: Vec<magi.core.Offer> = []
+    for model in setup.client.models(cancel)? { found.push(magi.core.Offer { name: model.name.clone(), efforts: model.efforts.clone() }) }
+    offers = move found
+    tell(out, .Models { list: offers.clone() })
+}
+
+/// Whether to use this choice. It reports the reason when the answer is no.
+priv fn is_offered(setup: Setup, wanted: Choice, mut offers: Vec<magi.core.Offer>, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
+    if refusal(offers, wanted) is .None { return true }
+    // The list may be empty or old, so ask before refusing.
+    match (try ask_offers(setup, mut offers, cancel, out)) {
+        .Ok(_) => {}
+        .Err(.Cancelled) => {
+            tell(out, .Problem { text: "Stopped. The model did not change." })
+            return false
+        }
+        .Err(failure) => {
+            // Without a list the user must still be able to change the model.
+            tell(out, .Problem { text: "${wanted.model} is set but not checked. ${failure.text()}" })
+            return true
+        }
+    }
+    let .Some(reason) = refusal(offers, wanted) else { return true }
+    tell(out, .Problem { text: reason })
+    false
 }
 
 priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {

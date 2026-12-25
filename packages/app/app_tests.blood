@@ -5,7 +5,9 @@ test "text goes to the model and known words are commands" {
     assert read_entry("/etc/hosts is odd") == Entry.Run { command: .Send { text: "/etc/hosts is odd" } }
     assert read_entry("/new") == Entry.Run { command: .New }
     assert read_entry("/model  gpt-5.6-luna high") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "high" } }
-    assert read_entry("/model") is .Wrong { .. }
+    assert read_entry("/model  gpt-5.6-luna") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "" } }
+    assert read_entry("/model") == Entry.ShowModels
+    assert read_entry("/model a b c") is .Wrong { .. }
     assert read_entry("/bleed") is .Wrong { .. }
 }
 
@@ -61,4 +63,42 @@ test "scrolled text stays in place while new text arrives" {
 test "the tool list is valid JSON" {
     let tools = std.json.Value.parse(tool_list())?
     assert tools.len() == 1
+}
+
+test "only a model and effort from the list are accepted" {
+    let offers = [magi.core.Offer { name: "a", efforts: ["low", "high"] }, magi.core.Offer { name: "b" }]
+    assert refusal(offers, Choice { model: "a", effort: "high" }) is .None
+    assert refusal(offers, Choice { model: "b" }) is .None
+    assert refusal(offers, Choice { model: "a", effort: "loud" }) == .Some("a does not accept the effort loud. It accepts: low, high.")
+    assert refusal(offers, Choice { model: "c" }) is .Some(_)
+}
+
+test "the model list opens on the model in use and keeps the mark" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let scene = Scene.new(1, 4)
+    scene.hear(.Signal { signal: .Using { model: "b", effort: "high" } })
+    assert scene.submit("/model", engine) == .Stay
+    assert scene.listing().rows.is_empty()
+    scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "a", efforts: ["low"] }, magi.core.Offer { name: "b", efforts: ["high"] }] } })
+    assert scene.picked == 1
+    assert scene.listing().rows == ["a  [low]", "b  [high]  (in use)"]
+    scene.move_pick(false)
+    scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "new" }, magi.core.Offer { name: "a", efforts: ["low"] }] } })
+    assert scene.picked == 1
+    scene.choose(engine)
+    assert scene.picking == .Nothing
+    // The old effort does not fit the new model, so it goes back to the default.
+    let .Ok(.ListModels) = try engine.commands.recv() else { assert false; return }
+    let .Ok(sent) = try engine.commands.recv() else { assert false; return }
+    assert sent == Command.Use { model: "a", effort: "" }
+}
+
+test "a failed request closes the model list, so its notice is visible" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let scene = Scene.new(1, 4)
+    assert scene.submit("/model", engine) == .Stay
+    scene.hear(.Signal { signal: .Problem { text: "no" } })
+    assert scene.picking == .Nothing
 }

@@ -105,34 +105,33 @@ priv fn draw_prompt(mut v: ui.View<Msg>, d: Desk) {
     }
 }
 
-priv fn draw_sessions(mut v: ui.View<Msg>, d: Desk) {
+priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
     let scene = d.stage.scene
+    let list = scene.listing()
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.72)) })
     v.col("shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
         let wide = d.width * 0.8
-        v.col("sessions", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(16.0), gap: 2.0 }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(16.0), gap: 2.0 }) { mut v =>
             let inner = wide - 32.0
             let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
-            line(mut v, "head", "THE BURIED", inner, head)
+            line(mut v, "head", list.title, inner, head)
             let hint = text_style(mut v, d.faces, magi.app.ASH, false)
-            line(mut v, "hint", "up/down, enter raises, esc leaves", inner, hint)
-            let count = scene.state.sessions.len()
+            line(mut v, "hint", list.hint, inner, hint)
+            let count = list.rows.len()
             if count == 0 {
                 let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
-                line(mut v, "none", "No session is buried here.", inner, quiet)
+                line(mut v, "none", list.empty, inner, quiet)
             }
             let fit = std.num.max<f32>((d.height * 0.7) / (LINE + 8.0), 1.0).to_u64()
             let first = (scene.picked + 1).saturating_sub(fit)
             let cells = ((inner - 12.0) / d.cell).to_u64()
             for i in first..std.num.min<u64>(first + fit, count) {
-                let saved = scene.state.sessions[i]
                 let marked = i == scene.picked
                 let back = v.style(ui.Style { bg: if marked { .Some(ink(magi.app.SCAB)) } else { .None }, hover_bg: .Some(ink(magi.app.SCAB)), radius: 5.0 })
                 v.row_ix(i, ui.Box { h: .Fixed(LINE + 6.0), align: .Center, style: back, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
                     v.on_click(.Raise { index: i })
-                    let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
-                    let whole = "$title  [${saved.cwd}]".replace("\n", " ")
+                    let whole = list.rows[i]
                     let style = text_style(mut v, d.faces, if marked { magi.app.BONE } else { magi.app.ASH }, marked)
                     line(mut v, "t", whole[..ui.tokens.wrap_break(whole, 0, whole.len(), cells).end], inner - 12.0, style)
                 }
@@ -175,7 +174,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
             draw_status(mut v, d)
             draw_prompt(mut v, d)
         }
-        if scene.picking { draw_sessions(mut v, d) }
+        if scene.picking != .Nothing { draw_list(mut v, d) }
     }
     v.on_input({ move e => on_input(move e) })
 }

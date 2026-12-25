@@ -2,7 +2,17 @@ namespace magi.app
 
 /// Which model answers. `effort` is empty for the default of the model.
 @derive(Eq, Show, std.Json)
-pub struct Choice { pub model: str = "gpt-5.6-sol", pub effort: str = "" }
+pub struct Choice { pub model: str = "gpt-6.2-sol", pub effort: str = "" }
+
+/// Why the server would refuse this choice, or `None` when it offers the model with that effort.
+priv fn refusal(offers: [magi.core.Offer], wanted: Choice) -> Option<str> {
+    for offer in offers {
+        if offer.name != wanted.model { continue }
+        if offer.accepts(wanted.effort) { return .None }
+        return .Some("${wanted.model} does not accept the effort ${wanted.effort}. It accepts: ${std.text.join(offer.efforts, ", ")}.")
+    }
+    .Some("The server does not offer ${wanted.model} to your account. Type /model for the list.")
+}
 
 /// Turns the history into what the provider reads.
 priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {

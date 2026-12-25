@@ -76,7 +76,8 @@ Type `/login`, sign in through the browser, and then type a task.
 | `/new` | Start a session |
 | `/sessions` | Open an old session |
 | `/login`, `/logout` | Sign in or out |
-| `/model name [effort]` | Choose the model |
+| `/model` | List the models and choose one |
+| `/model name [effort]` | Choose a model by name |
 | `/quit` | Leave |
 
 | Key | Effect |

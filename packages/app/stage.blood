@@ -17,7 +17,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
             s.input.clear()
             return .Stay
         }
-        if s.scene.picking || s.scene.state.running || !s.scene.state.sign_in_url.is_empty() {
+        if s.scene.picking != .Nothing || s.scene.state.running || !s.scene.state.sign_in_url.is_empty() {
             s.scene.escape(engine)
             return .Stay
         }
@@ -27,7 +27,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
         s.scene.opened = !s.scene.opened
         return .Stay
     }
-    if s.scene.picking {
+    if s.scene.picking != .Nothing {
         if code == ui.tokens.KEY_UP { s.scene.move_pick(false) }
         if code == ui.tokens.KEY_DOWN { s.scene.move_pick(true) }
         if code == ui.tokens.KEY_ENTER { s.scene.choose(engine) }
@@ -53,4 +53,4 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
 }
 
 /// Puts typed or pasted text at the caret. An open list takes no text.
-pub fn Stage.write(mut s: Stage, text: str) { if !s.scene.picking { let _ = s.input.paste(text) } }
+pub fn Stage.write(mut s: Stage, text: str) { if s.scene.picking == .Nothing { let _ = s.input.paste(text) } }

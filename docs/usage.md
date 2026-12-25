@@ -18,11 +18,17 @@ In the desktop app, Command-V pastes. Command-C copies the last answer, or the s
 
 ## Choose the model
 
+`/model` lists the models that the server offers to your account, each with the reasoning efforts that it accepts. Choose one with Up, Down and Enter, or click it in the desktop app. The effort stays the same if the new model accepts it. Otherwise the model uses its own default.
+
+To skip the list, type the name. The effort is optional:
+
 ```text
-/model gpt-5.6-sol high
+/model gpt-6.2-sol high
 ```
 
-The first word is the model and the second is the reasoning effort. Without an effort, the model uses its own default. magi-code sends both words unchanged, so a wrong name fails on the next turn. The choice is saved.
+magi-code refuses a name or an effort that is not in the list. If it cannot get the list, for example without a network, it uses your choice and tells you that the choice is not checked. The choice is saved.
+
+`/model` waits for a running turn to end. Without a saved choice, the model is `gpt-6.2-sol`.
 
 ## Sessions
 
