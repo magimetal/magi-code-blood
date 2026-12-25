@@ -11,7 +11,7 @@ In a private report, include the affected commit, Blood version, operating syste
 ## Known limitations
 
 - The JavaScript child process isolates engine crashes. It does not sandbox the host tools. The tools run with your privileges, can access files outside the project, and do not ask for approval.
-- Blood's native TLS and cryptography are [unaudited](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). Do not use real account credentials in the preview.
+- Blood's native TLS and cryptography are [unaudited](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). Live sign-in is at your own risk.
 - Sessions store prompts, scripts, and tool results in plain text. Treat session files as private.
 
-Use the [offline Quick Start](README.md#quick-start) to try the project without credentials.
+Run the offline tests in [Quick Start](README.md#quick-start) to try the agent without credentials.

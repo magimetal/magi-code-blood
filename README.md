@@ -38,7 +38,7 @@ The desktop app and the blood are new. Both editions can be installed together, 
 
 - **One tool:** the model gets only `code_mode`. One script can read, edit, write and run commands, so related steps take one call instead of many.
 - **Two apps, one core:** the terminal app and the desktop app share the agent, the sessions, the commands and the keys.
-- **Codex integration:** supports ChatGPT subscription sign-in without an API key. The preview steps below do not use live credentials.
+- **Codex integration:** sign in with `/login` using a ChatGPT subscription. No API key is needed.
 - **Sessions:** each one is a plain JSON Lines file. Close the app, and open the session again later.
 - **Blood nearly all the way down:** the agent, the terminal app, the HTTP client, TLS and the JavaScript engine are written in Blood. The desktop app is too, but Blood's own `ui` package uses some C to reach the window system.
 - **Real gore:** the desktop blood is a simulation. Heavy drops run down the window, leave tracks and merge. A new turn or a failed tool makes it surge.
@@ -46,15 +46,15 @@ The desktop app and the blood are new. Both editions can be installed together, 
 ## Quick start
 
 > [!WARNING]
-> **Experimental preview. Not for production.** Host tools can read and write outside the project and run commands with your privileges, without approval. The JavaScript child process does not sandbox those tools. Try the apps in a disposable VM with no host home-directory mounts or developer credentials. Do not use real ChatGPT credentials: Blood's TLS and cryptography are unaudited.
+> **Experimental preview. Not for production.** Host tools can read and write outside the project and run commands with your privileges, without approval. The JavaScript child process does not sandbox those tools. Try the apps in a disposable VM without mounting your host home directory. Keep unrelated credentials out of the VM. Blood's TLS and cryptography are unaudited, so sign in at your own risk.
 
-You need [Blood](https://blood-lang.org) 0.0.22. The apps have been run only on macOS. Start with the offline tests; they exercise the agent with a stand-in for the model and need no account:
+You need [Blood](https://blood-lang.org) 0.0.22. The apps have been run only on macOS. To try the agent without an account, run the offline tests. They use a stand-in for the model:
 
 ```sh
 blood test packages
 ```
 
-To look at either front end, build it and start it with a fresh state directory inside the VM:
+Build the apps and launch one inside the VM with a fresh state directory:
 
 ```sh
 mkdir -p dist
@@ -65,7 +65,7 @@ MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood
 # Use ./dist/magi-code-blood-desktop instead for the desktop app.
 ```
 
-The app opens signed out. Use `/quit` to leave. See [Security](SECURITY.md) for known limitations and how to report a vulnerability.
+To use Codex, type `/login`, sign in through the browser with your ChatGPT subscription, then send a task. Use `/quit` to leave. See [Security](SECURITY.md) for known limitations and how to report a vulnerability.
 
 <p align="center">
   <img src="docs/images/terminal.png" alt="The same task in the magi-code terminal app, with a rail of dripping blood at the top" width="850">
