@@ -14,6 +14,18 @@ pub enum Command {
     ListModels,
     /// Changes the model when the server offers it.
     Use { model: str, effort: str },
+    /// Changes only the effort of the engine's current model.
+    SetEffort { effort: str },
+    SaveSkillDirs { dirs: Vec<str> },
+    ListSkills,
+    ConfigureSkills { change: SkillChange },
+}
+
+/// A change to the saved skill policy. None clears a per-name override.
+@derive(Eq, Show)
+pub enum SkillChange {
+    Default { enabled: bool },
+    Override { name: str, enabled: Option<bool> },
 }
 
 /// What a line in the input box means.
@@ -24,6 +36,10 @@ pub enum Entry {
     ShowSessions,
     /// Show the models that the server offers.
     ShowModels,
+    /// Show the reasoning efforts of the current model.
+    ShowEfforts,
+    ShowSettings,
+    ShowSkills,
     Quit,
     Wrong { text: str },
 }
@@ -38,6 +54,9 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/login", about: "sign the pact with ChatGPT" },
         Help { name: "/logout", about: "break the pact" },
         Help { name: "/model", about: "list models, or name [effort]" },
+        Help { name: "/effort", about: "choose a reasoning level for this model" },
+        Help { name: "/settings", about: "configure skill directories" },
+        Help { name: "/skills", about: "choose which skills the agent sees" },
         Help { name: "/quit", about: "leave the crypt" },
     ]
 }
@@ -53,11 +72,18 @@ pub fn read_entry(line: str) -> Entry {
         "/login" => .Run { command: .SignIn }
         "/logout" => .Run { command: .SignOut }
         "/quit" => .Quit
+        "/skills" => if words.len() == 1 { .ShowSkills } else { .Wrong { text: "Use /skills to choose which skills the agent sees." } }
+        "/settings" => if words.len() == 1 { .ShowSettings } else { .Wrong { text: "Use /settings to open settings." } }
         "/model" => match words.len() {
             1 => .ShowModels
             2 => .Run { command: .Use { model: words[1].to_owned(), effort: "" } }
             3 => .Run { command: .Use { model: words[1].to_owned(), effort: words[2].to_owned() } }
             _ => .Wrong { text: "Use /model for the list, or /model name [effort]." }
+        }
+        "/effort" => match words.len() {
+            1 => .ShowEfforts
+            2 => .Run { command: .SetEffort { effort: if words[1] == "default" { "" } else { words[1].to_owned() } } }
+            _ => .Wrong { text: "Use /effort for the list, or /effort level (default to reset)." }
         }
         // A path such as /etc/hosts is normal text.
         _ => if words[0][1..].contains("/") { .Run { command: .Send { text: text.to_owned() } } } else { .Wrong { text: "Unknown command ${words[0]}." } }

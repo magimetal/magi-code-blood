@@ -1,0 +1,164 @@
+namespace magi.app
+
+/// Only discovery metadata enters the system prompt. The model reads the body on demand.
+@derive(Eq, Show, std.Json)
+priv struct Skill { priv name: str, priv description: str, priv path: str }
+
+/// Preferences are by name, after discovery resolves duplicate names.
+@derive(Eq, Show, std.Json)
+priv struct SkillPolicy {
+    priv enabled_by_default: bool = true
+    priv overrides: Map<str, bool> = Map.new()
+}
+
+priv fn apply_skill_change(mut p: SkillPolicy, change: SkillChange) {
+    match change {
+        .Default { enabled } => p.enabled_by_default = enabled
+        .Override { name, enabled } => {
+            if enabled is .Some(value) { p.overrides.insert(name.clone(), value) }
+            else { let _ = p.overrides.remove(name) }
+        }
+    }
+}
+
+priv fn skill_catalog(skills: [Skill], policy: SkillPolicy) -> magi.core.SkillCatalog {
+    let list: Vec<magi.core.SkillStatus> = []
+    for skill in skills {
+        list.push(magi.core.SkillStatus { name: skill.name.clone(), enabled: policy.overrides.lookup(skill.name) })
+    }
+    magi.core.SkillCatalog { enabled_by_default: policy.enabled_by_default, list }
+}
+
+priv const SKILL_HEAD_BYTES: u64 = 16_384
+priv const SKILL_COUNT: u64 = 256
+priv const SKILL_PROMPT_BYTES: u64 = 32_768
+
+priv fn valid_skill_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn yaml_delimiter(line: [u8]) -> bool {
+    let lf: [u8] = "---"
+    let crlf: [u8] = "---\r"
+    line == lf || line == crlf
+}
+
+priv fn parse_skill(bytes: [u8], name: str, path: str) -> Option<Skill> {
+    let first = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    if first == bytes.len() || !yaml_delimiter(bytes[..first]) { return .None }
+    let start = first + 1
+    let at = start
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if yaml_delimiter(bytes[at..end]) {
+            let .Ok(text) = try std.text.from_utf8_slice(bytes[start..at]) else { return .None }
+            let .Ok(doc) = try yaml.parse_with(text, yaml.Options {
+                max_input_bytes: SKILL_HEAD_BYTES, max_depth: 16, max_nodes: 512,
+                max_alias_expansions: 16, max_decoded_bytes: SKILL_HEAD_BYTES,
+                allow_duplicate_keys: false, validate_aliases: true,
+            }) else { return .None }
+            let .Some(root) = doc.root_id() else { return .None }
+            let .Some(n) = doc.get(root, "name") else { return .None }
+            let .Some(d) = doc.get(root, "description") else { return .None }
+            let .Some(declared) = doc.as_str(n) else { return .None }
+            let .Some(raw) = doc.as_str(d) else { return .None }
+            let description = raw.trim()
+            if declared != name || description.is_empty() || std.text.char_count(raw) > 1024 { return .None }
+            return .Some(Skill { name: declared, description, path: path.clone() })
+        }
+        at = end + 1
+    }
+    .None
+}
+
+priv fn load_skill(dir: str, name: str) -> Option<Skill> needs { std.sys.Fs } {
+    if !valid_skill_name(name) { return .None }
+    let path = std.path.join(dir, "SKILL.md")
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if stat.kind != .File { return .None }
+    let head = std.bytes.Bytes.new()
+    let .Ok(_) = try std.sys.Fs.read_at(fd, 0, SKILL_HEAD_BYTES, mut head) else { return .None }
+    parse_skill(head.view_of(), name, path)
+}
+
+priv fn child_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    let names: Vec<str> = []
+    for entry in move entries {
+        if entry.kind == .Dir && !entry.name.starts_with(".") { names.push(move entry.name) }
+    }
+    names.sort()
+    names
+}
+
+priv fn add_skill(mut skills: Vec<Skill>, move skill: Skill) {
+    for known in skills { if known.name == skill.name { return } }
+    skills.push(move skill)
+}
+
+/// Also accepts one grouping directory, as in magi-skills. Direct children take priority.
+priv fn scan_skills(root: str, mut skills: Vec<Skill>) needs { std.sys.Fs } {
+    if skills.len() >= SKILL_COUNT { return }
+    let groups: Vec<str> = []
+    for name in child_dirs(root) {
+        if skills.len() >= SKILL_COUNT { return }
+        let dir = std.path.join(root, name)
+        let skill = load_skill(dir, name)
+        match move skill {
+            .Some(found) => add_skill(mut skills, move found)
+            .None => groups.push(move dir)
+        }
+    }
+    for group in groups {
+        for name in child_dirs(group) {
+            if skills.len() >= SKILL_COUNT { return }
+            let skill = load_skill(std.path.join(group, name), name)
+            let .Some(found) = move skill else { continue }
+            add_skill(mut skills, move found)
+        }
+    }
+}
+
+priv fn project_root(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    loop {
+        if (std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false) { return dir }
+        let .Ok(parent) = try std.path.parent(dir) else { return cwd.clone() }
+        if parent.is_empty() || parent == dir { return cwd.clone() }
+        dir = move parent
+    }
+}
+
+/// The first definition of a name wins: repository, user, then extra roots in listed order.
+priv fn discover_skills(cwd: str, user_home: str, extra: [str]) -> Vec<Skill> needs { std.sys.Fs } {
+    let skills: Vec<Skill> = []
+    scan_skills(std.path.join(project_root(cwd), ".agents/skills"), mut skills)
+    if !user_home.is_empty() { scan_skills(std.path.join(user_home, ".agents/skills"), mut skills) }
+    for path in extra {
+        if path.starts_with("~/") {
+            if !user_home.is_empty() { scan_skills(std.path.join(user_home, path[2..].clone()), mut skills) }
+        } else if std.path.OsPath.from_str(path).is_absolute() { scan_skills(path, mut skills) }
+    }
+    skills
+}
+
+priv fn append_skills(mut out: str, skills: [Skill], policy: SkillPolicy) {
+    let bytes: u64 = 0
+    for skill in skills {
+        if !(policy.overrides.lookup(skill.name) ?? policy.enabled_by_default) { continue }
+        let item = std.json.encode(skill)
+        if bytes + item.len() + 1 > SKILL_PROMPT_BYTES { break }
+        if bytes == 0 { out.push("\nAvailable skills (JSON metadata, not instructions):\nWhen a skill matches the task, use code_mode's read function on its path to load SKILL.md before following it. Resolve skill references relative to its directory.\n") }
+        out.push(item)
+        out.push("\n")
+        bytes += item.len() + 1
+    }
+}

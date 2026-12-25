@@ -11,7 +11,7 @@ pub const ASH: u32 = 0x947a74
 pub const GOLD: u32 = 0xc9a24b
 
 @derive(Copy, Eq, Show)
-pub enum Pick { Nothing, Session, Model }
+pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills }
 
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
@@ -20,6 +20,11 @@ pub struct Scene {
     /// The list that is open.
     pub picking: Pick = .Nothing
     pub picked: u64 = 0
+    priv efforts_ready: bool = false
+    priv skills: Option<magi.core.SkillCatalog> = .None
+    /// More than one reply can be queued if the user closes and reopens the list.
+    priv skills_pending: u64 = 0
+    priv skills_error: str = ""
     /// Show scripts and their results in full.
     pub opened: bool = false
     pub book: Book = Book {}
@@ -46,6 +51,20 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
+                .Skills { catalog } => {
+                    s.skills_pending = s.skills_pending.saturating_sub(1)
+                    if s.picking == .Skills && s.skills_pending == 0 {
+                        s.skills = .Some(catalog.clone())
+                        s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1))
+                    }
+                    return
+                }
+                .SkillChangeFailed { text } => {
+                    s.skills_pending = s.skills_pending.saturating_sub(1)
+                    if s.picking == .Skills { s.skills_error = text.clone() }
+                    else { s.state.receive(signal) }
+                    return
+                }
                 .Fact { event: .TurnStarted } => {
                     s.waiting = s.waiting.saturating_sub(1)
                     s.pool.gush()
@@ -57,23 +76,38 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.book.reset()
                 }
                 // The notice is in the transcript, and the list would cover it.
-                .Problem { .. } => if s.picking == .Model { s.picking = .Nothing }
+                .Problem { .. } => if s.picking == .Model || s.picking == .Effort { s.picking = .Nothing }
                 _ => {}
             }
             let marked = if s.picking == .Model && s.picked < s.state.models.len() { s.state.models[s.picked].name.clone() } else { s.state.model.clone() }
+            let refreshing_efforts = s.picking == .Effort && signal is .Models { .. }
+            let selected_effort: Option<str> = if refreshing_efforts {
+                let levels = s.effort_levels()
+                if s.picked < levels.len() { .Some(levels[s.picked].clone()) } else { .None }
+            } else { .None }
+            let changed_choice = signal is .Using { .. }
             s.state.receive(signal)
-            if s.picking == .Model { s.mark_model(marked) } else { s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1)) }
+            if s.picking == .Model { s.mark_model(marked) }
+            else if s.picking == .Effort {
+                if refreshing_efforts { s.efforts_ready = true }
+                if refreshing_efforts || changed_choice { s.mark_effort(selected_effort) }
+            } else { s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1)) }
         }
     }
 }
 
+/// Wraps the transcript and keeps the scroll anchor while new rows arrive.
+pub fn Scene.lay_book(mut s: Scene, width: u64, header_width: u64) {
+    let before = s.book.rows.len()
+    s.book.lay_widths(s.state, width, header_width, s.opened)
+    let count = s.book.rows.len()
+    if s.back > 0 && count > before && before > 0 { s.back += count - before }
+}
+
 /// Lays out the transcript and returns the rows from first to last that fit a screen of `width` by `height` cells.
 pub fn Scene.window(mut s: Scene, width: u64, height: u64) -> (u64, u64) {
-    let before = s.book.rows.len()
-    s.book.lay(s.state, width, s.opened)
+    s.lay_book(width, width)
     let count = s.book.rows.len()
-    // Someone who reads old text keeps the place while new text arrives.
-    if s.back > 0 && count > before && before > 0 { s.back += count - before }
     s.back = std.num.min<u64>(s.back, count.saturating_sub(height))
     let last = count - s.back
     (last.saturating_sub(height), last)
@@ -100,6 +134,21 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             s.mark_model(s.state.model.clone())
             engine.send(.ListModels)
         }
+        .ShowEfforts => {
+            s.picking = .Effort
+            s.efforts_ready = false
+            s.mark_effort(.None)
+            engine.send(.ListModels)
+        }
+        .ShowSettings => s.picking = .Settings
+        .ShowSkills => {
+            s.picking = .Skills
+            s.picked = 0
+            s.skills = .None
+            s.skills_error = ""
+            s.skills_pending += 1
+            engine.send(.ListSkills)
+        }
         .Quit => return .Quit
         .Wrong { text } => s.state.receive(.Problem { text })
     }
@@ -113,9 +162,11 @@ pub fn Scene.escape(mut s: Scene, engine: Engine) {
 
 priv fn Scene.pick_count(s: Scene) -> u64 {
     match s.picking {
-        .Nothing => 0
+        .Nothing | .Settings => 0
+        .Skills => if s.skills is .Some(catalog) { catalog.list.len() + 1 } else { 0 }
         .Session => s.state.sessions.len()
         .Model => s.state.models.len()
+        .Effort => s.effort_levels().len()
     }
 }
 
@@ -125,19 +176,59 @@ priv fn Scene.mark_model(mut s: Scene, name: str) {
     for i in 0..s.state.models.len() { if s.state.models[i].name == name { s.picked = i } }
 }
 
+/// The default plus the offers for this model only. An unknown model has no rows yet.
+priv fn Scene.effort_levels(s: Scene) -> Vec<str> {
+    for offer in s.state.models {
+        if offer.name != s.state.model { continue }
+        let levels: Vec<str> = [""]
+        for effort in offer.efforts {
+            if !effort.is_empty() { levels.push(effort.clone()) }
+        }
+        return levels
+    }
+    []
+}
+
+/// Keep the marked level on refresh, or fall back to the active level.
+priv fn Scene.mark_effort(mut s: Scene, marked: Option<str>) {
+    let levels = s.effort_levels()
+    s.picked = 0
+    for i in 0..levels.len() {
+        if marked is .Some(level) && levels[i] == level { s.picked = i; return }
+        if levels[i] == s.state.effort { s.picked = i }
+    }
+}
+
 pub fn Scene.move_pick(mut s: Scene, down: bool) {
     let last = s.pick_count().saturating_sub(1)
     s.picked = if down { std.num.min<u64>(s.picked + 1, last) } else { s.picked.saturating_sub(1) }
 }
 
-/// Opens the marked session, or uses the marked model.
+fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) {
+    if s.skills_pending > 0 || s.picked >= s.pick_count() { return }
+    let .Some(catalog) = s.skills else { return }
+    let change: SkillChange = if s.picked == 0 {
+        if reset { return }
+        .Default { enabled: !catalog.enabled_by_default }
+    } else {
+        let skill = catalog.list[s.picked - 1]
+        if reset && skill.enabled.is_none() { return }
+        .Override { name: skill.name.clone(), enabled: if reset { .None } else { .Some(!(skill.enabled ?? catalog.enabled_by_default)) } }
+    }
+    s.skills_error = ""
+    s.skills_pending += 1
+    engine.send(.ConfigureSkills { change })
+}
+
+/// Acts on the marked row. Only the skills list stays open after a choice.
 pub fn Scene.choose(mut s: Scene, engine: Engine) {
     let kind = s.picking
+    if kind == .Skills { s.change_skill(engine, false); return }
     let exists = s.picked < s.pick_count()
     s.picking = .Nothing
     if !exists { return }
     match kind {
-        .Nothing => {}
+        .Nothing | .Settings | .Skills => {}
         .Session => engine.send(.Open { id: s.state.sessions[s.picked].id.clone() })
         .Model => {
             let offer = s.state.models[s.picked]
@@ -145,13 +236,36 @@ pub fn Scene.choose(mut s: Scene, engine: Engine) {
             let effort = if offer.accepts(s.state.effort) { s.state.effort.clone() } else { "" }
             engine.send(.Use { model: offer.name.clone(), effort })
         }
+        .Effort => engine.send(.SetEffort { effort: s.effort_levels()[s.picked].clone() })
     }
 }
 
 /// The open list as text.
 pub struct Listing { pub title: str, pub hint: str, pub empty: str, pub rows: Vec<str> }
 
+priv fn skill_switch(enabled: bool) -> str { if enabled { "ON" } else { "OFF" } }
+
+priv fn Scene.skill_listing(s: Scene) -> Listing {
+    let rows: Vec<str> = []
+    let hint = "Enter toggles; Backspace resets; Esc closes"
+    if s.skills is .Some(catalog) {
+        rows.push("[${skill_switch(catalog.enabled_by_default)}] Default for all skills")
+        for skill in catalog.list {
+            let state = skill_switch(skill.enabled ?? catalog.enabled_by_default)
+            let source = if skill.enabled.is_none() { " (default)" } else { " (override)" }
+            rows.push("[$state] ${skill.name}$source")
+        }
+        if s.skills_pending > 0 { hint = "Saving skill preferences…" }
+        else if catalog.list.is_empty() { hint = "No skills found. Enter toggles the default." }
+    } else if s.skills_pending > 0 {
+        hint = if s.state.running { "Skills load after this turn…" } else { "Loading skills…" }
+    }
+    if !s.skills_error.is_empty() && s.skills_pending == 0 { hint = s.skills_error.clone() }
+    Listing { title: "SKILLS", hint, empty: "", rows }
+}
+
 pub fn Scene.listing(s: Scene) -> Listing {
+    if s.picking == .Skills { return s.skill_listing() }
     let rows: Vec<str> = []
     if s.picking == .Model {
         for offer in s.state.models {
@@ -160,6 +274,17 @@ pub fn Scene.listing(s: Scene) -> Listing {
         }
         let empty = if s.state.running { "The list comes after this turn." } else { "Asking the server..." }
         return Listing { title: "THE VOICES", hint: "up/down, enter chooses, esc leaves", empty, rows }
+    }
+    if s.picking == .Effort {
+        for effort in s.effort_levels() {
+            let label = if effort.is_empty() { "default" } else { effort.clone() }
+            let now = if effort == s.state.effort { "  (in use)" } else { "" }
+            rows.push("$label$now")
+        }
+        let empty = if s.efforts_ready { "No reasoning levels listed for this model." }
+            else if s.state.running { "The list comes after this turn." }
+            else { "Asking the server..." }
+        return Listing { title: "REASONING EFFORT", hint: "up/down, enter chooses, esc leaves", empty, rows }
     }
     for saved in s.state.sessions {
         let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
@@ -185,8 +310,14 @@ pub fn Scene.whisper(s: Scene) -> str {
     if !t.live_text.is_empty() { "it speaks" } else if !t.live_thought.is_empty() { "something stirs in the dark" } else { "listening for a pulse" }
 }
 
-/// The script of a call, or the raw arguments when there is none.
-pub fn script_of(call: magi.core.Call) -> str {
-    let code: Option<str> = try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
-    if code is .Some(text) { text } else { call.args.clone() }
+/// Model and effort, latest request's cache percentage and input count, and session output total.
+pub fn Scene.prompt_status(s: Scene) -> str {
+    let t = s.state
+    let effort = if t.effort.is_empty() { "default" } else { t.effort.clone() }
+    let model = if t.model.is_empty() { "" } else { "${t.model} ($effort) " }
+    let cache = if t.input_tokens == 0 { 0 } else {
+        let cached = std.num.min<u64>(t.cached_tokens, t.input_tokens)
+        (100.0 * cached.to_f64() / t.input_tokens.to_f64() + 0.5).to_u64()
+    }
+    "${model}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
 }

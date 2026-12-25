@@ -10,7 +10,8 @@ priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): 
 }
 
 priv layer Echo: Tools {
-    fn run(_id: str, name: str, args: str, _cancel: std.tasks.CancelToken, _out: std.sync.Sink<Signal>) -> Outcome {
+    fn run(name: str, args: str, _cancel: std.tasks.CancelToken, step: |str, str| -> ()) -> Outcome {
+        step("read", "x.txt")
         Outcome { output: "$name $args", ok: true }
     }
 }
@@ -43,6 +44,7 @@ test "a turn runs tools until the model only talks, and saves every event" {
             Event.TurnStarted,
             Event.Said { role: .User, text: "go" },
             call("a"),
+            Event.ToolStep { call_id: "a", tool: "read", detail: "x.txt" },
             Event.Returned { id: "a", output: "code_mode 1", ok: true },
             say("done"),
             Event.TurnEnded { end: .Done },

@@ -10,6 +10,21 @@ test "the prompt wraps, and the caret follows" {
     assert lay_prompt("a\u{8840}b", 5, 2) == Prompt { rows: ["a", "\u{8840}", "b"], row: 2, column: 1 }
 }
 
+test "the transcript viewport fits the taller heading and card title rows" {
+    let rows: Vec<magi.app.Row> = [
+        magi.app.Row { text: "# Heading", ink: .Heading },
+        magi.app.Row { text: "one", ink: .Assistant },
+        magi.app.Row { text: "╭ TOOL #1", ink: .CallRunning },
+        magi.app.Row { text: "│ SCRIPT", ink: .CallLabel },
+        magi.app.Row { text: "│   two", ink: .CallCode },
+    ]
+    assert transcript_window(rows, 0, 66.0) == (3, 5)
+    assert transcript_window(rows, 0, 72.0) == (2, 5)
+    assert transcript_window(rows, 1, 72.0) == (1, 4)
+    assert transcript_window(rows, 99, 72.0) == (0, 2)
+    assert transcript_window(rows, 0, 0.0) == (5, 5)
+}
+
 priv fn poke(host: u64, kind: u32, a: i64, b: i64) needs { WakeSys } { assert WakeSys.post_event(host, kind.to_u64(), 0, a, b) == 1 }
 
 priv fn click(host: u64, x: i64, y: i64) needs { WakeSys } {
@@ -62,6 +77,33 @@ test "a click raises a session, and the keys still reach the prompt" {
     }
 }
 
+test "the desktop routes arrow keys and Tab to slash completion" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let desk = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut desk, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        type_letter(host, '/')
+        type_letter(host, 'l')
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert slash_rows(desk, space_above_status(desk)) == 2
+        poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_DOWN.to_i64(), 0)
+        poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB.to_i64(), 0)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.input.text() == "/logout"
+        assert slash_rows(desk, space_above_status(desk)) == 0
+    }
+}
+
 test "chords reach the clipboard and the details, not the prompt" {
     provide { ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
@@ -85,5 +127,76 @@ test "chords reach the clipboard and the details, not the prompt" {
         }
         assert desk.stage.scene.opened
         assert desk.stage.input.is_empty()
+    }
+}
+
+test "the desktop settings editor receives text and Command-S" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let desk = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        desk.stage.hear(.Signal { signal: .SkillDirs { dirs: ["/extra"], saved: false } })
+        assert open(mut r, mut desk, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        desk.stage.write("/settings ")
+        poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER.to_i64(), 0)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.scene.picking == .Settings
+        type_letter(host, 's')
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.settings.input.text() == "/extras"
+        assert desk.stage.input.is_empty()
+        assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 1, 's', 0) == 1
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.settings.hint() == "Saving settings…"
+        desk.stage.hear(.Signal { signal: .SkillDirs { dirs: ["/extras"], saved: true } })
+        assert desk.stage.scene.picking == .Nothing
+    }
+}
+
+test "a desktop click toggles a skill and keeps the picker open" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let desk = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut desk, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        desk.stage.write("/skills ")
+        poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER.to_i64(), 0)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        let catalog = magi.core.SkillCatalog { enabled_by_default: false, list: [magi.core.SkillStatus { name: "docs", enabled: .None }] }
+        desk.stage.hear(.Signal { signal: .Skills { catalog: catalog.clone() } })
+        r.invalidate(ui.app.MAIN)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        click(host, 490, 394)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.scene.picked == 1
+        assert desk.stage.scene.picking == .Skills
+        assert desk.stage.scene.listing().hint == "Saving skill preferences…"
+        catalog.list[0].enabled = .Some(true)
+        desk.stage.hear(.Signal { signal: .Skills { catalog: catalog.clone() } })
+        assert desk.stage.scene.listing().rows[1] == "[ON] docs (override)"
     }
 }

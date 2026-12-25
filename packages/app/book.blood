@@ -2,7 +2,27 @@ namespace magi.app
 
 /// What a row of the transcript is. A front end gives each one a color.
 @derive(Copy, Eq, Show)
-pub enum Ink { Blank, User, Assistant, Heading, Code, Thought, Call, Step, Output, Failure, Notice }
+pub enum Ink {
+    Blank, User, Assistant, Heading, Code, Thought, Notice,
+    Call, CallRunning, CallError, CallLabel, CallCode, CallHint, Step, Output, Failure,
+}
+
+/// A prose heading or tool card title, not a label within a card.
+pub fn Ink.is_header(kind: Ink) -> bool {
+    match kind {
+        .Heading | .Call | .CallRunning | .CallError => true
+        _ => false
+    }
+}
+
+/// A card uses a stronger band for its title and one surface for its body.
+pub fn Ink.background(kind: Ink) -> Option<u32> {
+    match kind {
+        .Call | .CallRunning | .CallError => .Some(SCAB)
+        .User | .CallLabel | .CallCode | .CallHint | .Step | .Output | .Failure => .Some(CLOT)
+        _ => .None
+    }
+}
 
 /// One row of text that already fits the width.
 @derive(Eq, Show)
@@ -15,6 +35,7 @@ const PEEK_ROWS: u64 = 4
 pub struct Book {
     pub rows: Vec<Row> = []
     priv width: u64 = 0
+    priv header_width: u64 = 0
     priv opened: bool = false
     /// Blocks that can no longer change, and the rows that they take.
     priv done_blocks: u64 = 0
@@ -30,9 +51,15 @@ pub fn Book.reset(mut b: Book) {
 
 /// Brings the rows up to date with `state` for a screen of `width` cells.
 pub fn Book.lay(mut b: Book, state: magi.core.State, width: u64, opened: bool) {
-    if b.width != width || b.opened != opened {
+    b.lay_widths(state, width, width, opened)
+}
+
+/// Layout for front ends with a larger heading face and fewer cells on each heading row.
+pub fn Book.lay_widths(mut b: Book, state: magi.core.State, width: u64, header_width: u64, opened: bool) {
+    if b.width != width || b.header_width != header_width || b.opened != opened {
         b.reset()
         b.width = width
+        b.header_width = header_width
         b.opened = opened
     }
     b.rows.truncate(b.done_rows)
@@ -55,11 +82,12 @@ priv fn Book.gap(mut b: Book) {
 
 /// Wraps `text`. The first row starts with `first` and the others with `rest`.
 priv fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
+    let width = if ink.is_header() { b.header_width } else { b.width }
     let lead = first.clone()
     for line in text.split_views("\n") {
         let at: u64 = 0
         loop {
-            let room = std.num.max<u64>(b.width.saturating_sub(std.text.str_width(lead)), 1)
+            let room = std.num.max<u64>(width.saturating_sub(std.text.str_width(lead)), 1)
             let cut = ui.tokens.wrap_break(line, at, line.len(), room)
             b.rows.push(Row { text: "$lead${line[at..cut.end]}", ink })
             lead = rest.clone()
@@ -74,14 +102,23 @@ priv fn Book.add(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
     b.wrap(if first.is_empty() { rest } else { first }, rest, text, ink)
 }
 
+/// Card padding yields to text in very narrow windows.
+priv fn Book.rail(b: Book) -> str { if b.width >= 4 { "│ " } else { "" } }
+priv fn Book.inset(b: Book) -> str { if b.width >= 8 { "│   " } else { b.rail() } }
+
 /// Like `wrap`, but shows only the start while details are closed.
 priv fn Book.peek(mut b: Book, text: str, ink: Ink) {
     let from = b.rows.len()
-    b.wrap("  | ", "  | ", text, ink)
+    let inset = b.inset()
+    b.wrap(inset, inset, text, ink)
     let count = b.rows.len() - from
     if b.opened || count <= PEEK_ROWS + 1 { return }
     b.rows.truncate(from + PEEK_ROWS)
-    b.rows.push(Row { text: "  | ... ${count - PEEK_ROWS} more rows", ink: .Step })
+    let hint = "$inset… ${count - PEEK_ROWS} more rows"
+    let key = "  (Ctrl-O)"
+    let cells = std.text.str_width(hint)
+    let teaser = if cells + key.len() <= b.width { "$hint$key" } else if cells <= b.width { hint.clone() } else { "$inset…" }
+    b.rows.push(Row { text: teaser, ink: .CallHint })
 }
 
 /// Model text, with headings and fenced code marked.
@@ -108,12 +145,31 @@ priv fn Book.add_block(mut b: Book, state: magi.core.State, block: magi.core.Blo
         .Assistant { text } => b.add_prose(text)
         .Thought { text } => b.add("", "~ ", text, .Thought)
         .Notice { text } => b.add("! ", "  ", text, .Notice)
-        .Call { index } => {
-            let call = state.calls[index]
-            b.add("+ ", "  ", if call.result is .None { "cutting" } else { "cut" }, .Call)
-            b.peek(script_of(call), .Code)
-            for step in call.steps { b.wrap("  * ", "    ", "${step.tool} ${step.detail.split("\n")[0]}", .Step) }
-            if call.result is .Some(done) { b.peek(done.output, if done.ok { .Output } else { .Failure }) }
-        }
+        .Call { index } => b.add_call(state.calls[index], index + 1, state.running)
+    }
+}
+
+priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: bool) {
+    let (status, ink) = match call.result {
+        .Some(done) => if done.ok { ("ok", Ink.Call) } else { ("error", Ink.CallError) }
+        .None => if running { ("running", Ink.CallRunning) } else { ("interrupted", Ink.CallError) }
+    }
+    let rail = b.rail()
+    let title_rail = if b.header_width >= 4 { rail.clone() } else { "" }
+    b.add(if title_rail.is_empty() { "" } else { "╭ " }, title_rail, "TOOL #$number ${call.name} [$status]", ink)
+
+    let script: Option<str> = if call.name == magi.tools.TOOL_NAME {
+        try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
+    } else { .None }
+    b.wrap(rail, rail, if script is .Some(_) { "SCRIPT" } else { "ARGUMENTS" }, .CallLabel)
+    b.peek(script ?? call.args.clone(), .CallCode)
+    for step in call.steps {
+        let detail = step.detail.replace("\n", "\\n").replace("\r", "\\r")
+        b.wrap(rail, b.inset(), "STEP ${step.tool} $detail", .Step)
+    }
+    if call.result is .Some(done) {
+        let body = if done.ok { Ink.Output } else { Ink.Failure }
+        b.wrap(rail, rail, if done.ok { "RESULT" } else { "ERROR" }, if done.ok { Ink.CallLabel } else { body })
+        b.peek(if done.output.is_empty() { "(no output)" } else { done.output.clone() }, body)
     }
 }

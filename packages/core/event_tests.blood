@@ -11,3 +11,12 @@ test "a nested outcome survives a round trip through JSON" {
     let event = Event.TurnEnded { end: .Failed { message: "clot" } }
     assert std.json.decode<Event>(std.json.encode(event))? == event
 }
+
+test "tool steps have a stable line-oriented journal format" {
+    let event = Event.ToolStep { call_id: "c", tool: "read", detail: "notes\nwith newline.md" }
+    let line = std.json.encode(event)
+    assert line.contains("\"ToolStep\"")
+    assert line.contains("\"tool\":\"read\"")
+    assert !line.contains("\n")
+    assert std.json.decode<Event>(line)? == event
+}

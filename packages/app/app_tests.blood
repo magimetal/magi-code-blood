@@ -9,7 +9,79 @@ test "text goes to the model and known words are commands" {
     assert read_entry("/model  gpt-5.6-luna") == Entry.Run { command: .Use { model: "gpt-5.6-luna", effort: "" } }
     assert read_entry("/model") == Entry.ShowModels
     assert read_entry("/model a b c") is .Wrong { .. }
+    assert read_entry("/effort") == Entry.ShowEfforts
+    assert read_entry(" /effort   high ") == Entry.Run { command: .SetEffort { effort: "high" } }
+    assert read_entry("/effort default") == Entry.Run { command: .SetEffort { effort: "" } }
+    assert read_entry("/effort high low") is .Wrong { .. }
     assert read_entry("/bleed") is .Wrong { .. }
+}
+
+test "slash completion lists all commands, narrows by prefix and completes with Enter" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    assert stage.press(engine, '/', 0) == .Stay
+    let commands = slash_commands()
+    assert stage.slash.matches.len() == commands.len()
+    for i in 0..commands.len() { assert stage.slash.matches[i].name == commands[i].name }
+    assert stage.press(engine, 'l', 0) == .Stay
+    assert stage.press(engine, 'o', 0) == .Stay
+    assert stage.slash.matches.len() == 2
+    assert stage.slash.matches[0].name == "/login"
+    assert stage.slash.matches[1].name == "/logout"
+    assert stage.press(engine, ui.tokens.KEY_DOWN, 0) == .Stay
+    assert stage.slash.picked == 1
+    assert stage.slash.window(1) == (1, 2)
+    assert stage.press(engine, ui.tokens.KEY_UP, 0) == .Stay
+    assert stage.slash.picked == 0
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert stage.input.text() == "/login"
+    assert stage.input.caret() == 6
+    assert stage.slash.matches.is_empty()
+    assert !(engine.commands.try_recv() is .Ok(_))
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.SignIn)
+}
+
+test "Tab completes a pasted prefix, and arguments and ordinary text have no picker" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.write("  /mo")
+    assert stage.press(engine, ui.tokens.KEY_TAB, 0) == .Stay
+    assert stage.input.text() == "  /model"
+    assert stage.slash.matches.is_empty()
+    stage.write(" name high")
+    assert stage.slash.matches.is_empty()
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.Use { model: "name", effort: "high" })
+
+    for text in ["/missing", "/etc/hosts", "foo /lo", "/model ", "/l\ntask"] {
+        stage.write(text)
+        assert stage.slash.matches.is_empty()
+        assert stage.press(engine, 'c', ui.tokens.MOD_CTRL) == .Stay
+    }
+}
+
+test "editing refreshes the slash picker, and Escape only dismisses it" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.write("/l")
+    assert stage.press(engine, ui.tokens.KEY_DOWN, 0) == .Stay
+    assert stage.slash.picked == 1
+    assert stage.press(engine, 'o', 0) == .Stay
+    assert stage.slash.picked == 0
+    assert stage.press(engine, 'x', 0) == .Stay
+    assert stage.slash.matches.is_empty()
+    assert stage.press(engine, ui.tokens.KEY_BACKSPACE, 0) == .Stay
+    assert stage.slash.matches.len() == 2
+    assert stage.press(engine, ui.tokens.KEY_ESCAPE, 0) == .Stay
+    assert stage.slash.matches.is_empty()
+    assert stage.input.text() == "/lo"
+    assert !(engine.commands.try_recv() is .Ok(_))
+    assert stage.press(engine, ui.tokens.KEY_ENTER, ui.tokens.MOD_SHIFT) == .Stay
+    assert stage.input.text() == "/lo\n"
 }
 
 test "provider output survives the way into a session and back" {
@@ -24,9 +96,29 @@ test "provider output survives the way into a session and back" {
     }
     let events = to_events(answer)
     assert events[4] == magi.core.Event.Used { input: 7, cached: 3, output: 2 }
+    events.push(.ToolStep { call_id: "c1", tool: "read", detail: "README.md" })
     let items = to_items(events)
-    // Readable reasoning stays here.
+    // Readable reasoning and tool steps stay here.
     assert items == [answer.items[0].clone(), answer.items[2].clone(), answer.items[3].clone()]
+}
+
+test "the prompt status keeps its format in new, active, and reopened sessions" {
+    let scene = Scene.new(1, 0)
+    scene.hear(.Signal { signal: .Using { model: "test-model", effort: "" } })
+    assert scene.prompt_status() == "test-model (default) 0% cache, 0 in, 0 out"
+    scene.hear(.Signal { signal: .Using { model: "test-model", effort: "high" } })
+    scene.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+    assert scene.prompt_status() == "test-model (high) 0% cache, 0 in, 0 out"
+    let first = magi.core.Event.Used { input: 4096, cached: 3072, output: 20 }
+    let second = magi.core.Event.Used { input: 5120, cached: 0, output: 15 }
+    scene.hear(.Signal { signal: .Fact { event: first.clone() } })
+    assert scene.prompt_status() == "test-model (high) 75% cache, 4096 in, 20 out"
+    scene.hear(.Signal { signal: .Fact { event: second.clone() } })
+    assert scene.prompt_status() == "test-model (high) 0% cache, 5120 in, 35 out"
+    scene.hear(.Signal { signal: .Switched { events: [first, second] } })
+    assert scene.prompt_status() == "test-model (high) 0% cache, 5120 in, 35 out"
+    scene.hear(.Signal { signal: .Switched { events: [] } })
+    assert scene.prompt_status() == "test-model (high) 0% cache, 0 in, 0 out"
 }
 
 test "the book wraps finished blocks once and hides long results" {
@@ -38,16 +130,77 @@ test "the book wraps finished blocks once and hides long results" {
     book.lay(state, 9, false)
     assert book.rows[0] == Row { text: "> one two", ink: .User }
     assert book.rows[1] == Row { text: "  three", ink: .User }
-    assert book.rows[3] == Row { text: "+ cutting", ink: .Call }
+    assert book.done_blocks == 1
+    book.lay(state, 40, false)
+    let running_title = Row { text: "╭ TOOL #1 code_mode [running]", ink: .CallRunning }
+    assert book.rows.contains(running_title)
+    assert book.rows.contains(Row { text: "│ SCRIPT", ink: .CallLabel })
+    assert book.rows.contains(Row { text: "│   return 1", ink: .CallCode })
+
+    state.apply(.ToolStep { call_id: "c", tool: "read", detail: "README.md" })
+    book.lay(state, 40, false)
+    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md", ink: .Step }
     assert book.done_blocks == 1
 
     state.apply(.Returned { id: "c", output: "1\n2\n3\n4\n5\n6\n7", ok: true })
     state.apply(.TurnEnded { end: .Done })
     book.lay(state, 40, false)
     assert book.done_blocks == 2
-    assert book.rows[book.rows.len() - 1].text == "  | ... 3 more rows"
+    assert !book.rows.contains(running_title)
+    assert book.rows.contains(Row { text: "╭ TOOL #1 code_mode [ok]", ink: .Call })
+    assert book.rows.contains(Row { text: "│ RESULT", ink: .CallLabel })
+    assert book.rows[book.rows.len() - 1] == Row { text: "│   … 3 more rows  (Ctrl-O)", ink: .CallHint }
     book.lay(state, 40, true)
-    assert book.rows[book.rows.len() - 1].text == "  | 7"
+    assert book.rows[book.rows.len() - 1] == Row { text: "│   7", ink: .Output }
+}
+
+test "reopened tool cards keep step labels and distinguish errors from unfinished calls" {
+    let state = magi.core.State.replay([
+        .TurnStarted,
+        .Called { id: "a", name: "code_mode", args: "{}" },
+        .ToolStep { call_id: "a", tool: "bash", detail: "printf hello" },
+        .Returned { id: "a", output: "bad script", ok: false },
+        .Called { id: "b", name: "code_mode", args: "{}" },
+    ])
+    let book = Book {}
+    book.lay(state, 48, false)
+    assert book.rows == [
+        Row { text: "╭ TOOL #1 code_mode [error]", ink: .CallError },
+        Row { text: "│ ARGUMENTS", ink: .CallLabel },
+        Row { text: "│   {}", ink: .CallCode },
+        Row { text: "│ STEP bash printf hello", ink: .Step },
+        Row { text: "│ ERROR", ink: .Failure },
+        Row { text: "│   bad script", ink: .Failure },
+        Row { text: "", ink: .Blank },
+        Row { text: "╭ TOOL #2 code_mode [interrupted]", ink: .CallError },
+        Row { text: "│ ARGUMENTS", ink: .CallLabel },
+        Row { text: "│   {}", ink: .CallCode },
+    ]
+    for width in [1u64, 3, 8, 18] {
+        book.lay(state, width, false)
+        for row in book.rows { assert std.text.str_width(row.text) <= width }
+    }
+}
+
+test "headings and tool titles can wrap more narrowly than body text" {
+    let state = magi.core.State.new()
+    state.apply(.Said { role: .Assistant, text: "# a long heading\nThe body gets the full width." })
+    state.apply(.TurnStarted)
+    state.apply(.Called { id: "c", name: "code_mode", args: "{}" })
+    let book = Book {}
+    book.lay(state, 40, false)
+    assert book.rows[0].text == "# a long heading"
+    book.lay_widths(state, 40, 12, false)
+    let headings: u64 = 0
+    let titles: u64 = 0
+    for row in book.rows {
+        if row.ink.is_header() { assert std.text.str_width(row.text) <= 12 }
+        if row.ink == .Heading { headings += 1 }
+        if row.ink == .CallRunning { titles += 1 }
+        if row.ink == .Assistant { assert row.text == "The body gets the full width." }
+    }
+    assert headings > 1
+    assert titles > 1
 }
 
 test "scrolled text stays in place while new text arrives" {
@@ -93,6 +246,55 @@ test "the model list opens on the model in use and keeps the mark" {
     let .Ok(.ListModels) = try engine.commands.recv() else { assert false; return }
     let .Ok(sent) = try engine.commands.recv() else { assert false; return }
     assert sent == Command.Use { model: "a", effort: "" }
+}
+
+test "the effort picker marks the active level and submits only an effort" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.scene.hear(.Signal { signal: .Using { model: "b", effort: "high" } })
+    stage.write("/ef")
+    assert stage.press(engine, ui.tokens.KEY_TAB, 0) == .Stay
+    assert stage.input.text() == "/effort"
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert stage.scene.picking == .Effort
+    assert engine.commands.try_recv() is .Ok(.ListModels)
+    assert stage.scene.listing().rows.is_empty()
+    stage.scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "a", efforts: ["extra"] }, magi.core.Offer { name: "b", efforts: ["low", "high"] }] } })
+    assert stage.scene.listing().rows == ["default", "low", "high  (in use)"]
+    assert stage.scene.picked == 2
+    assert stage.press(engine, ui.tokens.KEY_UP, 0) == .Stay
+    stage.scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "b", efforts: ["high", "low"] }] } })
+    assert stage.scene.picked == 2
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.SetEffort { effort: "low" })
+    assert stage.scene.picking == .Nothing
+    assert stage.scene.state.model == "b"
+
+    assert stage.scene.submit("/effort", engine) == .Stay
+    assert engine.commands.try_recv() is .Ok(.ListModels)
+    assert stage.scene.picked == 1
+    stage.scene.move_pick(false)
+    stage.scene.choose(engine)
+    assert engine.commands.try_recv() is .Ok(.SetEffort { effort: "" })
+}
+
+test "the effort picker follows model changes and handles missing offers" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let scene = Scene.new(1, 4)
+    scene.hear(.Signal { signal: .Using { model: "a", effort: "high" } })
+    assert scene.submit("/effort", engine) == .Stay
+    scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "a", efforts: ["high"] }, magi.core.Offer { name: "b" }] } })
+    assert scene.picked == 1
+    scene.hear(.Signal { signal: .Using { model: "b", effort: "" } })
+    assert scene.listing().rows == ["default  (in use)"]
+    assert scene.picked == 0
+    scene.hear(.Signal { signal: .Models { list: [] } })
+    assert scene.listing().rows.is_empty()
+    assert scene.listing().empty == "No reasoning levels listed for this model."
+    scene.hear(.Signal { signal: .Problem { text: "no" } })
+    assert scene.picking == .Nothing
 }
 
 test "a failed request closes the model list, so its notice is visible" {

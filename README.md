@@ -82,6 +82,10 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | `/login`, `/logout` | Sign in or out |
 | `/model` | List the models and choose one |
 | `/model name [effort]` | Choose a model by name |
+| `/effort` | Choose a reasoning level for the current model |
+| `/effort level` | Set a level directly, or use `default` to reset |
+| `/skills` | Set the default and toggle which [skills](docs/usage.md#skills-and-settings) the agent sees |
+| `/settings` | Set additional [skill directories](docs/usage.md#skills-and-settings) |
 | `/quit` | Leave |
 
 | Key | Effect |

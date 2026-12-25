@@ -15,9 +15,9 @@ pub service Model {
     fn reply(history: [Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Vec<Event> fails { ModelError };
 }
 
-/// Runs one tool call. A failed call is an `Outcome`, because the model must see it.
+/// Runs one tool call and reports its steps synchronously. A failed call is an `Outcome`, because the model must see it.
 pub shareable service Tools {
-    fn run(id: str, name: str, args: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Outcome;
+    fn run(name: str, args: str, cancel: std.tasks.CancelToken, step: |str, str| -> ()) -> Outcome;
 }
 
 /// Saves events in order.
@@ -102,8 +102,18 @@ priv fn steps(
         if calls.is_empty() { return .Done }
         for call in move calls {
             if cancel.is_cancelled() { return .Cancelled }
-            let result = Tools.run(call.0, call.1, call.2, cancel, out)
+            let lost: Option<SaveError> = .None
+            let result = Tools.run(call.1, call.2, cancel, { (tool: str, detail: str) -> () =>
+                let event = Event.ToolStep { call_id: call.0.clone(), tool: tool.clone(), detail: detail.clone() }
+                // A journal error must not hide live progress or interrupt a tool mid-call.
+                if (try record(mut history, event.clone(), out)) is .Err(error) {
+                    let _ = out.send(.Fact { event: event.clone() })
+                    history.push(move event)
+                    lost = .Some(error.clone())
+                }
+            })
             record(mut history, .Returned { id: call.0.clone(), output: result.output.clone(), ok: result.ok }, out)?
+            if lost is .Some(error) { fail error.clone() }
         }
     }
     .Failed { message: "Stopped after $MAX_STEPS model steps." }

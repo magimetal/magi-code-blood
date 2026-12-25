@@ -5,7 +5,7 @@
 > [!WARNING]
 > Blood's TLS and cryptography are unaudited. Sign in at your own risk. To try the agent without an account, run the offline tests in [Quick Start](../README.md#quick-start).
 
-Type `/login`. magi-code opens the ChatGPT sign-in page in your browser and also shows its address. The browser returns to port 1455 on your computer, so that port must be free. Press Esc to cancel.
+Enter `/login` and submit it. magi-code opens the ChatGPT sign-in page in your browser and also shows its address. The browser returns to port 1455 on your computer, so that port must be free. Press Esc to cancel.
 
 `/logout` deletes the saved sign-in.
 
@@ -13,9 +13,13 @@ Type `/login`. magi-code opens the ChatGPT sign-in page in your browser and also
 
 Type a task and press Enter. Press Shift-Enter for a new line. Some terminals do not report Shift with Enter; use Alt-Enter there.
 
+Type `/` to see all slash commands above the prompt. Keep typing to filter by prefix, and use Up or Down to move the highlight. Enter or Tab fills in the highlighted command without running it. Press Enter again to run it, or add arguments first. Esc closes the picker without changing your text.
+
 You can send more prompts while a turn runs. They wait in order. Esc stops the running turn.
 
-The transcript shows the model's thoughts, each script, and each function that the script calls. Long scripts and results are shortened. Ctrl-O shows them in full.
+Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
+
+When there’s room, the prompt status shows the model, reasoning effort, cache percentage, and token counts: `gpt-6.2-sol (high) 75% cache, 4906 in, 20 out`. The cache percentage and `in` count are for the latest completed model request; `out` is the total for the session. A new session shows `0% cache, 0 in, 0 out`.
 
 In the desktop app, Command-V pastes. Command-C copies the last answer, or the sign-in address during a sign-in.
 
@@ -33,6 +37,12 @@ magi-code refuses a name or an effort that is not in the list. If it cannot get 
 
 `/model` waits for a running turn to end. Without a saved choice, the model is `gpt-6.2-sol`.
 
+## Change reasoning effort
+
+`/effort` opens a picker for the current model's supported reasoning levels. The current setting is highlighted. Choose with Up, Down and Enter, or click a level in the desktop app. Choose `default` to let the model use its own default.
+
+You can also type `/effort high` to set a supported level directly, or `/effort default` to clear the override. The change is saved and takes effect after the running turn without switching models.
+
 ## Sessions
 
 magi-code saves a session when you send its first prompt. `/sessions` lists the newest 50. Choose one with Up, Down and Enter, or click it in the desktop app. An old session continues in the directory where it started.
@@ -41,15 +51,40 @@ magi-code saves a session when you send its first prompt. `/sessions` lists the 
 
 Put an `AGENTS.md` in the directory where you start magi-code. Its text goes to the model with every request. If it is longer than 64 KiB, the middle is cut out.
 
+## Skills and settings
+
+magi-code discovers [Agent Skills](https://agentskills.io/specification) in this order:
+
+1. `.agents/skills` at the session's Git repository root, or in the session directory if it isn't in a Git repository.
+2. `~/.agents/skills`, even when `MAGI_CODE_BLOOD_HOME` is set.
+3. Additional directories from `/settings`, in the order listed.
+
+Each root can contain `<skill-name>/SKILL.md` or `<group>/<skill-name>/SKILL.md`. A valid descriptor has YAML frontmatter with `name` (matching its directory) and `description`. The first valid skill with a given name wins. Only names, descriptions and paths go into the system prompt; the model reads the full file when it needs the skill. Discovery runs again for each new turn. Invalid or unreadable descriptors are skipped, and the prompt catalog is capped at 32 KiB.
+
+Open `/skills` to choose which discovered skills magi-code shows the agent. Use Up and Down to select a row, then Enter to toggle it. In the desktop app, you can also click a row to toggle it. Esc closes the picker.
+
+- **Default for all skills** starts on. Turn it off to hide every skill without an individual override, including newly discovered skills.
+- Toggling an individual skill saves an override. Overrides stay in place when the default changes. Press Backspace on a skill to make it follow the default again.
+
+Changes save automatically and apply to subsequent turns. The picker lists skills available in the current session's directory; preferences are saved by skill name and shared across sessions. Disabled skills are omitted from the system prompt's skill list. This does not block file access or remove skill content already in the conversation.
+
+Open `/settings` to edit **Additional skill directories**. Enter adds a line. Enter one absolute or `~/` path per line, including paths with spaces. Save with Ctrl-S (or Command-S or the Save button on desktop). Esc discards unsaved edits; an empty list removes the extra roots. A submitted save runs in the engine's command queue and applies to subsequent turns.
+
 ## Files
 
 | Path | Content |
 | --- | --- |
 | `~/.magi-code-blood/auth.json` | Sign-in tokens, readable only by you |
-| `~/.magi-code-blood/settings.json` | Model and effort |
+| `~/.magi-code-blood/settings.json` | Model, effort, skill preferences, and additional skill directories |
 | `~/.magi-code-blood/sessions/*.jsonl` | One file for each session |
 
-Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain your prompts, the scripts and their results in plain text.
+Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain your prompts, scripts, and results in plain text. New tool steps are saved as one `ToolStep` record per line, with the call ID, function name, and file path or first line of the shell command. Those steps also appear when you reopen a session. Older sessions did not record individual steps.
+
+For example, to find file reads across saved sessions:
+
+```sh
+grep -F '"ToolStep"' ~/.magi-code-blood/sessions/*.jsonl | grep -F '"tool":"read"'
+```
 
 ## Remove the gap above the blood
 

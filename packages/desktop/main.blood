@@ -67,6 +67,8 @@ priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         if w.font(PLAIN_FACE, "Menlo", 0) && w.font(BOLD_FACE, "Menlo", 3) { d.faces = Faces { plain: PLAIN_FACE, bold: BOLD_FACE } }
         let ten = w.measure_text("MMMMMMMMMM", TEXT_PT, d.faces.plain, "")
         if ten > 0.0 { d.cell = ten / 10.0 }
+        let title = w.measure_text("MMMMMMMMMM", HEADER_PT, d.faces.bold, "")
+        if title > 0.0 { d.header_cell = title / 10.0 }
     })
     r.send(mut d, ui.app.MAIN, .Focus, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
 }
@@ -100,7 +102,7 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
         let pumper = fork { run_pump(signals, inbox, host) }
         loop {
             while (inbox.try_recv()) is .Ok(beat) {
-                desk.stage.scene.hear(beat)
+                desk.stage.hear(beat)
                 if beat is .Tick { desk.blood.step(magi.app.TICK_MS, desk.stage.scene.pool.pace()) }
                 r.invalidate(ui.app.MAIN)
             }

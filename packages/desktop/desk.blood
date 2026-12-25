@@ -1,13 +1,15 @@
 namespace magi.desktop
 
-/// The size of the text in points, and the height of its rows.
-const TEXT_PT: f32 = 13.0
-const LINE: f32 = 19.0
+/// Type sizes and row heights in points.
+const TEXT_PT: f32 = 14.0
+const HEADER_PT: f32 = 18.0
+const LINE: f32 = 22.0
+const HEADER_LINE: f32 = 28.0
 /// Free space at the left and right edges.
-const EDGE: f32 = 20.0
-const STATUS_H: f32 = 30.0
+const EDGE: f32 = 24.0
+const STATUS_H: f32 = 34.0
 /// Frame and padding around the prompt.
-const PROMPT_PAD: f32 = 10.0
+const PROMPT_PAD: f32 = 12.0
 /// Most rows of the prompt box.
 const MAX_PROMPT_ROWS: u64 = 8
 
@@ -26,6 +28,7 @@ priv enum Msg {
     Wheel { points: f32 },
     /// A click on a row of the open list.
     Raise { index: u64 },
+    SettingsAction { save: bool },
 }
 
 /// What needs the clipboard. The window does it between two turns.
@@ -38,7 +41,8 @@ priv struct Desk {
     priv width: f32
     priv height: f32
     /// Width of one character.
-    priv cell: f32 = 8.0
+    priv cell: f32 = 8.5
+    priv header_cell: f32 = 11.0
     priv faces: Faces = Faces {}
     priv from: u64 = 0
     priv to: u64 = 0
@@ -53,32 +57,70 @@ priv struct Desk {
     priv blood_image: ui.ImageId = ui.ImageId.none()
 }
 
-priv fn columns(d: Desk) -> u64 { std.num.max<f32>((d.width - 2.0 * EDGE) / d.cell, 1.0).to_u64() }
+priv fn book_width(d: Desk) -> f32 { d.width - 2.0 * EDGE }
+priv fn prompt_width(d: Desk) -> f32 { book_width(d) - 2.0 * PROMPT_PAD - 3.0 }
+priv fn cells_in(width: f32, cell: f32) -> u64 { std.num.max<f32>(width / cell, 1.0).to_u64() }
+
+priv fn transcript_line(kind: magi.app.Ink) -> f32 { if kind.is_header() { HEADER_LINE } else { LINE } }
+
+/// Fit whole rows from the scroll anchor, clamping to a full page at the top.
+priv fn transcript_window(rows: [magi.app.Row], back: u64, room: f32) -> (u64, u64) {
+    let end = rows.len().saturating_sub(back)
+    if room <= 0.0 { return (end, end) }
+    let first = end
+    let left = room
+    while first > 0 {
+        let height = transcript_line(rows[first - 1].ink)
+        if height > left { break }
+        left -= height
+        first -= 1
+    }
+    if first > 0 { return (first, end) }
+
+    let last: u64 = 0
+    left = room
+    while last < rows.len() {
+        let height = transcript_line(rows[last].ink)
+        if height > left { break }
+        left -= height
+        last += 1
+    }
+    (0, last)
+}
 
 /// Never less than the title bar, because the window buttons lie over it.
 priv fn blood_height(d: Desk) -> f32 { if d.height >= 560.0 { 110.0 } else if d.height >= 340.0 { 48.0 } else { 32.0 } }
 
 priv fn shown_prompt_rows(d: Desk) -> u64 { std.num.clamp<u64>(d.prompt.rows.len(), 1, MAX_PROMPT_ROWS) }
 
-priv fn transcript_height(d: Desk) -> f32 {
+priv fn space_above_status(d: Desk) -> f32 {
     let link = if d.link.is_empty() { 0.0 } else { (d.link.len() + 1).to_f32() * LINE }
     let prompt = shown_prompt_rows(d).to_f32() * LINE + 2.0 * PROMPT_PAD + EDGE
     std.num.max<f32>(d.height - blood_height(d) - STATUS_H - prompt - link, 0.0)
 }
 
+priv fn slash_rows(d: Desk, room: f32) -> u64 {
+    if d.stage.scene.picking != .Nothing || !d.composing.is_empty() { return 0 }
+    std.num.min<u64>((room / LINE).to_u64(), d.stage.slash.matches.len())
+}
+
 /// Brings everything that depends on the size up to date. Drawing only reads.
 priv fn arrange(mut d: Desk) {
-    let wide = columns(d)
+    let wide = cells_in(book_width(d), d.cell)
     let text = d.stage.input.text()
     let caret = d.stage.input.caret()
-    if !d.composing.is_empty() {
+    if !d.composing.is_empty() && d.stage.scene.picking != .Settings {
         text = "${text[..caret]}${d.composing}${text[caret..]}"
         caret += d.composing.len()
     }
-    d.prompt = lay_prompt(text, caret, std.num.max<u64>(wide.saturating_sub(3), 1))
+    d.prompt = lay_prompt(text, caret, cells_in(prompt_width(d), d.cell))
     let url = d.stage.scene.state.sign_in_url.clone()
     d.link = if url.is_empty() { [] } else { lay_prompt(url, 0, wide).rows }
-    let (from, to) = d.stage.scene.window(wide, (transcript_height(d) / LINE).to_u64())
+    let available = space_above_status(d)
+    let room = available - slash_rows(d, available).to_f32() * LINE
+    d.stage.scene.lay_book(wide, cells_in(book_width(d), d.header_cell))
+    let (from, to) = transcript_window(d.stage.scene.book.rows, d.stage.scene.back, room)
+    d.stage.scene.back = d.stage.scene.book.rows.len() - to
     d.from = from
     d.to = to
 }
@@ -107,10 +149,15 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
+        .SettingsAction { save } => {
+            let code = if save { 's' } else { ui.tokens.KEY_ESCAPE }
+            let _ = d.stage.press(engine, code, if save { ui.tokens.MOD_SUPER } else { 0 })
+            cmds.focus(ui.key("root"))
+        }
         .Raise { index } => {
             d.stage.scene.picked = index
             d.stage.scene.choose(engine)
-            // The click gave the keys to the row, and the row is gone now.
+            // Restore keyboard navigation after the click.
             cmds.focus(ui.key("root"))
         }
     }
@@ -119,6 +166,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
 
 /// The text that Command-C copies: the sign-in address, or else the last answer.
 priv fn copied(d: Desk) -> str {
+    if d.stage.scene.picking == .Settings { return d.stage.settings.input.text() }
     let t = d.stage.scene.state
     if !t.sign_in_url.is_empty() { return t.sign_in_url.clone() }
     let last = ""
@@ -129,8 +177,8 @@ priv fn copied(d: Desk) -> str {
 priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
         .Key { key, .. } => {
-            // Tab and function keys are not bound in the shared editor.
-            if key is .Tab || key is .F { .. } { return .Pass }
+            // Function keys are not bound in the shared editor.
+            if key is .F { .. } { return .Pass }
             let .Some(chord) = ui.KeyChord.from_key_in(key, e.mods) else { return .Pass }
             .Send(.Key { code: chord.key_code, mods: chord.mods.to_u8() })
         }

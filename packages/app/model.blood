@@ -1,8 +1,10 @@
 namespace magi.app
 
+priv const DEFAULT_MODEL: str = "gpt-6.2-sol"
+
 /// Which model answers. `effort` is empty for the default of the model.
 @derive(Eq, Show, std.Json)
-pub struct Choice { pub model: str = "gpt-6.2-sol", pub effort: str = "" }
+pub struct Choice { pub model: str = DEFAULT_MODEL, pub effort: str = "" }
 
 /// Why the server would refuse this choice, or `None` when it offers the model with that effort.
 priv fn refusal(offers: [magi.core.Offer], wanted: Choice) -> Option<str> {
@@ -24,7 +26,7 @@ priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
             .Returned { id, output, .. } => items.push(.Output { id: id.clone(), text: output.clone() })
-            .Opened { .. } | .TurnStarted | .Thought { .. } | .Used { .. } | .TurnEnded { .. } => {}
+            .Opened { .. } | .TurnStarted | .Thought { .. } | .ToolStep { .. } | .Used { .. } | .TurnEnded { .. } => {}
         }
     }
     items

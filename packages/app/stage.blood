@@ -1,20 +1,132 @@
 namespace magi.app
 
+/// Slash commands matching the prompt, with one row marked for completion.
+pub struct SlashPicker {
+    pub matches: Vec<Help> = []
+    pub picked: u64 = 0
+    priv start: u64 = 0
+}
+
+/// The rows that fit, keeping the marked command in view.
+pub fn SlashPicker.window(p: SlashPicker, rows: u64) -> (u64, u64) {
+    let first = (p.picked + 1).saturating_sub(rows)
+    (first, std.num.min<u64>(first + rows, p.matches.len()))
+}
+
+/// The draft is separate from the chat prompt and from settings accepted by the worker.
+pub struct SettingsPanel {
+    pub input: tui.TextInputState
+    pub error: str = ""
+    priv dirs: Option<Vec<str>> = .None
+    priv saving: bool = false
+}
+
+pub fn SettingsPanel.hint(p: SettingsPanel) -> str {
+    if p.saving { return "Saving settings…" }
+    if p.dirs.is_none() { return "Loading settings…" }
+    "One absolute or ~/ path per line. Ctrl-S saves; Esc closes."
+}
+
+priv fn SettingsPanel.reset(mut p: SettingsPanel) {
+    p.input.clear()
+    p.error = ""
+    if p.dirs is .Some(dirs) { let _ = p.input.paste(std.text.join(dirs, "\n")) }
+}
+
+priv fn read_skill_dirs(text: str) -> Result<Vec<str>, str> {
+    let dirs: Vec<str> = []
+    let row: u64 = 0
+    for line in text.split_views("\n") {
+        row += 1
+        let path = line.trim_view().to_owned()
+        if path.is_empty() { continue }
+        let valid = path.starts_with("~/") || std.path.OsPath.from_str(path).is_absolute()
+        if !valid { return .Err("Line $row: use an absolute path or start with ~/.") }
+        if !dirs.contains(path) { dirs.push(move path) }
+    }
+    .Ok(dirs)
+}
+
 /// The scene and the prompt under it. Every front end sends its keys here, so all of them obey the same keys.
 pub struct Stage {
     pub scene: Scene
     pub input: tui.TextInputState
+    pub slash: SlashPicker = SlashPicker {}
+    pub settings: SettingsPanel
 }
 
-pub fn Stage.new(seed: u64, drips: u64) -> Stage { Stage { scene: Scene.new(seed, drips), input: tui.TextInputState.multiline() } }
+pub fn Stage.new(seed: u64, drips: u64) -> Stage {
+    Stage { scene: Scene.new(seed, drips), input: tui.TextInputState.multiline(), settings: SettingsPanel { input: tui.TextInputState.multiline() } }
+}
+
+/// Settings acknowledgements never become durable session events.
+pub fn Stage.hear(mut s: Stage, beat: Beat) {
+    match beat {
+        .Signal { signal: .SkillDirs { dirs, saved } } => {
+            s.settings.dirs = .Some(dirs.clone())
+            s.settings.saving = false
+            if s.scene.picking == .Settings {
+                if saved { s.scene.picking = .Nothing }
+                else { s.settings.reset() }
+            }
+        }
+        .Signal { signal: .SkillDirsFailed { text } } => {
+            s.settings.saving = false
+            if s.scene.picking == .Settings { s.settings.error = text.clone() }
+            else { s.scene.hear(beat) }
+        }
+        _ => s.scene.hear(beat)
+    }
+}
+
+priv fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
+    let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
+    if code == ui.tokens.KEY_ESCAPE || (ctrl && code == 'c') {
+        s.scene.picking = .Nothing
+        return
+    }
+    if s.settings.saving || s.settings.dirs.is_none() { return }
+    if code == 's' && (mods & (ui.tokens.MOD_CTRL | ui.tokens.MOD_SUPER)) != 0 {
+        match read_skill_dirs(s.settings.input.text()) {
+            .Ok(dirs) => {
+                s.settings.error = ""
+                s.settings.saving = true
+                engine.send(.SaveSkillDirs { dirs })
+            }
+            .Err(message) => s.settings.error = message
+        }
+        return
+    }
+    // Newline is literal in the settings editor, not a submit.
+    let input_mods = if code == ui.tokens.KEY_ENTER && mods == 0 { ui.tokens.MOD_SHIFT } else { mods }
+    if s.settings.input.handle_key(tui.KeyEvent { code, mods: input_mods }) == .Changed { s.settings.error = "" }
+}
+
+/// Only offer commands while the prompt contains a command prefix, not its arguments.
+priv fn Stage.refresh_slash(mut s: Stage) {
+    s.slash = SlashPicker {}
+    let text = s.input.text()
+    let prefix = text.trim()
+    // Leading whitespace is fine, as in read_entry, but trailing whitespace starts arguments.
+    if !prefix.starts_with("/") || !text.ends_with(prefix) { return }
+    s.slash.start = text.len() - prefix.len()
+    for help in slash_commands() {
+        if help.name.starts_with(prefix) { s.slash.matches.push(help.clone()) }
+    }
+}
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+    if s.scene.picking == .Settings {
+        s.press_settings(engine, code, mods)
+        return .Stay
+    }
     let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
     if ctrl && code == 'c' {
         // The first press clears or stops. With nothing left to stop, it quits.
         if !s.input.is_empty() {
             s.input.clear()
+            s.slash = SlashPicker {}
             return .Stay
         }
         if s.scene.picking != .Nothing || s.scene.state.running || !s.scene.state.sign_in_url.is_empty() {
@@ -31,6 +143,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
         if code == ui.tokens.KEY_UP { s.scene.move_pick(false) }
         if code == ui.tokens.KEY_DOWN { s.scene.move_pick(true) }
         if code == ui.tokens.KEY_ENTER { s.scene.choose(engine) }
+        if s.scene.picking == .Skills && code == ui.tokens.KEY_BACKSPACE && mods == 0 { s.scene.change_skill(engine, true) }
         if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
         return .Stay
     }
@@ -38,19 +151,45 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
         s.scene.scroll(code == ui.tokens.KEY_PAGE_UP, 10)
         return .Stay
     }
+    let modifiers = ui.tokens.MOD_SHIFT | ui.tokens.MOD_ALT | ui.tokens.MOD_CTRL | ui.tokens.MOD_SUPER
+    if !s.slash.matches.is_empty() && (mods & modifiers) == 0 {
+        match code {
+            ui.tokens.KEY_UP => { s.slash.picked = s.slash.picked.saturating_sub(1); return .Stay }
+            ui.tokens.KEY_DOWN => {
+                s.slash.picked = std.num.min<u64>(s.slash.picked + 1, s.slash.matches.len() - 1)
+                return .Stay
+            }
+            ui.tokens.KEY_ENTER | ui.tokens.KEY_TAB => {
+                let name = s.slash.matches[s.slash.picked].name.clone()
+                let _ = s.input.replace_range(s.slash.start, s.input.text().len(), name)
+                s.slash = SlashPicker {}
+                return .Stay
+            }
+            ui.tokens.KEY_ESCAPE => { s.slash = SlashPicker {}; return .Stay }
+            _ => {}
+        }
+    }
     match s.input.handle_key(tui.KeyEvent { code, mods }) {
         .Submit => {
             let line = s.input.text()
             s.input.clear()
-            s.scene.submit(line, engine)
+            s.slash = SlashPicker {}
+            let next = s.scene.submit(line, engine)
+            if s.scene.picking == .Settings { s.settings.reset() }
+            next
         }
         .Cancel => {
             s.scene.escape(engine)
             .Stay
         }
-        .None | .Changed => .Stay
+        .Changed => { s.refresh_slash(); .Stay }
+        .None => .Stay
     }
 }
 
 /// Puts typed or pasted text at the caret. An open list takes no text.
-pub fn Stage.write(mut s: Stage, text: str) { if s.scene.picking == .Nothing { let _ = s.input.paste(text) } }
+pub fn Stage.write(mut s: Stage, text: str) {
+    if s.scene.picking == .Settings {
+        if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.error = "" }
+    } else if s.scene.picking == .Nothing && s.input.paste(text) { s.refresh_slash() }
+}

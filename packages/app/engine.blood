@@ -39,7 +39,7 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
-    if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let _ = e.commands.send(command.clone())
 }
@@ -148,10 +148,12 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
-    let choice = setup.load_choice()
+    let settings = load_settings(setup)
+    let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let offers: Vec<magi.core.Offer> = []
     let desk = Desk.fresh(setup.cwd)
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+    tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
     tell(out, .Switched { events: desk.history.clone() })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
@@ -161,7 +163,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Send { text } => {
                 let .Some(source) = e.begin() else { return }
                 defer std.tasks.CancelSource.close(move source)
-                e.turn(setup, choice, mut desk, text, source.token(), out)
+                e.turn(setup, choice, settings, mut desk, text, source.token(), out)
                 e.rest()
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
@@ -193,15 +195,48 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if (try ask_offers(setup, mut offers, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
                 e.rest()
             }
-            .Use { model, effort } => {
+            .ListSkills => tell_skills(setup, desk.cwd, settings, out)
+            .ConfigureSkills { change } => {
+                let next = settings.clone()
+                apply_skill_change(mut next.skill_policy, change)
+                if (try save_settings(setup, next)) is .Err(_) {
+                    tell(out, .SkillChangeFailed { text: "Could not save skill preferences." })
+                } else {
+                    settings = move next
+                    tell_skills(setup, desk.cwd, settings, out)
+                }
+            }
+            .SaveSkillDirs { dirs } => {
+                let next = settings.clone()
+                next.skill_dirs = dirs.clone()
+                if (try save_settings(setup, next)) is .Err(_) {
+                    tell(out, .SkillDirsFailed { text: "Could not save skill directories." })
+                } else {
+                    settings = move next
+                    tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: true })
+                }
+            }
+            .Use { .. } | .SetEffort { .. } => {
+                let reset = command is .SetEffort { effort: "" }
+                let wanted = match command {
+                    .Use { model, effort } => Choice { model, effort }
+                    // Resolve the model when the command runs, after earlier changes in the queue.
+                    .SetEffort { effort } => Choice { model: choice.model.clone(), effort }
+                    _ => continue
+                }
                 let .Some(source) = e.begin() else { return }
                 defer std.tasks.CancelSource.close(move source)
-                let wanted = Choice { model, effort }
-                let offered = is_offered(setup, wanted, mut offers, source.token(), out)
+                // The default needs no model list, even offline.
+                let offered = if source.is_cancelled() {
+                    tell(out, .Problem { text: "Stopped. The selection did not change." })
+                    false
+                } else { reset || is_offered(setup, wanted, mut offers, source.token(), out) }
                 e.rest()
                 if !offered { continue }
                 choice = move wanted
-                if (try std.sys.Fs.write_atomic(setup.settings(), std.json.encode(choice))) is .Err(_) {
+                settings.model = choice.model.clone()
+                settings.effort = choice.effort.clone()
+                if (try save_settings(setup, settings)) is .Err(_) {
                     tell(out, .Problem { text: "The model choice is not saved." })
                 }
                 tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
@@ -210,12 +245,17 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     }
 }
 
-priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn tell_skills(setup: Setup, cwd: str, settings: Settings, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+    let skills = discover_skills(cwd, setup.user_home, settings.skill_dirs)
+    tell(out, .Skills { catalog: skill_catalog(skills, settings.skill_policy) })
+}
+
+priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, settings: Settings, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     let path = magi.core.session_path(setup.sessions(), desk.id)
     provide {
         magi.core.Journal.File(path)
         magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone())
-        Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd), desk.id.clone())
+        Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
     } {
         if !desk.saved {
             if (try magi.core.Journal.append(desk.history[0])) is .Err(e) { tell(out, .Problem { text: "Session not saved: ${e.message}" }) } else { desk.saved = true }
@@ -239,12 +279,13 @@ priv fn is_offered(setup: Setup, wanted: Choice, mut offers: Vec<magi.core.Offer
     match (try ask_offers(setup, mut offers, cancel, out)) {
         .Ok(_) => {}
         .Err(.Cancelled) => {
-            tell(out, .Problem { text: "Stopped. The model did not change." })
+            tell(out, .Problem { text: "Stopped. The selection did not change." })
             return false
         }
         .Err(failure) => {
-            // Without a list the user must still be able to change the model.
-            tell(out, .Problem { text: "${wanted.model} is set but not checked. ${failure.text()}" })
+            // Without a list the user must still be able to change the selection.
+            let label = "${wanted.model} ${wanted.effort}".trim()
+            tell(out, .Problem { text: "$label is set but not checked. ${failure.text()}" })
             return true
         }
     }

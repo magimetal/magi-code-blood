@@ -18,9 +18,12 @@ priv fn row_look(kind: magi.app.Ink) -> (u32, bool) {
         .Blank | .Assistant => (magi.app.BONE, false)
         .User => (magi.app.BONE, true)
         .Heading => (magi.app.ARTERY, true)
-        .Code => (magi.app.GOLD, false)
-        .Thought | .Step | .Output => (magi.app.ASH, false)
-        .Call => (magi.app.BLOOD, true)
+        .Code | .CallCode => (magi.app.GOLD, false)
+        .Thought | .CallHint => (magi.app.ASH, false)
+        .Output | .Step => (magi.app.BONE, false)
+        .Call => (magi.app.BONE, true)
+        .CallRunning | .CallLabel => (magi.app.GOLD, true)
+        .CallError => (magi.app.ARTERY, true)
         .Failure | .Notice => (magi.app.ARTERY, false)
     }
 }
@@ -47,10 +50,11 @@ priv fn draw_welcome(mut v: ui.View<Msg>, d: Desk, height: f32) {
         let quiet = v.style(ui.Style { color: .Some(ink(magi.app.ASH)), font: mono(d.faces, false) })
         let name = v.style(ui.Style { color: .Some(ink(magi.app.ARTERY)), font: mono(d.faces, true) })
         let commands = magi.app.slash_commands()
+        let menu_width = std.num.min<f32>(book_width(d), 54.0 * d.cell)
         for i in 0..commands.len() {
-            v.row_ix(i, ui.Box { w: .Fixed(355.0) }) { mut v =>
-                v.text_box("name", commands[i].name, .Fixed(110.0), .Fixed(LINE), name)
-                v.text_box("about", commands[i].about, .Fixed(245.0), .Fixed(LINE), quiet)
+            v.row_ix(i, ui.Box { w: .Fixed(menu_width) }) { mut v =>
+                v.text_box("name", commands[i].name, .Fixed(13.0 * d.cell), .Fixed(LINE), name)
+                v.text_box("about", commands[i].about, .Fill, .Fixed(LINE), quiet)
             }
         }
         let place = v.style(ui.Style { color: .Some(ink(magi.app.ASH)), font: mono(d.faces, false) })
@@ -74,8 +78,29 @@ priv fn draw_status(mut v: ui.View<Msg>, d: Desk) {
         }
         // A narrow window keeps the words and drops the numbers.
         if d.width >= 640.0 {
-            v.text("model", "${t.model} ${t.effort}".trim(), quiet)
-            v.text("tokens", "${t.input_tokens} in ${t.output_tokens} out", quiet)
+            v.text("prompt-status", scene.prompt_status(), quiet)
+        }
+    }
+}
+
+priv fn draw_slash(mut v: ui.View<Msg>, d: Desk, rows: u64) {
+    let picker = d.stage.slash
+    let (from, to) = picker.window(rows)
+    let frame = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.SCAB)), border_w: 1.0, radius: 9.0 })
+    let highlight = v.style(ui.Style { bg: .Some(ink(magi.app.SCAB)), radius: 5.0 })
+    let wide = d.width - 2.0 * (EDGE + PROMPT_PAD)
+    let cells = (wide / d.cell).to_u64()
+    v.col("slash-edge", ui.Box { pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+        v.col("slash", ui.Box { style: frame, pad: ui.Insets.xy(PROMPT_PAD, 0.0) }) { mut v =>
+            for i in from..to {
+                let help = picker.matches[i]
+                let marked = i == picker.picked
+                let text = "${if marked { ">" } else { " " }} ${help.name}  ${help.about}"
+                let style = text_style(mut v, d.faces, if marked { magi.app.BONE } else { magi.app.ASH }, marked)
+                v.row_ix(i, ui.Box { h: .Fixed(LINE), style: if marked { highlight } else { ui.StyleId.none() } }) { mut v =>
+                    line(mut v, "t", text[..ui.tokens.wrap_break(text, 0, text.len(), cells).end], wide, style)
+                }
+            }
         }
     }
 }
@@ -85,7 +110,7 @@ priv fn draw_prompt(mut v: ui.View<Msg>, d: Desk) {
     let first = (d.prompt.row + 1).saturating_sub(rows)
     let glow = ui.Color.mix_srgb(ink(magi.app.SCAB), ink(magi.app.BLOOD), d.stage.scene.pool.breath())
     let frame = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(glow), border_w: 1.5, radius: 9.0 })
-    let wide = d.width - 2.0 * EDGE - 2.0 * PROMPT_PAD - 3.0
+    let wide = prompt_width(d)
     v.col("prompt-edge", ui.Box { pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: EDGE } }) { mut v =>
         v.stack("prompt", ui.Box { h: .Fixed(rows.to_f32() * LINE + 2.0 * PROMPT_PAD), style: frame, pad: ui.Insets.all(PROMPT_PAD) }) { mut v =>
             // The caret stands in the gap before a letter, not on it.
@@ -119,7 +144,7 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
             let hint = text_style(mut v, d.faces, magi.app.ASH, false)
             line(mut v, "hint", list.hint, inner, hint)
             let count = list.rows.len()
-            if count == 0 {
+            if count == 0 && !list.empty.is_empty() {
                 let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
                 line(mut v, "none", list.empty, inner, quiet)
             }
@@ -140,6 +165,64 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
     }
 }
 
+priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
+    let panel = d.stage.settings
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.78)) })
+    let wide = d.width * 0.86
+    let inner = wide - 32.0
+    let text_w = inner - 20.0
+    let text = panel.input.text()
+    let caret = panel.input.caret()
+    if !d.composing.is_empty() {
+        text = "${text[..caret]}${d.composing}${text[caret..]}"
+        caret += d.composing.len()
+    }
+    let prompt = lay_prompt(text, caret, cells_in(text_w, d.cell))
+    let max_rows = std.num.clamp(cells_in(d.height - 176.0, LINE), 1u64, 10u64)
+    let rows = std.num.clamp(prompt.rows.len(), 1u64, max_rows)
+    let first = (prompt.row + 1).saturating_sub(rows)
+    v.col("settings-shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
+        v.col("settings", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(16.0), gap: 4.0 }) { mut v =>
+            let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
+            let label = text_style(mut v, d.faces, magi.app.BONE, true)
+            let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
+            line(mut v, "title", "SETTINGS", inner, head)
+            line(mut v, "label", "Additional skill directories", inner, label)
+            let hint = if panel.error.is_empty() { panel.hint() } else { panel.error.clone() }
+            let end = ui.tokens.wrap_break(hint, 0, hint.len(), cells_in(inner, d.cell)).end
+            line(mut v, "hint", hint[..end], inner, if panel.error.is_empty() { quiet } else { head })
+            let editor = v.style(ui.Style { bg: .Some(ink(magi.app.NIGHT)), border: .Some(ink(magi.app.SCAB)), border_w: 1.0, radius: 6.0 })
+            v.stack("editor", ui.Box { h: .Fixed(rows.to_f32() * LINE + 16.0), style: editor, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                v.col("rows", ui.Box {}) { mut v =>
+                    let style = text_style(mut v, d.faces, magi.app.BONE, false)
+                    for i in first..std.num.min(first + rows, prompt.rows.len()) {
+                        v.row_ix(i, ui.Box {}) { mut v =>
+                            line(mut v, "t", if text.is_empty() { "No extra directories" } else { prompt.rows[i] }, text_w, if text.is_empty() { quiet } else { style })
+                        }
+                    }
+                }
+                let place = ui.Insets { left: prompt.column.to_f32() * d.cell, top: (prompt.row - first).to_f32() * LINE + 1.0, right: 0.0, bottom: 0.0 }
+                v.col("caret-place", ui.Box { pad: place }) { mut v =>
+                    let style = v.style(ui.Style { bg: .Some(ink(magi.app.ARTERY)) })
+                    v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE - 3.0), style })
+                }
+            }
+            let button = v.style(ui.Style { bg: .Some(ink(magi.app.SCAB)), hover_bg: .Some(ink(magi.app.BLOOD)), radius: 5.0 })
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.row("save", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    v.on_click(.SettingsAction { save: true })
+                    v.text("text", "Save", label)
+                }
+                v.row("close", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    v.on_click(.SettingsAction { save: false })
+                    v.text("text", "Close", label)
+                }
+            }
+        }
+    }
+}
+
 priv fn draw(d: Desk, mut v: ui.View<Msg>) {
     let scene = d.stage.scene
     let night = v.style(ui.Style { bg: .Some(ink(magi.app.NIGHT)) })
@@ -147,18 +230,25 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
         // The blood runs down the whole window behind the page.
         v.image("blood", ui.Size { w: d.blood.cols.to_f32() * gore.CELL, h: d.blood.rows.to_f32() * gore.CELL }, d.blood_image)
         v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: blood_height(d), right: 0.0, bottom: 0.0 } }) { mut v =>
-            let room = transcript_height(d)
-            if d.to == 0 {
+            let available = space_above_status(d)
+            let rows = slash_rows(d, available)
+            let room = available - rows.to_f32() * LINE
+            if scene.book.rows.is_empty() {
                 draw_welcome(mut v, d, room)
             } else {
-                let wide = d.width - 2.0 * EDGE
+                let wide = book_width(d)
                 v.col("book", ui.Box { h: .Fixed(room), pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
                     for i in d.from..d.to {
                         let row = scene.book.rows[i]
                         let (hex, bold) = row_look(row.ink)
-                        let back = if row.ink == .User { v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)) }) } else { ui.StyleId.none() }
-                        let style = text_style(mut v, d.faces, hex, bold)
-                        v.row_ix(i - d.from, ui.Box { h: .Fixed(LINE), style: back }) { mut v => line(mut v, "t", row.text, wide, style) }
+                        // Leave the blood visible through the transcript, including tool cards.
+                        let style = if row.ink.is_header() {
+                            v.style(ui.Style { color: .Some(ink(hex)), font: ui.Font.sized(HEADER_PT, d.faces.bold), skip_text_measure: true })
+                        } else { text_style(mut v, d.faces, hex, bold) }
+                        let height = transcript_line(row.ink)
+                        v.row_ix(i - d.from, ui.Box { h: .Fixed(height) }) { mut v =>
+                            v.text_box("t", if row.text.is_empty() { " " } else { row.text }, .Fixed(wide), .Fixed(height), style)
+                        }
                     }
                 }
             }
@@ -172,9 +262,11 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                 }
             }
             draw_status(mut v, d)
+            if rows > 0 { draw_slash(mut v, d, rows) }
             draw_prompt(mut v, d)
         }
-        if scene.picking != .Nothing { draw_list(mut v, d) }
+        if scene.picking == .Settings { draw_settings(mut v, d) }
+        else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
     v.on_input({ move e => on_input(move e) })
 }

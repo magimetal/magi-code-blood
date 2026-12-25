@@ -75,16 +75,14 @@ priv fn readable(json: str) -> str {
 
 /// Runs scripts with `cwd` as the working directory. `program` is as in `codemode.Options`.
 pub layer CodeMode(cwd: str, program: str): magi.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    fn run(id: str, name: str, args: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Outcome {
+    fn run(name: str, args: str, cancel: std.tasks.CancelToken, step: |str, str| -> ()) -> magi.core.Outcome {
         if name != TOOL_NAME { return magi.core.Outcome { output: "Unknown tool $name. Use $TOOL_NAME.", ok: false } }
         let code = try { std.json.Cursor.new(args).field("code")?.as_str()? } catch {
             std.json.Bad { .. } => return magi.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
         }
         let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
-            serve(cwd, function, values, cancel, { (tool: str, detail: str) -> () =>
-                let _ = out.send(.Stream { flow: .Step { call_id: id.clone(), tool: tool.clone(), detail: detail.clone() } })
-            })
+            serve(cwd, function, values, cancel, { (tool: str, detail: str) -> () => step(tool, detail) })
         })
         match end {
             .Done { value, logs } => magi.core.Outcome { output: report(logs, readable(value)), ok: true }

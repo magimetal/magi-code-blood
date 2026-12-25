@@ -1,0 +1,171 @@
+namespace magi.app
+
+priv fn seed_skill(root: str, name: str, doc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "SKILL.md"), doc)?
+}
+
+test "skill discovery uses the repo root, home, and ordered extra roots without loading the body" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let repo = "/repo/.agents/skills"
+        let home = "/user/.agents/skills"
+        seed_skill(repo, "review", "---\r\nname: review\r\ndescription: >-\r\n  Review code\r\n  for correctness.\r\n---\r\nDO NOT INCLUDE THIS BODY")?
+        seed_skill(home, "review", "---\nname: review\ndescription: Shadowed home skill\n---\n")?
+        seed_skill(home, "docs", "---\nname: docs\ndescription: 'Edit: docs'\n---\n")?
+        seed_skill("/extra/dev", "blood", "---\nname: blood\ndescription: Work in Blood\n---\n")?
+        seed_skill("/extra", "docs", "---\nname: docs\ndescription: Shadowed extra skill\n---\n")?
+        seed_skill("/user/library", "tests", "---\nname: tests\ndescription: Write tests\n---\n")?
+        seed_skill(repo, "wrong", "---\nname: mismatch\ndescription: Invalid name\n---\n")?
+        seed_skill(repo, "broken", "---\nname: broken\ndescription: [not a string]\n---\n")?
+        seed_skill("/extra/dev/nested", "deep", "---\nname: deep\ndescription: Too deep\n---\n")?
+        std.sys.Fs.make_dir_all("/extra/linked")?
+        std.sys.Fs.symlink("/user/library/tests/SKILL.md", "/extra/linked/SKILL.md")?
+        std.sys.write_text("/repo/src/AGENTS.md", "Keep project rules.")?
+
+        let result = discover_skills("/repo/src", "/user", ["/extra", "~/library"])
+        assert result.len() == 4
+        assert result[0] == Skill { name: "review", description: "Review code for correctness.", path: "$repo/review/SKILL.md" }
+        assert result[1].description == "Edit: docs"
+        assert result[2].path == "/extra/dev/blood/SKILL.md"
+        assert result[3].path == "/user/library/tests/SKILL.md"
+        let prompt = instructions("/repo/src", "/user", Settings { skill_dirs: ["/extra", "~/library"] })
+        assert prompt.contains("Keep project rules.")
+        assert prompt.contains("Available skills")
+        assert prompt.contains("Review code for correctness.")
+        assert prompt.contains("/extra/dev/blood/SKILL.md")
+        assert !prompt.contains("DO NOT INCLUDE THIS BODY")
+        assert !prompt.contains("Shadowed")
+    }
+}
+
+test "no skill catalog is added when none are found" {
+    provide { std.sys.MemFs } {
+        assert !instructions("/project", "", Settings {}).contains("Available skills")
+    }
+}
+
+test "settings still load old model preferences and persist skill paths alongside them" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.write_text(setup.settings(), "{\"model\":\"existing\",\"effort\":\"high\"}")?
+        let settings = load_settings(setup)
+        assert settings == Settings { model: "existing", effort: "high" }
+        settings.skill_dirs = ["/one", "~/two"]
+        apply_skill_change(mut settings.skill_policy, .Default { enabled: false })
+        apply_skill_change(mut settings.skill_policy, .Override { name: "docs", enabled: .Some(true) })
+        apply_skill_change(mut settings.skill_policy, .Override { name: "review", enabled: .Some(false) })
+        save_settings(setup, settings)?
+        assert load_settings(setup) == settings
+    }
+}
+
+test "settings edits stay out of chat and only save valid paths on confirmation" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.hear(.Signal { signal: .SkillDirs { dirs: ["/old"], saved: false } })
+    assert read_entry("/settings") == .ShowSettings
+    stage.write("/settings ")
+    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert stage.scene.picking == .Settings
+    assert stage.settings.input.text() == "/old"
+    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    stage.write("bad")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    assert stage.settings.error.contains("Line 2")
+    assert !(engine.commands.try_recv() is .Ok(_))
+
+    let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    assert stage.scene.picking == .Nothing
+    stage.write("/settings ")
+    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert stage.settings.input.text() == "/old"
+    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    stage.write("~/two\n/old")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_SUPER)
+    let sent = engine.commands.try_recv()
+    let .Ok(.SaveSkillDirs { dirs }) = sent else { assert false; return }
+    assert dirs == ["/old", "~/two"]
+    assert stage.settings.hint() == "Saving settings…"
+    stage.hear(.Signal { signal: .SkillDirsFailed { text: "Disk error" } })
+    assert stage.scene.picking == .Settings && stage.settings.error == "Disk error"
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    stage.hear(.Signal { signal: .SkillDirs { dirs: ["/old", "~/two"], saved: true } })
+    assert stage.scene.picking == .Nothing
+    assert stage.input.is_empty()
+}
+
+test "skill policy hides disabled metadata and keeps disabled skills in the picker" {
+    provide { std.sys.MemFs } {
+        seed_skill("/project/.agents/skills", "review", "---\nname: review\ndescription: Review code\n---\n")?
+        seed_skill("/user/.agents/skills", "review", "---\nname: review\ndescription: Shadowed user skill\n---\n")?
+        seed_skill("/extra", "docs", "---\nname: docs\ndescription: Edit documentation\n---\n")?
+        let settings = Settings { skill_dirs: ["/extra"] }
+        apply_skill_change(mut settings.skill_policy, .Override { name: "review", enabled: .Some(false) })
+        let prompt = instructions("/project", "/user", settings)
+        assert prompt.contains("Edit documentation")
+        assert !prompt.contains("Review code") && !prompt.contains("Shadowed user skill")
+        assert !prompt.contains("review/SKILL.md") && !prompt.contains("\"name\":\"review\"")
+
+        apply_skill_change(mut settings.skill_policy, .Default { enabled: false })
+        let skills = discover_skills("/project", "/user", settings.skill_dirs)
+        let catalog = skill_catalog(skills, settings.skill_policy)
+        assert !catalog.enabled_by_default
+        assert catalog.list == [magi.core.SkillStatus { name: "review", enabled: .Some(false) }, magi.core.SkillStatus { name: "docs", enabled: .None }]
+        assert !instructions("/project", "/user", settings).contains("Available skills")
+
+        apply_skill_change(mut settings.skill_policy, .Override { name: "docs", enabled: .Some(true) })
+        let prompt = instructions("/project", "/user", settings)
+        assert prompt.contains("Available skills") && prompt.contains("Edit documentation")
+        assert !prompt.contains("review/SKILL.md")
+        apply_skill_change(mut settings.skill_policy, .Default { enabled: true })
+        assert !instructions("/project", "/user", settings).contains("review/SKILL.md")
+        apply_skill_change(mut settings.skill_policy, .Override { name: "review", enabled: .None })
+        assert instructions("/project", "/user", settings).contains("Review code")
+    }
+}
+
+test "the skills picker loads, toggles the default and overrides, and resets individual skills" {
+    assert read_entry("/skills") == .ShowSkills
+    assert read_entry("/skills something") is .Wrong { .. }
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.write("/skills ")
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.ListSkills)
+    assert stage.scene.picking == .Skills && stage.scene.listing().hint == "Loading skills…"
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert !(engine.commands.try_recv() is .Ok(_))
+
+    let catalog = magi.core.SkillCatalog { enabled_by_default: true, list: [magi.core.SkillStatus { name: "docs", enabled: .None }] }
+    stage.hear(.Signal { signal: .Skills { catalog: catalog.clone() } })
+    assert stage.scene.listing().rows == ["[ON] Default for all skills", "[ON] docs (default)"]
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.ConfigureSkills { change: .Default { enabled: false } })
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert !(engine.commands.try_recv() is .Ok(_))
+    catalog.enabled_by_default = false
+    stage.hear(.Signal { signal: .Skills { catalog: catalog.clone() } })
+    assert stage.scene.listing().rows == ["[OFF] Default for all skills", "[OFF] docs (default)"]
+    assert stage.press(engine, ui.tokens.KEY_DOWN, 0) == .Stay
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.ConfigureSkills { change: .Override { name: "docs", enabled: .Some(true) } })
+    stage.hear(.Signal { signal: .SkillChangeFailed { text: "Disk error" } })
+    assert stage.scene.picking == .Skills && stage.scene.listing().hint == "Disk error"
+    assert stage.scene.listing().rows[1] == "[OFF] docs (default)"
+    assert stage.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.ConfigureSkills { change: .Override { name: "docs", enabled: .Some(true) } })
+    catalog.list[0].enabled = .Some(true)
+    stage.hear(.Signal { signal: .Skills { catalog: catalog.clone() } })
+    assert stage.scene.listing().rows[1] == "[ON] docs (override)"
+    assert stage.press(engine, ui.tokens.KEY_BACKSPACE, 0) == .Stay
+    assert engine.commands.try_recv() is .Ok(.ConfigureSkills { change: .Override { name: "docs", enabled: .None } })
+    assert stage.press(engine, ui.tokens.KEY_ESCAPE, 0) == .Stay
+    assert stage.scene.picking == .Nothing && stage.input.is_empty()
+    assert stage.scene.state.blocks.is_empty()
+}
