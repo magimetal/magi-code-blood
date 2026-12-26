@@ -113,7 +113,8 @@ priv fn receive_changes(mut changes: Changes, signal: magi.core.Signal) {
     match signal {
         .Review { proposal } => {
             changes.hunk = 0
-            changes.pending = ["cwd: ${quoted(proposal.cwd)}", "target: ${quoted(proposal.target)}"]
+            changes.pending = [proposal.summary.clone(), "cwd: ${quoted(proposal.cwd)}", "target: ${quoted(proposal.target)}"]
+            if proposal.remember { changes.pending.push("Ctrl-R then Ctrl-G lets scripts return this path's future contents until revoked.") }
             if proposal.change is .Some(c) {
                 changes.pending.push(describe_change(c))
                 for row in move review_rows(c) { changes.pending.push(row) }

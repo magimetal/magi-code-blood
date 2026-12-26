@@ -250,3 +250,48 @@ test "desktop review ignores stale pointer actions and keeps draft focus" {
         assert d.stage.review_id() == 8 && d.stage.input.text() == "draft"
     }
 }
+
+priv fn flush_review(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) needs { ui.WindowHost, WakeSys } {
+    r.invalidate(ui.app.MAIN)
+    for _ in 0..3 { r.wake_now(); assert turn(mut r, mut d, engine) }
+}
+
+priv fn review_key(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, key: u32, repeat: bool) needs { ui.WindowHost, WakeSys } {
+    let mods = if repeat { 8u64 | ui.engine.MOD_REPEAT.to_u64() } else { 8u64 }
+    assert WakeSys.post_event(r.window_handle(ui.app.MAIN), ui.engine.EV_KEY.to_u64(), mods, key.to_i64(), 0) == 1
+    flush_review(mut r, mut d, engine)
+}
+
+test "desktop repeated approvals cannot cross a displayed decision" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        for id in 1..8 {
+            let reading = id == 5 || id == 6
+            let operation = if reading { "read" } else if id == 1 { "inspect" } else if id == 2 { "edit" } else { "write" }
+            let proposal = magi.core.Proposal { id, cwd: "/", target: if id < 3 { "src" } else { "file$id" }, operation, summary: "fixture", remember: reading }
+            d.stage.hear(.Signal { signal: .Review { proposal } })
+            flush_review(mut r, mut d, engine)
+            let key = if reading { 'g' } else { 'y' }
+            review_key(mut r, mut d, engine, key, true)
+            review_key(mut r, mut d, engine, key, false)
+            assert d.stage.lines(40)[1].starts_with("Keys:")
+            review_key(mut r, mut d, engine, 'r', false)
+            review_key(mut r, mut d, engine, key, true)
+            assert d.stage.lines(40)[1].starts_with("Armed:")
+            if id == 1 {
+                review_key(mut r, mut d, engine, 'g', false)
+                assert d.stage.lines(40)[1].starts_with("Armed:")
+            }
+            if id != 6 {
+                review_key(mut r, mut d, engine, key, false)
+                assert d.stage.lines(40)[1] == if reading { "Sent: session read" } else { "Sent: allow once" }
+            }
+            d.stage.hear(.Signal { signal: .Dismiss { id } })
+        }
+    }
+}

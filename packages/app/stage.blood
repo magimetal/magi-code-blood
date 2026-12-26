@@ -68,6 +68,8 @@ pub struct Stage {
     priv rejected: Vec<(str, str)> = []
     priv recovered: Map<str, u64> = Map.new()
     priv review: Option<magi.core.Proposal> = .None
+    priv armed: bool = false
+    priv submitted: Option<magi.core.Decision> = .None
     priv dirty: bool = true
     priv page: u64 = 0
 }
@@ -90,8 +92,14 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
     }
     match beat {
         .Signal { signal: .Using { model, .. } } => { s.settings.model = model.clone(); s.scene.hear(beat) }
-        .Signal { signal: .Review { proposal } } => { s.review = .Some(proposal.clone()); s.page = 0 }
-        .Signal { signal: .Dismiss { id } } => if id == s.review_id() { s.review = .None; s.scene.changes.pending.clear() }
+        .Signal { signal: .Review { proposal } } => {
+            s.review = .Some(proposal.clone()); s.page = 0
+            s.armed = false; s.submitted = .None
+        }
+        .Signal { signal: .Dismiss { id } } => if id == s.review_id() {
+            s.review = .None; s.scene.changes.pending.clear()
+            s.armed = false; s.submitted = .None
+        }
         .Signal { signal: .Grants { list } } => s.settings.grants = list.clone()
         .Signal { signal: .ControlsChanged { controls, error, ack } } => {
             s.scene.mode = mode(controls)
@@ -216,7 +224,7 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 }
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
-pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bool = false) -> Next {
     if s.review.is_none() && s.scene.changes.open {
         let action: Control = match code {
             ui.tokens.KEY_ESCAPE => .Close
@@ -260,8 +268,11 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
             ui.tokens.KEY_DOWN => .Next
             ui.tokens.KEY_RIGHT => .Change
             ui.tokens.KEY_LEFT => .Inherit
-            'y' if ctrl => .Once
-            'g' if ctrl => .Remember
+            // Some terminals send ordinary key presses for auto-repeat. A
+            // different, per-proposal gesture must precede either approval.
+            'r' if ctrl && !repeat => { s.armed = true; return .Stay }
+            'y' if ctrl && s.armed && !repeat => .Once
+            'g' if ctrl && s.armed && !repeat => .Remember
             'c' if ctrl => .Stop
             _ => return .Stay
         }

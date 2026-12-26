@@ -487,6 +487,31 @@ class Integrity(unittest.TestCase):
     def test_review_grant_isolated(self):
         self.inspection_scope(True)
 
+    def test_review_held_keys(self):
+        code = "edit('src','old','new');write('a','1');write('b','2');read('a');read('b')"
+        a, project, journal = self.isolated([self.operation(code), (200, FINAL)])
+        src = project/'src'
+        src.write_text('old')
+        check = self.check_actor
+        check(a, 'set session askread', 'ok')
+        check(a, 'send', 'review inspect')
+        check(a, 'keyallow', 'review edit')
+        check(a, 'held', 'waiting')
+        self.assertEqual(src.read_text(), 'old')
+        for name in ['a', 'b']:
+            check(a, 'keyallow', 'review write')
+            check(a, 'held', 'waiting')
+            self.assertFalse((project/name).exists())
+        check(a, 'keyallow', 'review read')
+        check(a, 'keyremember', 'review read')
+        check(a, 'held', 'waiting')
+        check(a, 'deny', 'done')
+        self.assertEqual(src.read_text(), 'new')
+        self.assertEqual((project/'a').read_text(), '1')
+        self.assertEqual((project/'b').read_text(), '2')
+        self.assertEqual([e['ToolOutcome']['status'] for e in self.events(journal) if 'ToolOutcome' in e],
+                         ['Completed'] * 4 + ['Denied'])
+
     def test_review_empty_create(self):
         actor, project, journal = self.isolated([self.operation("write('new','')"), (200, FINAL)]*2)
         dest = project/'new'

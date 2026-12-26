@@ -209,13 +209,19 @@ pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
             s.page = 0
             return
         }
-        if action == .Stop { engine.send(.Stop); return }
+        if action == .Stop {
+            s.submitted = .Some(.Interrupted { status: .Cancelled })
+            engine.send(.Stop); return
+        }
+        if s.submitted.is_some() { return }
         let answer: magi.core.Decision = match action {
             .Once => .Once
             .Remember if r.remember => .Remember
             .Deny | .Close => .Deny
             _ => return
         }
+        s.armed = false
+        s.submitted = .Some(answer)
         engine.send(.Decide { id: r.id, answer })
         return
     }
@@ -285,11 +291,14 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
 pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
     let lines: Vec<str> = []
     if s.review is .Some(r) {
-        lines.push("REVIEW ${r.operation} • ← target")
-        lines.push(r.summary.clone())
+        lines.push("REVIEW ${r.operation} #${r.id} • ← target")
+        if s.submitted is .Some(answer) {
+            lines.push(match answer { .Once => "Sent: allow once", .Remember => "Sent: session read", .Deny => "Sent: deny", .Interrupted { .. } => "Stop requested" })
+        } else {
+            lines.push(if s.armed { "Armed: Ctrl-Y allows once" } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
+        }
         let start = std.num.min(s.scene.changes.hunk, s.scene.changes.pending.len())
         review_page(s.scene.changes.pending[start..], std.num.max(1u64, cells), s.page, mut lines)
-        if r.remember { lines.push("Session: read this path until revoked") }
         return lines
     }
     if s.scene.changes.open { return change_lines(s.scene.changes, std.num.max(1u64, cells)) }

@@ -66,6 +66,18 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
+            else if msg == "keyallow" || msg == "keyremember" {
+                let _ = stage.press(engine, 'r', ui.tokens.MOD_CTRL)
+                let _ = stage.press(engine, if msg == "keyallow" { 'y' } else { 'g' }, ui.tokens.MOD_CTRL)
+            }
+            else if msg == "held" {
+                let keys: Vec<u32> = ['y', 'g']
+                for code in keys {
+                    for repeat in [true, false] { let _ = stage.press(engine, code, ui.tokens.MOD_CTRL, repeat) }
+                }
+                if !stage.lines(80)[1].starts_with("Keys:") { return false }
+                report("waiting")?; pending = ""; continue
+            }
             else if msg == "allow" { stage.control(engine, .Once, last) }
             else if msg == "start" { stage.control(engine, .Once, last); report("sent")?; pending = ""; continue }
             else if msg == "deny" { stage.control(engine, .Deny, last) }
