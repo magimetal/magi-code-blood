@@ -406,6 +406,28 @@ class Integrity(unittest.TestCase):
                          ['Invalidated']*3 + ['Completed'])
         self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
 
+    def test_review_call_occurrence(self):
+        first = self.operation("edit('src','old','new')", 'same')
+        mixed = stream(call('fresh', "write('bad','bad')"), call('same', "edit('src','new','bad')"), completed())
+        again = self.operation("edit('src','new','end')", 'same')
+        a, project, journal = self.isolated([first, (200, mixed), again, (200, FINAL)])
+        src = project/'src'
+        src.write_text('old')
+        check = self.check_actor
+        check(a, 'send', 'review edit')
+        check(a, 'allow', 'Invalid or repeated tool call ID')
+        self.assertEqual(src.read_text(), 'new')
+        self.assertFalse((project/'bad').exists())
+        self.assertNotIn('fresh', journal.read_text())
+        self.assertIn('Completed', check(a, 'diff', 'local'))
+        check(a, 'closediff', 'local')
+        check(a, 'open A', 'ok')
+        check(a, 'send', 'review edit')
+        check(a, 'allow', 'done')
+        self.assertEqual(src.read_text(), 'end')
+        self.assertEqual([e['ToolOutcome']['ordinal'] for e in self.events(journal) if 'ToolOutcome' in e], [1, 1])
+        self.counts(4)
+
     def test_review_inspection(self):
         actor, project, journal = self.isolated([self.operation("return edit('src','old','new')"), (200, FINAL)]*4)
         src = project/'src'

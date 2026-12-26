@@ -67,6 +67,7 @@ priv fn review_rows(c: magi.core.Change) -> Vec<str> {
 
 priv fn TurnReview.observe(mut t: TurnReview, event: magi.core.Event) {
     match event {
+        .Returned { id, .. } if id == t.call => { t.call = ""; t.ordinal = 0 }
         .ToolStep { call_id, tool, .. } => {
             if t.call != call_id { t.call = call_id.clone(); t.ordinal = 0 }
             t.ordinal += 1
@@ -305,4 +306,26 @@ test "backend changes invalidate manual tickets even with identical settings and
     let ticket = view_ticket(desk, Settings {}, "same", controls)
     controls.backend = .Overlap
     assert view_ticket(desk, Settings {}, "same", controls) != ticket
+}
+
+test "review ordinals restart on Returned even in legacy duplicate histories" {
+    let events: Vec<magi.core.Event> = [.TurnStarted]
+    let live = Changes {}
+    for target in ["first", "second"] {
+        let call = magi.core.Event.Called { id: "same", name: "code_mode", args: "{}" }
+        let step = magi.core.Event.ToolStep { call_id: "same", tool: "edit", detail: "" }
+        let done = magi.core.Event.ToolOutcome { call_id: "same", ordinal: 1, status: .Completed, elapsed_ms: 1 }
+        let result = magi.core.Event.Returned { id: "same", output: "ok", ok: true }
+        for event in [call, step] { live.active.observe(event); events.push(event.clone()) }
+        live.active.attach("same", 1, magi.core.Change { path: target.clone(), patch: "+$target" })
+        for event in [done, result] { live.active.observe(event); events.push(event.clone()) }
+    }
+    events.push(.TurnEnded { end: .Done })
+    let replay = Changes {}
+    receive_changes(mut replay, .Switched { events })
+    for i in 0..2 {
+        assert replay.last.entries[i].status == .Completed && replay.last.entries[i].rows.is_empty()
+        assert live.active.entries[i].status == .Completed
+        assert live.active.entries[i].rows[0] == if i == 0 { "+first" } else { "+second" }
+    }
 }
