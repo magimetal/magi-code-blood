@@ -44,3 +44,17 @@ sh scripts/check-package-distribution.sh HEAD
 ```
 
 The check installs each package from a local Git clone into a separate temporary project, then builds and runs its README example. It tests the specified commit, not uncommitted edits. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
+
+## Execution integrity
+
+Run the native lane on macOS with Python 3 and Blood 0.0.22:
+
+~~~sh
+mkdir -p dist
+blood build integrity.main --release -o dist/integrity
+python3 -B scripts/check-integrity.py -v
+~~~
+
+Keep the compiler's usual environment. The runner gives each test process a disposable project, separate home and state directories and a minimal environment. Its loopback server supplies synthetic tokens and streamed responses. It checks request bodies, closed connections, JSONL, process IDs and files written by host actions. Each process has an external deadline. Use `-k cancel` or `-k route` to repeat cancellation cases.
+
+The regular package tests inject journal failures with MemFs. Run only the fiber tests refused by the guarded native run with `blood test --engine vm 'fully qualified test name'`. The VM does not run native process fixtures.

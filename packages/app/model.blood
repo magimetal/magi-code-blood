@@ -19,9 +19,15 @@ priv fn refusal(offers: [magi.core.Offer], wanted: Choice) -> Option<str> {
 /// Turns the history into what the provider reads.
 priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
     let items: Vec<codex.Item> = []
-    for event in history {
+    for i in 0..history.len() {
+        let event = history[i]
         match event {
-            .Said { role: .User, text } => items.push(.User { text: text.clone() })
+            .Said { role: .User, text } => {
+                // A closed prompt-only turn has no accepted reply. Keep it on disk,
+                // never as an instruction for the next request. The live prompt has no end.
+                if i + 1 < history.len() && history[i + 1] is .TurnEnded { end } && end != .Done { continue }
+                items.push(.User { text: text.clone() })
+            }
             .Said { role: .Assistant, text } => items.push(.Assistant { text: text.clone() })
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
@@ -54,7 +60,7 @@ priv fn tool_list() -> str {
 }
 
 /// Answers with a ChatGPT subscription.
-priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
         let request = codex.Request {
             model: choice.model.clone(),

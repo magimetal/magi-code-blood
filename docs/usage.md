@@ -47,6 +47,22 @@ You can also type `/effort high` to set a supported level directly, or `/effort 
 
 magi-code saves a session when you send its first prompt. `/sessions` lists the newest 50. Choose one with Up, Down and Enter, or click it in the desktop app. An old session continues in the directory where it started.
 
+While a session opens or `/new` starts, you can edit your draft. Enter keeps it in place. Check the directory and press Enter again after the switch. If the switch fails, choose another session or press Ctrl-S to confirm the directory still on screen. Confirmation never sends the draft.
+
+### When saving fails
+
+The turn stops. Check the transcript for unsaved results and rejected prompts. New prompts and session changes wait for your decision:
+
+- Use `/save` or press Ctrl-S outside settings to retry storage. This does not run tools or contact the model. Use `/restore` to edit the oldest rejected prompt, then check the destination before sending.
+- Use `/abandon` to discard unsaved events and start fresh. This cannot undo file changes or commands. The saved part of the previous session stays on disk.
+- Stop work and resolve save failures before quitting. Closing the window or terminal can bypass the prompt. The worker tries to save once more and reports failure on standard error with a nonzero exit status. A crash or forced exit can lose unsaved data.
+
+After interruption, check files and commands before repeating work. A step records a request, not its outcome. A missing result can mean a change already happened.
+
+Saving does not confirm a failed switch. If both actions are necessary, press Ctrl-S to save, check the directory after saving, then press Ctrl-S to confirm. Enter sends the draft.
+
+When a cancelled or failed turn ends with only your prompt, the text stays in the local transcript. It does not go into later requests. Submit it again if you still want it to run. Completed tool results remain in context.
+
 ## Project rules
 
 Put an `AGENTS.md` in the directory where you start magi-code. Its text goes to the model with every request. If it is longer than 64 KiB, the middle is cut out.

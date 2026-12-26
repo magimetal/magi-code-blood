@@ -1,0 +1,139 @@
+namespace magi.core
+
+priv layer Fault(at: u64, attempts: std.sync.Shared<std.sync.Mutex<u64>>, persistent: bool, full: bool): Journal needs { Journal } {
+    fn append(event: Event) fails { SaveError } {
+        let n = attempts.with_mutex { mut count => count += 1; count }
+        if n == at || (persistent && n > at) {
+            if full { Journal.append(event)? }
+            fail SaveError { message: "fault" }
+        }
+        Journal.append(event)?
+    }
+}
+
+priv layer Three(effects: std.sync.Shared<std.sync.Mutex<u64>>): Tools {
+    fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, step: |str, str| -> Permit) -> Outcome {
+        for _ in 0..3 {
+            if step("write", "x") == .Refuse { continue }
+            effects.with_mutex { mut n => n += 1 }
+        }
+        Outcome { output: "known", ok: true }
+    }
+}
+
+test "middle step failure stops later host actions and writes" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let attempts = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move attempts)
+        let effects = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move effects)
+        let replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>> = std.sync.Shared.new_mutex([[call("a")], [say("done")]])
+        defer std.sync.Shared.release_mutex(move replies)
+        let ch: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let history: Vec<Event> = []
+        let pending: Vec<Event> = []
+        provide { Scripted(replies), Three(effects), Journal.File("/s"), Fault(5, attempts, false, false) } {
+            assert (try run_turn(mut history, mut pending, "go", source.token(), out)) is .Err(_)
+        }
+        assert effects.with_mutex({ mut n => n }) == 1
+        assert attempts.with_mutex({ mut n => n }) == 5
+        assert history == load_session("/s")?.events
+    }
+}
+
+priv fn inject(at: u64, persistent: bool, full: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Damaged, SaveError } {
+    let path = "/matrix"
+    std.sys.write_text(path, "")?
+    let attempts = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move attempts)
+    let effects = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move effects)
+    let replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>> = std.sync.Shared.new_mutex([
+        [.Kept { json: "{}" }, call("a"), .Used { input: 2, cached: 1, output: 1 }], [say("done")]
+    ])
+    defer std.sync.Shared.release_mutex(move replies)
+    let ch: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let history: Vec<Event> = []
+    let pending: Vec<Event> = []
+    provide { Scripted(replies), Three(effects), Journal.File(path), Fault(at, attempts, persistent, full) } {
+        assert (try run_turn(mut history, mut pending, "go", source.token(), out)) is .Err(_)
+        assert (try run_turn(mut history, mut pending, "blocked", source.token(), out)) is .Err(_)
+        assert attempts.with_mutex({ mut n => n }) == at
+        assert history.len() == at - 1
+        assert !pending.is_empty()
+        let published: Vec<Event> = []
+        while ch.try_recv() is .Ok(signal) { if signal is .Fact { event } { published.push(event.clone()) } }
+        assert published == history
+        assert load_session(path)?.events.len() == if full { at } else { at - 1 }
+        if !full {
+            let bytes = std.sys.Fs.read(path)?
+            bytes.push(0xf0)
+            std.sys.Fs.write(path, bytes)?
+        }
+        if persistent && !full { assert (try reconcile(path, mut history, mut pending)) is .Err(_) }
+    }
+    provide { Journal.File(path) } {
+        reconcile(path, mut history, mut pending)?
+        for _ in 0..2 {
+            assert load_session(path)?.events == history
+            reconcile(path, mut history, mut pending)?
+        }
+    }
+    assert pending.is_empty() && unanswered(history).is_empty()
+    assert effects.with_mutex({ mut n => n }) == std.num.min<u64>(3, at.saturating_sub(6))
+    assert replies.with_mutex({ mut r => r.len() }) == if at <= 2 { 2 } else if at <= 9 { 1 } else { 0 }
+    if at >= 9 { assert history[8] == Event.Returned { id: "a", output: "known", ok: true } }
+    assert !State.replay(history).running
+}
+
+test "every append failure stops at the published prefix; retry is storage only" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for at in 1..12 {
+            for full in [false, true] {
+                for persistent in [false, true] { inject(at, persistent, full)? }
+            }
+        }
+    }
+}
+
+test "interruption write reports failure after newline; two restarts close only once" {
+    provide { std.sys.MemFs, Journal.File("/s") } {
+        Journal.append(.TurnStarted)?
+        Journal.append(call("a"))?
+        let history = load_session("/s")?.events
+        let pending: Vec<Event> = []
+        let n = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move n)
+        provide { Fault(1, n, true, true) } {
+            assert (try finish_interrupted(mut history, mut pending)) is .Err(_)
+        }
+        for _ in 0..2 { reconcile("/s", mut history, mut pending)? }
+        assert history.len() == 4
+        assert history[2] == Event.Returned { id: "a", output: INTERRUPTED, ok: false }
+        assert history == load_session("/s")?.events
+    }
+}
+
+test "pending repair refuses changed or corrupt prefixes before trimming" {
+    provide { std.sys.MemFs, Journal.File("/s") } {
+        let history: Vec<Event> = [.TurnStarted]
+        let pending: Vec<Event> = [say("pending")]
+        let different = std.json.encode(call("b"))
+        for data in ["$different\n{", "bad\n{", ""] {
+            std.sys.write_text("/s", data)?
+            assert (try reconcile("/s", mut history, mut pending)) is .Err(_)
+            assert std.sys.Fs.read_text("/s")? == data
+            assert pending == [say("pending")]
+        }
+    }
+}

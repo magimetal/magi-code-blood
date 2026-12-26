@@ -1,0 +1,250 @@
+namespace integrity
+
+priv layer Script(code: str): magi.core.Model {
+    fn reply(history: [magi.core.Event], _cancel: std.tasks.CancelToken, _out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> {
+        if history[history.len() - 1] is .Returned { .. } { return [.Said { role: .Assistant, text: "done" }] }
+        [.Called { id: "script", name: "code_mode", args: "{\"code\":${std.json.encode(code)}}" }]
+    }
+}
+
+priv layer Fault(mode: str, steps: std.sync.Shared<std.sync.Mutex<u64>>, gate: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>): magi.core.Journal needs { magi.core.Journal, std.sys.Fs, std.tasks.Tasks } {
+    fn append(event: magi.core.Event) fails { magi.core.SaveError } {
+        if mode == "pause" && event is .ToolStep { .. } {
+            let shared = gate.with_mutex { mut s => s.share() }
+            defer std.tasks.CancelSource.close(move shared)
+            let cancel = shared.token()
+            if (try std.sys.write_text("appending", "ready")) is .Err(_) || !cancel.wait_timeout(4_000_000_000) {
+                fail magi.core.SaveError { message: "missing cancellation" }
+            }
+        }
+        if mode.starts_with("prompt-") && event is .Said { role: .User, .. } {
+            if mode == "prompt-full" || mode == "prompt-cancel" { magi.core.Journal.append(event)? }
+            if mode == "prompt-cancel" { gate.with_mutex { mut s => s.cancel() }; return }
+            if mode == "prompt-short" {
+                let prefix = std.sys.Fs.read_text("session.jsonl") ?? ""
+                if (try std.sys.write_text("session.jsonl", "$prefix{")) is .Err(_) { fail magi.core.SaveError { message: "fixture" } }
+            }
+            fail magi.core.SaveError { message: "prompt" }
+        }
+        if mode == "step" && event is .ToolStep { .. } && steps.with_mutex({ mut n => n += 1; n }) == 2 {
+            fail magi.core.SaveError { message: "step" }
+        }
+        if mode == "call" && event is .Called { .. } { fail magi.core.SaveError { message: "call" } }
+        if mode == "result" && event is .Returned { .. } { fail magi.core.SaveError { message: "result" } }
+        magi.core.Journal.append(event)?
+    }
+}
+
+priv fn exercise(mode: str, source: std.tasks.CancelSource, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, magi.core.Model, magi.core.Tools, std.tasks.Tasks } fails { magi.core.SaveError, std.sys.IoError, std.Malformed, magi.core.Damaged } {
+    let steps = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move steps)
+    let history: Vec<magi.core.Event> = [.Opened { id: "session", cwd: "/test", at_ms: 1 }, .Used { input: 10, cached: 2, output: 7 }]
+    let pending: Vec<magi.core.Event> = []
+    provide { magi.core.Journal.File("session.jsonl") } {
+        for event in history { magi.core.Journal.append(event)? }
+        let gate = std.sync.Shared.new_mutex(source.share())
+        defer std.sync.Shared.release_mutex_with(move gate, { move s => std.tasks.CancelSource.close(move s) })
+        let result = provide { Fault(mode, steps, gate) } {
+            try magi.core.run_turn(mut history, mut pending, if mode.starts_with("prompt-") { "LOCAL-ONLY" } else { "go" }, source.token(), out)
+        }
+        let prompt_fault = mode.starts_with("prompt-") && mode != "prompt-cancel"
+        if result.is_err() != (prompt_fault || mode == "result" || mode == "call" || mode == "step") { return false }
+        if result.is_err() {
+            if pending.is_empty() || (!prompt_fault && history != magi.core.load_session("session.jsonl")?.events) { return false }
+            std.sys.write_text("prefix", std.sys.Fs.read_text("session.jsonl")?)?
+            magi.core.reconcile("session.jsonl", mut history, mut pending)?
+        }
+        let reopened = magi.core.load_session("session.jsonl")?
+        if history != reopened.events || !magi.core.unanswered(reopened.events).is_empty() { return false }
+        let state = magi.core.State.replay(reopened.events)
+        for card in state.calls {
+            let steps: Vec<magi.core.Step> = []
+            let results: u64 = 0
+            for event in reopened.events {
+                if event is .ToolStep { call_id, tool, detail } && call_id == card.id {
+                    steps.push(magi.core.Step { tool: tool.clone(), detail: detail.clone() })
+                }
+                if event is .Returned { id, output, ok } && id == card.id {
+                    results += 1
+                    if card.result != .Some(magi.core.Outcome { output: output.clone(), ok }) { return false }
+                }
+            }
+            if card.steps != steps || results != 1 { return false }
+        }
+        if mode == "reply" && state.calls.len() > 0 && (state.output_tokens != 12 || state.cached_tokens != 15 || state.input_tokens != 20) { return false }
+        if mode == "broken" || mode == "cancel" || mode == "step" {
+            if state.calls.len() > 1 { return false }
+            if state.calls.len() == 1 {
+                if !(state.calls[0].result is .Some(result) && !result.ok) { return false }
+            }
+            let next = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move next)
+            provide { Script("write('healthy','ok')"), magi.tools.CodeMode(".", "") } {
+                if magi.core.run_turn(mut history, mut pending, "healthy", next.token(), out)? != .Done { return false }
+            }
+            if history != magi.core.load_session("session.jsonl")?.events { return false }
+        }
+        !state.running
+    }
+}
+
+priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut bytes)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+        let mode = std.sys.Env.arg(0) ?? ""
+        if mode == codemode.CHILD_ARG { return codemode.child_main() }
+        std.sys.Process.ignore_sigpipe()
+        let program = std.sys.Env.arg(1) ?? ""
+        let code = std.sys.Env.arg(2) ?? ""
+        if std.sys.Env.var("INTEGRITY_FIXTURE") != .Some("isolated") { return 2 }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        if mode == "protocol" || mode == "before" {
+            if mode == "before" { source.cancel() }
+            let options = codemode.Options { program, max_message_bytes: 64, compute_ms: 250 }
+            let end = codemode.run(code, options, source.token(), { (_name: str, _args: str) -> codemode.Reply => codemode.Reply.text(code) })
+            match end {
+                .Cancelled => std.sys.Stdio.eprintln("cancelled")
+                .Failed { message, .. } => std.sys.Stdio.eprintln(message)
+                .Done { .. } => return 2
+            }
+            return 0
+        }
+        if mode == "repair" {
+            let pending: Vec<magi.core.Event> = [.TurnStarted]
+            let history: Vec<magi.core.Event> = []
+            provide { magi.core.Journal.File("locked/journal") } {
+                if (try magi.core.reconcile("locked/journal", mut history, mut pending)) is .Err(_) && pending.len() == 1 { return 0 }
+            }
+            return 5
+        }
+        let url = std.sys.Env.var("FIXTURE_URL") ?? ""
+        let client = codex.Client { store: "auth.json", responses_url: "$url/reply", token_url: "$url/token", allow_loopback: true, retry_ns: if mode == "cancel" { 8_000_000_000 } else { 0 } }
+        let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move signals)
+        let out = signals.sink()
+        defer std.sync.Sink.release(move out)
+        let ok = false
+        if mode.starts_with("route") {
+            let setup = magi.app.Setup.from_env() catch { std.sys.IoError { .. } => return 4 }
+            setup.client = client.clone()
+            setup.client.retry_ns = 8_000_000_000
+            setup.client.models_url = "$url/models"
+            setup.program = program.clone()
+            let engine = magi.app.Engine.new()
+            defer magi.app.Engine.release(move engine)
+            scope {
+                let worker = fork { engine.serve_live(setup, out) }
+                let passed = route(engine, signals, mode)
+                engine.close()
+                let saved = std.tasks.Task.join_ok(move worker)
+                return if passed && saved { 0 } else { 5 }
+            }
+        }
+        scope {
+            let worker = fork {
+                provide { magi.tools.CodeMode(".", program.clone()) } {
+                    if url.is_empty() {
+                        provide { Script(code) } { exercise(mode, source, out) ?? false }
+                    } else {
+                        provide { magi.app.Codex(client, magi.app.Choice {}, "test", "session") } {
+                            if mode == "resume" { resume(code, source.token(), out) ?? false }
+                            else { exercise(mode, source, out) ?? false }
+                        }
+                    }
+                }
+            }
+            if mode == "cancel" || mode == "pause" { let _ = try wait_key(); source.cancel() }
+            ok = std.tasks.Task.join_ok(move worker)
+        }
+        let scene = magi.app.Scene.new(1, 0)
+        scene.state.apply(.Used { input: 10, cached: 2, output: 7 })
+        while signals.try_recv() is .Ok(signal) {
+            scene.hear(.Signal { signal: signal.clone() })
+            if signal is .Stream { flow: .Restart } {
+                if !scene.state.live_text.is_empty() || !scene.state.live_thought.is_empty() { return 3 }
+                std.sys.Stdio.eprintln("restart ${scene.prompt_status()}")
+            }
+        }
+        std.sys.Stdio.eprintln(scene.prompt_status())
+        if ok { 0 } else { 1 }
+    }
+}
+
+/// Queue the switch while A is still in a real read, host function or retry.
+priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>, mode: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let stage = magi.app.Stage.new(1, 0)
+    let selected = false
+    let sent = false
+    loop {
+        let .Ok(signal) = signals.recv_timeout(5_000_000_000) else { return false }
+        stage.hear(.Signal { signal: signal.clone() })
+        if !sent && signal is .Sessions { .. } {
+            if stage.scene.state.sessions.len() != 1 { return false }
+            let _ = stage.scene.submit("first", engine)
+            sent = true
+        }
+        if !selected && (signal is .Fact { event: .ToolStep { .. } } || signal is .Stream { .. }) {
+            if mode == "route-step" { let _ = stage.scene.submit("queued", engine) }
+            if mode == "route" {
+                let _ = stage.scene.submit("/model next", engine)
+                let _ = stage.scene.submit("/effort high", engine)
+            }
+            let _ = stage.scene.submit("/sessions", engine)
+            stage.scene.choose(engine)
+            if mode == "route-step" { selected = true; continue }
+            stage.write("second")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            if stage.input.text() != "second" || stage.scene.waiting != 0 { return false }
+            selected = true
+            let _ = try wait_key()
+            if mode == "route-close" { return true }
+            stage.scene.escape(engine)
+        }
+        if mode == "route-step" {
+            if signal is .Destination { serial, error, .. } {
+                if stage.scene.waiting != 0 || stage.scene.state.running || stage.scene.state.id == "B" { return false }
+                if serial == 1 {
+                    if error.is_empty() || !stage.scene.whisper().contains("Unsaved") { return false }
+                    if (try std.sys.write_text("rejected", "yes")) is .Err(_) { return false }
+                    let _ = try wait_key()
+                    let _ = stage.scene.submit("/save", engine)
+                } else {
+                    if !error.is_empty() { return false }
+                    stage.write("healthy")
+                    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                    if stage.input.text() != "healthy" || stage.scene.waiting != 0 { return false }
+                    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+                    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                }
+            }
+            if signal is .Fact { event: .TurnEnded { end: .Done } } { return stage.scene.waiting == 0 }
+            continue
+        }
+        if signal is .Destination { error, .. } {
+            if stage.scene.waiting != 0 || stage.scene.state.running || stage.input.text() != "second" { return false }
+            if mode == "route-fail" { return !error.is_empty() && stage.scene.state.id != "B" }
+            if !error.is_empty() || stage.scene.state.id != "B" { return false }
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let _ = stage.scene.submit("third", engine)
+            if stage.scene.waiting != 2 { return false }
+        }
+        if signal is .Fact { event: .TurnEnded { end: .Done } } && stage.scene.state.id == "B" && stage.scene.waiting == 0 {
+            return stage.input.is_empty() && !stage.scene.state.running && stage.scene.state.calls.len() == 1
+        }
+    }
+}
+
+/// Replay in a separate process with no live history or pending buffer.
+priv fn resume(prompt: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, magi.core.Model, magi.core.Tools, std.tasks.Tasks } fails { magi.core.SaveError, std.sys.IoError, std.Malformed, magi.core.Damaged } {
+    let history = magi.core.load_session("session.jsonl")?.events
+    let pending: Vec<magi.core.Event> = []
+    provide { magi.core.Journal.File("session.jsonl") } {
+        magi.core.finish_interrupted(mut history, mut pending)?
+        magi.core.run_turn(mut history, mut pending, prompt, cancel, out)? == .Done
+    }
+}

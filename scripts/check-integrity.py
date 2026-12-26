@@ -1,0 +1,511 @@
+"""Run after blood build integrity.main -o dist/integrity. No inherited credentials."""
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import shlex
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+EXE = Path('dist/integrity').resolve()
+
+
+def stream(*events):
+    return ''.join('data: ' + json.dumps(e, ensure_ascii=False) + '\n\n' for e in events)
+
+
+def call(key, code="bash('printf x >> effects'); bash('printf x >> effects')"):
+    return dict(type='response.output_item.done', item=dict(type='function_call',
+                name='code_mode', call_id=key, arguments=json.dumps(dict(code=code))))
+
+
+def completed(n=3):
+    return dict(type='response.completed', response=dict(id='resp', status='completed', usage=dict(input_tokens=20,
+                input_tokens_details=dict(cached_tokens=15), output_tokens=n)))
+
+
+PARTIAL = stream(dict(type='response.output_text.delta', delta='bad🩸'),
+                 dict(type='response.reasoning_summary_text.delta', delta='thought'), call('one'))
+FINAL = stream(dict(type='response.output_item.done', item=dict(type='message',
+               content=[dict(text='final')])), completed(2))
+
+
+class Integrity(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.env = dict(PATH='/usr/bin:/bin', HOME=str(self.root / 'home'),
+                        MAGI_CODE_BLOOD_HOME=str(self.root / 'state'), INTEGRITY_FIXTURE='isolated')
+        for path in ('home/.agents/skills', 'state', '.agents/skills'):
+            (self.root / path).mkdir(parents=True)
+        self.requests = []
+        self.ready = threading.Event()
+
+    def run_fixture(self, mode='script', code='', child='', ready=None, timeout=12):
+        program = EXE
+        if child:
+            program = self.root / 'child'
+            program.write_text('#!/bin/sh\necho $$ > child.pid\n' + child + '\n')
+            program.chmod(0o700)
+        else:
+            program = self.root/'dispatch'
+            program.write_text('#!/bin/sh\necho $$ > child-$$.pid\nexec ' + shlex.quote(str(EXE)) + ' "$@"\n')
+            program.chmod(0o700)
+        with subprocess.Popen([EXE, mode, program, code], env=self.env, cwd=self.root,
+                              stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                if ready:
+                    self.until(ready)
+                _, log = proc.communicate('stop\n', timeout=timeout)
+                self.assertEqual(proc.returncode, 0, log)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        if mode in ('broken', 'cancel', 'step'):
+            self.assertEqual((self.root/'healthy').read_text(), 'ok')
+        if mode == 'before':
+            self.assertFalse((self.root/'child.pid').exists())
+        for marker in self.root.glob('*.pid'):
+            pid = int(marker.read_text())
+            def gone():
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+            self.until(gone)
+            marker.unlink()
+        return log
+
+    def until(self, condition):
+        deadline = time.monotonic() + 3
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, 'fixture stalled or process leaked')
+            time.sleep(.01)
+
+    def events(self, name='session.jsonl'):
+        return [json.loads(line) for line in (self.root / name).read_text().splitlines()]
+
+    def test_limit(self):
+        log = self.run_fixture('protocol', child="read job; printf '%100s\\n' x")
+        self.assertIn('more than 64', log)
+
+    def test_pipe(self):
+        log = self.run_fixture('protocol', 'x' * 120000, 'exec sleep 5', timeout=2)
+        self.assertIn('longer', log)
+
+    def test_before(self):
+        self.assertIn('cancelled', self.run_fixture('before', child='exit 1'))
+
+    def test_reply_pipe(self):
+        child = "read job; echo '{\"Call\":{\"name\":\"read\",\"args\":\"[]\"}}'; exec sleep 5"
+        self.assertIn('longer', self.run_fixture('protocol', 'x' * 120000, child, timeout=2))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root bypasses permission checks')
+    def test_repair(self):
+        locked = self.root/'locked'
+        locked.mkdir()
+        (locked/'journal').write_bytes(b'{\xf0')
+        locked.chmod(0o500)
+        try:
+            self.run_fixture('repair')
+            self.assertEqual((locked/'journal').read_bytes(), b'{\xf0')
+        finally:
+            locked.chmod(0o700)
+
+    def test_protocol(self):
+        for child, reason in [('exit 1', 'crashed'), ('read job; echo bad', 'invalid'),
+                              ('read job; printf bad', 'crashed'), ('exec sleep 4', 'longer')]:
+            self.assertIn(reason, self.run_fixture('protocol', child=child))
+        self.assertIn('longer', self.run_fixture('protocol', 'while(true) {}'))
+
+    def test_broken(self):
+        self.run_fixture('broken', child='read job; echo invalid')
+        self.assertEqual(len([e for e in self.events() if 'Returned' in e]), 2)
+
+    def test_script(self):
+        self.run_fixture(code="""write('x','a'); edit('x','a','b'); console.log(read('x'));
+            try { read('absent') } catch(e) { console.log('caught') }
+            return [bash('exit 9').code, bash('sleep 5',{timeout_ms:100}).timed_out,
+                    bash('sleep 5 & echo $! > held.pid').code]""")
+        self.assertEqual((self.root/'x').read_text(), 'b')
+        self.assertEqual(self.steps(), ['write', 'edit', 'read', 'read', 'bash', 'bash', 'bash'])
+        self.assertIn('caught', str(self.events()))
+        self.assertIn('[9,true,0]', str(self.events()))
+
+    def steps(self):
+        return [e['ToolStep']['tool'] for e in self.events() if 'ToolStep' in e]
+
+    def test_step(self):
+        self.run_fixture('step', """write('one','1'); try {write('two','2')} catch(e) {}
+            try {write('three','3')} catch(e) {} return 'caught'""")
+        self.assertTrue((self.root/'one').exists())
+        self.assertFalse((self.root/'two').exists() or (self.root/'three').exists())
+        self.assertEqual(len(self.events('prefix')), 6)
+        self.assertEqual(self.steps(), ['write', 'write', 'write'])
+        self.assertIn('refused', str(self.events()))
+
+    def test_cancel_host(self):
+        self.run_fixture('cancel', "bash('echo $$ > bash.pid; exec sleep 10'); write('later','x')",
+                         ready=lambda: (self.root/'bash.pid').exists(), timeout=3)
+        self.assertFalse((self.root/'later').exists())
+        self.assertEqual(self.steps(), ['bash', 'write'])
+        self.assertIn('Cancelled', str(self.events()))
+
+    def test_cancel_read(self):
+        self.run_fixture('cancel', child='read job; touch ready; exec sleep 10',
+                         ready=lambda: (self.root/'ready').exists(), timeout=3)
+        self.assertIn('Cancelled', str(self.events()))
+
+    def serve(self, replies):
+        owner = self
+        self.released = 0
+        (self.root/'auth.json').write_text(json.dumps(dict(access='synthetic', refresh='fake',
+            expires_at_ms=9000000000000, account_id='test')))
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(models=[dict(slug='next', visibility='list',
+                    supported_reasoning_levels=[dict(effort='high')])])).encode())
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                owner.requests.append((self.path, json.loads(body) if self.path == '/reply' else None))
+                status, payload = replies.pop(0) if replies else (400, 'unexpected request')
+                self.send_response(status)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                raw = payload.encode()
+                pos = raw.find('🩸'.encode()) + 1
+                if pos:
+                    self.wfile.write(raw[:pos])
+                self.wfile.write(raw[pos:])
+                if payload != 'stall':
+                    self.connection.shutdown(1)
+                else:
+                    owner.ready.set()
+                self.connection.settimeout(5)
+                if not self.rfile.read(1):
+                    owner.released += 1
+                    owner.ready.set()
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.env['FIXTURE_URL'] = 'http://127.0.0.1:%d' % server.server_port
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(.02,), daemon=True).start()
+
+    def counts(self, replies, refresh=0):
+        self.until(lambda: self.released == len(self.requests))
+        self.assertEqual([p for p, _ in self.requests].count('/reply'), replies)
+        self.assertEqual([p for p, _ in self.requests].count('/token'), refresh)
+
+    def retry(self, mode, ids):
+        accepted = stream(dict(type='response.output_text.delta', delta='good'),
+                          *(call(i, f"bash('printf {i} >> effects');" * 2) if i != 'one'
+                            else call(i) for i in ids), completed())
+        self.serve([(200, PARTIAL), (200, accepted), (200, FINAL)])
+        log = self.run_fixture(mode)
+        self.assertIn('restart 20% cache, 10 in, 7 out', log)
+        self.assertNotIn('bad', str(self.events()))
+        self.assertEqual(self.requests[0], self.requests[1])
+        self.assertEqual([e['Called']['id'] for e in self.events() if 'Called' in e], ids)
+        effects = self.root / 'effects'
+        if mode == 'call':
+            self.assertFalse(effects.exists())
+            self.counts(2)
+            return
+        self.assertEqual(effects.read_text(), ''.join(('x' if i == 'one' else i) * 2 for i in ids))
+        self.assertEqual([e['ToolStep']['call_id'] for e in self.events() if 'ToolStep' in e],
+                         [key for key in ids for _ in range(2)])
+        self.assertEqual(self.steps(), ['bash', 'bash'] * len(ids))
+        if mode == 'result':
+            self.assertNotIn('Returned', str(self.events('prefix')))
+            self.counts(2)
+            return
+        self.counts(3)
+        self.assertEqual([e['Used']['output'] for e in self.events() if 'Used' in e], [7, 3, 2])
+        self.assertTrue(log.endswith('75% cache, 20 in, 12 out\n'))
+        items = self.requests[-1][1]['input']
+        self.assertEqual([i['type'] for i in items], ['message'] + ['function_call'] * len(ids)
+                         + ['function_call_output'] * len(ids))
+
+    def test_retry(self):
+        self.retry('reply', ['one'])
+
+    def test_changed(self):
+        self.retry('reply', ['two', 'three'])
+
+    def test_call(self):
+        self.retry('call', ['one'])
+
+    def test_result(self):
+        self.retry('result', ['one'])
+        self.run_fixture('resume', 'UNRELATED')
+        self.counts(3)
+        items = self.requests[-1][1]['input']
+        self.assertEqual([i['type'] for i in items],
+                         ['message', 'function_call', 'function_call_output', 'message'])
+        self.assertEqual((self.root/'effects').read_text(), 'xx')
+
+    def test_exhaust(self):
+        self.serve([(200, PARTIAL)] * 4)
+        log = self.run_fixture('reply')
+        self.counts(4)
+        self.assertEqual(log.count('restart'), 3)
+        self.assertFalse((self.root/'effects').exists())
+        self.assertTrue(log.endswith('20% cache, 10 in, 7 out\n'))
+
+    def test_rate(self):
+        self.serve([(429, 'rate limit'), (503, 'busy'), (200, FINAL)])
+        self.run_fixture('reply')
+        self.counts(3)
+
+    def test_quota(self):
+        self.serve([(429, 'quota exhausted')])
+        self.run_fixture('reply')
+        self.counts(1)
+
+    def refresh(self, success):
+        claims = {'https://api.openai.com/auth': {'chatgpt_account_id': 'test'}}
+        account = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+        token = json.dumps(dict(access_token='h.' + account + '.s'))
+        self.serve([(401, 'expired'), (200, token), (200, FINAL) if success else (401, 'refused')])
+        self.run_fixture('reply')
+        self.counts(2, 1)
+        self.assertEqual('final' in str(self.events()), success)
+
+    def test_refresh(self):
+        self.refresh(True)
+
+    def test_refresh_once(self):
+        self.refresh(False)
+
+    def test_read_stop(self):
+        self.serve([(200, 'stall')])
+        self.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
+        self.counts(1)
+        self.assertIn('Cancelled', str(self.events()))
+
+    def test_backoff_stop(self):
+        self.serve([(200, PARTIAL)])
+        self.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
+        self.counts(1)
+        self.assertIn('Cancelled', str(self.events()))
+
+
+
+    def test_malformed(self):
+        self.serve([(200, PARTIAL + 'data: {bad\n\n' + FINAL)])
+        self.run_fixture('reply')
+        self.counts(1)
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_failed(self):
+        self.serve([(200, PARTIAL + stream(dict(type='response.failed')))])
+        self.run_fixture('reply')
+        self.counts(1)
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_incomplete(self):
+        self.serve([(200, PARTIAL + stream(dict(type='response.incomplete')))])
+        self.run_fixture('reply')
+        self.counts(1)
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_route_step(self):
+        # First host action removes access to journal. Leave failed writes blocked
+        # until the engine has rejected both queued work and the switch.
+        sessions = self.root/'state/sessions'
+        sessions.mkdir()
+        (sessions/'B.jsonl').write_text(json.dumps(dict(Opened=dict(id='B', cwd=str(self.root), at_ms=1)))+'\n')
+        code = """bash('mv state/sessions backup && touch state/sessions && echo ran > evidence');
+                  try { write('second','x') } catch(e) {}
+                  try { write('third','x') } catch(e) {} return 'caught'"""
+        self.serve([(200, stream(call('first', code), completed())), (200, FINAL)])
+
+        def repair():
+            if not (self.root/'rejected').exists():
+                return False
+            sessions.unlink()
+            (self.root/'backup').rename(sessions)
+            self.assertEqual(len([e for e in self.events(next(f for f in sessions.glob('*.jsonl')
+                                  if f.stem != 'B')) if 'ToolStep' in e]), 1)
+            return True
+
+        self.run_fixture('route-step', ready=repair)
+        self.counts(2)
+        self.assertEqual((self.root/'evidence').read_text(), 'ran\n')
+        for name in ['second', 'third']:
+            self.assertFalse((self.root/name).exists())
+        history = self.events(next(f for f in sessions.glob('*.jsonl') if f.stem != 'B'))
+        self.assertEqual(len([e for e in history if 'Returned' in e]), 1)
+        self.assertNotIn('queued', str(history))
+        self.assertIn('healthy', str(history))
+        self.assertIn('refused', str(history))
+
+
+    def routing(self, retry=False, fail=False, close=False):
+        b = self.root / 'B'
+        for path, key in [(self.root, 'A'), (b, 'B')]:
+            skill = path / '.agents/skills' / 'local'
+            skill.mkdir(parents=True)
+            (path/'AGENTS.md').write_text('rules-' + key)
+            (skill/'SKILL.md').write_text('---\nname: local\ndescription: skill-' + key + '\n---\n')
+        sessions = self.root / 'state/sessions'
+        sessions.mkdir()
+        path = sessions / 'B.jsonl'
+        path.write_text(json.dumps(dict(Opened=dict(id='B', cwd=str(b), at_ms=2))) + '\n')
+        active = stream(call('active', "bash('echo $$ > running.pid; exec sleep 10')"), completed())
+        self.serve([(200, PARTIAL if retry else active),
+                    (200, stream(call('b', "bash('pwd > location')"), completed())),
+                    (200, FINAL), (200, FINAL)])
+
+        def ready():
+            if not (self.ready.is_set() if retry else (self.root/'running.pid').exists()):
+                return False
+            if fail:
+                path.write_text('')
+            return True
+
+        self.run_fixture('route-close' if close else 'route-fail' if fail else 'route', ready=ready)
+        self.counts(1 if fail or close else 4)
+        if close:
+            self.assertIn('Cancelled', str(self.events(next(f for f in sessions.glob('*.jsonl') if f.stem != 'B'))))
+            return
+        for i, (_, request) in enumerate(self.requests):
+            key = 'B' if i else 'A'
+            self.assertIn('rules-' + key, request['instructions'])
+            self.assertIn('skill-' + key, request['instructions'])
+            self.assertEqual(request['prompt_cache_key'], 'B' if i else next(
+                f.stem for f in sessions.glob('*.jsonl') if f.stem != 'B'))
+        self.assertFalse((self.root/'location').exists())
+        self.assertFalse((self.root/'effects').exists())
+        if not fail:
+            self.assertEqual(self.requests[1][1]['model'], 'next')
+            self.assertEqual(self.requests[1][1]['reasoning']['effort'], 'high')
+            self.assertEqual((b/'location').read_text().strip(), str(b))
+            self.assertEqual([item['content'][0]['text'] for item in self.requests[-1][1]['input']
+                              if item.get('role') == 'user'], ['second', 'third'])
+
+    def test_route_close(self):
+        self.routing(close=True)
+
+    def test_route(self):
+        self.routing()
+
+    def test_route_retry(self):
+        self.routing(retry=True)
+
+    def test_route_fail(self):
+        self.routing(fail=True)
+
+
+    def prompt_recovery(self, mode):
+        self.serve([(200, FINAL), (200, FINAL)])
+        self.run_fixture(mode)
+        self.counts(0)
+        self.assertEqual(str(self.events()).count('LOCAL-ONLY'), 1)
+        self.run_fixture('resume', 'UNRELATED')
+        self.run_fixture('resume', 'LOCAL-ONLY')
+        self.counts(2)
+        for i, (_, request) in enumerate(self.requests):
+            users = [item['content'][0]['text'] for item in request['input'] if item.get('role') == 'user']
+            self.assertEqual(users, ['UNRELATED', 'LOCAL-ONLY'][:i + 1])
+            self.assertEqual(json.dumps(request).count('LOCAL-ONLY'), i)
+        self.assertEqual(str(self.events()).count('LOCAL-ONLY'), 2)
+
+    def test_prompt_before(self):
+        self.prompt_recovery('prompt-before')
+
+    def test_prompt_short(self):
+        self.prompt_recovery('prompt-short')
+
+    def test_prompt_full(self):
+        self.prompt_recovery('prompt-full')
+
+    def test_prompt_cancel(self):
+        self.prompt_recovery('prompt-cancel')
+
+    def test_step_cancel(self):
+        self.run_fixture('pause', """try { write('first','x') } catch(e) {}
+            try { write('later','x') } catch(e) {} return 'caught'""",
+            ready=lambda: (self.root/'appending').exists(), timeout=3)
+        self.assertFalse((self.root/'first').exists() or (self.root/'later').exists())
+        self.assertEqual(self.steps(), ['write'])
+        self.assertIn('Cancelled', str(self.events()))
+
+    def test_invalid_completion(self):
+        invalid = [{}, {'response': False}, {'response': {}}, {'response': {'id': 'r', 'status': 'failed'}},
+                   {'response': {'id': 'r', 'status': 'incomplete'}}, {'response': {'id': 'r', 'status': 1}},
+                   {'response': {'id': 'r', 'error': {'message': 'bad'}}}]
+        self.invalid_streams([stream(call('early'), dict(type='response.completed', **fields)) for fields in invalid])
+
+    def test_early_call(self):
+        self.serve([(200, stream(call('early'), dict(type='response.completed'))), (200, FINAL)])
+        self.run_fixture('invalid')
+        self.assertFalse((self.root/'effects').exists())
+        self.counts(1)
+
+    def test_optional_metadata(self):
+        event = call('accepted')
+        event['item']['extra'] = 'future'
+        self.serve([(200, stream(event, dict(type='response.completed', response=dict(id='r', extra=3)))),
+                    (200, FINAL)])
+        self.run_fixture('minimal')
+        self.counts(2)
+        self.assertEqual((self.root/'effects').read_text(), 'xx')
+
+    def test_invalid_items(self):
+        bad = [dict(type='response.output_item.done'), dict(type='response.output_item.done', item={}), call('early')]
+        for field in ['call_id', 'name', 'arguments']:
+            for value in [None, 1, '  ']:
+                event = call('other')
+                if value is None:
+                    del event['item'][field]
+                else:
+                    event['item'][field] = value
+                bad.append(event)
+        for key, value in [('arguments', 'not-json'), ('arguments', '[]'), ('status', 'incomplete')]:
+            event = call('other')
+            event['item'][key] = value
+            bad.append(event)
+        self.invalid_streams([stream(call('early'), event, completed()) for event in bad])
+
+    def invalid_streams(self, payloads):
+        self.serve([(200, body) for body in payloads])
+        for n in range(1, len(payloads) + 1):
+            self.run_fixture('invalid')
+            self.assertFalse((self.root/'effects').exists())
+            self.assertNotIn('Called', str(self.events()))
+            self.assertIn('Failed', str(self.events()))
+            self.assertEqual(len([e for e in self.events() if 'Used' in e]), 1)
+            self.counts(n)
+            (self.root/'session.jsonl').unlink()
+
+    def test_structured_quota(self):
+        self.serve([(429, json.dumps(dict(error=dict(type='usage_limit_reached', message='try later'))))])
+        self.run_fixture('reply')
+        self.counts(1)
+
+    def test_structured_rate(self):
+        self.serve([(429, json.dumps(dict(error=dict(code='rate_limit_exceeded', message='quota per minute')))),
+                    (200, FINAL)])
+        self.run_fixture('reply')
+        self.counts(2)
+
+
+if __name__ == '__main__':
+    unittest.main()

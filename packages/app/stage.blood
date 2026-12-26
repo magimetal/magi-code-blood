@@ -53,6 +53,7 @@ pub struct Stage {
     pub input: tui.TextInputState
     pub slash: SlashPicker = SlashPicker {}
     pub settings: SettingsPanel
+    priv rejected: Vec<str> = []
 }
 
 pub fn Stage.new(seed: u64, drips: u64) -> Stage {
@@ -62,6 +63,10 @@ pub fn Stage.new(seed: u64, drips: u64) -> Stage {
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
     match beat {
+        .Signal { signal: .Rejected { prompt } } => {
+            s.rejected.push(prompt.clone())
+            s.scene.hear(beat)
+        }
         .Signal { signal: .SkillDirs { dirs, saved } } => {
             s.settings.dirs = .Some(dirs.clone())
             s.settings.saving = false
@@ -133,7 +138,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
             s.scene.escape(engine)
             return .Stay
         }
-        return .Quit
+        return s.scene.quit(engine)
     }
     if ctrl && code == 'o' {
         s.scene.opened = !s.scene.opened
@@ -145,6 +150,10 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
         if code == ui.tokens.KEY_ENTER { s.scene.choose(engine) }
         if s.scene.picking == .Skills && code == ui.tokens.KEY_BACKSPACE && mods == 0 { s.scene.change_skill(engine, true) }
         if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
+        return .Stay
+    }
+    if ctrl && code == 's' {
+        s.scene.confirm_directory(engine)
         return .Stay
     }
     if code == ui.tokens.KEY_PAGE_UP || code == ui.tokens.KEY_PAGE_DOWN {
@@ -172,9 +181,15 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
     match s.input.handle_key(tui.KeyEvent { code, mods }) {
         .Submit => {
             let line = s.input.text()
-            s.input.clear()
-            s.slash = SlashPicker {}
+            if line.trim_view() == "/restore" {
+                s.input.clear()
+                if s.rejected.try_remove(0) is .Some(prompt) { s.write(prompt) }
+                else { s.scene.state.receive(.Problem { text: "No unsent prompts." }) }
+                return .Stay
+            }
             let next = s.scene.submit(line, engine)
+            if !s.scene.held { s.input.clear() }
+            s.slash = SlashPicker {}
             if s.scene.picking == .Settings { s.settings.reset() }
             next
         }

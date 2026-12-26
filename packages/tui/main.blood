@@ -11,7 +11,7 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
 /// Shows the screen until the user quits. Returns the process exit status.
 pub fn run(setup: magi.app.Setup) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs,
-    std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+    std.tasks.Tasks, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
     let config = tui.RunConfig { title: "magi-code" }
     let rt = tui.Runtime.new<magi.app.Beat>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -42,9 +42,10 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
             { mut s, event, raw => on_event(mut s.stage, engine, event, raw) },
         )
         engine.close()
-        std.tasks.Task.join_ok(move worker)
+        let saved = std.tasks.Task.join_ok(move worker)
         signals.close()
         std.tasks.Task.join_ok(move pumper)
+        if !saved { std.sys.Stdio.eprintln("Session not saved on exit. Check for changes before repeating work."); return 1 }
     }
     if status == 0 { 0 } else { 1 }
 }

@@ -1,0 +1,188 @@
+namespace magi.app
+
+priv fn isolated() -> Setup {
+    Setup { home: "/state", user_home: "/home", cwd: "/A", client: codex.Client { store: "/state/auth.json" } }
+}
+
+test "no fallback for an unverified destination" {
+    provide { std.sys.MemFs } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let path = magi.core.session_path(setup.sessions(), "B")
+        assert Desk.load(setup, "B").is_none()
+        let wrong = std.json.encode(magi.core.Event.Opened { id: "A", cwd: "/A", at_ms: 1 })
+        let bare = std.json.encode(magi.core.Event.TurnStarted)
+        for bytes in ["", "{", "$bare\n", "$wrong\n", "bad\n"] {
+            std.sys.write_text(path, bytes)?
+            assert Desk.load(setup, "B").is_none()
+        }
+    }
+}
+
+test "session selection holds editable draft until acknowledgement" {
+    for click in [false, true] {
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let stage = Stage.new(1, 0)
+        stage.scene.state.sessions = [magi.core.Saved { id: "B", title: "b", cwd: "/B", at_ms: 1 }]
+        assert stage.scene.submit("/sessions", engine) == .Stay
+        if click { stage.scene.choose(engine) } else { let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0) }
+        assert engine.commands.try_recv() is .Ok(.Open { id: "B" })
+        stage.write("for B")
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert stage.input.text() == "for B"
+        assert stage.scene.waiting == 0
+        assert !(engine.commands.try_recv() is .Ok(_))
+        stage.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "Still in /A", storage_only: false } })
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert stage.input.text() == "for B" && stage.scene.waiting == 0
+        let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+        assert stage.input.text() == "for B" && stage.scene.waiting == 0
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert engine.commands.try_recv() is .Ok(.Send { text: "for B" })
+    }
+}
+
+test "rapid session, new and stale acknowledgements do not release a draft" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 0)
+    for id in ["B", "C"] {
+        stage.scene.state.sessions = [magi.core.Saved { id: id.clone(), title: "", cwd: "/$id", at_ms: 1 }]
+        let _ = stage.scene.submit("/sessions", engine)
+        stage.scene.choose(engine)
+    }
+    let _ = stage.scene.submit("/new", engine)
+    stage.write("draft")
+    for serial in [1u64, 2u64, 1u64] {
+        stage.hear(.Signal { signal: .Destination { serial, events: [], error: "failed", storage_only: false } })
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert stage.input.text() == "draft" && stage.scene.waiting == 0
+    }
+    stage.hear(.Signal { signal: .Destination { serial: 3, events: [.Opened { id: "D", cwd: "/D", at_ms: 4 }], error: "", storage_only: false } })
+    stage.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "", storage_only: false } })
+    assert stage.scene.state.id == "D"
+    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert stage.input.is_empty() && stage.scene.waiting == 1
+}
+
+priv layer NoModel: magi.core.Model {
+    fn reply(_h: [magi.core.Event], _c: std.tasks.CancelToken, _s: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> {
+        assert false
+        []
+    }
+}
+
+priv layer NoTools: magi.core.Tools {
+    fn run(_n: str, _a: str, _c: std.tasks.CancelToken, _s: |str, str| -> magi.core.Permit) -> magi.core.Outcome {
+        assert false
+        magi.core.Outcome { output: "", ok: false }
+    }
+}
+
+priv layer RefuseStart(header: bool): magi.core.Journal needs { magi.core.Journal } {
+    fn append(event: magi.core.Event) fails { magi.core.SaveError } {
+        if header || event is .TurnStarted { fail magi.core.SaveError { message: "not writable" } }
+        magi.core.Journal.append(event)?
+    }
+}
+
+test "header and turn start failures reject both sends, not newer typing or next project" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        for header in [true, false] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let stage = Stage.new(1, 0)
+            let desk = Desk.fresh("/A")
+            let path = magi.core.session_path(setup.sessions(), desk.id)
+            let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move ch)
+            let out = ch.sink()
+            defer std.sync.Sink.release(move out)
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            for prompt in ["first", "second"] { let _ = stage.scene.submit(prompt, engine) }
+            let _ = stage.scene.submit("/new", engine)
+            stage.write("newer")
+            provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(header) } {
+                for _ in 0..2 {
+                    let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
+                    Desk.execute(mut desk, text, source.token(), out)
+                }
+            }
+            Desk.change(mut desk, setup, .New, 1, out)
+            while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
+            assert stage.scene.waiting == 0 && !stage.scene.state.running
+            assert stage.input.text() == "newer" && stage.scene.whisper().contains("Unsaved")
+            assert stage.scene.submit("/quit", engine) == .Stay
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "newer"
+            let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            Desk.change(mut desk, setup, .Save, 2, out)
+            while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
+            assert !stage.scene.whisper().contains("Unsaved")
+            assert stage.scene.state.cwd == "/A"
+            // Saving A did not confirm the failed switch. Keep the newer draft.
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            let _ = stage.press(engine, 'c', ui.tokens.MOD_CTRL)
+            stage.write("/restore")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "first"
+            let _ = stage.press(engine, 'c', ui.tokens.MOD_CTRL)
+            stage.write("/restore")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "second"
+            for _ in 0..2 { assert Desk.load(setup, desk.id).is_some() }
+            std.sys.Fs.remove_tree(path)?
+        }
+    }
+}
+
+test "recovery commands preserve typing while acknowledgement waits" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        for command in ["/save", "/abandon"] {
+            let stage = Stage.new(1, 0)
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let desk = Desk.fresh("/old")
+            let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move ch)
+            let out = ch.sink()
+            defer std.sync.Sink.release(move out)
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let path = magi.core.session_path(setup.sessions(), desk.id)
+            stage.write("rejected")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
+            provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(true) } {
+                Desk.execute(mut desk, text, source.token(), out)
+            }
+            while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
+            stage.write(command)
+            for _ in 0..2 { let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0) }
+            let .Ok(change) = engine.commands.try_recv() else { assert false; return }
+            stage.write("newer")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            Desk.change(mut desk, setup, change, 1, out)
+            while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            assert stage.scene.state.cwd == if command == "/save" { "/old" } else { "/A" }
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert engine.commands.try_recv() is .Ok(.Send { text: "newer" })
+            assert stage.scene.waiting == 1
+            if command == "/save" { std.sys.Fs.remove_tree(path)? }
+            else { assert !std.sys.Fs.exists(path)? }
+        }
+    }
+}

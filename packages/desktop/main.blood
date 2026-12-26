@@ -113,9 +113,10 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
             }
         }
         engine.close()
-        std.tasks.Task.join_ok(move worker)
+        let saved = std.tasks.Task.join_ok(move worker)
         signals.close()
         std.tasks.Task.join_ok(move pumper)
+        if !saved { std.sys.Stdio.eprintln("Session not saved on exit. Check for changes before repeating work."); return 1 }
     }
     0
 }
