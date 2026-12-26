@@ -8,6 +8,7 @@ Run these in the root of the repository. The toolchain version is pinned in `wor
 
 ```sh
 blood test packages          # every test of our packages
+blood test tokenizer         # vendored tests outside packages/
 blood test gore              # tests of one package
 blood check                 # finish gate: types and capabilities, including untested code
 blood lint                  # finish gate: lint the workspace
@@ -65,3 +66,7 @@ The regular package tests inject journal failures with MemFs. Run only the fiber
 Run the native lane above with `-k control` to repeat writer, settings, grant, deadline and recovery tests. Two independent Engine processes share disposable storage only when testing contention. Commands and acknowledgements on pipes form readiness barriers. See [platform boundaries](execution-controls.md).
 
 macOS: after building release binaries, run the [Seatbelt checks and measurements](isolation.md#verification). The native CI lane probes the fixture and both real launchers. Missing backend is a test failure there. Keep app storage, HOME, skill roots and projects disposable. Do not sign in.
+
+## Context verification
+
+After the release builds, run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY and exercises Ctrl-K, paste, deletion and external settings. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.

@@ -25,9 +25,23 @@ You can send more prompts while a turn runs. They wait in order. Esc stops the r
 
 Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
 
-When there’s room, the prompt status shows the model, reasoning effort, cache percentage, and token counts: `gpt-6.2-sol (high) 75% cache, 4906 in, 20 out`. The cache percentage and `in` count are for the latest completed model request; `out` is the total for the session. A new session shows `0% cache, 0 in, 0 out`.
+When space permits, status shows model, effort, next input and measured usage. `75% cache, 4906 in, 20 out` means 75% of the last completed request's input was cached, not 75% of the context window. Output here is cumulative for the session. Before the first reply these counters start at zero.
 
 In the desktop app, Command-V pastes. Command-C copies the last answer, or the sign-in address during a sign-in.
+
+## Inspect and reduce context
+
+Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without submitting it. Use Up/Down to scroll, Esc to close. If a completion list is open, Enter first completes the command. Queued or running requests must settle before a new estimate appears.
+
+- `~… next` estimates input, not cost. The panel separates wire bytes and ordinary tokens from provider usage. Component counts use separate boundaries; do not add them. Cached tokens still occupy space. Last-turn totals count all accepted steps against turn budgets, not the context limit.
+- `context ?` on default `gpt-6.2-sol` means no verified encoding. A wire count for reference is not a provider estimate. No automatic reduction unless both encoding and window are known. Opaque records add uncertainty. [Model evidence and limits](context.md).
+- Supported models use fixed policy: reserve 16,384 reply tokens plus 8,192 safety tokens. At 90% of remaining capacity, try to reach 75%. Check again after each tool step. Settings and `/budgets` do not increase model capacity. Restoring originals does not disable automatic checks.
+
+**Before using an existing session:** older binaries cannot read a session after its first checkpoint, including an automatic one. Keep a protected backup if you need to go back. Compaction does not delete local data. Tool results, user input and usage remain in the session file.
+
+Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels. Enter applies the proposed view; R restores the original view. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. An optional second pass removes repeated assistant lines. No model writes summaries.
+
+After a local size refusal before dispatch, use `/restore` for the oldest unsent prompt. Shorten it, reduce project rules or start `/new`. After tool work, inspect effects before continuing; do not repeat an edit blindly. A provider context refusal ends the turn. On a storage failure, `/save` retries storage only. Review a changed preview before applying again.
 
 ## Choose the model
 

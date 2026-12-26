@@ -79,6 +79,8 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | --- | --- |
 | `/new` | Start a session |
 | `/sessions` | Open an old session |
+| `/context`, Ctrl-K | Inspect next request; Ctrl-K keeps your draft |
+| `/compact` | Preview reduction, apply it or restore originals |
 | `/login`, `/logout` | Sign in or out |
 | `/model` | List the models and choose one |
 | `/model name [effort]` | Choose a model by name |
@@ -98,6 +100,8 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | Page Up, Page Down, wheel | Scroll |
 
 The [usage guide](docs/usage.md) has the rest: settings, files, project rules and a terminal tip.
+
+**Experimental context policy:** [Check model coverage and recovery](docs/usage.md#inspect-and-reduce-context) before opening old sessions. On supported models automatic reduction writes checkpoints that older binaries cannot read. Original history stays on disk. Default model lacks a verified encoding → no provider estimate or automatic reduction.
 
 ## How it works
 
