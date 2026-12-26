@@ -47,11 +47,12 @@ The check installs each package from a local Git clone into a separate temporary
 
 ## Execution integrity
 
-Run the native lane on macOS with Python 3 and Blood 0.0.22:
+Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.22 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
 
 ~~~sh
 mkdir -p dist
 blood build integrity.main --release -o dist/integrity
+python3 -B scripts/check-https.py -v
 python3 -B scripts/check-integrity.py -v
 ~~~
 

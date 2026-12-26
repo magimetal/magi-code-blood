@@ -3,11 +3,13 @@
 ## Sign in
 
 > [!WARNING]
-> Blood's TLS and cryptography are unaudited. Sign in at your own risk. To try the agent without an account, run the offline tests in [Quick Start](../README.md#quick-start).
+> Experimental, not for production. The [OpenSSL integration](secure-transport.md) and Blood dependencies remain unaudited. For offline use, see [Quick start](../README.md#quick-start).
 
 Enter `/login` and submit it. magi-code opens the ChatGPT sign-in page in your browser and also shows its address. The browser returns to port 1455 on your computer, so that port must be free. Press Esc to cancel.
 
-`/logout` deletes the saved sign-in.
+`/logout` deletes the saved sign-in. Stop any active sign-in or refresh before retrying a busy sign-out. Keep the browser address and clipboard private. Do not paste a callback into a prompt.
+
+If secure transport is unavailable, history and local settings still work. Check the [OpenSSL installation and system roots](secure-transport.md). For certificate failures, check the clock and network. Do not disable verification. No proxy support.
 
 ## Give it work
 

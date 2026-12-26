@@ -35,3 +35,125 @@ Alternatives:
   Apache-2.0. Homebrew supplies security updates. It accepts nonblocking sockets,
   verifies server identity and provides PKCE SHA-256. Build and update instructions
   below. No independent assurance beyond vendor maintenance and listed tests.
+
+## Setup and supported paths
+
+Build with Blood 0.0.22 and Apple command line tools. On Apple silicon macOS,
+install Homebrew OpenSSL before compiling. Use a supported, patched OpenSSL 3
+or 4 release. Check /opt/homebrew/include/openssl/ssl.h and
+/opt/homebrew/opt/openssl/lib/libssl.dylib. Keep the prefix trusted and
+outside projects. Update with Homebrew, rebuild after a major upgrade and
+repeat the HTTPS lane. No library is bundled. Missing headers compile a stub;
+missing runtime, symbols, mismatched major or unusable system roots disable
+live use. Do not fix failures by disabling verification or installing test CAs.
+
+| Consumer | Composition | Evidence / limit |
+|---|---|---|
+| Terminal and desktop | main provides Secure and Browser. Engine.serve_live keeps only the token path, resets Client and installs Verified(SYSTEM_CA). | macOS arm64 release smoke; missing roots show a shared notice, drafts remain usable. No real sign-in. |
+| Native integrity | Same Verified layer; one temporary CA, localhost mapped to 127.0.0.1. Separate plaintext M3 fixture permits literal loopback only. | Offline trust and HTTP tests, not evidence for public DNS or provider availability. |
+| Standalone codex | [README](../packages/codex/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
+| Other platforms / prefixes | No live support claim. No backend chooser. | Unsupported builds not tested. Local features do not require successful TLS setup. |
+
+## Credential routes
+
+Before M4 the live engine selected Blood TLS and DNS. The token, model and
+Responses routes used Blood HTTP. PKCE used std.crypto.sha256. The browser
+launcher passed its URL in process arguments. HTTP remains first-party; there
+is no experimental TLS retry. Callers are in packages/codex unless noted.
+
+| Caller / previous boundary | Destination and private data now | Deadline, retry and proof (scripts/check-https.py) |
+|---|---|---|
+| app.sign_in -> start_login, OS launcher | Browser to https://auth.openai.com/oauth/authorize via macOS Launch Services. Public client ID, random state and S256 challenge; no verifier. Browser owns navigation, cookies and trust. | URL intentionally visible and copyable. No shell, no app-supplied argv. Manual open if launch fails. Synthetic flow only. |
+| finish_login or finish_pasted, formerly reusable challenge | GET /auth/callback at 127.0.0.1:1455. Registered redirect uses localhost. Code and matching state required. Pasted address only via package API. | 180 s listener, 2 s per head within that limit, 16 KiB; Stop closes it. Linear challenge consumed once. test_login, test_cancel_listener. |
+| redeem -> post_form | POST https://auth.openai.com/oauth/token with code, verifier, client ID and redirect. No bearer. | Standard budget below; no automatic replay. test_login, test_store_failure, test_ambiguous_exchange. |
+| fresh_tokens -> post_form | Same endpoint with refresh token and client ID. Expiry within 60 s or rejected access triggers locked re-read. | Standard budget plus cancellable lock acquisition up to 60 s. No token request retry. test_concurrent_rotation, test_ambiguous_refresh. |
+| app.ask_offers -> models | GET https://chatgpt.com/backend-api/codex/models?client_version=0.177.3 with bearer and account ID. | Standard budget, one 401 recovery. test_models, test_stop_models, test_model_limits. |
+| app.Codex -> respond | POST https://chatgpt.com/backend-api/codex/responses with bearer, account, thread, model, instructions, history and tool results. | Streaming budget and application retries below. test_delta, test_mixed_retries, test_replay, test_privacy. |
+
+The live method, path, host, version and client ID are fixed. Reject all service
+3xx responses before following Location. No proxy discovery, environment proxy,
+cookie jar, persistent response cache, ambient HTTP authentication or automatic
+request replay. Project files, settings, skills and model output cannot choose
+trust or endpoints. Direct shell execution is still privileged: a hostile host
+or Direct command can modify local dependencies or state. Isolation is separate.
+
+## Trust and ownership
+
+- OpenSSL client, TLS 1.2 minimum, default chain and time checks against macOS
+  /etc/ssl/cert.pem, not personal Keychain anchors or Apple trust evaluation.
+  No additional revocation or pinning guarantee. SNI and DNS SAN checks use the
+  URL name, never the dialed IP. No CN fallback, partial wildcard or trust callback.
+  No OpenSSL configuration file loading by this adapter. Trust the OS, clock,
+  Homebrew and parent launch environment; not designed for hostile loader injection.
+- DNS-SD resolves an absolute name. The first usable answer goes to a per-request
+  HostLookup that accepts only that host. Blood checks the dialed IPv4 or IPv6
+  literal against its non-global exclusions. No alternate-address racing or second
+  lookup. Private addresses cannot be used to reach a live destination.
+- The root must provide the extern service (a private local provider was refused
+  by the compiler). Keep the Handle field private. The C ABI uses 64-bit handle
+  values, checked descriptor narrowing, 32-bit results, byte slices with size_t
+  lengths. No retained Blood buffers. pthread_once resolves typed function pointers.
+  DNS callbacks run inside ProcessResult with native context only. No background
+  transfer or callbacks after scope exit. Linear HTTPS streams have one HTTP owner;
+  never share one stream for concurrent calls. The pool mutex protects slots, not
+  I/O. A successful start transfers close responsibility; no connection reuse.
+- codex grants codex_ssl_* only. HTTP declares Clock, Fs, Net, Process, Random and
+  Scheduler; codex starts no child. Consumers grant allow_ffi. The app additionally
+  links CoreFoundation/CoreServices for magi_open_authorization. No wider worker
+  filesystem or network grants. See [isolation](isolation.md).
+- PKCE uses OS entropy via std.sys.Random and OpenSSL SHA-256 (RFC 7636 test vector).
+  Base64url, JSON, encoding, IP checks, HTTP, SSE, runtime, FFI, storage and this
+  integration remain unaudited. Token claims identify the account, not independent
+  signature verification. No memory-erasure guarantee. Browser history and clipboard
+  are outside app logging policy. See [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252),
+  [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700) and
+  [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525). Fixed localhost redirect for
+  provider compatibility, not a random port. A busy port prevents listener login.
+
+## Limits and guarantees
+
+Monotonic elapsed time; wall time for expiry. DNS consumes the 10 s connect
+budget including TCP and TLS. Standard requests: 30 s upload/headers, 30 s
+idle, 60 s total. Responses: 120 s upload/headers, 300 s idle, total_ms=0
+means no transport total (stream_opt_deadline returns None). App turn timer
+cancels outstanding work including lock waits and backoff. Package users must
+supply their own overall cancellation. Stop and shutdown cancel the active source;
+session switching follows existing execution controls, not blanket cancellation
+of Direct effects. DNS polls in 40 ms slices. TCP dial can block until remaining
+connect timeout. No hard bound on OS resolver IPC, trust file I/O or browser launch.
+
+Wire head 65,536 bytes including trailing CRLF. Body 16 MiB including SSE,
+refusal 64 KiB, TLS read/write 16 KiB, SSE line 1 MiB and event data 4 MiB.
+No content decompressor. Pull reads stop while Blood handles events. These caps
+are not a heap bound: JSON, transcript, task channels and application signals can
+allocate additional memory. test_header_limits, test_refusal_limits,
+test_model_limits and test_sse_limits check below, at and above each boundary.
+
+Only respond owns transient replay: four attempts with cancellable 1/2/4 s
+backoff and one separately guarded 401 recovery. Mixed test: five Responses
+requests plus one refresh. Structured 429 quota is terminal; rate limits and
+5xx use that loop. Invalid headers, trust, policy, timeout, backend failure and
+malformed replies are terminal. Abrupt transport EOF can retry, never as success.
+.Restart discards partial display. Persisted intent still precedes code_mode.
+The fixture verifies one accepted effect after a replaced partial call, usage,
+two reloads and subsequent model input. No general exactly-once guarantee.
+
+Login holds the private store lock through exchange or discard. Refresh
+rechecks after acquiring it and rejects a changed account in the response.
+Atomic 0600 replacement; sign-out reports contention rather than racing a write.
+A lost token response or failed save can require a new login. No provider error
+body in Failure.text. Trust errors suggest clock, hostname or network checks;
+missing transport suggests checking OpenSSL and roots. Settings and local sessions
+remain available. Normal prompts, model text and tool data are not sanitized.
+
+## Reproduce offline
+
+Follow [development](development.md). Run python3 -B scripts/check-https.py -v
+on the release integrity executable. Python ssl serves disposable certificates
+issued with Homebrew openssl; leave loopback 1455 free. No user trust changes,
+accounts or debug logs. Missing backend, fixture or empty selection fails the lane.
+On macOS 27.0.1 arm64 with OpenSSL 4.1.1: 33 HTTPS and 90 original native cases
+passed. One run measured 12.0 ms to first delta before final release and 50.7 ms
+from Stop to observed disconnect. Twelve turns on one engine left zero active
+server handlers. These are local observations, not service targets or proof of
+zero native allocations. CI versions and exact runs belong in the PR.
