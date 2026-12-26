@@ -958,7 +958,12 @@ class Integrity(unittest.TestCase):
         self.assertEqual(len([e for e in history if 'Returned' in e]), 1)
         self.assertNotIn('queued', str(history))
         self.assertIn('healthy', str(history))
-        self.assertIn('refused', str(history))
+        result, = [e['Returned'] for e in history if 'Returned' in e]
+        self.assertIn('Completed. Outcome append failed', result['output'])
+        self.assertIn('Later actions blocked', result['output'])
+        self.assertNotIn('refused', result['output'])
+        sent, = [i for i in self.requests[-1][1]['input'] if i.get('type') == 'function_call_output']
+        self.assertEqual(sent['output'], result['output'])
 
 
     def routing(self, retry=False, fail=False, close=False):

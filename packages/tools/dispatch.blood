@@ -106,11 +106,13 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
         if new.len() > old.len() && n > MAX_FILE_BYTES.saturating_sub(text.len()) / (new.len() - old.len()) { fail Refused { message: "edit too large" } }
         body = std.text.replace(text, old, new)
         value = "$n"
-    } else if r.action is .Write { content } { body = content.clone() }
+    }
     if t.file.is_some() && (cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || t.file != .Some(std.sys.Fs.stat_fd(fd)?)) {
         fail Refused { message: "replacement interrupted" }
     }
-    let status = replace_contents(move fd, original.view_of(), body, t.file.is_some())
+    let status = if r.action is .Write { content } {
+        replace_contents(move fd, original.view_of(), content, t.file.is_some())
+    } else { replace_contents(move fd, original.view_of(), body, true) }
     let reply = match status {
         .Completed => codemode.Reply.value(value)
         .Failed => codemode.Reply.error("Replacement failed; original bytes restored")

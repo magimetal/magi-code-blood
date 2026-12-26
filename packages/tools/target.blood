@@ -106,6 +106,17 @@ priv fn replace_contents(move fd: std.os.Fd, original: [u8], body: str, existing
     if (try install(fd, body)).is_err() {
         status = if existing { restore(fd, original) } else { .Unknown }
     }
-    if (try std.sys.Fs.close(move fd)).is_err() { return .Unknown }
+    checked_status(status, (try std.sys.Fs.close(move fd)).is_ok())
+}
+
+priv fn checked_status(status: magi.core.Status, closed: bool) -> magi.core.Status {
+    if !closed { return .Unknown }
     status
+}
+
+test "reported close failure leaves both replacement and rollback uncertain" {
+    for status in [magi.core.Status.Completed, magi.core.Status.Failed, magi.core.Status.Unknown] {
+        assert checked_status(status, true) == status
+        assert checked_status(status, false) == .Unknown
+    }
 }
