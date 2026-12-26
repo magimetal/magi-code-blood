@@ -49,6 +49,13 @@ priv fn push_item(mut out: str, item: Item) {
     }
 }
 
+/// Serialize one input item with the same framing used by Request.body.
+pub fn Item.wire(item: Item) -> str {
+    let out = ""
+    push_item(mut out, item)
+    out
+}
+
 pub fn Request.body(r: Request) -> str {
     let out = "{\"model\":${std.json.encode(r.model)},\"store\":false,\"stream\":true,\"instructions\":${std.json.encode(r.instructions)},\"input\":["
     let first = true

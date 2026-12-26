@@ -1,0 +1,113 @@
+namespace magi.app
+
+// Only exact entries supported by the pinned catalogs. Names are not patterns.
+@derive(Copy, Eq)
+priv enum Quality { Estimate, UnknownEncoding, Opaque, Unavailable }
+
+@derive(Copy)
+priv struct Window { capacity: u64, mapped: bool, reserve: u64 = 16384, safety: u64 = 8192 }
+
+priv fn window_for(model: str) -> Window {
+    match model {
+        "gpt-5.5" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" => Window { capacity: 272000, mapped: true }
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => Window { capacity: 500000, mapped: false }
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" => Window { capacity: 272000, mapped: false }
+        "gpt-4o" | "gpt-5" => Window { capacity: 0, mapped: true }
+        _ => Window { capacity: 0, mapped: false }
+    }
+}
+
+priv fn usable_input(w: Window) -> u64 { w.capacity.saturating_sub(w.reserve).saturating_sub(w.safety) }
+
+priv fn fingerprint(text: str) -> str { std.enc.hex_str(std.hash.blake3(text)) }
+
+priv struct Counts {
+    values: Map<str, u64> = Map.new()
+    hits: u64 = 0
+    misses: u64 = 0
+    evictions: u64 = 0
+}
+
+priv fn cached(mut counts: Counts, t: tokenizer.Tokenizer, text: str) -> u64 {
+    let key = fingerprint(text)
+    if counts.values.get_cloned(key) is .Some(found) { counts.hits += 1; return found }
+    let n = t.count_ordinary(text)
+    if counts.values.len() >= 2048 { counts.values.clear(); counts.evictions += 1 }
+    counts.misses += 1
+    counts.values.insert(key, n)
+    n
+}
+
+/// Cut only at the tokenizer's own piece boundaries. Never add independently
+/// tokenized JSON fields to obtain the wire count. Very long pieces stay whole.
+priv fn ordinary(mut counts: Counts, t: tokenizer.Tokenizer, text: str) -> u64 {
+    if text.len() <= 8192 { return cached(mut counts, t, text) }
+    let scan = t.pieces(text)
+    let start: u64 = 0
+    let end: u64 = 0
+    let total: u64 = 0
+    while scan.next() is .Some(piece) {
+        end += piece.len()
+        if end - start >= 8192 && !piece.trim_view().is_empty() {
+            total += cached(mut counts, t, text[start..end])
+            start = end
+        }
+    }
+    if start < end { total += cached(mut counts, t, text[start..end]) }
+    total
+}
+
+@derive(Copy)
+priv struct Cost {
+    quality: Quality = .Unavailable
+    bytes: u64
+    ordinary: u64 = 0
+    next: u64 = 0
+    rules: u64 = 0
+    tools: u64 = 0
+    conversation: u64 = 0
+    outputs: u64 = 0
+    draft: u64 = 0
+}
+
+priv fn measure(mut counts: Counts, t: tokenizer.Tokenizer, request: codex.Request, draft: str, w: Window) -> Cost {
+    let body = request.body()
+    let cost = Cost { bytes: body.len(), quality: if w.mapped { .Estimate } else { .UnknownEncoding } }
+    cost.ordinary = ordinary(mut counts, t, body)
+    cost.rules = ordinary(mut counts, t, request.instructions)
+    cost.tools = ordinary(mut counts, t, request.tools)
+    cost.draft = ordinary(mut counts, t, draft)
+    let raw: u64 = 0
+    for item in request.items {
+        let n = ordinary(mut counts, t, item.wire())
+        if item is .Output { .. } { cost.outputs += n } else { cost.conversation += n }
+        if item is .Raw { .. } { raw += 1; if w.mapped { cost.quality = .Opaque } }
+    }
+    if !draft.is_empty() { cost.conversation = cost.conversation.saturating_sub(ordinary(mut counts, t, request.items[request.items.len()-1].wire())) }
+    cost.next = cost.ordinary.saturating_add(256).saturating_add(request.items.len() * 16).saturating_add(raw * 512)
+    cost
+}
+
+/// Owned by one engine worker. No tokenizer escapes to the UI.
+pub struct Counter {
+    priv vocab: Option<tokenizer.Tokenizer>
+    priv store: std.sync.Shared<std.sync.Mutex<Counts>>
+}
+
+pub fn Counter.new() -> Counter {
+    let vocab: Option<tokenizer.Tokenizer> = try tokenizer.Tokenizer.new()
+    Counter { vocab, store: std.sync.Shared.new_mutex(Counts {}) }
+}
+
+pub fn Counter.release(move counter: Counter) {
+    let Counter { store, .. } = move counter
+    std.sync.Shared.release_mutex(move store)
+}
+
+priv fn estimate(counter: Counter, request: codex.Request, draft: str, w: Window) -> Cost {
+    let .Some(t) = counter.vocab else { return Cost { bytes: request.body().len() } }
+    let counts = counter.store.with_mutex { mut c => std.mem.replace(mut c, Counts {}) }
+    let cost = measure(mut counts, t, request, draft, w)
+    counter.store.with_mutex { mut c => c = move counts }
+    cost
+}

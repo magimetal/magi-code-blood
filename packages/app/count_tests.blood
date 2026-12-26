@@ -1,0 +1,28 @@
+namespace magi.app
+
+test "warm edits match full ordinary encoding and evict without stale counts" {
+    let t = tokenizer.Tokenizer.new()?
+    let counts = Counts {}
+    let base = "code(24); 🇯🇵 Привет \n🩸".repeat(1200)
+    for tail in ["a", "b", "", "   !🫶", "12345"] {
+        let text = "$base$tail"
+        assert ordinary(mut counts, t, text) == t.count_ordinary(text)
+    }
+    assert counts.hits > 0
+    for i in 0..2050 { let _ = ordinary(mut counts, t, "item$i") }
+    assert counts.evictions > 0 && counts.values.len() <= 2048
+    assert ordinary(mut counts, t, base) == t.count_ordinary(base)
+}
+
+test "encoding evidence and capacity evidence are independent" {
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    for model in ["unknown", DEFAULT_MODEL, "gpt-4o", "gpt-5.5"] {
+        let w = window_for(model)
+        let request = project(Choice { model: model.clone() }, "rules", "t", [], "draft")
+        let c = estimate(counter, request, "draft", w)
+        assert c.bytes == request.body().len() && c.ordinary > 0 && c.next > c.ordinary
+        assert (c.quality == .Estimate) == w.mapped
+        assert (w.capacity == 0) == (model == "unknown" || model == "gpt-4o")
+    }
+}
