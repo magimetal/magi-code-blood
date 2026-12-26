@@ -36,12 +36,18 @@ def require(ok, phase):
 
 
 # Runs INSIDE Seatbelt. An unexpected result must never reach exec. No remote probe.
-GUARD = '''import errno, os, socket, sys
-s = socket.socket()
-s.settimeout(2)
-if s.connect_ex(('127.0.0.1', int(sys.argv[1]))) not in (errno.EPERM, errno.EACCES):
-    sys.exit(70)
-s.close()
+GUARD = '''import errno, os, socket, subprocess, sys
+port = int(sys.argv[4])
+for family, host, number in ((socket.AF_INET, '127.0.0.1', int(sys.argv[1])),
+                             (socket.AF_INET6, '::1', port)):
+    with socket.socket(family) as s:
+        s.settimeout(2)
+        if s.connect_ex((host, number)) not in (errno.EPERM, errno.EACCES):
+            sys.exit(70)
+if sys.argv[2] == 'descendant':
+    sys.exit(0)
+subprocess.run(['/usr/bin/python3', '-I', '-S', __file__, sys.argv[1], 'descendant', '-', str(port)],
+               check=True, timeout=3, stdin=subprocess.DEVNULL)
 with socket.socket() as s:
     s.settimeout(2)
     s.connect(('127.0.0.1', int(sys.argv[4])))
@@ -127,7 +133,7 @@ def restriction(port):
     return ('(version 1)(allow default)(deny network*)'
             '(deny file-read* file-write* (subpath "/Users"))'
             '(deny process-exec (literal "/usr/bin/open"))'
-            f'(allow network-outbound (remote tcp "localhost:{port}"))')
+            f'(allow network-outbound (remote tcp4 "localhost:{port}"))')
 
 
 def capability(root, port):
@@ -750,14 +756,17 @@ def main():
         with socket.socket() as unbound:
             unbound.bind((HOST, 0))
             probe = subprocess.run(['/usr/bin/sandbox-exec', '-p',
-                '(version 1)(allow default)(deny network*)(allow network-outbound (remote tcp "localhost:%d"))'
-                % unbound.getsockname()[1], '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
+                restriction(unbound.getsockname()[1]),
+                '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
                 str(trap.getsockname()[1]), '/usr/bin/true', 'unused', str(unbound.getsockname()[1])],
                 capture_output=True, timeout=5, env={'HOME': tmp})
             refused = any(msg in probe.stderr for msg in (b'ConnectionRefusedError', b'socket.timeout', b'TimeoutError'))
             require(probe.returncode != 0 and refused
                     and b'guard-ready' not in probe.stderr, 'unbound preflight')
-        with Listener((HOST, 0), Capture) as server:
+        with Listener((HOST, 0), Capture) as server, socket.socket(socket.AF_INET6) as other:
+            other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            other.bind(('::1', server.server_address[1]))
+            other.listen()
             server.nested = capability(root, server.server_address[1])
             server.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
@@ -790,6 +799,7 @@ def main():
                 server.shutdown()
                 worker.join(3)
                 require(not worker.is_alive(), 'listener close')
+                require(not select.select([other, trap], [], [], 0)[0], 'unexpected trap connection')
 
 
 if __name__ == '__main__':
