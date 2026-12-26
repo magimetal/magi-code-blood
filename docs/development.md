@@ -58,3 +58,7 @@ python3 -B scripts/check-integrity.py -v
 Keep the compiler's usual environment. The runner gives each test process a disposable project, separate home and state directories and a minimal environment. Its loopback server supplies synthetic tokens and streamed responses. It checks request bodies, closed connections, JSONL, process IDs and files written by host actions. Each process has an external deadline. Use `-k cancel` or `-k route` to repeat cancellation cases.
 
 The regular package tests inject journal failures with MemFs. Run only the fiber tests refused by the guarded native run with `blood test --engine vm 'fully qualified test name'`. The VM does not run native process fixtures.
+
+## Execution controls verification
+
+Run the native lane above with `-k control` to repeat writer, settings, grant, deadline and recovery tests. Two independent Engine processes share disposable storage only when testing contention. Commands and acknowledgements on pipes form readiness barriers. See [platform boundaries](execution-controls.md).

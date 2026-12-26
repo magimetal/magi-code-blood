@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import select
+import resource
+import signal
 import shlex
 import tempfile
 import threading
@@ -47,7 +50,7 @@ class Integrity(unittest.TestCase):
         self.requests = []
         self.ready = threading.Event()
 
-    def run_fixture(self, mode='script', code='', child='', ready=None, timeout=12):
+    def run_fixture(self, mode='script', code='', child='', ready=None, timeout=12, file_limit=None):
         program = EXE
         if child:
             program = self.root / 'child'
@@ -57,7 +60,12 @@ class Integrity(unittest.TestCase):
             program = self.root/'dispatch'
             program.write_text('#!/bin/sh\necho $$ > child-$$.pid\nexec ' + shlex.quote(str(EXE)) + ' "$@"\n')
             program.chmod(0o700)
+        def limit_writes():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+
         with subprocess.Popen([EXE, mode, program, code], env=self.env, cwd=self.root,
+                              preexec_fn=limit_writes if file_limit else None,
                               stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
                 if ready:
@@ -91,6 +99,602 @@ class Integrity(unittest.TestCase):
 
     def events(self, name='session.jsonl'):
         return [json.loads(line) for line in (self.root / name).read_text().splitlines()]
+
+    def actor(self, expected='ok supervised 100'):
+        proc = subprocess.Popen([EXE, 'control', EXE], cwd=self.root, env=self.env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        def close():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+            proc.stdin.close()
+            proc.stdout.close()
+        self.addCleanup(close)
+        self.check_actor(proc, None, expected)
+        return proc
+
+    def check_actor(self, proc, message, expected):
+        if message:
+            proc.stdin.write(message + '\n')
+            proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], message)
+        reply = proc.stdout.readline().strip()
+        self.assertTrue(reply.startswith(expected), (message, reply, expected))
+        return reply
+
+    def session(self, key, cwd=None):
+        file = self.root / 'state/sessions' / (key + '.jsonl')
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(dict(Opened=dict(id=key, cwd=str(cwd or self.root), at_ms=1)))+'\n')
+        return file
+
+    def outcome_history(self, mode, op, expected, before, after):
+        target = self.root/'source'
+        if before is not None:
+            target.write_text(before)
+        code = "try{" + op + "}catch(e){console.log(String(e))};try{write('later','bad')}catch(e){};return 'caught'"
+        self.run_fixture(mode, code)
+        self.serve([(200, FINAL)])
+        self.run_fixture('resume', 'unrelated')
+        self.counts(1)
+        self.assertEqual(target.read_text(), after)
+        self.assertFalse((self.root/'later').exists())
+        rows = self.events()
+        outcomes = [r['ToolOutcome'] for r in rows if 'ToolOutcome' in r]
+        self.assertEqual(len(outcomes), 1)
+        self.assertIn(expected, str(outcomes[0]['status']))
+        result, = [r['Returned'] for r in rows if 'Returned' in r]
+        self.assertFalse(result['ok'])
+        items = self.requests[0][1]['input']
+        sent, = [r for r in items if r.get('type') == 'function_call_output']
+        self.assertEqual(sent['output'], result['output'])
+        self.assertIn(expected, sent['output'])
+        self.assertIn('caught', sent['output'])
+        self.assertNotIn('Action refused', sent['output'])
+        self.assertNotIn('this and later actions refused', sent['output'])
+        self.assertNotIn('ToolOutcome', str(items))
+
+    def test_regression_write_outcome(self):
+        self.outcome_history('outcome-empty', "write('source','abc')", 'Completed', None, 'abc')
+
+    def test_regression_edit_outcome(self):
+        self.outcome_history('outcome-short', "edit('source','a','b')", 'Completed', 'a', 'b')
+
+    def test_regression_shell_outcome(self):
+        self.outcome_history('outcome-full', "bash('echo once >> source')", 'Completed', None, 'once\n')
+
+    def test_regression_failed_outcome(self):
+        self.outcome_history('outcome-empty', "edit('source','absent','b')", 'Failed', 'a', 'a')
+
+    def test_regression_partial_replace(self):
+        target = self.root/'source'
+        target.write_text('original')
+        target.chmod(0o640)
+        before = target.stat()
+        self.run_fixture(code="try{write('source','x'.repeat(32768))}catch(e){}", file_limit=8192)
+        outcome, = [r['ToolOutcome'] for r in self.events() if 'ToolOutcome' in r]
+        self.assertIn('Failed', str(outcome['status']))
+        self.assertEqual((target.stat().st_ino, target.stat().st_mode), (before.st_ino, before.st_mode))
+        self.assertEqual(target.stat().st_size, 8)
+        self.assertEqual(target.read_text(), 'original')
+
+    def test_regression_partial_edit(self):
+        target = self.root/'source'
+        target.write_text('replace')
+        self.run_fixture(code="try{edit('source','replace','x'.repeat(32768))}catch(e){return String(e)}", file_limit=8192)
+        self.assertEqual(target.read_text(), 'replace')
+        self.assertIn('original bytes restored', str(self.events()))
+
+    def test_regression_failed_rollback(self):
+        target = self.root/'source'
+        target.write_bytes(b'a'*16384)
+        self.run_fixture(code="try{write('source','x'.repeat(32768))}catch(e){return String(e)}", file_limit=8192)
+        self.assertIn('completion unknown', str(self.events()))
+        outcome, = [r['ToolOutcome'] for r in self.events() if 'ToolOutcome' in r]
+        self.assertIn('Unknown', str(outcome['status']))
+
+    def test_regression_bound_binary_replacement(self):
+        target = self.root/'source'
+        target.write_bytes(bytes(range(256)))
+        target.chmod(0o751)
+        before = target.stat()
+        self.run_fixture(code="write('source','abc')")
+        self.assertEqual(target.read_text(), 'abc')
+        self.assertEqual((before.st_ino, before.st_mode), (target.stat().st_ino, target.stat().st_mode))
+
+    def test_regression_unrelated_saves(self):
+        other = self.root/'elsewhere'
+        other.mkdir()
+        self.session('B', other)
+        code = "write('allowed','ok')"
+        self.serve([(200, stream(call('one', code), completed())), (200, FINAL), (200, FINAL)])
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'send', 'review write')
+        for cmd in ['model', 'effort', 'skills', 'dirs']:
+            check(b, cmd, 'saved')
+        check(b, 'set global 5 10', 'ok')
+        check(b, 'set workspace 4 2', 'ok')
+        check(b, 'open B', 'ok')
+        check(b, 'set workspace readonly', 'ok readonly')
+        check(a, 'allow', 'done')
+        self.assertEqual((self.root/'allowed').read_text(), 'ok')
+        check(a, 'set global full', 'conflict')
+        check(a, 'send', 'Budget: Input tokens limit 10')
+        self.counts(3)
+
+    def test_regression_refresh_on_switch(self):
+        other = self.root/'other'
+        other.mkdir()
+        self.session('B', other)
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(b, 'open B', 'ok')
+        check(b, 'set workspace readonly', 'ok readonly')
+        check(b, 'set workspace 4 3', 'ok readonly 3')
+        check(b, 'new', 'ok supervised')
+        check(a, 'open B', 'ok readonly 3')
+
+    def test_regression_approval_reason(self):
+        turns = []
+        for i in range(8):
+            turns.append((200, stream(call(str(i), "write('never','bad')"), completed())))
+            if i == 0:
+                turns.append((200, FINAL))
+        self.serve(turns)
+        file = self.session('A')
+        self.session('B')
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        for action, expected in [('duplicate', 'done'), ('stop','cancelled'), ('open B','ok')]:
+            check(a, 'send', 'review write')
+            check(a, action, expected)
+        check(a, 'open A', 'ok')
+        check(a, 'set session 7 100', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'wait', 'Budget: Approval ms')
+        check(a, 'set session 7 5000', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review write')
+        check(b, 'set workspace readonly', 'ok readonly')
+        check(a, 'allow', 'cancelled')
+        check(b, 'set workspace reset', 'ok supervised')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        check(b, 'open A', 'ok')
+        check(b, 'send', 'review write')
+        b.stdin.close()
+        self.assertEqual(b.wait(timeout=3), 0)
+        c = self.actor()
+        check(c, 'open A', 'ok')
+        check(c, 'offline', 'offline')
+        self.until(lambda: file.read_text().count('TurnEnded') == 8)
+        c.stdin.close()
+        self.assertEqual(c.wait(timeout=3), 0)
+        self.assertFalse((self.root/'never').exists())
+        outcomes = [str(e['ToolOutcome']['status']) for e in self.events(file) if 'ToolOutcome' in e]
+        self.assertEqual(len(outcomes), 8)
+        for actual, reason in zip(outcomes, ['Denied','Cancelled','Switched','TimedOut','Invalidated','Invalidated','Disconnected','Disconnected']):
+            self.assertIn(reason, actual, outcomes)
+
+    def test_control_simultaneous_open(self):
+        file = self.session('A')
+        before = file.read_bytes()
+        actors = [self.actor(), self.actor()]
+        for proc in actors:
+            proc.stdin.write('open A\n')
+            proc.stdin.flush()
+        replies = [self.check_actor(p, None, '').split()[0] for p in actors]
+        self.assertCountEqual(replies, ['ok', 'busy'])
+        self.assertEqual(file.read_bytes(), before)
+        loser = actors[replies.index('busy')]
+        self.session('B')
+        self.check_actor(loser, 'open B', 'ok')
+        self.check_actor(loser, 'open A', 'busy')
+        self.assertEqual(file.read_bytes(), before)
+
+    def test_control_scope_effects(self):
+        other = self.root/'other'
+        other.mkdir()
+        self.session('B', other)
+        (other/'settings.json').write_text('{"profile":"full"}')
+        code = "for(const name of ['one','two','three']){try{write(name,'ok')}catch(e){}}"
+        turns = [(200, stream(call(str(n), code), completed())) for n in range(5)]
+        self.serve([turns[0], turns[1], (200, FINAL), turns[2], turns[3], (200, FINAL), turns[4]])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set workspace workspace', 'ok workspace')
+        check(a, 'set workspace 4 1', 'ok workspace 1')
+        check(a, 'set session 4 2', 'ok workspace 2')
+        check(a, 'open missing', 'busy')
+        check(a, 'send', 'Budget: File mutations limit 2')
+        self.assertEqual((self.root/'two').read_text(), 'ok')
+        self.assertFalse((self.root/'three').exists())
+        check(a, 'open B', 'ok supervised')
+        check(a, 'set workspace readonly', 'ok readonly')
+        check(a, 'set workspace 4 3', 'ok readonly 3')
+        check(a, 'send', 'done')
+        self.assertFalse((other/'one').exists())
+        check(a, 'new', 'ok workspace 1')
+        (self.root/'two').unlink()
+        b = self.actor('ok workspace 1')
+        check(b, 'send', 'Budget: File mutations limit 1')
+        self.assertFalse((self.root/'two').exists())
+        check(b, 'open B', 'ok readonly 3')
+        check(b, 'send', 'done')
+        self.assertFalse((other/'one').exists())
+        check(b, 'set workspace reset', 'ok supervised 3')
+        check(b, 'send', 'review write')
+        check(b, 'stop', 'cancelled')
+        self.assertFalse((other/'one').exists())
+        self.counts(7)
+
+    def test_control_save_failure_and_conflicts(self):
+        self.serve([])
+        settings = self.root/'state/settings.json'
+        lock = self.root/'state/settings.json.lock'
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        lock.mkdir()
+        check(a, 'set global full', 'conflict')
+        self.assertFalse(settings.exists())
+        lock.rmdir()
+        check(a, 'set global readonly', 'ok readonly')
+        check(b, 'model', 'conflict')
+        check(b, 'set global 4 40', 'conflict')
+        check(a, 'model', 'saved')
+        check(a, 'dirs', 'saved')
+        check(a, 'set global 4 7', 'ok readonly 7')
+        self.actor('ok readonly 7')
+        saved = json.loads(settings.read_text())
+        self.assertEqual((saved['model'], saved['effort'], saved['skill_dirs']), ('next', 'high', ['/fixture']))
+        self.assertEqual(saved['generation'], 4)
+
+    def test_control_policy_reset_invalidates_pending(self):
+        self.serve([(200, stream(call('change', "write('never','x')"), completed()))])
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'send', 'review write')
+        check(b, 'set global readonly', 'ok readonly')
+        check(b, 'set global reset', 'ok supervised')
+        check(a, 'allow', 'cancelled')
+        check(a, 'set global full', 'conflict')
+        self.assertFalse((self.root/'never').exists())
+
+    def test_control_short_commands(self):
+        code = "for(let i=0;i<20;i++){try{bash('echo ok >> ticks; exec sleep 0.08')}catch(e){}}; write('never','x')"
+        self.serve([(200, stream(call('loops', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session full', 'ok full')
+        check(a, 'set session 3 450', 'ok')
+        check(a, 'send', 'Budget: Shell ms')
+        count = len((self.root/'ticks').read_text().splitlines())
+        self.assertTrue(1 < count < 20, count)
+        self.assertFalse((self.root/'never').exists())
+        check(a, 'send', 'done')
+        self.counts(2)
+
+    def test_control_lease(self):
+        file = self.session('A')
+        self.session('B')
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(b, 'open B', 'ok')
+        check(a, 'set session readonly', 'ok readonly')
+        replacement = file.with_suffix('.tmp')
+        replacement.write_bytes(file.read_bytes()+b'{')
+        replacement.replace(file)
+        torn = file.read_bytes()
+        for p, dest in [(b, 'A'), (a, 'B')]:
+            p.stdin.write('open '+dest+'\n')
+            p.stdin.flush()
+        for p in [a, b]:
+            check(p, None, 'busy')
+        self.assertEqual(file.read_bytes(), torn)
+        check(a, 'open A', 'ok readonly')
+        self.assertEqual(file.read_bytes(), torn[:-1])
+        check(b, 'open A', 'busy')
+        a.kill()
+        a.wait(timeout=3)
+        check(b, 'open A', 'ok supervised')
+
+    def test_control_scope(self):
+        other = self.root/'other'
+        other.mkdir()
+        self.session('B', other)
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'set global readonly', 'ok readonly')
+        check(b, 'dirs', 'conflict')
+        check(b, 'set global full', 'conflict')
+        check(a, 'set workspace workspace', 'ok workspace')
+        check(a, 'set workspace 4 2', 'ok workspace 2')
+        check(a, 'set session 4 1', 'ok workspace 1')
+        check(a, 'open missing', 'busy')
+        check(a, 'set session supervised', 'ok supervised 1')
+        check(a, 'open B', 'ok readonly 100')
+        check(a, 'set workspace 4 5', 'ok readonly 5')
+        c = self.actor('ok workspace 2')
+        check(c, 'set workspace reset', 'ok readonly 2')
+        check(c, 'set global reset', 'ok supervised 2')
+        self.actor('ok supervised 2')
+
+    def test_control_mixed(self):
+        code = """try {write('denied','bad')}catch(e){}; write('yes','ok');
+                  try {edit('yes','ok','new')}catch(e){}; return bash('exit 3 # SECRET_SENTINEL')"""
+        self.serve([(200, stream(call('c', code), completed())), (200, FINAL)])
+        file = self.session('A')
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'send', 'review write')
+        check(b, 'open A', 'busy')
+        check(a, 'deny', 'review write')
+        check(a, 'stale', 'sent')
+        self.assertFalse((self.root/'yes').exists())
+        check(a, 'allow', 'review edit')
+        (self.root/'yes').rename(self.root/'original')
+        (self.root/'yes').write_text('ok')
+        check(a, 'allow', 'review bash')
+        check(a, 'allow', 'done')
+        self.assertFalse((self.root/'denied').exists())
+        self.assertEqual((self.root/'yes').read_text(), 'ok')
+        self.assertEqual((self.root/'original').read_text(), 'ok')
+        rows = [e for e in self.events(file) if 'Tool' in next(iter(e))]
+        self.assertNotIn('SECRET_SENTINEL', str(rows))
+        outcomes = [r['ToolOutcome'] for r in rows if 'ToolOutcome' in r]
+        self.assertEqual([r['ordinal'] for r in outcomes], [1, 2, 3, 4])
+        for row, status in zip(outcomes, ['Denied','Completed','Refused','Failed']):
+            self.assertIn(status, str(row['status']))
+        self.assertNotIn('ToolOutcome', str(self.requests[-1][1]))
+        check(a, 'open A', 'ok')
+        check(a, 'open A', 'ok')
+        self.counts(2)
+
+    def test_control_outcome_recovery(self):
+        self.run_fixture('outcome-full', "try {bash('echo once >> count')} catch(e){}; try {write('never','bad')}catch(e){}")
+        self.assertEqual((self.root/'count').read_text(), 'once\n')
+        self.assertFalse((self.root/'never').exists())
+        self.assertEqual(sum('ToolOutcome' in e for e in self.events()), 1)
+
+    def test_control_short_outcome(self):
+        self.run_fixture('outcome-short', "try {write('first','ok')}catch(e){}; try {write('never','bad')}catch(e){}")
+        self.assertEqual((self.root/'first').read_text(), 'ok')
+        self.assertFalse((self.root/'never').exists())
+        self.assertEqual(sum('ToolOutcome' in e for e in self.events()), 1)
+
+    def test_control_deadlines(self):
+        self.serve([(200, stream(call('a', "write('never','x')"), completed())),
+                    (200, stream(call('b', "bash('exec sleep 5')"), completed())),
+                    (200, PARTIAL), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session 7 150', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'wait', 'Budget: Approval ms')
+        check(a, 'set session 3 100', 'ok')
+        check(a, 'send', 'review bash')
+        check(a, 'allow', 'Budget: Shell ms')
+        check(a, 'set session 0 400', 'ok')
+        check(a, 'send', 'Budget: Turn ms')
+        check(a, 'send', 'done')
+        self.assertFalse((self.root/'never').exists())
+        self.counts(4)
+
+    def test_control_invalidate(self):
+        self.serve([(200, stream(call(str(i), "write('never','x')"), completed())) for i in range(4)])
+        self.session('B')
+        a = self.actor()
+        for action, result in [('stop','cancelled'), ('open B','ok'), ('set session workspace','ok workspace')]:
+            self.check_actor(a, 'send', 'review write')
+            self.check_actor(a, action, result)
+        self.check_actor(a, 'set session reset', 'ok supervised')
+        self.check_actor(a, 'send', 'review write')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        self.assertFalse((self.root/'never').exists())
+
+    def test_control_sensitive_and_aliases(self):
+        secret = self.root/'state/credential'
+        secret.write_text('SENSITIVE_SENTINEL')
+        os.link(secret, self.root/'alias')
+        self.session('A')
+        code = """for(const f of ['alias','state/credential','state/sessions/A.jsonl']) {
+            try {console.log(read(f))}catch(e){} }
+            try {write('state/credential','changed')}catch(e){}"""
+        self.serve([(200, stream(call('first', code), completed())), (200, FINAL),
+                    (200, stream(call('second', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'send', 'done')
+        (self.root/'alias').unlink()
+        check(a, 'set session full', 'ok full')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'review read')
+        check(a, 'deny', 'done')
+        self.assertEqual(secret.read_text(), 'SENSITIVE_SENTINEL')
+        self.assertNotIn('SENSITIVE_SENTINEL', str(self.requests))
+        self.counts(4)
+
+    def test_control_remember_expires(self):
+        (self.root/'same').write_text('ok')
+        self.session('A')
+        replies = []
+        for i in range(3):
+            replies.extend([(200, stream(call(str(i), "read('same')"), completed())), (200, FINAL)])
+        self.serve(replies)
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set workspace askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'done')
+        check(a, 'open A', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'done')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        b = self.actor('ok custom')
+        check(b, 'open A', 'ok custom')
+        check(b, 'send', 'review read')
+        check(b, 'deny', 'done')
+        self.counts(6)
+
+    def test_control_step_limit(self):
+        one = (200, stream(call('a', "write('x','one')"), completed()))
+        two = (200, stream(call('b', "write('y','two')"), completed()))
+        self.serve([(200, FINAL), one, (200, FINAL), one, two, (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session workspace', 'ok')
+        check(a, 'set session 1 2', 'ok')
+        check(a, 'send', 'done')
+        check(a, 'send', 'done')
+        check(a, 'send', 'Budget: Model steps limit 2, observed 2')
+        self.assertEqual((self.root/'y').read_text(), 'two')
+        check(a, 'send', 'done')
+        self.counts(6)
+
+    def test_control_duplicate_rows(self):
+        code = """for(let i=0;i<2;i++) {
+            if(i===1) { try{read('missing')}catch(e){} }
+            bash('echo ok >> once')
+        }"""
+        self.run_fixture(code=code)
+        self.assertEqual((self.root/'once').read_text(), 'ok\nok\n')
+        self.assertEqual(self.steps(), ['bash', 'read', 'bash'])
+        rows = [e['ToolOutcome'] for e in self.events() if 'ToolOutcome' in e]
+        self.assertEqual([r['ordinal'] for r in rows], [1, 2, 3])
+        for row, status in zip(rows, ['Completed', 'Failed', 'Completed']):
+            self.assertIn(status, str(row['status']))
+
+    def test_control_links(self):
+        victim = self.root/'state/settings.json'
+        victim.write_text('{}')
+        (self.root/'link').symlink_to(victim)
+        (self.root/'alias').symlink_to(self.root/'state')
+        code = "for (const f of ['link','alias/settings.json','state/settings.json']) {try {write(f,'bad')}catch(e){}}; write('local','ok')"
+        self.serve([(200, stream(call('a', code), completed())), (200, FINAL)])
+        a = self.actor()
+        self.check_actor(a, 'set session workspace', 'ok workspace')
+        self.check_actor(a, 'send', 'done')
+        self.assertEqual(victim.read_text(), '{}')
+        self.assertEqual((self.root/'local').read_text(), 'ok')
+
+    def test_control_holder_death_during_command(self):
+        file = self.session('A')
+        code = "bash('echo $$ > alive; exec sleep 15')"
+        self.serve([(200, stream(call('child', code), completed()))])
+        a, b = self.actor(), self.actor()
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'send', 'review bash')
+        a.stdin.write('allow\n')
+        a.stdin.flush()
+        marker = self.root/'alive'
+        self.until(lambda: marker.exists() and marker.read_text().strip())
+        child = int(marker.read_text())
+        try:
+            self.check_actor(b, 'open A', 'busy')
+            a.kill()
+            a.wait(timeout=3)
+            os.kill(child, 0)
+            self.check_actor(b, 'open A', 'ok')
+            self.check_actor(b, 'open A', 'ok')
+            events = self.events(file)
+            self.assertEqual(sum('Returned' in e for e in events), 1)
+            self.assertNotIn('ToolOutcome', str(events))
+            self.assertIn('Completion unknown', str(events))
+        finally:
+            try:
+                os.kill(child, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_control_grants(self):
+        (self.root/'one').write_text('ok')
+        (self.root/'two').write_text('other')
+        code = "read('one'); read('one'); try {read('two')}catch(e){}"
+        self.serve([(200, stream(call('a', code), completed())), (200, FINAL),
+                    (200, stream(call('b', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'review read')
+        check(a, 'deny', 'done')
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'done')
+        self.counts(4)
+
+    def test_control_attempts_and_snapshot(self):
+        code = "try{write('denied','x')}catch(e){}; write('ran','ok')"
+        self.serve([(200, stream(call('a', code), completed())), (200, FINAL),
+                    (200, stream(call('b', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'send', 'review write')
+        check(a, 'set session 2 1', 'queued')
+        check(a, 'deny', 'review write')
+        check(a, 'allow', 'done')
+        self.assertEqual((self.root/'ran').read_text(), 'ok')
+        (self.root/'ran').unlink()
+        check(a, 'wait', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'deny', 'Budget: Requests/script limit 1, observed 2')
+        self.assertFalse((self.root/'ran').exists())
+        check(a, 'send', 'done')
+        self.counts(4)
+
+    def test_control_cumulative(self):
+        call1 = call('a', "write('first','ok')")
+        call2 = call('b', "write('second','bad')")
+        self.serve([(200, stream(call1, call2, completed())),
+                    (200, stream(call2, completed())), (200, stream(call2, completed())),
+                    (200, stream(call1, completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session workspace', 'ok')
+        check(a, 'set session 4 1', 'ok')
+        check(a, 'set session 2 1', 'ok')
+        check(a, 'send', 'Budget: File mutations')
+        check(a, 'set session 5 20', 'ok')
+        check(a, 'send', 'Budget: Input tokens limit 20, observed 20')
+        check(a, 'set session 5 21', 'ok')
+        check(a, 'set session 6 3', 'ok')
+        check(a, 'send', 'Budget: Output tokens limit 3, observed 3')
+        check(a, 'set session 6 4', 'ok')
+        check(a, 'set session 1 1', 'ok')
+        check(a, 'send', 'Budget: Model steps')
+        self.assertEqual((self.root/'first').read_text(), 'ok')
+        self.assertFalse((self.root/'second').exists())
+        check(a, 'send', 'done')
+        self.counts(5)
+        for _, request in self.requests:
+            calls = [x['call_id'] for x in request['input'] if x.get('type') == 'function_call']
+            results = [x['call_id'] for x in request['input'] if x.get('type') == 'function_call_output']
+            self.assertEqual(calls, results)
+
+    def test_control_conflicting_revocation(self):
+        code = "write('never','bad')"
+        self.serve([(200, stream(call('a', code), completed()))])
+        a, b = self.actor(), self.actor()
+        self.check_actor(a, 'send', 'review write')
+        self.check_actor(b, 'set global readonly', 'ok readonly')
+        self.check_actor(a, 'allow', 'cancelled')
+        self.assertFalse((self.root/'never').exists())
+
+    def test_control_bad_settings(self):
+        file = self.root/'state/settings.json'
+        file.write_text('{"global":{"budgets":[')
+        a = self.actor()
+        self.check_actor(a, 'set global full', 'conflict')
+        self.check_actor(a, 'dirs', 'conflict')
+        self.check_actor(a, 'send', 'rejected')
+        self.assertEqual(file.read_text(), '{"global":{"budgets":[')
 
     def test_limit(self):
         log = self.run_fixture('protocol', child="read job; printf '%100s\\n' x")
@@ -147,7 +751,7 @@ class Integrity(unittest.TestCase):
             try {write('three','3')} catch(e) {} return 'caught'""")
         self.assertTrue((self.root/'one').exists())
         self.assertFalse((self.root/'two').exists() or (self.root/'three').exists())
-        self.assertEqual(len(self.events('prefix')), 6)
+        self.assertEqual(len(self.events('prefix')), 7)  # first completed host outcome
         self.assertEqual(self.steps(), ['write', 'write', 'write'])
         self.assertIn('refused', str(self.events()))
 
@@ -354,7 +958,12 @@ class Integrity(unittest.TestCase):
         self.assertEqual(len([e for e in history if 'Returned' in e]), 1)
         self.assertNotIn('queued', str(history))
         self.assertIn('healthy', str(history))
-        self.assertIn('refused', str(history))
+        result, = [e['Returned'] for e in history if 'Returned' in e]
+        self.assertIn('Completed. Outcome append failed', result['output'])
+        self.assertIn('Later actions blocked', result['output'])
+        self.assertNotIn('refused', result['output'])
+        sent, = [i for i in self.requests[-1][1]['input'] if i.get('type') == 'function_call_output']
+        self.assertEqual(sent['output'], result['output'])
 
 
     def routing(self, retry=False, fail=False, close=False):

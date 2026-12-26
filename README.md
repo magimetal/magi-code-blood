@@ -46,7 +46,7 @@ The desktop app and the blood are new. Both editions can be installed together, 
 ## Quick start
 
 > [!WARNING]
-> **Experimental preview. Not for production.** Host tools can read and write outside the project and run commands with your privileges, without approval. The JavaScript child process does not sandbox those tools. Try the apps in a disposable VM without mounting your host home directory. Keep unrelated credentials out of the VM. Blood's TLS and cryptography are unaudited, so sign in at your own risk.
+> **Experimental preview. Not for production.** Supervised asks before direct writes and shell commands. Shell commands run with your privileges and can bypass file controls. The JavaScript child is not a sandbox. Use a disposable VM without unrelated credentials or a host home mount. Blood's TLS and cryptography are unaudited. Sign in at your own risk.
 
 You need [Blood](https://blood-lang.org) 0.0.22. The apps have been run only on macOS. To try the agent without an account, run the offline tests. They use a stand-in for the model:
 
@@ -85,7 +85,8 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | `/effort` | Choose a reasoning level for the current model |
 | `/effort level` | Set a level directly, or use `default` to reset |
 | `/skills` | Set the default and toggle which [skills](docs/usage.md#skills-and-settings) the agent sees |
-| `/settings` | Set additional [skill directories](docs/usage.md#skills-and-settings) |
+| `/settings` | Skill directories, permissions and budgets (Tab switches sections) |
+| `/permissions`, `/budgets` | Preview or edit [execution controls](docs/usage.md#execution-controls) |
 | `/quit` | Leave |
 
 | Key | Effect |

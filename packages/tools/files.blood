@@ -32,8 +32,11 @@ priv fn save(path: str, content: str) needs { std.sys.Fs } fails { Refused } {
 
 /// `offset` is the first line, counted from 1. Without options the exact text is returned.
 pub fn read_file(path: str, offset: Option<u64>, limit: Option<u64>) -> str needs { std.sys.Fs } fails { Refused } {
-    let text = load(path)?
-    if offset is .None && limit is .None { return text }
+    select_lines(load(path)?, offset, limit)
+}
+
+priv fn select_lines(text: str, offset: Option<u64>, limit: Option<u64>) -> str {
+    if offset is .None && limit is .None { return text.clone() }
     let lines = text.split("\n")
     let from = std.num.min(std.num.max(offset ?? 1, 1u64) - 1, lines.len())
     let count = std.num.min(limit ?? lines.len(), lines.len() - from)
@@ -51,11 +54,15 @@ pub fn write_file(path: str, content: str) needs { std.sys.Fs } fails { Refused 
 
 /// Replaces `old`. It must occur exactly once unless `all` is set. Returns the number of changes.
 pub fn edit_file(path: str, old: str, new: str, all: bool) -> u64 needs { std.sys.Fs } fails { Refused } {
-    if old.is_empty() { fail Refused { message: "`old` must not be empty" } }
     let text = load(path)?
-    let found = std.text.count(text, old)
-    if found == 0 { fail Refused { message: "`old` does not occur in $path" } }
-    if found > 1 && !all { fail Refused { message: "`old` occurs $found times in $path; add context or pass { all: true }" } }
+    let found = occurrences(text, old, all)?
     save(path, std.text.replace(text, old, new))?
+    found
+}
+
+priv fn occurrences(text: str, old: str, all: bool) -> u64 fails { Refused } {
+    if old.is_empty() { fail Refused { message: "empty match" } }
+    let found = std.text.count(text, old)
+    if found == 0 || (found > 1 && !all) { fail Refused { message: "expected a unique match" } }
     found
 }

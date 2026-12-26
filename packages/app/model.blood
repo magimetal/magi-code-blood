@@ -32,7 +32,7 @@ priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
             .Returned { id, output, .. } => items.push(.Output { id: id.clone(), text: output.clone() })
-            .Opened { .. } | .TurnStarted | .Thought { .. } | .ToolStep { .. } | .Used { .. } | .TurnEnded { .. } => {}
+            .Opened { .. } | .TurnStarted | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } | .TurnEnded { .. } => {}
         }
     }
     items

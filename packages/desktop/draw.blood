@@ -71,7 +71,7 @@ priv fn draw_status(mut v: ui.View<Msg>, d: Desk) {
         let said = v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font: mono(d.faces, false) })
         let quiet = v.style(ui.Style { color: .Some(ink(magi.app.ASH)), font: mono(d.faces, false) })
         v.text("heart", "\u{2665}", heart)
-        v.text_box("whisper", scene.whisper(), .Fill, .Fixed(LINE), said)
+        v.text_box("whisper", "[${scene.mode}] ${scene.whisper()}", .Fill, .Fixed(LINE), said)
         if scene.waiting > 0 && t.running {
             let gold = v.style(ui.Style { color: .Some(ink(magi.app.GOLD)), font: mono(d.faces, false) })
             v.text("waiting", "${scene.waiting} waiting", gold)
@@ -187,6 +187,28 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
             let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
             let label = text_style(mut v, d.faces, magi.app.BONE, true)
             let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
+            if d.stage.review_id() != 0 || panel.section != .Skills {
+                let cells = cells_in(inner, d.cell)
+                let lines = d.stage.lines(cells)
+                for i in 0..lines.len() {
+                    v.row_ix(i, ui.Box {}) { mut v =>
+                        line(mut v, "label", lines[i], inner, if i == 0 || lines[i].starts_with(">") { head } else { label })
+                    }
+                }
+                let buttons = d.stage.buttons()
+                let button = v.style(ui.Style { bg: .Some(ink(magi.app.SCAB)), hover_bg: .Some(ink(magi.app.BLOOD)), radius: 5.0 })
+                for row in 0..((buttons.len() + 2) / 3) {
+                    v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
+                        for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
+                            v.row_ix(i, ui.Box { style: button, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                                v.on_click(.Control { action: buttons[i].action, id: d.stage.review_id() })
+                                v.text("t", buttons[i].label, label)
+                            }
+                        }
+                    }
+                }
+                return
+            }
             line(mut v, "title", "SETTINGS", inner, head)
             line(mut v, "label", "Additional skill directories", inner, label)
             let hint = if panel.error.is_empty() { panel.hint() } else { panel.error.clone() }
@@ -210,6 +232,10 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
             }
             let button = v.style(ui.Style { bg: .Some(ink(magi.app.SCAB)), hover_bg: .Some(ink(magi.app.BLOOD)), radius: 5.0 })
             v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.row("controls", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    v.on_click(.Control { action: .Tab, id: 0 })
+                    v.text("text", "Tab: Permissions / Budgets", label)
+                }
                 v.row("save", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
                     v.on_click(.SettingsAction { save: true })
                     v.text("text", "Save", label)
@@ -265,7 +291,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
             if rows > 0 { draw_slash(mut v, d, rows) }
             draw_prompt(mut v, d)
         }
-        if scene.picking == .Settings { draw_settings(mut v, d) }
+        if scene.picking == .Settings || d.stage.review_id() != 0 { draw_settings(mut v, d) }
         else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
     v.on_input({ move e => on_input(move e) })

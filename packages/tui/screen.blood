@@ -79,7 +79,7 @@ priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width
     let heart = tui.Color.tint(ink(magi.app.BLOOD), ink(magi.app.ARTERY), (scene.pool.breath() * 255.0).to_u8())
     v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, padding: .x(1), gap: 1 }) { mut v =>
         v.text("\u{2665}", .{ foreground: heart, bold: true })
-        v.text_untrusted(scene.whisper(), .{ foreground: ink(magi.app.BONE), width: .Fill })
+        v.text_untrusted("[${scene.mode}] ${scene.whisper()}", .{ foreground: ink(magi.app.BONE), width: .Fill })
         if scene.waiting > 0 && t.running { v.text("${scene.waiting} waiting", .{ foreground: ink(magi.app.GOLD) }) }
         // A narrow terminal keeps the words and drops the numbers.
         if width >= 72 {
@@ -123,7 +123,8 @@ priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut panel: magi.app.Settin
         padding: .x(1), width: .Percent { percent: 85 }, backdrop_alpha: 160,
     }) { mut v =>
         v.text("SETTINGS", .{ foreground: ink(magi.app.ARTERY), bold: true })
-        v.text("Additional skill directories", .{ foreground: ink(magi.app.BONE), bold: true })
+        v.text("Skill directories • Tab: Permissions / Budgets", .{ foreground: ink(magi.app.BONE), bold: true })
+        v.on_click(.Click { action: .Tab, id: 0 })
         v.text(panel.hint(), .{ foreground: ink(magi.app.ASH), wrap: true, width: .Fill })
         if !panel.error.is_empty() { v.text_untrusted(panel.error, .{ foreground: ink(magi.app.ARTERY), wrap: true, width: .Fill }) }
         tui.text_input(mut v, "skill-dirs", mut panel.input, "No extra directories", tui.TextInputOptions {
@@ -183,7 +184,26 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
             border: .Rounded, border_color: tui.Color.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
             padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
         })
-        if s.scene.picking == .Settings { draw_settings(mut v, mut s.settings, width, height) }
+        if s.review_id() != 0 || (s.scene.picking == .Settings && s.settings.section != .Skills) {
+            v.overlay("controls", tui.Overlay {
+                background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
+                padding: .x(1), width: .Percent { percent: 96 }, backdrop_alpha: 160,
+            }) { mut v =>
+                for text in s.lines(std.num.max(1u64, (width * 96 / 100).saturating_sub(6))) {
+                    v.text_untrusted(text, .{ foreground: ink(if text.starts_with(">") { magi.app.ARTERY } else { magi.app.BONE }), width: .Fill, wrap: true })
+                }
+                let buttons = s.buttons()
+                let per = std.num.clamp(width / 22, 1u64, 5u64)
+                for row in 0..((buttons.len() + per - 1) / per) {
+                    v.row(tui.Box { gap: 1, width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                        for i in row * per..std.num.min(row * per + per, buttons.len()) {
+                            v.text(buttons[i].label, .{ foreground: ink(magi.app.BONE), background: ink(magi.app.SCAB) })
+                            v.on_click(.Click { action: buttons[i].action, id: s.review_id() })
+                        }
+                    }
+                }
+            }
+        } else if s.scene.picking == .Settings { draw_settings(mut v, mut s.settings, width, height) }
         else if s.scene.picking != .Nothing { draw_list(mut v, s.scene, height) }
     }
 }

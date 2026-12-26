@@ -52,14 +52,16 @@ test "settings still load old model preferences and persist skill paths alongsid
         let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
         std.sys.Fs.make_dir_all(setup.home)?
         std.sys.write_text(setup.settings(), "{\"model\":\"existing\",\"effort\":\"high\"}")?
-        let settings = load_settings(setup)
+        let settings = checked_settings(setup)?
+        let previous = settings.clone()
         assert settings == Settings { model: "existing", effort: "high" }
         settings.skill_dirs = ["/one", "~/two"]
         apply_skill_change(mut settings.skill_policy, .Default { enabled: false })
         apply_skill_change(mut settings.skill_policy, .Override { name: "docs", enabled: .Some(true) })
         apply_skill_change(mut settings.skill_policy, .Override { name: "review", enabled: .Some(false) })
-        save_settings(setup, settings)?
-        assert load_settings(setup) == settings
+        save_settings(setup, previous, mut settings)?
+        assert settings.generation == 1
+        assert checked_settings(setup)? == settings
     }
 }
 

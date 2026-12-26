@@ -97,6 +97,7 @@ test "provider output survives the way into a session and back" {
     let events = to_events(answer)
     assert events[4] == magi.core.Event.Used { input: 7, cached: 3, output: 2 }
     events.push(.ToolStep { call_id: "c1", tool: "read", detail: "README.md" })
+    events.push(.ToolOutcome { call_id: "c1", ordinal: 1, status: .Denied, elapsed_ms: 0 })
     let items = to_items(events)
     // Readable reasoning and tool steps stay here.
     assert items == [answer.items[0].clone(), answer.items[2].clone(), answer.items[3].clone()]
@@ -139,8 +140,11 @@ test "the book wraps finished blocks once and hides long results" {
 
     state.apply(.ToolStep { call_id: "c", tool: "read", detail: "README.md" })
     book.lay(state, 40, false)
-    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md", ink: .Step }
+    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Requested]", ink: .Step }
     assert book.done_blocks == 1
+    state.apply(.ToolOutcome { call_id: "c", ordinal: 1, status: .Failed, elapsed_ms: 3 })
+    book.lay(state, 40, false)
+    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Failed]", ink: .Step }
 
     state.apply(.Returned { id: "c", output: "1\n2\n3\n4\n5\n6\n7", ok: true })
     state.apply(.TurnEnded { end: .Done })
@@ -152,6 +156,29 @@ test "the book wraps finished blocks once and hides long results" {
     assert book.rows[book.rows.len() - 1] == Row { text: "│   … 3 more rows  (Ctrl-O)", ink: .CallHint }
     book.lay(state, 40, true)
     assert book.rows[book.rows.len() - 1] == Row { text: "│   7", ink: .Output }
+}
+
+test "approval termination survives live updates and replay as one labeled step" {
+    for status in [magi.core.Status.Denied, magi.core.Status.Cancelled, magi.core.Status.TimedOut, magi.core.Status.Switched, magi.core.Status.Invalidated, magi.core.Status.Disconnected] {
+        let events: Vec<magi.core.Event> = [
+            .TurnStarted,
+            .Called { id: "c", name: "code_mode", args: "{}" },
+            .ToolStep { call_id: "c", tool: "write", detail: "workspace file" },
+            .ToolOutcome { call_id: "c", ordinal: 1, status, elapsed_ms: 0 },
+            .Returned { id: "c", output: "stopped", ok: false },
+        ]
+        let live = magi.core.State.new()
+        let book = Book {}
+        for event in events { live.apply(event); book.lay(live, 96, false) }
+        let replay = Book {}
+        replay.lay(magi.core.State.replay(events), 96, false)
+        assert live.calls[0].steps[0].status == status
+        let count: u64 = 0
+        for row in replay.rows {
+            if row.ink == .Step { assert row.text.contains(status.label()); count += 1 }
+        }
+        assert count == 1
+    }
 }
 
 test "reopened tool cards keep step labels and distinguish errors from unfinished calls" {
@@ -168,7 +195,7 @@ test "reopened tool cards keep step labels and distinguish errors from unfinishe
         Row { text: "╭ TOOL #1 code_mode [error]", ink: .CallError },
         Row { text: "│ ARGUMENTS", ink: .CallLabel },
         Row { text: "│   {}", ink: .CallCode },
-        Row { text: "│ STEP bash printf hello", ink: .Step },
+        Row { text: "│ STEP bash printf hello [Unknown]", ink: .Step },
         Row { text: "│ ERROR", ink: .Failure },
         Row { text: "│   bad script", ink: .Failure },
         Row { text: "", ink: .Blank },

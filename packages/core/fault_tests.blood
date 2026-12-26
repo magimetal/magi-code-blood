@@ -12,9 +12,9 @@ priv layer Fault(at: u64, attempts: std.sync.Shared<std.sync.Mutex<u64>>, persis
 }
 
 priv layer Three(effects: std.sync.Shared<std.sync.Mutex<u64>>): Tools {
-    fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, step: |str, str| -> Permit) -> Outcome {
+    fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, mut _meter: Meter, step: |Trace| -> Permit) -> Outcome {
         for _ in 0..3 {
-            if step("write", "x") == .Refuse { continue }
+            if step(.Intent { tool: "write", detail: "x", status: .Requested }) == .Refuse { continue }
             effects.with_mutex { mut n => n += 1 }
         }
         Outcome { output: "known", ok: true }
@@ -37,7 +37,7 @@ test "middle step failure stops later host actions and writes" {
         defer std.tasks.CancelSource.close(move source)
         let history: Vec<Event> = []
         let pending: Vec<Event> = []
-        provide { Scripted(replies), Three(effects), Journal.File("/s"), Fault(5, attempts, false, false) } {
+        provide { std.sys.Clock.Fixed, Scripted(replies), Three(effects), Journal.File("/s"), Fault(5, attempts, false, false) } {
             assert (try run_turn(mut history, mut pending, "go", source.token(), out)) is .Err(_)
         }
         assert effects.with_mutex({ mut n => n }) == 1
@@ -65,7 +65,7 @@ priv fn inject(at: u64, persistent: bool, full: bool) needs { std.sys.Fs, std.ta
     defer std.tasks.CancelSource.close(move source)
     let history: Vec<Event> = []
     let pending: Vec<Event> = []
-    provide { Scripted(replies), Three(effects), Journal.File(path), Fault(at, attempts, persistent, full) } {
+    provide { std.sys.Clock.Fixed, Scripted(replies), Three(effects), Journal.File(path), Fault(at, attempts, persistent, full) } {
         assert (try run_turn(mut history, mut pending, "go", source.token(), out)) is .Err(_)
         assert (try run_turn(mut history, mut pending, "blocked", source.token(), out)) is .Err(_)
         assert attempts.with_mutex({ mut n => n }) == at
@@ -90,6 +90,7 @@ priv fn inject(at: u64, persistent: bool, full: bool) needs { std.sys.Fs, std.ta
         }
     }
     assert pending.is_empty() && unanswered(history).is_empty()
+    if at >= 3 { assert history.contains(Event.Used { input: 2, cached: 1, output: 1 }) }
     assert effects.with_mutex({ mut n => n }) == std.num.min<u64>(3, at.saturating_sub(6))
     assert replies.with_mutex({ mut r => r.len() }) == if at <= 2 { 2 } else if at <= 9 { 1 } else { 0 }
     if at >= 9 { assert history[8] == Event.Returned { id: "a", output: "known", ok: true } }

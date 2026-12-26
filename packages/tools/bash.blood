@@ -41,6 +41,7 @@ pub fn run_bash(
     timeout_ms: Option<u64>,
     cancel: std.tasks.CancelToken,
 ) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
     let cmd = std.sys.command("/bin/bash")
     cmd.args = ["-c", command.clone()]
     cmd.cwd = cwd.clone()
@@ -51,7 +52,6 @@ pub fn run_bash(
     defer std.sys.IoChild.abort(move child)
 
     let budget_ns = std.num.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) * 1_000_000
-    let start = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     let exit: Option<std.sys.Exit> = .None
     let timed_out = false
@@ -62,9 +62,11 @@ pub fn run_bash(
             timed_out = true
             break
         }
-        match (try child.read_stdout_within(mut out, 50_000_000u64)) {
+        let remaining = budget_ns.saturating_sub(std.sys.Clock.now() - start)
+        match (try child.read_stdout_within(mut out, std.num.min(remaining, 50_000_000u64))) {
             .Ok(0) => {
-                exit = child.wait_within(50_000_000u64)?
+                let wait = budget_ns.saturating_sub(std.sys.Clock.now() - start)
+                exit = child.wait_within(std.num.min(wait, 50_000_000u64))?
                 if exit is .Some(_) { break }
             }
             .Ok(_) => dropped += keep_tail(mut out, KEEP_BYTES * 2)

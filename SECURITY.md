@@ -10,7 +10,7 @@ In a private report, include the affected commit, Blood version, operating syste
 
 ## Known limitations
 
-- The JavaScript child process isolates engine crashes. It does not sandbox the host tools. The tools run with your privileges, can access files outside the project, and do not ask for approval.
+- The JavaScript child isolates engine crashes, not host tools. Supervised asks before writes and commands. [Permission settings](docs/usage.md#execution-controls) can remove those prompts. Shell commands have your privileges and can bypass every file rule, read credentials and change settings. Do not run untrusted commands. Use private local application storage outside untrusted projects. Session locks coordinate cooperating apps, not hostile processes.
 - Blood's native TLS and cryptography are [unaudited](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). Live sign-in is at your own risk.
 - Sessions store prompts, scripts, and tool results in plain text. Treat session files as private.
 

@@ -3,8 +3,8 @@ Package {
     name: "magi.tui"
     entry: "magi.tui.main"
     deps: [
-        Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
-        Dep { name: "magi.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
         Dep { name: "gore" }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

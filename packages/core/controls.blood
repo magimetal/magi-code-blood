@@ -1,0 +1,195 @@
+namespace magi.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Rule { Allow, Ask, Deny }
+@derive(Copy, Eq, Show, std.Json)
+pub enum Access { Read, Create, Modify, ExternalRead, ExternalWrite, Shell, Sensitive }
+@derive(Copy, Eq, Show, std.Json)
+pub enum Limit { Duration, Steps, Requests, Shell, Mutations, Input, Output, Approval }
+@derive(Copy, Eq, Show)
+pub enum Scope { Default, Global, Workspace, Session }
+
+pub fn accesses() -> Vec<Access> { [.Read, .Create, .Modify, .ExternalRead, .ExternalWrite, .Shell, .Sensitive] }
+pub fn limits() -> Vec<Limit> { [.Duration, .Steps, .Requests, .Shell, .Mutations, .Input, .Output, .Approval] }
+
+pub fn Limit.label(k: Limit) -> str {
+    match k {
+        .Duration => "Turn ms"
+        .Steps => "Model steps"
+        .Requests => "Requests/script"
+        .Shell => "Shell ms"
+        .Mutations => "File mutations"
+        .Input => "Input tokens"
+        .Output => "Output tokens"
+        .Approval => "Approval ms"
+    }
+}
+
+pub fn Limit.initial(k: Limit) -> u64 {
+    match k {
+        .Duration => 900_000
+        .Steps => 200
+        .Requests => 100
+        .Shell => 300_000
+        .Mutations => 100
+        .Input => 2_000_000
+        .Output => 100_000
+        .Approval => 60_000
+    }
+}
+
+pub fn Limit.maximum(k: Limit) -> u64 {
+    match k {
+        .Duration | .Shell | .Approval => 86_400_000
+        .Steps | .Requests | .Mutations => 10_000
+        .Input | .Output => 1_000_000_000
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Permission { pub key: Access, pub value: Rule }
+@derive(Copy, Eq, Show, std.Json)
+pub struct Budget { pub key: Limit, pub value: u64 }
+@derive(Eq, Show, std.Json)
+pub struct Overrides {
+    pub permissions: Vec<Permission> = []
+    pub budgets: Vec<Budget> = []
+}
+
+pub fn Overrides.valid(o: Overrides) -> bool {
+    let rules: Vec<Access> = []
+    for p in o.permissions {
+        if rules.contains(p.key) || (p.key == .Sensitive && p.value == .Allow) { return false }
+        rules.push(p.key)
+    }
+    let seen: Vec<Limit> = []
+    for b in o.budgets {
+        if seen.contains(b.key) || b.value == 0 || b.value > b.key.maximum() { return false }
+        seen.push(b.key)
+    }
+    true
+}
+
+pub fn Overrides.set_rule(mut o: Overrides, key: Access, value: Rule) {
+    o.permissions.retain({ p => p.key != key })
+    o.permissions.push(Permission { key, value })
+}
+
+pub fn Overrides.set_limit(mut o: Overrides, key: Limit, value: u64) {
+    o.budgets.retain({ b => b.key != key })
+    o.budgets.push(Budget { key, value })
+}
+
+@derive(Eq, Show)
+pub struct Controls {
+    pub global: Overrides = Overrides {}
+    pub workspace: Overrides = Overrides {}
+    pub session: Overrides = Overrides {}
+    pub identity: str = ""
+    pub revision: u64 = 0
+}
+
+pub fn Controls.at(c: Controls, scope: Scope) -> view Overrides {
+    match scope { .Session => c.session, .Workspace => c.workspace, .Global | .Default => c.global }
+}
+
+pub fn Controls.put(mut c: Controls, scope: Scope, move values: Overrides) {
+    match scope { .Session => c.session = move values, .Workspace => c.workspace = move values, .Global => c.global = move values, .Default => {} }
+}
+
+pub fn preset(profile: str, key: Access) -> Rule {
+    match key {
+        .Read => .Allow
+        .Create | .Modify => match profile { "readonly" => .Deny, "supervised" => .Ask, _ => .Allow }
+        .ExternalRead | .ExternalWrite => if profile == "full" { .Allow } else { .Deny }
+        .Shell => match profile { "readonly" => .Deny, "full" => .Allow, _ => .Ask }
+        .Sensitive => if profile == "full" { .Ask } else { .Deny }
+    }
+}
+
+pub fn Controls.rule(c: Controls, key: Access) -> (Rule, Scope) {
+    for scope in [Scope.Session, Scope.Workspace, Scope.Global] {
+        for p in c.at(scope).permissions { if p.key == key { return (p.value, scope) } }
+    }
+    (preset("supervised", key), .Default)
+}
+
+pub fn Controls.limit(c: Controls, key: Limit) -> (u64, Scope) {
+    for scope in [Scope.Session, Scope.Workspace, Scope.Global] {
+        for b in c.at(scope).budgets { if b.key == key { return (b.value, scope) } }
+    }
+    (key.initial(), .Default)
+}
+
+pub fn Controls.profile(c: Controls) -> str {
+    for name in ["supervised", "readonly", "workspace", "full"] {
+        let same = for k in accesses() { if c.rule(k).0 != preset(name, k) { break false } } else { true }
+        if same { return name.clone() }
+    }
+    "custom"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Deny, Once, Remember, Interrupted { status: Status } }
+@derive(Eq, Show)
+pub struct Proposal {
+    pub id: u64
+    pub operation: str
+    pub cwd: str
+    pub target: str
+    pub summary: str
+    pub remember: bool
+}
+
+/// One turn. The deadline shares the monotonic clock domain with child and shell waits.
+pub struct Meter {
+    pub controls: Controls
+    pub started: u64
+    pub deadline: u64
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub shell_ns: u64 = 0
+    pub mutations: u64 = 0
+    pub requests: u64 = 0
+    pub reason: str = ""
+}
+
+pub fn Meter.start(c: Controls, now: u64) -> Meter {
+    Meter { controls: c.clone(), started: now, deadline: now.saturating_add(c.limit(.Duration).0 * 1_000_000) }
+}
+
+pub fn Meter.stop(mut m: Meter, key: Limit, used: u64) {
+    if m.reason.is_empty() { m.reason = "Budget: ${key.label()} limit ${m.controls.limit(key).0}, observed $used." }
+}
+
+pub fn Meter.expired(mut m: Meter, now: u64) -> bool {
+    if now >= m.deadline { m.stop(.Duration, now.saturating_sub(m.started) / 1_000_000) }
+    !m.reason.is_empty()
+}
+
+@derive(Copy, Eq)
+pub enum Cost { Request, Shell, Mutation }
+
+/// Count attempts before review. Mutations charge on dispatch, even if opening fails.
+pub fn Meter.attempt(mut m: Meter, cost: Cost) {
+    m.requests = m.requests.saturating_add(1)
+    if m.requests > m.controls.limit(.Requests).0 { m.stop(.Requests, m.requests) }
+    if cost == .Shell { m.charge_shell(0) }
+    if cost == .Mutation && m.mutations >= m.controls.limit(.Mutations).0 { m.stop(.Mutations, m.mutations) }
+}
+
+pub fn Meter.charge_shell(mut m: Meter, elapsed: u64) {
+    m.shell_ns = m.shell_ns.saturating_add(elapsed)
+    if m.shell_ns >= m.controls.limit(.Shell).0 * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
+}
+
+pub fn Meter.review_until(m: Meter, now: u64) -> u64 {
+    std.num.min(m.deadline, now.saturating_add(m.controls.limit(.Approval).0 * 1_000_000))
+}
+
+pub fn Meter.charge(mut m: Meter, input: u64, output: u64) {
+    m.input = m.input.saturating_add(input)
+    m.output = m.output.saturating_add(output)
+    if m.input >= m.controls.limit(.Input).0 { m.stop(.Input, m.input) }
+    if m.output >= m.controls.limit(.Output).0 { m.stop(.Output, m.output) }
+}

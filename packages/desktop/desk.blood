@@ -29,6 +29,7 @@ priv enum Msg {
     /// A click on a row of the open list.
     Raise { index: u64 },
     SettingsAction { save: bool },
+    Control { action: magi.app.Control, id: u64 },
 }
 
 /// What needs the clipboard. The window does it between two turns.
@@ -148,6 +149,10 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             let rows = std.num.max<f32>(total, 0.0 - total).to_u64()
             if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
+        }
+        .Control { action, id } => {
+            d.stage.control(engine, action, id)
+            cmds.focus(ui.key("root"))
         }
         .SettingsAction { save } => {
             let code = if save { 's' } else { ui.tokens.KEY_ESCAPE }

@@ -2,8 +2,9 @@
 Package {
     name: "magi.tools"
     deps: [
-        Dep { name: "magi.core", caps: [.Fs, .Scheduler] }
+        Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
     ]
     caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio]
+    ffi: Ffi {}
 }

@@ -2,7 +2,7 @@ namespace magi.core
 
 /// One tool call that a script made.
 @derive(Eq, Show)
-pub struct Step { pub tool: str, pub detail: str }
+pub struct Step { pub tool: str, pub detail: str, pub status: Status = .Requested, pub elapsed_ms: u64 = 0 }
 
 /// One item in the transcript.
 @derive(Eq, Show)
@@ -97,8 +97,15 @@ pub fn State.receive(mut s: State, signal: Signal) {
             s.model = model.clone()
             s.effort = effort.clone()
         }
-        .SkillDirs { .. } | .Skills { .. } => {}
+         .Review { .. } | .Dismiss { .. } | .ControlsChanged { .. } | .Grants { .. } | .SkillDirs { .. } | .Skills { .. } => {}
         .SkillDirsFailed { text } | .SkillChangeFailed { text } | .Problem { text } => s.blocks.push(.Notice { text: text.clone() })
+    }
+}
+
+priv fn finish_step(mut step: Step, status: Status, elapsed_ms: u64) {
+    if step.status == .Requested {
+        step.status = status
+        step.elapsed_ms = elapsed_ms
     }
 }
 
@@ -130,15 +137,21 @@ pub fn State.apply(mut s: State, event: Event) {
                 call.steps.push(Step { tool: tool.clone(), detail: detail.clone() })
             }
         }
+        .ToolOutcome { call_id, ordinal, status, elapsed_ms } => for call in mut s.calls {
+            if call.id == call_id && call.result.is_none() && ordinal > 0 && ordinal <= call.steps.len() {
+                finish_step(mut call.steps[ordinal - 1], status, elapsed_ms)
+            }
+        }
         .Returned { id, output, ok } => for call in mut s.calls {
             if call.id == id && call.result is .None {
+                for step in mut call.steps { if step.status == .Requested { step.status = .Unknown } }
                 call.result = .Some(Outcome { output: output.clone(), ok })
             }
         }
         .Used { input, cached, output } => {
             s.input_tokens = input
             s.cached_tokens = cached
-            s.output_tokens += output
+            s.output_tokens = s.output_tokens.saturating_add(output)
         }
         .TurnEnded { end } => {
             s.running = false

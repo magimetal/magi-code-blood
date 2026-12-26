@@ -6,6 +6,9 @@ pub enum Command {
     Send { text: str },
     /// Ends the running turn or the waiting sign-in.
     Stop,
+    Decide { id: u64, answer: magi.core.Decision },
+    Revoke,
+    Configure { scope: magi.core.Scope, draft: magi.core.Overrides, revision: u64, permissions: bool },
     New,
     Save,
     Abandon,
@@ -41,6 +44,7 @@ pub enum Entry {
     /// Show the reasoning efforts of the current model.
     ShowEfforts,
     ShowSettings,
+    Controls { section: Section, profile: str },
     ShowSkills,
     Quit,
     Wrong { text: str },
@@ -57,7 +61,9 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/logout", about: "break the pact" },
         Help { name: "/model", about: "list models, or name [effort]" },
         Help { name: "/effort", about: "choose a reasoning level for this model" },
-        Help { name: "/settings", about: "configure skill directories" },
+        Help { name: "/settings", about: "skills, permissions and budgets" },
+        Help { name: "/permissions", about: "readonly supervised workspace full custom reset" },
+        Help { name: "/budgets", about: "turn and script limits" },
         Help { name: "/skills", about: "choose which skills the agent sees" },
         Help { name: "/save", about: "retry saving without repeating work" },
         Help { name: "/restore", about: "edit the oldest unsent prompt" },
@@ -81,6 +87,15 @@ pub fn read_entry(line: str) -> Entry {
         "/quit" => .Quit
         "/skills" => if words.len() == 1 { .ShowSkills } else { .Wrong { text: "Use /skills to choose which skills the agent sees." } }
         "/settings" => if words.len() == 1 { .ShowSettings } else { .Wrong { text: "Use /settings to open settings." } }
+        "/budgets" => if words.len() == 1 { .Controls { section: .Budgets, profile: "" } } else { .Wrong { text: "Use /budgets" } }
+        "/permissions" => {
+            let profile = if words.len() == 2 { words[1].to_owned() } else { "" }
+            if words.len() > 2 { return .Wrong { text: "Use /permissions [profile]" } }
+            match profile {
+                "" | "readonly" | "supervised" | "workspace" | "full" | "custom" | "reset" => .Controls { section: .Permissions, profile: profile.clone() }
+                _ => .Wrong { text: "Choose readonly, supervised, workspace, full, custom or reset" }
+            }
+        }
         "/model" => match words.len() {
             1 => .ShowModels
             2 => .Run { command: .Use { model: words[1].to_owned(), effort: "" } }

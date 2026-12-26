@@ -1,0 +1,66 @@
+namespace magi.app
+
+/// Exact equality protects edits from stale writers, not operations in a running turn.
+priv fn settings_current(setup: Setup, cwd: str, settings: Settings, controls: magi.core.Controls) -> bool needs { std.sys.Fs } {
+    if controls.identity.is_empty() || workspace_id(cwd) != controls.identity { return false }
+    let .Ok(actual) = try checked_settings(setup) else { return false }
+    actual == settings
+}
+
+priv fn same_authority(previous: Settings, actual: Settings, c: magi.core.Controls) -> bool {
+    if previous.permission_epoch != actual.permission_epoch || previous.global.permissions != actual.global.permissions { return false }
+    if workspace_epoch(previous, c.identity) != workspace_epoch(actual, c.identity) { return false }
+    for w in actual.workspaces { if w.identity == c.identity { return w.overrides.permissions == c.workspace.permissions } }
+    c.workspace.permissions.is_empty()
+}
+
+priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.core.Controls) -> bool needs { std.sys.Fs } {
+    if c.identity.is_empty() || workspace_id(cwd) != c.identity { return false }
+    let .Ok(actual) = try checked_settings(setup) else { return false }
+    same_authority(settings, actual, c)
+}
+
+priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn interruption() -> Option<magi.core.Status> {
+        let cause: Option<magi.core.Status> = gate.with_mutex { mut g =>
+            if g.switching || g.closing || g.source.is_cancelled() { .Some(g.interrupted) } else { .None }
+        }
+        if cause.is_some() { return cause }
+        if authority_current(setup, cwd, settings, controls) { .None } else { .Some(.Invalidated) }
+    }
+
+    fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
+        let id = gate.with_mutex { mut g =>
+            if g.switching { g.source.cancel() }
+            if proposal.remember && g.grants.contains(proposal.target) { return 0u64 }
+            g.next += 1
+            g.awaiting = g.next
+            g.answer = .None
+            g.next
+        }
+        if id == 0 { return .Once }
+        defer { gate.with_mutex { mut g => g.awaiting = 0; g.answer = .None } }
+        let shown = proposal.clone()
+        shown.id = id
+        if out.send(.Review { proposal: move shown }).is_err() { cancel.cancel(); return .Interrupted { status: .Disconnected } }
+        defer { let _ = out.send(.Dismiss { id }) }
+        loop {
+            if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
+            if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
+            let left = until.saturating_sub(std.sys.Clock.now())
+            if left == 0 { return .Interrupted { status: .TimedOut } }
+            let answer = gate.with_mutex { mut g => g.answer }
+            if answer is .Some(choice) {
+                if choice == .Remember && proposal.remember {
+                    let list = gate.with_mutex { mut g =>
+                        if g.grants.len() < 16 && !g.source.is_cancelled() { g.grants.push(proposal.target.clone()) }
+                        g.grants.clone()
+                    }
+                    let _ = out.send(.Grants { list })
+                }
+                return choice
+            }
+            let _ = cancel.wait_timeout(std.num.min(left, 40_000_000u64))
+        }
+    }
+}

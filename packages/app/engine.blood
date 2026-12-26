@@ -1,6 +1,6 @@
 namespace magi.app
 
-bundle Machine = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+bundle Machine = { std.os.Libc, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
 /// Newest sessions in the list.
 const LISTED: u64 = 50
@@ -14,6 +14,12 @@ priv struct Gate {
     /// `Stop` came before the work that it was meant for.
     priv stop_next: bool = false
     priv busy: bool = false
+    priv awaiting: u64 = 0
+    priv switching: bool = false
+    priv interrupted: magi.core.Status = .Cancelled
+    priv next: u64 = 0
+    priv answer: Option<magi.core.Decision> = .None
+    priv grants: Vec<str> = []
 }
 
 /// The connection between a front end and the engine task. Its fields make it linear, so it must be
@@ -32,6 +38,26 @@ pub fn Engine.new() -> Engine {
 
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
+    if command is .Decide { id, answer } {
+        if answer is .Interrupted { .. } { return }
+        e.gate.with_mutex { mut g =>
+            if id != 0 && id == g.awaiting && g.answer.is_none() && !g.source.is_cancelled() { g.answer = .Some(answer) }
+        }
+        return
+    }
+    if command is .Revoke || command is .Configure { permissions: true, .. } || command is .Open { .. } || command is .New || command is .Abandon {
+        e.gate.with_mutex { mut g =>
+            if command is .Revoke || command is .Configure { permissions: true, .. } {
+                g.grants.clear()
+                if g.busy && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
+            }
+            if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) {
+                g.switching = true
+                if !g.source.is_cancelled() { g.interrupted = .Switched }
+            }
+            if g.awaiting != 0 { g.source.cancel() }
+        }
+    }
     if command is .Stop {
         e.gate.with_mutex { mut g =>
             g.source.cancel()
@@ -48,6 +74,7 @@ pub fn Engine.send(e: Engine, command: Command) {
 pub fn Engine.close(e: Engine) {
     e.gate.with_mutex { mut g =>
         g.closing = true
+        if !g.source.is_cancelled() { g.interrupted = .Disconnected }
         g.source.cancel()
         g.stop_next = false
         g.unbegun = 0
@@ -74,6 +101,8 @@ priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
         g.stop_next = false
         g.unbegun = g.unbegun.saturating_sub(1)
         g.busy = true
+        g.switching = false
+        g.interrupted = .Cancelled
         .Some(g.source.share())
     }
 }
@@ -125,6 +154,29 @@ fn Desk.fresh(cwd: str) -> Desk needs { std.sys.Clock, std.sys.Random } {
     Desk { history: [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }], id, cwd: cwd.clone(), saved: false }
 }
 
+/// The lock name, unlike the journal inode, survives tail repair. Never unlink it.
+priv fn claim(setup: Setup, id: str, fresh: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = magi.core.session_path(setup.sessions(), id)
+    if !(std.os.target() is .MacOs || std.os.target() is .Linux) { fail std.sys.io(.Invalid, path) }
+    if id.is_empty() || id.contains("/") || id.contains("\0") { fail std.sys.io(.Invalid, path) }
+    let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.nlink != 1 || info.file_id().is_none() { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if fresh {
+        if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    } else {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.nlink != 1 { fail std.sys.io(.Invalid, path) }
+    }
+    move fd
+}
+
+priv fn release_lease(move lease: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lease { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
 fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
     if id.is_empty() || id.contains("/") { return .None }
     let path = magi.core.session_path(setup.sessions(), id)
@@ -149,7 +201,7 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 }
 
 /// `serve` with the DNS and TLS of Blood. Run it in its own task.
-pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     provide { http.DnsLookup, http.tls.Live } { e.serve(setup, out) }
 }
 
@@ -158,15 +210,22 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
-    let settings = load_settings(setup)
+    let settings = checked_settings(setup) catch { std.sys.IoError { .. } => {
+        tell(out, .Problem { text: CONFLICT.clone() })
+        Settings {}
+    } }
+    let controls = resolve(settings, setup.cwd, 1)
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let offers: Vec<magi.core.Offer> = []
     let desk = Desk.fresh(setup.cwd)
+    let lease: Option<std.os.Fd> = .None
+    defer release_lease(move lease)
     let serial: u64 = 0
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
     tell(out, .Switched { events: desk.history.clone() })
+    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
     loop {
         let .Ok(command) = try e.commands.recv() else { break }
@@ -183,14 +242,91 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Rejected { prompt: text.clone() })
                     continue
                 }
-                e.turn(setup, choice, settings, mut desk, text, source.token(), out)
+                if lease.is_none() {
+                    match (try claim(setup, desk.id, true)) {
+                        .Ok(fd) => release_lease(std.mem.replace(mut lease, .Some(move fd)))
+                        .Err(_) => {
+                            e.rest()
+                            tell(out, .Rejected { prompt: text.clone() })
+                            tell(out, .Problem { text: "Session busy or unavailable. Check storage, then use /new or /restore." })
+                            continue
+                        }
+                    }
+                }
+                // Refresh between turns only. Do not silently dispatch a prompt under new authority.
+                let current: Option<Settings> = try checked_settings(setup)
+                let ready = false
+                if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
+                    ready = same_authority(settings, latest, controls)
+                    if latest != settings {
+                        let next = resolve(latest, desk.cwd, controls.revision + 1)
+                        next.session = controls.session.clone()
+                        controls = move next
+                        settings = latest.clone()
+                        choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+                        tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+                        tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
+                        tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                    }
+                    if !ready {
+                        e.gate.with_mutex { mut g => g.grants.clear() }
+                        tell(out, .Grants { list: [] })
+                    }
+                }
+                if !ready {
+                    e.rest()
+                    tell(out, .Rejected { prompt: text.clone() })
+                    let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
+                        "Permissions changed in another window. Review /permissions, then /restore before sending."
+                    } else { CONFLICT.clone() }
+                    tell(out, .Problem { text: message })
+                    continue
+                }
+                e.turn(setup, choice, settings, controls, mut desk, text, source.token(), out)
                 e.rest()
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
-            .Stop => {}
+            .Stop | .Decide { .. } => {}
+            .Revoke => tell(out, .Grants { list: [] })
+            .Configure { permissions, .. } => {
+                let error = configure(setup, desk.cwd, mut settings, mut controls, command)
+                if permissions { tell(out, .Grants { list: [] }) }
+                tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
+            }
             .New | .Open { .. } | .Save | .Abandon => {
                 serial += 1
-                desk.change(setup, command, serial, out)
+                let before = desk.id.clone()
+                let candidate: Option<std.os.Fd> = .None
+                if command is .Open { id } && desk.pending.is_empty() && (id != before || lease.is_none()) {
+                    match (try claim(setup, id, false)) {
+                        .Err(_) => {
+                            tell(out, .Destination { serial, events: [], storage_only: false, error: "Session busy or unavailable. Still in ${desk.cwd}. Check before sending." })
+                            release_lease(move candidate)
+                            continue
+                        }
+                        .Ok(fd) => release_lease(std.mem.replace(mut candidate, .Some(move fd)))
+                    }
+                }
+                let changed = desk.change(setup, command, serial, out)
+                if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
+                    if (try checked_settings(setup)) is .Ok(latest) {
+                        if latest != settings {
+                            settings = latest.clone()
+                            choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+                            tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+                            tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
+                        }
+                    } else { tell(out, .Problem { text: CONFLICT.clone() }) }
+                    controls = resolve(settings, desk.cwd, controls.revision + 1)
+                    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                    e.gate.with_mutex { mut g => g.grants.clear() }
+                    tell(out, .Grants { list: [] })
+                } else if changed && command is .Open { .. } {
+                    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                }
+                if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
+                    release_lease(std.mem.replace(mut lease, move candidate))
+                } else { release_lease(move candidate) }
             }
             .SignIn => {
                 let .Some(source) = e.begin() else { continue }
@@ -212,8 +348,8 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ConfigureSkills { change } => {
                 let next = settings.clone()
                 apply_skill_change(mut next.skill_policy, change)
-                if (try save_settings(setup, next)) is .Err(_) {
-                    tell(out, .SkillChangeFailed { text: "Could not save skill preferences." })
+                if (try save_settings(setup, settings, mut next)) is .Err(_) {
+                    tell(out, .SkillChangeFailed { text: CONFLICT.clone() })
                 } else {
                     settings = move next
                     tell_skills(setup, desk.cwd, settings, out)
@@ -222,8 +358,8 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .SaveSkillDirs { dirs } => {
                 let next = settings.clone()
                 next.skill_dirs = dirs.clone()
-                if (try save_settings(setup, next)) is .Err(_) {
-                    tell(out, .SkillDirsFailed { text: "Could not save skill directories." })
+                if (try save_settings(setup, settings, mut next)) is .Err(_) {
+                    tell(out, .SkillDirsFailed { text: CONFLICT.clone() })
                 } else {
                     settings = move next
                     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: true })
@@ -246,12 +382,15 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 } else { reset || is_offered(setup, wanted, mut offers, source.token(), out) }
                 e.rest()
                 if !offered { continue }
-                choice = move wanted
-                settings.model = choice.model.clone()
-                settings.effort = choice.effort.clone()
-                if (try save_settings(setup, settings)) is .Err(_) {
-                    tell(out, .Problem { text: "The model choice is not saved." })
+                let next = settings.clone()
+                next.model = wanted.model.clone()
+                next.effort = wanted.effort.clone()
+                if (try save_settings(setup, settings, mut next)) is .Err(_) {
+                    tell(out, .Problem { text: CONFLICT.clone() })
+                    continue
                 }
+                settings = move next
+                choice = move wanted
                 tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
             }
         }
@@ -272,7 +411,7 @@ priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.c
     }
 }
 
-fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let error = ""
     if !d.pending.is_empty() {
         match command {
@@ -292,10 +431,12 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     }
     let events: Vec<magi.core.Event> = if error.is_empty() { d.history.clone() } else { [] }
     if !error.is_empty() { error.push(" Still in ${d.cwd}. Check before sending.") }
+    let accepted = error.is_empty()
     let _ = out.send(.Destination { serial, events, error, storage_only: command is .Save })
+    accepted
 }
 
-fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks } {
+fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock } {
     if !d.pending.is_empty() { tell(out, .Rejected { prompt: text.clone() }); return }
     let start = d.history.len()
     let result = try {
@@ -303,7 +444,7 @@ fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.
             magi.core.Journal.append(d.history[0])?
             d.saved = true
         }
-        magi.core.run_turn(mut d.history, mut d.pending, text, cancel, out)?
+        magi.core.run_metered(mut d.history, mut d.pending, text, cancel, out, mut meter)?
     }
     if result is .Err(error) {
         if d.history.len() == start { tell(out, .Rejected { prompt: text.clone() }) }
@@ -317,14 +458,26 @@ fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.
     }
 }
 
-priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, settings: Settings, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
-    let path = magi.core.session_path(setup.sessions(), desk.id)
-    provide {
-        magi.core.Journal.File(path)
-        magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone())
-        Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
-    } {
-        desk.execute(text, cancel, out)
+priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+    let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
+    let deadline = meter.deadline
+    let finished = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move finished)
+    scope {
+        let timer = fork {
+            if !finished.token().wait_timeout(deadline.saturating_sub(std.sys.Clock.now())) { cancel.cancel() }
+        }
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        provide {
+            magi.core.Journal.File(path)
+            Decisions(e.gate, out, setup, settings, controls, desk.cwd)
+            magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
+        } {
+            desk.execute(text, mut meter, cancel, out)
+        }
+        finished.cancel()
+        std.tasks.Task.join_ok(move timer)
     }
 }
 

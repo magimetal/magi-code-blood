@@ -1,0 +1,197 @@
+namespace magi.tools
+
+pub shareable service Approval {
+    fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision;
+    fn interruption() -> Option<magi.core.Status>;
+}
+
+priv enum Action {
+    Read { offset: Option<u64>, limit: Option<u64> },
+    Write { content: str },
+    Edit { old: str, new: str, all: bool },
+    Shell { timeout: Option<u64> },
+}
+
+priv struct Request {
+    priv action: Action
+    priv path: str
+    priv target: Option<Target>
+    priv access: magi.core.Access
+    priv summary: str
+    priv root: std.sys.FileId
+    priv data: std.sys.FileId
+}
+
+priv struct Roots { priv cwd: str, priv home: str }
+
+priv fn prepare(roots: Roots, name: str, json: str) -> Request
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Refused, std.json.Bad } {
+    let cwd = roots.cwd
+    let home = roots.home
+    let args = std.json.Value.parse(json)?
+    let .Some(root) = std.sys.Fs.stat(cwd)?.file_id() else { fail std.sys.io(.Invalid, cwd) }
+    let .Some(data) = std.sys.Fs.stat(std.sys.Fs.resolve(home)?)?.file_id() else { fail std.sys.io(.Invalid, home) }
+    if name == "bash" {
+        let command = text_arg(args, 0, "command")?
+        if command.len() > 16_384 || command.contains("\0") { fail Refused { message: "invalid command or longer than 16384 bytes" } }
+        return Request { action: .Shell { timeout: number_option(args, 1, "timeout_ms") }, path: command, target: .None, access: .Shell, summary: "Arbitrary shell can bypass file controls", root, data }
+    }
+    let path = std.path.join(cwd, text_arg(args, 0, "path")?)
+    let t = inspect(path, root, data)?
+    let access: magi.core.Access = if name == "read" {
+        if t.inside { .Read } else { .ExternalRead }
+    } else if !t.inside { .ExternalWrite } else if t.file.is_none() && name == "write" { .Create } else { .Modify }
+    let summary = "Read text"
+    let action: Action = match name {
+        "read" => .Read { offset: number_option(args, 1, "offset"), limit: number_option(args, 1, "limit") }
+        "write" => {
+            let content = text_arg(args, 1, "content")?
+            let verb = if t.file.is_some() { "Replace" } else { "Create" }
+            summary = "$verb with ${content.len()} bytes"
+            .Write { content }
+        }
+        "edit" => {
+            if t.file.is_none() { fail Refused { message: "missing target" } }
+            let old = text_arg(args, 1, "old")?
+            let new = text_arg(args, 2, "new")?
+            let all = flag_option(args, 3, "all")
+            summary = "Replace ${old.len()} bytes with ${new.len()} bytes; all=$all"
+            .Edit { old, new, all }
+        }
+        _ => fail Refused { message: "unknown operation" }
+    }
+    Request { action, path, target: .Some(move t), access, summary, root, data }
+}
+
+priv fn Request.valid(r: Request, cwd: str, home: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    try {
+        if std.sys.Fs.stat(cwd)?.file_id() != .Some(r.root) || std.sys.Fs.stat(std.sys.Fs.resolve(home)?)?.file_id() != .Some(r.data) { return false }
+        if r.target is .Some(t) { return inspect(r.path, r.root, r.data)? == t }
+        true
+    } catch { std.sys.IoError { .. } => false, std.os.Errno { .. } => false }
+}
+
+priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken) -> (codemode.Reply, magi.core.Status)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
+    if r.action is .Shell { timeout } {
+        let start = std.sys.Clock.now()
+        let shell = (m.controls.limit(.Shell).0 * 1_000_000).saturating_sub(m.shell_ns)
+        let left = std.num.min(m.deadline.saturating_sub(start), shell) / 1_000_000
+        if left == 0 {
+            if shell < 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
+            else { m.stop(.Duration, start.saturating_sub(m.started) / 1_000_000) }
+            fail Refused { message: "no time remaining" }
+        }
+        let ran = run_bash(cwd, r.path, .Some(std.num.min(left, timeout ?? DEFAULT_TIMEOUT_MS)), cancel)?
+        let status: magi.core.Status = if ran.timed_out { .TimedOut } else if ran.code != 0 { .Failed } else { .Completed }
+        return (codemode.Reply.value(std.json.encode(ran)), status)
+    }
+    let .Some(t) = r.target else { fail Refused { message: "no target" } }
+    let writing = !(r.action is .Read { .. })
+    if writing { m.mutations += 1 }
+    let fd = bound(t, r.root, r.data, writing)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if r.action is .Read { offset, limit } {
+        let text = select_lines(contents(fd)?, offset, limit)
+        std.sys.Fs.close_quiet(move fd)
+        return (codemode.Reply.text(text), .Completed)
+    }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let original = snapshot(fd)?
+    let body = ""
+    let value = "null"
+    if r.action is .Edit { old, new, all } {
+        let text = original.to_str() catch { std.Malformed { .. } => fail Refused { message: "not UTF-8 text" } }
+        let n = occurrences(text, old, all)?
+        if new.len() > old.len() && n > MAX_FILE_BYTES.saturating_sub(text.len()) / (new.len() - old.len()) { fail Refused { message: "edit too large" } }
+        body = std.text.replace(text, old, new)
+        value = "$n"
+    }
+    if t.file.is_some() && (cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || t.file != .Some(std.sys.Fs.stat_fd(fd)?)) {
+        fail Refused { message: "replacement interrupted" }
+    }
+    let status = if r.action is .Write { content } {
+        replace_contents(move fd, original.view_of(), content, t.file.is_some())
+    } else { replace_contents(move fd, original.view_of(), body, true) }
+    let reply = match status {
+        .Completed => codemode.Reply.value(value)
+        .Failed => codemode.Reply.error("Replacement failed; original bytes restored")
+        _ => codemode.Reply.error("Write completion unknown; inspect file before retrying")
+    }
+    (reply, status)
+}
+
+priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut m: magi.core.Meter,
+    step: |magi.core.Trace| -> magi.core.Permit from { step },
+) -> codemode.Reply needs { Approval, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cwd = roots.cwd
+    let home = roots.home
+    if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) { return codemode.Reply.error("Stopped") }
+    if Approval.interruption().is_some() { cancel.cancel(); return codemode.Reply.error("Stopped") }
+    m.attempt(match name { "bash" => .Shell, "write" | "edit" => .Mutation, _ => .Request })
+    let request: Option<Request> = if m.reason.is_empty() { try prepare(roots, name, args) } else { .None }
+    let status = magi.core.Status.Refused
+    let detail = "unverified target"
+    if request is .Some(r) {
+        let rule = m.controls.rule(r.access).0
+        let sensitive = r.target is .Some(t) && t.sensitive
+        detail = if sensitive { "application data" } else { match r.access {
+            .Read => "workspace file"
+            .Create => "new workspace file"
+            .Modify => "existing workspace file"
+            .ExternalRead | .ExternalWrite => "external file"
+            .Shell => "shell"
+            .Sensitive => "application data"
+        } }
+        if sensitive && rule != .Deny { rule = m.controls.rule(.Sensitive).0 }
+        // A direct rewrite of settings, sessions or locks would defeat the authority boundary.
+        if sensitive && !(r.action is .Read { .. }) { rule = .Deny }
+        if rule == .Allow { status = .Requested }
+        if rule == .Ask {
+            let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: r.path.clone(), summary: r.summary.clone(), remember: !sensitive && r.access == .Read }
+            let start = std.sys.Clock.now()
+            let until = m.review_until(start)
+            let decision = Approval.ask(proposal, until, cancel)
+            let now = std.sys.Clock.now()
+            if m.expired(now) || now >= until {
+                m.stop(.Approval, now.saturating_sub(start) / 1_000_000)
+                status = .TimedOut
+            } else {
+                status = match decision {
+                    .Deny => .Denied
+                    .Once | .Remember => .Requested
+                    .Interrupted { status: reason } => reason
+                }
+            }
+        }
+        if status == .Requested && !r.valid(cwd, home) { status = .Refused }
+    }
+    let safe_name = match name { "read" | "write" | "edit" | "bash" => name.clone(), _ => "invalid" }
+    if step(.Intent { tool: safe_name, detail, status }) == .Refuse { return codemode.Reply.error("Action refused") }
+    let reply = codemode.Reply.error("Action refused")
+    let elapsed: u64 = 0
+    if request is .Some(r) && status == .Requested {
+        if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
+        else if !r.valid(cwd, home) { status = .Refused }
+        else if cancel.is_cancelled() { status = .Cancelled }
+        else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
+        else {
+            let start = std.sys.Clock.now()
+            let pair = try { perform(r, cwd, mut m, cancel)? } catch {
+                std.sys.IoError { .. } => (codemode.Reply.error("I/O failure"), magi.core.Status.Failed)
+                std.os.Errno { .. } => (codemode.Reply.error("Target unavailable"), magi.core.Status.Failed)
+                Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
+            }
+            elapsed = std.sys.Clock.now().saturating_sub(start)
+            reply = move pair.0
+            status = pair.1
+            if r.access == .Shell {
+                m.charge_shell(elapsed)
+                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { .Cancelled } }
+            }
+        }
+    }
+    // Failure latches further work, but this reply describes an operation that already ran.
+    let _ = step(.Finish { status, elapsed_ms: elapsed / 1_000_000 })
+    move reply
+}
