@@ -2,6 +2,7 @@ namespace magi.tui
 
 priv struct Screen {
     priv stage: magi.app.Stage
+    priv displayed: u64 = 0
     // Keep the painter across redraws so it can reuse its pixel buffers.
     priv blood: gore.Canvas
 }
@@ -221,7 +222,8 @@ priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal
             .Redraw
         }
         .Mouse { kind, .. } => if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
-            s.scene.scroll(kind == terminal.MOUSE_SCROLL_UP, 3)
+            if s.reviewing() { s.control(engine, if kind == terminal.MOUSE_SCROLL_UP { .Previous } else { .Next }, s.review_id()) }
+            else { s.scene.scroll(kind == terminal.MOUSE_SCROLL_UP, 3) }
             .Redraw
         } else {
             .None
@@ -239,4 +241,18 @@ test "terminal Enter restores a refused prompt for editing only" {
     stage.write("/restore ")
     let _ = on_event(mut stage, engine, .Key { code: ui.tokens.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, [])
     assert stage.input.text() == "revise 🩸"
+}
+
+test "terminal review pages with arrow keys and preserves an edited draft" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    stage.write("draft")
+    let patch = magi.core.Change { path: "file", patch: "@@ -1 +1 @@\n-old\n+new\n" }
+    let proposal = magi.core.Proposal { id: 5, operation: "edit", target: "file", cwd: "/", summary: "fixture", remember: false, change: .Some(patch) }
+    stage.hear(.Signal { signal: .Review { proposal } })
+    for code in [ui.tokens.KEY_ENTER, ui.tokens.KEY_RIGHT] {
+        let _ = on_event(mut stage, engine, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, [])
+    }
+    assert stage.lines(16).contains("+new") && stage.review_id() == 5 && stage.input.text() == "draft"
 }

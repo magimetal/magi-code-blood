@@ -29,7 +29,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     arrange(mut d)
     let _ = r.with_window(ui.app.MAIN, { mut w => upload_blood(mut d, mut w) })
     let host = r.window_handle(ui.app.MAIN)
-    r.next(
+    let alive = r.next(
         mut d,
         { _, mut sh =>
             sh.window_with(ui.app.MAIN, "magi-code", ui.app.WindowSpec {
@@ -44,6 +44,8 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) },
     )
+    d.displayed = d.stage.review_id()
+    alive
 }
 
 priv fn use_clipboard(mut d: Desk, host: u64) needs { ui.WindowHost } {

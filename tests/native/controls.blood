@@ -113,6 +113,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                     draft.permissions.clear()
                     if parts[2] == "askread" { draft.set_rule(.Read, .Ask) }
                     else if parts[2] == "denyread" { draft.set_rule(.Read, .Deny) }
+                    else if parts[2] == "external" { draft.set_rule(.ExternalRead, .Ask); draft.set_rule(.ExternalWrite, .Ask) }
+                    else if parts[2] == "blind" { draft.set_rule(.Read, .Ask); draft.set_rule(.Modify, .Allow) }
                     else if parts[2] != "reset" { for k in magi.core.accesses() { draft.set_rule(k, magi.core.preset(parts[2], k)) } }
                 } else {
                     let index = std.num.parse_u64(parts[2]) ?? 8

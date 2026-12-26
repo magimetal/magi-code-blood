@@ -39,6 +39,7 @@ priv enum Clip { Idle, Paste, Copy }
 /// The whole window: the shared stage and its size in cells.
 priv struct Desk {
     priv stage: magi.app.Stage
+    priv displayed: u64 = 0
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -130,6 +131,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
     match move msg {
         .Focus => cmds.focus(ui.key("root"))
         .Key { code, mods } => {
+            if d.displayed != d.stage.review_id() && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }
             let cmd = (mods & ui.tokens.MOD_SUPER) != 0
             if cmd && code == 'v' {
                 d.clip = .Paste
@@ -147,7 +149,8 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
         .Wheel { points } => {
             let total = d.slack + points / LINE
             let rows = std.num.max<f32>(total, 0.0 - total).to_u64()
-            if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
+            if rows > 0 && d.stage.reviewing() { d.stage.control(engine, if total < 0.0 { .Previous } else { .Next }, d.displayed) }
+            else if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {

@@ -85,3 +85,37 @@ test "bound work before comparison and preserve exact edit semantics" {
     let result = intended(.Edit { old: "x", new: "a", all: true }, old)?
     assert result.body == "aa" && result.value == "2"
 }
+
+test "seeded repeated lines round trip and degrade at exact review boundaries" {
+    let seed = 17u64
+    for _ in 0..24 {
+        let left = ""
+        let right = ""
+        for i in 0..37 {
+            seed = (seed * 48271) % 2147483647
+            let row = if seed%3 == 0 { "x\r\n" } else { "\n" }
+            left.push(row)
+            if i == 18 { right.push("a\u{301}界\n") }
+            else if seed%5 != 0 { right.push(row) }
+        }
+        let old = std.bytes.Bytes.new()
+        old.push_str(left)
+        let c = magi.core.Change { path: "fixture" }
+        comparison(mut c, old, right)
+        assert c.coverage == .Complete && c.adds > 0 && c.deletes > 0
+        assert diff.apply_unified(left, c.patch)?.view_of().eq(right)
+    }
+    let full = "x".repeat(127)
+    full.push("\n")
+    let text = full.repeat(1024)
+    assert supported(text[..SIDE-1]) == .Complete && supported(text) == .Complete
+    text.push("x")
+    assert supported(text) == .Large
+    assert supported("x".repeat(8191)) == .Complete && supported("\n".repeat(ROWS-1)) == .Complete
+    let blank = std.bytes.Bytes.new()
+    for n in [ROWS-4, ROWS-3, ROWS-2] {
+        let c = magi.core.Change { path: "fixture", kind: .Create }
+        comparison(mut c, blank, "x\n".repeat(n))
+        assert (c.coverage == .Complete) == (n <= ROWS-3)
+    }
+}

@@ -229,8 +229,17 @@ pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
                 let n = if s.scene.changes.saving { s.scene.changes.active.entries.len() } else { s.scene.changes.last.entries.len() }
                 s.scene.changes.selected = (s.scene.changes.selected + 1) % std.num.max(1u64, n)
                 s.scene.changes.offset = 0
+                s.scene.changes.completed_hunk = 0
+                s.scene.changes.expanded = false
             }
-            .Change | .Inherit => { s.scene.changes.expanded = action == .Change; s.scene.changes.offset = 0 }
+            .Change | .Inherit => {
+                let c = s.scene.changes
+                let pos = if action == .Inherit { 0u64 }
+                    else if c.saving { advance_hunk(c.active, c.selected, c.completed_hunk) }
+                    else { advance_hunk(c.last, c.selected, c.completed_hunk) }
+                s.scene.changes.completed_hunk = pos
+                s.scene.changes.expanded = action == .Change; s.scene.changes.offset = 0
+            }
             _ => {}
         }
         return
@@ -276,7 +285,7 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
 pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
     let lines: Vec<str> = []
     if s.review is .Some(r) {
-        lines.push("REVIEW ${r.operation} • one request")
+        lines.push("REVIEW ${r.operation} • ← target")
         lines.push(r.summary.clone())
         let start = std.num.min(s.scene.changes.hunk, s.scene.changes.pending.len())
         review_page(s.scene.changes.pending[start..], std.num.max(1u64, cells), s.page, mut lines)

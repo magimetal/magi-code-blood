@@ -22,6 +22,7 @@ priv struct TurnReview {
     priv call: str = ""
     priv ordinal: u64 = 0
     priv gap: bool = false
+    priv revoked: bool = false
 }
 
 priv struct Changes {
@@ -34,6 +35,7 @@ priv struct Changes {
     priv open: bool = false
     priv saving: bool = false
     priv hunk: u64 = 0
+    priv completed_hunk: u64 = 0
 }
 
 priv fn describe_change(c: magi.core.Change) -> str {
@@ -78,7 +80,10 @@ priv fn TurnReview.observe(mut t: TurnReview, event: magi.core.Event) {
             let i = t.entries.len()-1
             if t.entries[i].call == call_id && t.entries[i].ordinal == ordinal && t.entries[i].status == .Requested {
                 t.entries[i].status = status
-                if status == .Invalidated { t.entries[i].rows.clear(); t.entries[i].info = "Preview expired" }
+                if status == .Invalidated {
+                    t.entries[i].rows.clear(); t.entries[i].info = "Preview expired"
+                    t.entries[i].target = ""; t.entries[i].before = ""; t.entries[i].after = ""
+                }
                 if status != .Completed || t.entries[i].before.is_empty() { t.gap = true }
             }
         }
@@ -87,7 +92,7 @@ priv fn TurnReview.observe(mut t: TurnReview, event: magi.core.Event) {
 }
 
 priv fn TurnReview.attach(mut t: TurnReview, call: str, ordinal: u64, c: magi.core.Change) {
-    if t.entries.is_empty() { return }
+    if t.revoked || t.entries.is_empty() { return }
     let i = t.entries.len()-1
     if t.entries[i].call != call || t.entries[i].ordinal != ordinal || t.entries[i].status != .Requested { return }
     let path = quoted(c.path)
@@ -119,6 +124,7 @@ priv fn receive_changes(mut changes: Changes, signal: magi.core.Signal) {
             changes.last = move changes.active
             changes.active = TurnReview {}
             changes.selected = 0; changes.offset = 0; changes.expanded = false
+            changes.completed_hunk = 0
         }
         .Fact { event } => changes.active.observe(event)
         .Unsaved { .. } => changes.saving = true
@@ -195,6 +201,7 @@ priv fn turn_lines(c: Changes, t: TurnReview, width: u64) -> Vec<str> {
     if t.shell { lines.push("Shell activity: other file effects possible") }
     if t.omitted > 0 { lines.push("${t.omitted} more attempts omitted") }
     if t.zero_net() { lines.push("Zero net content change") }
+    if t.gap && t.entries.len() > 1 { lines.push("Gap: no continuous file baseline") }
     if t.entries.is_empty() { lines.push("No tracked file mutations"); return lines }
     let applied = 0u64
     for item in t.entries { if item.status == .Completed { applied += 1 } }
@@ -203,9 +210,20 @@ priv fn turn_lines(c: Changes, t: TurnReview, width: u64) -> Vec<str> {
     let a = t.entries[i]
     lines.push("Attempt ${i+1}/${t.entries.len()} ${a.tool} • ${disposition(a)}")
     lines.push("${if a.status == .Completed { "Result" } else { "Proposal" }}: ${a.info}")
-    if c.expanded && !a.rows.is_empty() { review_page(a.rows, width, c.offset, mut lines) }
-    else { review_page([a.target.clone()], width, c.offset, mut lines) }
-    lines.push("Tab next file • → hunks • ← target • Esc close")
+    if c.expanded && !a.rows.is_empty() {
+        let start = std.num.min(c.completed_hunk, a.rows.len()-1)
+        review_page(a.rows[start..], width, c.offset, mut lines)
+    } else {
+        let files: Vec<str> = []
+        for j in 0..t.entries.len() {
+            let ix = (i+j) % t.entries.len()
+            let entry = t.entries[ix]
+            let selected = if j == 0 { ">" } else { " " }
+            files.push("$selected${ix+1} ${entry.tool} ${entry.target}")
+        }
+        review_page(files, width, c.offset, mut lines)
+    }
+    lines.push("Tab next file • → next hunk • ← list • Esc close")
     lines
 }
 
@@ -218,7 +236,13 @@ priv fn forget_detail(mut t: TurnReview) {
         entry.info = "Detail unavailable"
     }
     t.gap = true
+    t.revoked = true
     t.used = 0
+}
+
+priv fn advance_hunk(t: TurnReview, index: u64, from: u64) -> u64 {
+    if index >= t.entries.len() { return 0 }
+    next_hunk(t.entries[index].rows, from)
 }
 
 priv fn next_hunk(rows: [str], from: u64) -> u64 {
@@ -257,3 +281,28 @@ test "turn review caps attempts and never treats absent outcomes as success" {
     assert disposition(t.entries[63]).contains("unknown") && !t.zero_net()
 }
 
+
+test "revocation blocks late detail; review budget evicts without hiding outcomes" {
+    let t = TurnReview {}
+    let c = magi.core.Change { path: "target", patch: "+\t".repeat(30000), before: "old", after: "new" }
+    for i in 0..15 {
+        t.observe(.ToolStep { call_id: "a", tool: "edit", detail: "" })
+        t.attach("a", i+1, c)
+        t.observe(.ToolOutcome { call_id: "a", ordinal: i+1, status: .Completed, elapsed_ms: 1 })
+    }
+    assert t.used <= 1048576 && !t.entries[0].rows.is_empty() && t.entries[14].info.contains("evicted")
+    t.observe(.ToolStep { call_id: "a", tool: "edit", detail: "" })
+    forget_detail(mut t)
+    t.attach("a", 16, c)
+    assert t.used == 0 && t.entries[0].rows.is_empty() && t.entries[15].before.is_empty()
+}
+
+test "backend changes invalidate manual tickets even with identical settings and rendering" {
+    let desk = Desk { cwd: "/repo", id: "A", history: [], saved: true }
+    let controls = magi.core.Controls {}
+    controls.session.execution = .Some(.Isolated)
+    controls.backend = .Unverified
+    let ticket = view_ticket(desk, Settings {}, "same", controls)
+    controls.backend = .Overlap
+    assert view_ticket(desk, Settings {}, "same", controls) != ticket
+}

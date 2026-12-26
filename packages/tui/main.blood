@@ -34,14 +34,19 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
         let pumper = fork { run_pump(signals, inbox, waker) }
         status = tui.run(
             mut rt, mut screen, config, wake, inbox,
-            { mut s, mut v => draw(mut s.stage, mut s.blood, mut v) },
+            { mut s, mut v => draw(mut s.stage, mut s.blood, mut v); s.displayed = s.stage.review_id() },
             { mut s, move beat =>
                 if beat is .Click { action, id } { s.stage.control(engine, action, id) }
                 else { s.stage.hear(beat) }
                 s.stage.update_context(engine)
                 .Redraw
             },
-            { mut s, event, raw => let result = on_event(mut s.stage, engine, event, raw); s.stage.update_context(engine); result },
+            { mut s, event, raw =>
+                if s.displayed != s.stage.review_id() && event is .Key { code, mods, .. } && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return .Redraw }
+                let result = on_event(mut s.stage, engine, event, raw)
+                s.stage.update_context(engine)
+                result
+            },
         )
         engine.close()
         inbox.close()

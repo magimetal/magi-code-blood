@@ -100,16 +100,20 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     let .Ok(child) = try std.sys.spawn_io(cmd, pipes) else { return rejected(name, .StartupFailed, { t => trace(t) }) }
     defer std.sys.IoChild.abort(move child)
     let job = std.json.encode(Job { name: name.clone(), args: args.clone(), identity: m.controls.identity.clone() })
-    let header: Option<str> = try roundtrip(mut child, job, cancel, std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000)))
+    let header: Option<str> = try roundtrip(mut child, job, cancel, std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000)), 32768)
     let .Some(line) = header else {
         let failure = if m.expired(std.sys.Clock.now()) { magi.core.Status.TimedOut } else { Approval.interruption() ?? .StartupFailed }
         return rejected(name, failure, { t => trace(t) })
     }
     let .Ok(offer) = try std.json.decode<Offer>(line) else { return rejected(name, .Restricted, { t => trace(t) }) }
-    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary: offer.summary.clone(), remember: offer.access == .Read }
+    let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let .Ok(requested) = try text_arg(values, 0, "path") else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let .Ok(summary) = try file_summary(name, values, offer.access == .Create) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary, remember: offer.access == .Read }
     let mutation = name != "read"
     if (mutation && offer.access != .Create && offer.access != .Modify) || (!mutation && offer.access != .Read) ||
-        (name == "edit" && offer.access != .Modify) || offer.path.len() > 4096 || !offer.path.starts_with("$cwd/") || offer.summary.len() > 256 {
+        offer.path != std.path.join(cwd, requested) ||
+        (name == "edit" && offer.access != .Modify) || offer.path.len() > 4096 || !offer.path.starts_with("$cwd/") {
         return rejected(name, .Restricted, { t => trace(t) })
     }
     let rule = m.controls.rule(offer.access).0
@@ -118,7 +122,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     if trace(.Intent { tool: name.clone(), detail: "isolated workspace file", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }
     let phase = Phase.Dispatch
     if mutation {
-        let (decision, inspect) = authorize_inspection(mut proposal, offer.access, rule, cancel, mut m)
+        let (decision, inspect) = authorize_inspection(mut proposal, offer.access, offer.access == .Create, rule, cancel, mut m)
         status = decision
         if status == .Requested && inspect {
             let until = std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000))
@@ -146,7 +150,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     else {
         if offer.access != .Read { m.mutations += 1 }
         let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, m.deadline)?)? }
-        if result is .Some(answer) {
+        if result is .Some(answer) && (answer.status == .Completed || answer.status == .Failed || answer.status == .Invalidated || answer.status == .Unknown || answer.status == .TimedOut || answer.status == .Cancelled) {
             reply = answer.reply.clone()
             status = answer.status
             if answer.restored && status == .Failed && proposal.change is .Some(view) {

@@ -38,12 +38,12 @@ priv fn ready(cancel: std.tasks.CancelToken, mut m: magi.core.Meter) -> magi.cor
 
 /// New files have no original to disclose. An automatic write never prompts
 /// for extra access. An inspection answer never authorizes dispatch.
-priv fn authorize_inspection(mut proposal: magi.core.Proposal, access: magi.core.Access, rule: magi.core.Rule,
+priv fn authorize_inspection(mut proposal: magi.core.Proposal, access: magi.core.Access, creating: bool, rule: magi.core.Rule,
     cancel: std.tasks.CancelToken, mut m: magi.core.Meter) -> (magi.core.Status, bool) needs { Approval, std.sys.Clock, std.tasks.Tasks } {
     let available = ready(cancel, mut m)
     if available != .Requested { return (available, false) }
     proposal.change = .Some(magi.core.Change { path: proposal.target.clone() })
-    if access == .Create { return (.Requested, true) }
+    if creating { return (.Requested, true) }
     let read = if access == .ExternalWrite { magi.core.Access.ExternalRead } else { magi.core.Access.Read }
     let inspect = m.controls.rule(read).0
     if inspect == .Ask && rule == .Ask {

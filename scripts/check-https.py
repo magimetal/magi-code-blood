@@ -874,6 +874,37 @@ class HTTPS(unittest.TestCase):
     def test_context_error(self):
         self.refused_prompt([(200, 'abort'), (200, self.failed_stream('error'))])
 
+    def test_context_review_control(self):
+        path = self.history(40, 450)
+        original = path.read_bytes()
+        src = self.root/'change'
+        accepted = fixture['stream'](fixture['call']('edit', "return edit('change','old','new')"), fixture['completed']())
+        self.serve([(200, accepted), (200, 'abort'), (200, FINAL), (200, FINAL)] * 3)
+        check = self.case.check_actor
+        for state in ('closed', 'open', 'purged'):
+            path.write_bytes(original)
+            src.write_text(('CONTROL___' if state == 'closed' else 'LOCAL_ONLY') + '\nold\n')
+            actor = self.reopen()
+            review = check(actor, 'send', 'review edit')
+            self.assertEqual('LOCAL_ONLY' in review, state != 'closed')
+            check(actor, 'allow', 'done')
+            if state != 'closed':
+                check(actor, 'diff', 'local')
+                self.assertIn('LOCAL_ONLY', check(actor, 'hunks', 'local'))
+            if state == 'purged':
+                check(actor, 'revoke', 'revoked')
+                self.assertNotIn('LOCAL_ONLY', check(actor, 'hunks', 'local'))
+            check(actor, 'send', 'done')
+            self.finish_actor(actor)
+            self.assertTrue(src.read_text().endswith('\nnew\n'))
+            self.assertNotIn(b'LOCAL_ONLY', path.read_bytes())
+            self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
+        bodies = [req[1] for req in self.requests]
+        self.assertEqual(len(bodies), 12)
+        self.assertTrue(bodies[:4] == bodies[4:8] == bodies[8:])
+        self.assertTrue(bodies[1] == bodies[2])
+        self.assertNotIn(b'LOCAL_ONLY', b''.join(bodies))
+
     def test_context_refused_after_edit(self):
         path = self.history(1)
         accepted = fixture['stream'](fixture['call']('once', "bash('echo once >> applied')"), fixture['completed']())

@@ -3,7 +3,7 @@ namespace magi.tools
 @derive(std.Json)
 priv struct Job { priv name: str, priv args: str, priv identity: str }
 @derive(std.Json)
-priv struct Offer { priv access: magi.core.Access, priv path: str, priv summary: str }
+priv struct Offer { priv access: magi.core.Access, priv path: str }
 @derive(std.Json)
 priv struct Answer { priv reply: codemode.Reply, priv status: magi.core.Status, priv restored: bool }
 
@@ -29,16 +29,22 @@ priv fn read_phase() -> Phase needs { std.sys.Stdio } fails { std.sys.IoError, s
 }
 
 priv const MAX_FRAME: u64 = 40_000_000
+priv fn single_frame(bytes: std.bytes.Bytes) -> str fails { std.sys.IoError, std.Malformed } {
+    let line = bytes.to_str()?
+    if line.len() < 2 || line[..line.len()-1].contains("\n") { fail std.sys.io(.Invalid, "worker") }
+    line
+}
+
 priv fn receive(limit: u64 = MAX_FRAME) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.bytes.Bytes.new()
     loop {
         if std.sys.Stdio.read_in(mut bytes)? == 0 || bytes.len() > limit { fail std.sys.io(.Invalid, "worker") }
-        if bytes.view_of()[bytes.len() - 1] == '\n' { return bytes.to_str()? }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(bytes)? }
     }
 }
 
 priv fn send(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if text.len() > MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
+    if text.len() >= MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
     std.sys.Stdio.write_out("$text\n")?
 }
 
@@ -51,7 +57,7 @@ priv fn exchange() needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Std
     let roots = Roots { cwd: cwd.clone(), home: cwd.clone(), base: cwd.clone() }
     let request: Option<Request> = try prepare(roots, job.name, job.args)
     if request is .Some(r) && (r.access == .Read || r.access == .Modify || r.access == .Create) {
-        send(std.json.encode(Offer { access: r.access, path: r.path.clone(), summary: r.summary.clone() }))?
+        send(std.json.encode(Offer { access: r.access, path: r.path.clone() }))?
         let inspected: Option<Inspection> = .None
         match read_phase()? {
             .Inspect => {
@@ -74,7 +80,7 @@ priv fn exchange() needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Std
         let restored = false
         let pair = if !valid_request(r, cwd, cwd) { stale_target() } else {
             try { perform(r, cwd, mut meter, source.token(), inspected, mut restored)? } catch {
-                std.sys.IoError { .. } | std.os.Errno { .. } => (codemode.Reply.error("Workspace I/O failed"), magi.core.Status.Failed)
+                std.sys.IoError { .. } | std.os.Errno { .. } => io_failure(r)
                 Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
             }
         }
@@ -89,7 +95,7 @@ pub fn file_worker() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std
 
 priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.CancelToken, deadline: u64, limit: u64 = MAX_FRAME) -> str
     needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    if text.len() > MAX_FRAME { fail std.sys.io(.Invalid, "frame") }
+    if text.len() >= MAX_FRAME { fail std.sys.io(.Invalid, "frame") }
     let line = "$text\n"
     let data: [u8] = line
     let at: u64 = 0
@@ -113,6 +119,6 @@ priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.Cance
             .Ok(_) => {}
         }
         if bytes.len() > limit { fail std.sys.io(.Invalid, "worker") }
-        if bytes.view_of()[bytes.len() - 1] == '\n' { return bytes.to_str()? }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(bytes)? }
     }
 }

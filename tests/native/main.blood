@@ -143,12 +143,20 @@ pub fn main() -> u8 {
             return magi.tools.launch()
         }
         if mode == magi.tools.FILE_WORKER {
-            if std.sys.Fs.exists("fixture-disconnect") ?? false {
+            if (std.sys.Fs.exists("fixture-disconnect") ?? false) || (std.sys.Fs.exists("fixture-oversized") ?? false) || (std.sys.Fs.exists("fixture-order") ?? false) {
                 let bytes = std.bytes.Bytes.new()
                 if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 { return 125 }
                 let path = std.path.join(std.sys.Fs.resolve(".") ?? "", "target")
-                if (try std.sys.Stdio.write_out("{\"access\":\"Create\",\"path\":${std.json.encode(path)},\"summary\":\"test\"}\n")).is_err() { return 125 }
+                if (try std.sys.Stdio.write_out("{\"access\":\"Create\",\"path\":${std.json.encode(path)}}\n")).is_err() { return 125 }
                 if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 { return 125 }
+                if std.sys.Fs.exists("fixture-oversized") ?? false {
+                    let _ = try std.sys.Stdio.write_out(" ".repeat(400_001))
+                    return 125
+                }
+                if std.sys.Fs.exists("fixture-order") ?? false {
+                    let _ = try std.sys.Stdio.write_out("\"CommitReviewed\"\n\"Dispatch\"\n")
+                    return 125
+                }
                 if (try std.sys.Stdio.write_out("{\"kind\":\"Create\",\"coverage\":\"Complete\",\"patch\":\"\",\"adds\":0,\"deletes\":0,\"before\":\"\",\"after\":\"\"}\n")).is_err() { return 125 }
                 if (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 { std.sys.Stdio.eprintln("synthetic diagnostic") }
                 return 125
@@ -160,6 +168,7 @@ pub fn main() -> u8 {
         let code = std.sys.Env.arg(2) ?? ""
         if std.sys.Env.var("INTEGRITY_FIXTURE") != .Some("isolated") { return 2 }
         if mode == "context-probe" { return magi.app.context_probe() }
+        if mode == "guidance-probe" { return magi.app.guidance_probe() }
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
         if mode == "protocol" || mode == "before" {

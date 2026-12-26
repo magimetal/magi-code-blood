@@ -8,6 +8,7 @@ import select
 import resource
 import signal
 import shlex
+import shutil
 import tempfile
 import threading
 import time
@@ -102,8 +103,8 @@ class Integrity(unittest.TestCase):
     def events(self, name='session.jsonl'):
         return [json.loads(line) for line in (self.root / name).read_text().splitlines()]
 
-    def actor(self, expected='ok supervised 100'):
-        proc = subprocess.Popen([EXE, 'control', EXE], cwd=self.root, env=self.env,
+    def actor(self, expected='ok supervised 100', program=EXE):
+        proc = subprocess.Popen([program, 'control', program], cwd=self.root, env=self.env,
                                 stderr=subprocess.PIPE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def close():
             if proc.poll() is None:
@@ -323,6 +324,51 @@ class Integrity(unittest.TestCase):
             self.check_actor(actor, 'closediff', 'local')
         self.counts(2)
 
+    def test_review_external(self):
+        project, journal = self.project()
+        outside = self.root/'outside'
+        outside.write_text('LOCAL_ONLY\nold\n')
+        edit = self.operation(f"edit('{outside}','old','new')")
+        self.serve([edit, (200, FINAL), edit, (200, FINAL),
+                    self.operation(f"write('{self.root}/created','new')"), (200, FINAL)])
+        actor = self.actor()
+        check = self.check_actor
+        check(actor, 'open A', 'ok')
+        check(actor, 'set session external', 'ok')
+        for _ in range(2):
+            self.assertNotIn('LOCAL_ONLY', check(actor, 'send', 'review inspect'))
+            self.assertIn('LOCAL_ONLY', check(actor, 'allow', 'review edit'))
+            check(actor, 'deny', 'done')
+        self.assertEqual(outside.read_text(), 'LOCAL_ONLY\nold\n')
+        check(actor, 'send', 'review write')
+        check(actor, 'deny', 'done')
+        self.assertFalse((self.root/'created').exists())
+        self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
+
+    def test_review_automatic_without_read(self):
+        actor, project, journal = self.isolated([self.operation("edit('src','old','new')"), (200, FINAL)])
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\nold\n')
+        self.check_actor(actor, 'set session blind', 'ok')
+        self.check_actor(actor, 'send', 'done')
+        self.assertIn('metadata only', self.check_actor(actor, 'diff', 'local'))
+        self.assertNotIn('LOCAL_ONLY', self.check_actor(actor, 'hunks', 'local'))
+        self.assertEqual(src.read_text(), 'LOCAL_ONLY\nnew\n')
+        self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
+
+    def test_review_stop_inspection(self):
+        a, project, journal = self.isolated([self.operation("edit('src','old','new')"), (200, FINAL)])
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\nold\n')
+        check = self.check_actor
+        check(a, 'set session askread', 'ok')
+        check(a, 'send', 'review inspect')
+        check(a, 'stop', 'cancelled')
+        check(a, 'send', 'done')
+        self.assertEqual(src.read_text(), 'LOCAL_ONLY\nold\n')
+        self.assertEqual(journal.read_text().count('ToolStep'), 1)
+        self.assertIn('Cancelled', journal.read_text())
+
     def test_review_stale(self):
         actor, src, journal, _ = self.reviewed_edit()
         src.write_text('NEWER_WORK\nold\n')
@@ -406,6 +452,45 @@ class Integrity(unittest.TestCase):
         self.assertIn('Zero net', self.check_actor(actor, 'diff', 'local'))
         self.assertIn('Modify', self.check_actor(actor, 'nextfile', 'local'))
         self.assertEqual((project/'src').read_text(), 'a')
+
+    def test_review_gap_and_revocation(self):
+        code = "edit('src','a','b');bash('true');edit('src','b','a')"
+        a, project, file = self.isolated([self.operation(code), (200, FINAL)])
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\na\n')
+        check = self.check_actor
+        check(a, 'set session full', 'ok')
+        check(a, 'send', 'done')
+        self.assertNotIn('Zero net', check(a, 'diff', 'local'))
+        self.assertIn('LOCAL_ONLY', check(a, 'hunks', 'local'))
+        check(a, 'closediff', 'local')
+        check(a, 'revoke', 'revoked')
+        self.assertIn('unavailable', check(a, 'diff', 'local'))
+        self.assertNotIn('LOCAL_ONLY', check(a, 'hunks', 'local'))
+        self.assertEqual(src.read_text(), 'LOCAL_ONLY\na\n')
+        self.assertNotIn('LOCAL_ONLY', file.read_text() + str(self.requests))
+
+    def test_isolation_checks(self):
+        checks = ['exit 9', '/bin/true | /bin/true', 'echo bad > forbidden']
+        reports = ['Program exited 9.', 'Pipeline failed; check not verified.', 'Shell denied; check not run.']
+        turns = [item for i, cmd in enumerate(checks) for item in
+                 (self.operation(f"return bash('{cmd}')", str(i)), (200, FINAL.replace('final', reports[i])))]
+        a, project, file = self.isolated(turns)
+        check = self.check_actor
+        check(a, 'set session full', 'ok')
+        for _ in range(2):
+            check(a, 'send', 'done')
+        check(a, 'set session readonly', 'ok')
+        check(a, 'send', 'done')
+        self.assertEqual([e['ToolOutcome']['status'] for e in self.events(file) if 'ToolOutcome' in e],
+                         ['Failed', 'Failed', 'Refused'])
+        self.assertFalse((project/'forbidden').exists())
+        self.assertIn('No fork', self.requests[2][1]['instructions'])
+        block = self.requests[4][1]['instructions']
+        self.assertIn('Shell: deny', block)
+        self.assertNotIn('exec one', block)
+        for report in reports:
+            self.assertIn(report, file.read_text())
 
     def test_isolation_coding(self):
         project, file = self.project()
@@ -496,6 +581,30 @@ class Integrity(unittest.TestCase):
         statuses = [r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r]
         self.assertEqual(statuses, ['Completed']*2 + ['Restricted']*8 + ['Completed'] + ['Failed']*3)
 
+    def test_isolation_live_backend(self):
+        project, journal = self.project()
+        program = self.root/'probe'
+        shutil.copy2(EXE, program)
+        self.serve([(200, FINAL)]*3)
+        a = self.actor(program=program)
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'set session isolated', 'ok')
+        check(a, 'send', 'done')
+        check(a, 'preview', '')
+        # Remove only this disposable executable from its resolved path.
+        moved = project/'probe'
+        program.rename(moved)
+        check(a, 'apply', 'Context changed')
+        check(a, 'send', 'done')
+        moved.rename(program)
+        check(a, 'send', 'done')
+        blocks = [req['instructions'] for _, req in self.requests]
+        self.assertIn('Isolated eligible', blocks[0])
+        self.assertIn('Isolated unavailable', blocks[1])
+        self.assertEqual(blocks[0], blocks[2])
+        self.assertNotIn('Checkpoint', journal.read_text())
+
     def test_isolation_unavailable(self):
         self.serve([self.operation("write('target','bad')"), (200, FINAL),
                     self.operation("write('target','good')", 'two'), (200, FINAL)])
@@ -531,6 +640,8 @@ class Integrity(unittest.TestCase):
         check(a, 'send', 'review bash')
         check(a, 'allow', 'done')
         self.assertEqual((self.root/'outside').read_text(), 'changed')
+        self.assertIn('Executor: Isolated eligible', self.requests[0][1]['instructions'])
+        self.assertIn('Executor: Direct', self.requests[2][1]['instructions'])
         check(a, 'open A', 'ok supervised 100 Isolated supervised')
         a.stdin.close()
         self.assertEqual(a.wait(timeout=3), 0)
@@ -565,15 +676,17 @@ class Integrity(unittest.TestCase):
             self.assertFalse((folder/'never').exists())
 
     def test_isolation_faults(self):
-        turns = [item for n in range(3) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
+        faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-disconnect', 'Unknown'),
+                  ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused')]
+        turns = [item for n in range(len(faults)+1) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
         a, project, file = self.isolated(turns)
         self.check_actor(a, 'set session full', 'ok full')
-        for marker, status in [('fixture-start-failure','StartupFailed'), ('fixture-disconnect','Unknown')]:
+        for marker, status in faults:
             (project/marker).touch()
             self.check_actor(a, 'send', 'done')
             (project/marker).unlink()
             self.assertFalse((project/'target').exists())
-            self.assertIn(status, file.read_text())
+            self.assertEqual([e['ToolOutcome']['status'] for e in self.events(file) if 'ToolOutcome' in e][-1], status)
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'target').read_text(), 'ok')
         self.assertNotIn('synthetic diagnostic', str(self.requests))

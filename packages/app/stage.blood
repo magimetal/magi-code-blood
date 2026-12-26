@@ -79,6 +79,9 @@ pub fn Stage.new(seed: u64, drips: u64) -> Stage {
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
     if beat is .Signal { signal } {
+        if signal is .Destination { serial, .. } {
+            if serial <= s.scene.acknowledged || serial > s.scene.requested { return }
+        }
         receive_changes(mut s.scene.changes, signal)
         match signal {
             .Fact { .. } | .Destination { .. } | .Switched { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()

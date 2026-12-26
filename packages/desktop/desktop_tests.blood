@@ -228,3 +228,25 @@ test "desktop Enter restores a refused prompt for editing only" {
         assert desk.stage.input.text() == "revise 🩸"
     }
 }
+
+test "desktop review ignores stale pointer actions and keeps draft focus" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        d.stage.write("draft")
+        let patch = magi.core.Change { path: "file", patch: "@@ -1 +1 @@\n-old\n+new\n" }
+        let proposal = magi.core.Proposal { id: 8, operation: "edit", target: "file", cwd: "/", summary: "fixture", remember: false, change: .Some(patch) }
+        d.stage.hear(.Signal { signal: .Review { proposal } })
+        for id in [7u64, 8u64] {
+            r.send(mut d, ui.app.MAIN, .Control { action: .Change, id }, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
+            r.wake_now()
+            assert turn(mut r, mut d, engine)
+            assert d.stage.lines(32).contains("+new") == (id == 8)
+        }
+        assert d.stage.review_id() == 8 && d.stage.input.text() == "draft"
+    }
+}
