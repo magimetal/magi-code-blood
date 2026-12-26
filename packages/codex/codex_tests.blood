@@ -71,7 +71,7 @@ test "a failed reply gives the reason" {
     let a = Answer {}
     let got = try take_event(mut a, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"dry\"}}}", { (_u: Update) -> () => () })
     let .Err(e) = got else { assert false; return }
-    assert e == Failure.Reply { message: "dry" }
+    assert e == Failure.Reply { message: "incomplete response" }
 }
 
 test "the model list keeps visible models and their efforts" {

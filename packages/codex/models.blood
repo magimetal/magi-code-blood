@@ -39,7 +39,7 @@ priv fn ask_models(c: Client, tokens: Tokens, cancel: std.tasks.CancelToken) -> 
     let stream = open(c, req.with_max_response_bytes(MAX_MODELS_BYTES), cancel)?
     defer http.HttpStream.close(move stream)
     let body = body_text(mut stream, cancel)?
-    if !stream.is_ok() { fail Failure.Refused { status: stream.status(), message: error_text(body) } }
+    if !stream.is_ok() { fail Failure.Refused { status: stream.status(), message: "" } }
     parse_models(body)?
 }
 

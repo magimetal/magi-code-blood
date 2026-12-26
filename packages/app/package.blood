@@ -5,13 +5,12 @@ Package {
     deps: [
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
-        Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "gore" }
         Dep { name: "ui.tokens", source: .Blood }
         // Only the text editor of the prompt. It draws nothing here.
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "yaml", source: .Blood }
     ]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]

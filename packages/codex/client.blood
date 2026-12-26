@@ -15,25 +15,73 @@ pub struct Client {
     pub retry_ns: u64 = 1_000_000_000
 }
 
-bundle Web = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+bundle Web = { http.Tls, Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 
-priv fn Client.stream_config(c: Client) -> http.StreamConfig {
-    http.StreamConfig { allow_http: c.allow_loopback, allow_private_ips: c.allow_loopback }
+priv fn fixture_endpoint(url: str, path: str) -> bool {
+    for prefix in ["http://127.0.0.1:", "https://localhost:"] {
+        if !url.starts_with(prefix) || !url.ends_with(path) { continue }
+        let port = url[prefix.len()..url.len() - path.len()]
+        if port.is_empty() || port.len() > 5 { return false }
+        for ch in port.chars() { if ch < '0' || ch > '9' { return false } }
+        return true
+    }
+    false
 }
 
-priv fn open(c: Client, req: http.ClientRequest, cancel: std.tasks.CancelToken) -> http.HttpStream needs { Web } fails { Failure } {
-    let opened = try http.HttpStream.open_with_cancel(req, c.stream_config(), cancel)
+priv fn destination(c: Client, req: http.ClientRequest) -> str fails { Failure } {
+    let defaults = Client { store: "" }
+    if c.allow_loopback {
+        if (req.method == .Post && (fixture_endpoint(req.url, "/reply") || fixture_endpoint(req.url, "/token"))) ||
+            (req.method == .Get && fixture_endpoint(req.url, "/models?client_version=0.177.3")) {
+            return if req.url.starts_with("https:") { "localhost" } else { "127.0.0.1" }
+        }
+    } else if c.version == defaults.version && c.client_id == defaults.client_id && c.token_url == defaults.token_url &&
+        c.responses_url == defaults.responses_url && c.models_url == defaults.models_url {
+        if req.method == .Post && req.url == defaults.token_url { return "auth.openai.com" }
+        if req.method == .Post && req.url == defaults.responses_url { return "chatgpt.com" }
+        if req.method == .Get && req.url == "${defaults.models_url}?client_version=${defaults.version}" { return "chatgpt.com" }
+    }
+    fail Failure.Destination
+}
+
+priv fn Client.stream_config(c: Client) -> http.StreamConfig {
+    http.StreamConfig { max_head_bytes: 65_536, read_chunk_bytes: 16_384, max_body_bytes: .Some(16_777_216), allow_http: c.allow_loopback, allow_private_ips: c.allow_loopback }
+}
+
+priv fn open(c: Client, move req: http.ClientRequest, cancel: std.tasks.CancelToken) -> http.HttpStream needs { Web } fails { Failure } {
+    let host = destination(c, req)?
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+    if !c.allow_loopback && backend_version() == 0 { fail Failure.Unavailable }
+    let began = std.sys.Clock.now()
+    let ip = address(host, cancel, began.saturating_add(10_000_000_000))?
+    let elapsed = (std.sys.Clock.now() - began) / 1_000_000
+    if elapsed >= req.timeout.connect_ms { fail Failure.Timeout }
+    req.timeout.connect_ms -= elapsed
+    if req.timeout.total_ms > 0 { req.timeout.total_ms -= elapsed }
+    let opened = provide { Resolved(host, ip) } { try http.HttpStream.open_with_cancel(req, c.stream_config(), cancel) }
     match move opened {
-        .Ok(stream) => stream
+        .Ok(stream) => {
+            if stream.status() >= 300 && stream.status() < 400 { http.HttpStream.close(move stream); fail Failure.Destination }
+            stream
+        }
         .Err(e) => fail from_client(e)
     }
 }
 
 priv fn body_text(mut stream: http.HttpStream, cancel: std.tasks.CancelToken) -> str needs { Web } fails { Failure } {
-    match (try stream.read_all_text_with_cancel(cancel)) {
-        .Ok(text) => text
-        .Err(e) => fail from_client(e)
+    let bound = if stream.is_ok() { 16_777_216u64 } else { 65_536u64 }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        match (try stream.next_chunk_with_cancel(cancel)) {
+            .Ok(.Some(chunk)) => {
+                if bytes.len() + chunk.len() > bound { fail Failure.Limit }
+                bytes.push_bytes(chunk)
+            }
+            .Ok(.None) => break
+            .Err(e) => fail from_client(e)
+        }
     }
+    bytes.to_str() catch { std.Malformed { .. } => fail Failure.Reply { message: "invalid response" } }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64() / 1_000_000 }

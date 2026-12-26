@@ -3,6 +3,12 @@ namespace codex
 @derive(Eq, Show)
 pub enum Failure {
     Cancelled,
+    Unavailable,
+    Destination,
+    Trust { kind: http.TlsErrorKind },
+    Timeout,
+    Limit,
+    Quota,
     /// There is no usable sign-in. The user must sign in again.
     SignedOut,
     Refused { status: u16, message: str },
@@ -17,17 +23,36 @@ pub fn Failure.text(f: Failure) -> str {
     match f {
         .Cancelled => "Stopped."
         .SignedOut => "Not signed in to ChatGPT."
-        .Refused { status, message } => "Codex refused the request ($status): $message"
-        .Network { message } => "Connection failed: $message"
-        .Reply { message } => "The model failed: $message"
-        .Store { message } => "Sign-in storage failed: $message"
+        .Unavailable => "Secure transport unavailable. Check OpenSSL and system roots. Local history remains available."
+        .Destination => "Blocked provider destination or redirect. Check installation."
+        .Trust { kind } => match kind {
+            .HostnameMismatch => "TLS identity mismatch. Check provider address."
+            .Expired => "TLS certificate expired. Check system clock."
+            _ => "TLS verification failed. Check system roots and network."
+        }
+        .Timeout => "Provider timeout. Check network and retry."
+        .Limit => "Provider response exceeds size limit."
+        .Quota => "Account usage limit reached. Check subscription."
+        .Refused { status: 401, .. } => "Authentication refused. Use /login."
+        .Refused { status, .. } => "Codex refused request ($status)."
+        .Network { .. } => "Connection failed. Check network."
+        .Reply { .. } => "Invalid or incomplete provider reply."
+        .Store { .. } => "Sign-in storage unavailable. Check permissions or other open sessions."
     }
 }
 
 priv fn from_client(e: http.ClientError) -> Failure {
     match e {
-        .Request { kind, .. } => if kind is http.RequestError.Cancelled { .Cancelled } else { .Network { message: "$kind" } }
-        .Response { kind, .. } => .Network { message: "$kind" }
+        .Request { kind, .. } => match kind {
+            .Cancelled => .Cancelled
+            .Timeout { .. } => .Timeout
+            .Tls { kind: .Disabled, .. } => .Unavailable
+            .Tls { kind, .. } => .Trust { kind }
+            .Transport { .. } | .BodyRead { .. } | .Dns { .. } => .Network { message: "connection interrupted" }
+            _ => .Destination
+        }
+        .Response { kind: .BodyTooLarge { .. }, .. } => .Limit
+        .Response { .. } => .Reply { message: "invalid response" }
     }
 }
 

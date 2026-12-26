@@ -1,6 +1,6 @@
 namespace magi.app
 
-bundle Machine = { std.os.Libc, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+bundle Machine = { std.os.Libc, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
 /// Newest sessions in the list.
 const LISTED: u64 = 50
@@ -204,8 +204,11 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 }
 
 /// `serve` with the DNS and TLS of Blood. Run it in its own task.
-pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
-    provide { http.DnsLookup, http.tls.Live } { e.serve(setup, out) }
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Dns, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let live = setup.clone()
+    live.client = codex.Client { store: setup.client.store.clone() }
+    if codex.backend_version() == 0 { tell(out, .Problem { text: codex.Failure.Unavailable.text() }) }
+    provide { codex.Verified(codex.SYSTEM_CA) } { e.serve(live, out) }
 }
 
 /// Runs commands until `close`. It holds the task that calls it.
@@ -539,7 +542,7 @@ priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<
     }
     tell(out, .Account { signed_in: false, url: login.url.clone() })
     if setup.open_browser { show_page(login.url) }
-    if (try setup.client.finish_login(login, cancel)) is .Err(failure) && !(failure is .Cancelled) {
+    if (try setup.client.finish_login(move login, cancel)) is .Err(failure) && !(failure is .Cancelled) {
         tell(out, .Problem { text: failure.text() })
     }
     tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })

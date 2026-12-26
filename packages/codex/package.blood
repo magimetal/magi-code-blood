@@ -7,4 +7,9 @@ Package {
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     // `.Process` is only for `http`, which declares it. This package starts no process.
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["codex_ssl_*"]
+        common: Link { c_sources: ["secure.c"] }
+        macos: Link { c_flags: ["-I/opt/homebrew/include"] }
+    }
 }

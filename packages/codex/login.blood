@@ -4,7 +4,7 @@ const CALLBACK_PORT: u16 = 1455
 const REDIRECT: str = "http://localhost:1455/auth/callback"
 
 /// A sign-in that waits for the browser. It has no `Show`, because `verifier` is secret.
-pub struct Login { pub url: str, priv verifier: str, priv state: str }
+pub linear struct Login { pub url: str, priv verifier: str, priv state: str }
 
 priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { Failure } {
     let .Ok(raw) = try std.sys.Random.bytes(n) else { fail Failure.Store { message: "no random numbers" } }
@@ -12,10 +12,14 @@ priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { Failure } {
 }
 
 /// Prepares a sign-in. Open `url` in a browser, then call `Client.finish_login`.
-pub fn Client.start_login(c: Client) -> Login needs { std.sys.Random } fails { Failure } {
+pub fn Client.start_login(c: Client) -> Login needs { Secure, std.sys.Random } fails { Failure } {
+    let defaults = Client { store: "" }
+    if c.authorize_url != defaults.authorize_url || c.client_id != defaults.client_id { fail Failure.Destination }
     let verifier = random_text(32)?
     let state = random_text(16)?
-    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let digest = Vec.filled(32u64, 0u8)
+    if Secure.digest(verifier, mut digest) != 1 { fail Failure.Unavailable }
+    let challenge = std.enc.base64_str(digest, .UrlNoPad)
     let scope = encoded("openid profile email offline_access")
     let url = "${c.authorize_url}?response_type=code&client_id=${encoded(c.client_id)}&redirect_uri=${encoded(REDIRECT)}&scope=$scope&code_challenge=$challenge&code_challenge_method=S256&state=$state&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs"
     Login { url, verifier, state }
@@ -27,14 +31,19 @@ priv enum Callback { Code { code: str }, Denied { reason: str }, Other }
 /// Reads the target of a request line, or a full address that the user pasted.
 priv fn read_callback(target: str, state: str) -> Callback {
     let .Ok(cut) = try std.text.split_once(target, "?") else { return .Other }
-    if !cut.before.ends_with("/auth/callback") { return .Other }
+    if target.len() > CALLBACK_HEAD_BYTES || (cut.before != "/auth/callback" && cut.before != REDIRECT) || target.contains("#") { return .Other }
     let code = ""
     let got_state = ""
     let denied = ""
+    let seen: Vec<str> = []
     for part in cut.after.split("&") {
         let .Ok(pair) = try std.text.split_once(part, "=") else { continue }
         let value = ""
         std.enc.push_percent_decode_form_lossy(mut value, pair.after)
+        if pair.before == "code" || pair.before == "state" || pair.before == "error" {
+            if seen.contains(pair.before) { return .Other }
+            seen.push(pair.before.clone())
+        }
         match pair.before {
             "code" => code = value
             "state" => got_state = value
@@ -88,8 +97,10 @@ priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs 
     let .Ok(listener) = move bound else { fail Failure.Network { message: "port $CALLBACK_PORT is in use" } }
     defer std.sys.Net.close_quiet(move listener)
     if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { fail Failure.Network { message: "cannot wait for the browser" } }
+    let end = std.sys.Clock.now().saturating_add(180_000_000_000)
     loop {
         if cancel.is_cancelled() { fail Failure.Cancelled }
+        if std.sys.Clock.now() >= end { fail Failure.Timeout }
         let accepted = try std.sys.Net.accept_nonblocking(listener)
         let .Ok(conn) = move accepted else {
             let _ = cancel.wait_timeout(20_000_000)
@@ -101,9 +112,9 @@ priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs 
                 answer(conn, "200 OK", "You can close this tab. Return to the app to finish signing in.")
                 return code
             }
-            .Denied { reason } => {
+            .Denied { .. } => {
                 answer(conn, "400 Bad Request", "Sign-in was refused.")
-                fail Failure.Refused { status: 400, message: reason }
+                fail Failure.Refused { status: 400, message: "sign-in denied" }
             }
             .Other => answer(conn, "404 Not Found", "Nothing here.")
         }
@@ -111,17 +122,26 @@ priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs 
 }
 
 /// Waits for the browser, then stores the sign-in.
-pub fn Client.finish_login(c: Client, login: Login, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
+pub fn Client.finish_login(c: Client, move login: Login, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
+    defer Login.discard(move login)
     c.redeem(login, wait_for_code(login, cancel)?, cancel)?
 }
 
 /// Finishes a sign-in with the address that the browser ended on. For a browser on another computer.
-pub fn Client.finish_pasted(c: Client, login: Login, address: str, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
+pub fn Client.finish_pasted(c: Client, move login: Login, address: str, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
+    defer Login.discard(move login)
     let .Code { code } = read_callback(address.trim(), login.state) else { fail Failure.Refused { status: 400, message: "that address has no valid sign-in code" } }
     c.redeem(login, code, cancel)?
 }
 
+pub fn Login.discard(move login: Login) {
+    let Login { url: _, verifier: _, state: _ } = move login
+}
+
 priv fn Client.redeem(c: Client, login: Login, code: str, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
     let form = "grant_type=authorization_code&client_id=${encoded(c.client_id)}&code=${encoded(code)}&redirect_uri=${encoded(REDIRECT)}&code_verifier=${encoded(login.verifier)}"
-    save_tokens(c, post_form(c, form, "", cancel)?)?
+    let lock = acquire(c, cancel)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let tokens = post_form(c, form, "", cancel)?
+    save_tokens(c, tokens)?
 }

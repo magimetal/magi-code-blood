@@ -10,7 +10,7 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
 
 /// Shows the screen until the user quits. Returns the process exit status.
 pub fn run(setup: magi.app.Setup) -> u8 needs {
-    std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs,
+    std.sys.Env, std.sys.Net, std.sys.Dns, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs,
     std.tasks.Tasks, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
     let config = tui.RunConfig { title: "magi-code" }
@@ -52,7 +52,7 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    provide { codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
         if magi.app.worker() is .Some(status) { return status }
         std.sys.Process.ignore_sigpipe()

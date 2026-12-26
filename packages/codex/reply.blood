@@ -152,17 +152,7 @@ priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }
             }
             return true
         }
-        "response.failed" | "response.incomplete" => {
-            let message = "the reply is incomplete"
-            if event.get_view("response") is .Some(response) {
-                if response.get_view("error") is .Some(error) { message = text_at(error, "message") ?? message }
-                if response.get_view("incomplete_details") is .Some(details) {
-                    if text_at(details, "reason") is .Some(reason) { message = "the reply stopped early: $reason" }
-                }
-            }
-            fail Failure.Reply { message }
-        }
-        "error" => fail Failure.Reply { message: text_at(event, "message") ?? error_text(data) }
+        "response.failed" | "response.incomplete" | "error" => fail Failure.Reply { message: "incomplete response" }
         _ => {}
     }
     false
@@ -196,7 +186,8 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
         let status = stream.status()
         let refusal = body_text(mut stream, cancel)?
         // Keep structured 429 data until the retry decision. Only expose readable text.
-        fail Failure.Refused { status, message: if status == 429 { refusal } else { error_text(refusal) } }
+        if status == 429 && !is_passing(.Refused { status, message: refusal }) { fail Failure.Quota }
+        fail Failure.Refused { status, message: "" }
     }
     let answer = Answer {}
     let parser = http.SseParser.new()
@@ -252,7 +243,6 @@ pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: 
             if cancel.wait_timeout(c.retry_ns << (tries - 1)) { fail Failure.Cancelled }
             tries += 1
         } else {
-            if failure is .Refused { status: 429, message } { fail Failure.Refused { status: 429, message: error_text(message) } }
             fail failure
         }
         on(.Restart)
