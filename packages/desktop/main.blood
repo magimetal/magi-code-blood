@@ -29,6 +29,10 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     arrange(mut d)
     let _ = r.with_window(ui.app.MAIN, { mut w => upload_blood(mut d, mut w) })
     let host = r.window_handle(ui.app.MAIN)
+    if d.displayed != d.stage.review_id() && r.is_open(ui.app.MAIN) {
+        r.send(mut d, ui.app.MAIN, .Focus, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
+        r.invalidate(ui.app.MAIN)
+    }
     let alive = r.next(
         mut d,
         { _, mut sh =>

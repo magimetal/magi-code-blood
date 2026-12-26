@@ -260,10 +260,10 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
     let buttons: Vec<Button> = []
     if s.review is .Some(r) {
         buttons.push(Button { action: .Deny, label: "Esc Deny" })
-        buttons.push(Button { action: .Once, label: "Ctrl-Y Allow once" })
-        if r.remember { buttons.push(Button { action: .Remember, label: "Ctrl-G Session read" }) }
+        buttons.push(Button { action: .Once, label: "Allow once" })
+        if r.remember { buttons.push(Button { action: .Remember, label: "Remember" }) }
         buttons.push(Button { action: .Stop, label: "Ctrl-C Stop" })
-        if r.change.is_some() { buttons.push(Button { action: .Change, label: "→ Next hunk" }) }
+        if r.change.is_some() { buttons.push(Button { action: .Change, label: "→ Hunk" }) }
     } else if s.scene.changes.open {
         buttons.push(Button { action: .Tab, label: "Tab Next file" })
         buttons.push(Button { action: .Change, label: "→ Hunks" })
@@ -295,7 +295,7 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         if s.submitted is .Some(answer) {
             lines.push(match answer { .Once => "Sent: allow once", .Remember => "Sent: session read", .Deny => "Sent: deny", .Interrupted { .. } => "Stop requested" })
         } else {
-            lines.push(if s.armed { "Armed: Ctrl-Y allows once" } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
+            lines.push(if s.armed { if r.remember { "Armed: Ctrl-Y once / Ctrl-G read" } else { "Armed: Ctrl-Y allows once" } } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
         }
         let start = std.num.min(s.scene.changes.hunk, s.scene.changes.pending.len())
         review_page(s.scene.changes.pending[start..], std.num.max(1u64, cells), s.page, mut lines)
