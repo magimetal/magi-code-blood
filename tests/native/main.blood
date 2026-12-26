@@ -128,8 +128,15 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+    provide { magi.app.Browser, codex.Secure, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, codex.Verified("fixture-ca.pem") } {
         let mode = std.sys.Env.arg(0) ?? ""
+        if mode == "backend" {
+            let version = codex.backend_version()
+            std.sys.Stdio.eprintln("OpenSSL: $version")
+            let digest = Vec.filled(32u64, 0u8)
+            if version == 0 || codex.Secure.digest("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", mut digest) != 1 { return 1 }
+            return if std.enc.base64_str(digest, .UrlNoPad) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" { 0 } else { 1 }
+        }
         if mode == codemode.CHILD_ARG { return codemode.child_main() }
         if mode == magi.tools.LAUNCH {
             if std.sys.Fs.exists("fixture-start-failure") ?? false { return 125 }
@@ -172,6 +179,15 @@ pub fn main() -> u8 {
         }
         let url = std.sys.Env.var("FIXTURE_URL") ?? ""
         let client = codex.Client { store: "auth.json", responses_url: "$url/reply", token_url: "$url/token", allow_loopback: true, retry_ns: if mode == "cancel" { 8_000_000_000 } else { 0 } }
+        client.models_url = "$url/models"
+        if mode.starts_with("web-") {
+            client.callback_ms = 500
+            match (try transport(client, mode, source)) {
+                .Ok(_) => std.sys.Stdio.eprintln("success")
+                .Err(e) => std.sys.Stdio.eprintln(e.text())
+            }
+            return 0
+        }
         let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move signals)
         let out = signals.sink()
@@ -180,13 +196,13 @@ pub fn main() -> u8 {
         if mode == "control" || mode.starts_with("route") {
             let setup = magi.app.Setup.from_env() catch { std.sys.IoError { .. } => return 4 }
             setup.client = client.clone()
-            setup.client.retry_ns = 8_000_000_000
+            setup.client.retry_ns = if url.starts_with("https:") { 50_000_000 } else { 8_000_000_000 }
             setup.client.models_url = "$url/models"
             setup.program = program.clone()
             let engine = magi.app.Engine.new()
             defer magi.app.Engine.release(move engine)
             scope {
-                let worker = fork { engine.serve_live(setup, out) }
+                let worker = fork { engine.serve(setup, out) }
                 let passed = if mode == "control" { drive(engine, signals) ?? false } else { route(engine, signals, mode) }
                 engine.close()
                 let saved = std.tasks.Task.join_ok(move worker)

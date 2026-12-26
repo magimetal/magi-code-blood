@@ -2,7 +2,7 @@
 
 Sign in with a ChatGPT subscription, list models, and stream Codex replies from Blood. The caller owns the conversation, supplies the HTTP services, and chooses where to store tokens. This package uses the ChatGPT Codex backend, not the public OpenAI API-key client.
 
-> Blood's TLS and cryptography are [unaudited](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). Do not use this package in production.
+> Experimental. OpenSSL verifies live TLS and computes PKCE. Integration and Blood dependencies are unaudited. Do not use for production. No fallback to Blood TLS.
 
 ## Install
 
@@ -17,7 +17,7 @@ Package {
         url: "https://github.com/magimetal/magi-code-blood.git"
         rev: "FULL_COMMIT_SHA"
         path: "packages/codex"
-    }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     grants: [
         Grant { via: ["codex", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["codex", "http", "schedule"], caps: [.Clock] }
@@ -27,7 +27,7 @@ Package {
 }
 ```
 
-The grants cover Blood's first-party HTTP stack. `codex` itself starts no processes. It passes the `.Process` capability through because Blood 0.0.22's `http` manifest declares it.
+The grants cover Blood's first-party HTTP stack. `codex` itself starts no processes. It passes the `.Process` capability through because Blood 0.0.22's `http` manifest declares it. Native code uses narrowly scoped codex_ssl_* symbols for OpenSSL and DNS-SD. On Apple silicon macOS build with Homebrew openssl installed and linked under /opt/homebrew. Use current OpenSSL 3 or 4. System trust uses /etc/ssl/cert.pem, not personal Keychain certificates.
 
 ## Example
 
@@ -37,25 +37,32 @@ Save as `main.blood` and run `blood run`. This builds a request locally. It need
 namespace demo
 
 pub fn main() -> u8 {
-    let request = codex.Request {
-        model: "example-model"
-        instructions: "Answer briefly."
-        thread: "example-thread"
-        items: [.User { text: "Hello" }]
+    provide { std.sys.Host, std.tasks.PoolTasks, codex.Secure, codex.Verified(codex.SYSTEM_CA) } {
+        if !codex.live_ready() { return 2 }
+        let request = codex.Request {
+            model: "example-model"
+            instructions: "Answer briefly."
+            thread: "example-thread"
+            items: [.User { text: "Hello" }]
+        }
+        if request.body().contains("Hello") { 0 } else { 1 }
     }
-    if request.body().contains("Hello") { 0 } else { 1 }
 }
 ```
 
 ## Sign in and stream
 
 1. Create a `codex.Client` with `store` set to a dedicated token file in a private directory. Create that directory first. Keep the file out of logs and version control.
-2. Call `client.start_login()` and open the returned `Login.url` in a browser. Call `client.finish_login(login, cancel)` to wait for the browser callback on port 1455, or pass the full redirect URL to `client.finish_pasted(login, url, cancel)` when the browser is on another machine. Treat the redirect URL as a secret.
+2. Call `client.start_login()` and open the returned `Login.url` in a browser. Call `client.finish_login(move login, cancel)` to wait for the browser callback on port 1455, or pass the full redirect URL to `client.finish_pasted(move login, url, cancel)` when the browser is on another machine. Treat the redirect URL as a secret. Consume unused challenges with `codex.Login.discard(move login)`.
 3. Get an available model with `client.models(cancel)`. Set `Request.model` from that list and keep `Request.thread` stable for the conversation.
 4. Call `client.respond(request, cancel, on_update)`. Use the callback for streaming display. On `.Restart`, discard the partial display from the interrupted attempt. Append the final `Answer.items` to the conversation, including opaque `.Raw` items needed for the next request.
 
-For network operations, provide `http.Tls` and `http.HostLookup` alongside the standard host and task services. To try Blood's `http.DnsLookup` and `http.tls.Live` layers, add `http` and `http.tls` as direct `.Blood` dependencies with the same capabilities as `codex`. Remove the `["codex", "http"]` grant and start the other grant paths with `"http"` instead of `"codex", "http"`. Run `blood pkg lock` again.
+Use the same providers as the example for network calls. Keep default service URLs, client ID, version and trust path. The fixture's allow_loopback setting is not a live option. Do not pass untrusted URLs, root files or environment overrides. A failed backend check means live requests are unavailable. Local state still works. See [transport decision](../../docs/secure-transport.md).
 
-The package refreshes tokens when needed. Call `client.sign_out()` to remove its local token file.
+The package refreshes tokens when needed. Call `client.sign_out()` to remove its local token file. Login holds a nonblocking exclusive credential lock until completion or discard. Refresh waits up to 60 seconds for that lock. If sign-out reports storage busy, stop the other operation and retry.
 
 License: [Apache-2.0](LICENSE).
+
+Use one private local store and the same client version across processes. Each call pins its original account and login before any refresh wait. Treat `.AccountChanged` and `.Reauthenticate` as terminal. Review the account before explicitly sending a new request; never automatically resubmit prior input after login.
+
+Before refresh, the client atomically replaces credentials with a private pending record. Concurrent callers wait for the writer. If no complete same-account replacement appears, start a new login. `client.sign_in_state()` distinguishes pending from missing. `client.is_signed_in()` returns false for both. Pending can also mean another process is still refreshing. Login replaces this record and sign-out removes it. Never restore an older file to retry refresh.

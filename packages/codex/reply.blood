@@ -152,17 +152,7 @@ priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }
             }
             return true
         }
-        "response.failed" | "response.incomplete" => {
-            let message = "the reply is incomplete"
-            if event.get_view("response") is .Some(response) {
-                if response.get_view("error") is .Some(error) { message = text_at(error, "message") ?? message }
-                if response.get_view("incomplete_details") is .Some(details) {
-                    if text_at(details, "reason") is .Some(reason) { message = "the reply stopped early: $reason" }
-                }
-            }
-            fail Failure.Reply { message }
-        }
-        "error" => fail Failure.Reply { message: text_at(event, "message") ?? error_text(data) }
+        "response.failed" | "response.incomplete" | "error" => fail Failure.Reply { message: "incomplete response" }
         _ => {}
     }
     false
@@ -189,14 +179,15 @@ priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.Client
 
 priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web } fails { Failure } {
     let built = try request(c, tokens, r, body)
-    let .Ok(req) = move built else { fail Failure.Network { message: "invalid request header" } }
+    let .Ok(req) = move built else { fail Failure.Destination }
     let stream = open(c, req, cancel)?
     defer http.HttpStream.close(move stream)
     if !stream.is_ok() {
         let status = stream.status()
         let refusal = body_text(mut stream, cancel)?
         // Keep structured 429 data until the retry decision. Only expose readable text.
-        fail Failure.Refused { status, message: if status == 429 { refusal } else { error_text(refusal) } }
+        if status == 429 && !is_passing(.Refused { status, message: refusal }) { fail Failure.Quota }
+        fail Failure.Refused { status, message: "" }
     }
     let answer = Answer {}
     let parser = http.SseParser.new()
@@ -237,7 +228,8 @@ priv fn is_passing(f: Failure) -> bool {
 /// Streams one reply. It refreshes the sign-in when needed and repeats after passing faults.
 pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web, std.sys.Fs } fails { Failure } {
     let body = r.body()
-    let tokens = fresh_tokens(c, "", cancel)?
+    let tokens = select_tokens(c, cancel)?
+    let original = identity_of(tokens)
     let refreshed = false
     let tries: u64 = 1
     loop {
@@ -247,12 +239,12 @@ pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: 
         }
         if failure is .Refused { status: 401, .. } && !refreshed {
             refreshed = true
-            tokens = fresh_tokens(c, tokens.access, cancel)?
+            tokens = retry_tokens(c, original, tokens.access, cancel)?
         } else if is_passing(failure) && tries < MAX_ATTEMPTS {
             if cancel.wait_timeout(c.retry_ns << (tries - 1)) { fail Failure.Cancelled }
+            tokens = retry_tokens(c, original, "", cancel)?
             tries += 1
         } else {
-            if failure is .Refused { status: 429, message } { fail Failure.Refused { status: 429, message: error_text(message) } }
             fail failure
         }
         on(.Restart)

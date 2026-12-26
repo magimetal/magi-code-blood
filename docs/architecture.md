@@ -47,9 +47,9 @@ Every program that uses `codemode` must first test whether argument 0 is `codemo
 
 `codemode` fetches the vendored engine from the same Git revision. The vendored package is named `ps` to match its public namespace, and it takes `regex` from the Blood release. See [the vendor notes](../vendor/psychoscript/VENDOR.md) for local changes. Drop the copy when upstream can be fetched directly.
 
-### Native TLS
+### Verified Codex transport
 
-`http.tls` completes TLS 1.3 handshakes with `auth.openai.com` and `chatgpt.com`. Blood's TLS and cryptography are [**unaudited and not for production**](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md), and login tokens travel over them. The transport stays behind the `http.Tls` service so that it can be replaced.
+Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_live resets endpoint options and installs codex.Verified(codex.SYSTEM_CA) over Blood HTTP. Only the trusted parent handles credentials. Launch Services opens the authorization page. TLS stays inside the process, with no experimental fallback. See [decision and route table](secure-transport.md).
 
 ### Sessions are append-only JSON Lines
 

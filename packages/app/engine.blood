@@ -1,6 +1,6 @@
 namespace magi.app
 
-bundle Machine = { std.os.Libc, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+bundle Machine = { std.os.Libc, Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
 /// Newest sessions in the list.
 const LISTED: u64 = 50
@@ -203,9 +203,19 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
     let _ = out.send(signal.clone())
 }
 
-/// `serve` with the DNS and TLS of Blood. Run it in its own task.
-pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
-    provide { http.DnsLookup, http.tls.Live } { e.serve(setup, out) }
+priv fn report_account(client: codex.Client, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+    let status = client.sign_in_state()
+    tell(out, .Account { signed_in: status is .Ready, url: "" })
+    if status is .Pending {
+        tell(out, .Problem { text: "Refresh not confirmed. If no refresh is running, sign in again with /login." })
+    }
+}
+
+/// Install the verified provider with fixed system roots on the engine task.
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let live = setup.clone()
+    live.client = codex.Client { store: setup.client.store.clone() }
+    provide { codex.Verified(codex.SYSTEM_CA) } { e.serve(live, out) }
 }
 
 /// Runs commands until `close`. It holds the task that calls it.
@@ -226,8 +236,9 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let serial: u64 = 0
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
-    tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
     tell(out, .Switched { events: desk.history.clone() })
+    report_account(setup.client, out)
+    if !setup.client.allow_loopback && !codex.live_ready() { tell(out, .Problem { text: codex.Failure.Unavailable.text() }) }
     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
     loop {
@@ -287,6 +298,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 }
                 e.turn(setup, choice, settings, controls, mut desk, text, source.token(), out)
                 e.rest()
+                report_account(setup.client, out)
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
             .Stop | .Decide { .. } => {}
@@ -335,11 +347,12 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let .Some(source) = e.begin() else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 sign_in(setup, source.token(), out)
+                report_account(setup.client, out)
                 e.rest()
             }
             .SignOut => {
                 if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
-                tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
+                report_account(setup.client, out)
             }
             .ListModels => {
                 let .Some(source) = e.begin() else { continue }
@@ -501,6 +514,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
 
 /// Asks the server for its models. After a failure the old list stays.
 priv fn ask_offers(setup: Setup, mut offers: Vec<magi.core.Offer>, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } fails { codex.Failure } {
+    defer report_account(setup.client, out)
     let found: Vec<magi.core.Offer> = []
     for model in setup.client.models(cancel)? { found.push(magi.core.Offer { name: model.name.clone(), efforts: model.efforts.clone() }) }
     offers = move found
@@ -538,18 +552,13 @@ priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<
         }
     }
     tell(out, .Account { signed_in: false, url: login.url.clone() })
-    if setup.open_browser { show_page(login.url) }
-    if (try setup.client.finish_login(login, cancel)) is .Err(failure) && !(failure is .Cancelled) {
+    if setup.open_browser { Browser.authorize(login.url) }
+    if (try setup.client.finish_login(move login, cancel)) is .Err(failure) && !(failure is .Cancelled) {
         tell(out, .Problem { text: failure.text() })
     }
-    tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
 }
 
-/// Opens the browser. Failure is harmless, because the address is on the screen.
-priv fn show_page(url: str) needs { std.sys.Process } {
-    for program in ["/usr/bin/open", "/usr/bin/xdg-open"] {
-        let cmd = std.sys.command(program)
-        cmd.args = [url.clone()]
-        if (try std.sys.Process.run_status(cmd)) is .Ok(_) { return }
-    }
+/// Only for the browser handoff, never for a service request or redirect.
+pub shareable extern service Browser {
+    fn authorize(url: [u8]) = "magi_open_authorization"
 }

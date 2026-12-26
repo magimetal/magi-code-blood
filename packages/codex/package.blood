@@ -1,10 +1,15 @@
 /// `codex`: signs in with a ChatGPT subscription and streams replies from the Codex Responses API.
 ///
-/// The caller provides `http.Tls`, so the transport can be replaced.
+/// Use Verified(SYSTEM_CA) at the root. No automatic transport fallback.
 Package {
     name: "codex"
     version: "0.1.0"
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     // `.Process` is only for `http`, which declares it. This package starts no process.
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["codex_ssl_*"]
+        common: Link { c_sources: ["secure.c"] }
+        macos: Link { c_flags: ["-I/opt/homebrew/include"] }
+    }
 }

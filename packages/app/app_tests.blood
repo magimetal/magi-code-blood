@@ -332,3 +332,22 @@ test "a failed request closes the model list, so its notice is visible" {
     scene.hear(.Signal { signal: .Problem { text: "no" } })
     assert scene.picking == .Nothing
 }
+
+test "account notices keep shared transcript and unsent draft" {
+    for failure in [codex.Failure.AccountChanged, .Reauthenticate] {
+        let stage = Stage.new(1, 4)
+        stage.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+        stage.hear(.Signal { signal: .Fact { event: .Said { role: .User, text: "prior" } } })
+        let _ = stage.input.paste("draft")
+        stage.hear(.Signal { signal: .Fact { event: .TurnEnded { end: .Failed { message: failure.text() } } } })
+        let active = failure is .AccountChanged
+        stage.hear(.Signal { signal: .Account { signed_in: active, url: "" } })
+        assert stage.scene.state.signed_in == active && !stage.scene.state.running
+        let (_, end) = stage.scene.window(100, 10)
+        assert end >= 2 && stage.scene.book.rows[0].text.contains("prior")
+        assert stage.scene.book.rows[end - 1].text.contains(failure.text())
+        stage.scene.picking = .Model
+        stage.hear(.Signal { signal: .Problem { text: failure.text() } })
+        assert stage.scene.picking == .Nothing && stage.input.text() == "draft"
+    }
+}

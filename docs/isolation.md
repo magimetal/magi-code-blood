@@ -81,7 +81,7 @@ The parent still loads project instructions and skill metadata, reads settings a
 sends selected context. These trusted paths are outside the worker sandbox. Project
 rules now use bounded nonblocking no-follow reads; linked local skill roots are
 ignored. Review project text and tool output before sending it. Never use this
-preview to run hostile code. Blood TLS and cryptography remain unaudited.
+preview to run hostile code. Only the parent uses [OpenSSL transport](secure-transport.md). Integration and Blood dependencies remain unaudited.
 
 ## Verification
 

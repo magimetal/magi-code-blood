@@ -1,0 +1,170 @@
+namespace codex
+
+/// Only the executable root may install a foreign service. The private field prevents
+/// callers outside codex from manufacturing a socket or SSL handle.
+@repr(transparent)
+@derive(Copy)
+pub struct Handle { priv raw: u64 }
+
+pub shareable extern service Secure {
+    fn version() -> u64 = "codex_ssl_version"
+    fn ready() -> i32 = "codex_ssl_ready"
+    fn lookup(host: [u8]) -> u64 = "codex_ssl_lookup"
+    fn resolve(query: Handle, mut buf: [u8]) -> i32 = "codex_ssl_resolve"
+    fn release(query: Handle) = "codex_ssl_release"
+    fn digest(data: [u8], mut out: [u8]) -> i32 = "codex_ssl_digest"
+    fn open(fd: Handle, host: [u8], roots: [u8]) -> u64 = "codex_ssl_open"
+    fn handshake(h: Handle, ms: i32) -> i32 = "codex_ssl_handshake"
+    fn read(h: Handle, mut data: [u8], ms: i32) -> i32 = "codex_ssl_read"
+    fn write(h: Handle, data: [u8], ms: i32) -> i32 = "codex_ssl_write"
+    fn close(h: Handle) = "codex_ssl_close"
+}
+
+pub fn backend_version() -> u64 needs { Secure } { Secure.version() }
+pub fn live_ready() -> bool needs { Secure } { Secure.ready() == 1 }
+
+pub const SYSTEM_CA: str = "/etc/ssl/cert.pem"
+
+priv fn address(host: str, cancel: std.tasks.CancelToken, deadline: u64) -> str needs { Secure, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if host == "127.0.0.1" { return "127.0.0.1" }
+    let query = Handle { raw: Secure.lookup(host) }
+    if query.raw == 0 { fail Failure.Unavailable }
+    defer Secure.release(query)
+    let buf = Vec.filled(64u64, 0u8)
+    loop {
+        if cancel.is_cancelled() { fail Failure.Cancelled }
+        if std.sys.Clock.now() >= deadline { fail Failure.Timeout }
+        let n = Secure.resolve(query, mut buf)
+        if n < 0 { fail Failure.Network { message: "DNS resolution failed" } }
+        if n > 0 {
+            let ip = std.text.from_utf8_lossy(buf[..n.to_u64()])
+            if host == "localhost" && ip != "127.0.0.1" { fail Failure.Destination }
+            return ip
+        }
+    }
+}
+
+priv layer Resolved(expected: str, ip: str): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host != expected { fail http.FetchError.NoAddress { host: "" } }
+        [ip.clone()]
+    }
+}
+
+priv fn tls_error(kind: http.TlsErrorKind) -> http.ClientError {
+    .Request { method: .Get, url: "", kind: .Tls { kind, detail: "" } }
+}
+
+priv fn check_io(result: i32) fails { http.ClientError } {
+    if result >= -1 { return }
+    if result == -6 { fail http.ClientError.Request { method: .Get, url: "", kind: .Transport { detail: "" } } }
+    fail tls_error(match result {
+        -3 => .HostnameMismatch
+        -4 => .Expired
+        -5 => .BadCert
+        _ => .Protocol
+    })
+}
+
+priv struct Connection {
+    priv handle: Handle
+    priv host: str
+    priv established: bool = false
+    priv deadline: u64
+}
+
+priv struct Pool {
+    priv issuer: http.TlsMintCap
+    priv slots: Vec<Option<Connection>> = []
+}
+
+priv fn start(pool: std.sync.Shared<std.sync.Mutex<Pool>>, fd: u64, config: http.TlsConnectConfig, roots: str) -> http.TlsStream
+    needs { Secure, std.sys.Clock } fails { http.ClientError } {
+    let deadline = std.sys.Clock.now().saturating_add((if config.timeout_ms == 0 { 10_000u64 } else { config.timeout_ms }).saturating_mul(1_000_000))
+    let raw = Secure.open(Handle { raw: fd }, config.server_name, roots)
+    if raw == 0 { fail tls_error(.Disabled) }
+    let (cap, index) = pool.with_mutex { mut p =>
+        let slot = p.slots.len()
+        for i in 0..slot { if p.slots[i].is_none() { slot = i; break } }
+        if slot == p.slots.len() { p.slots.push(.None) }
+        p.slots[slot] = .Some(Connection { handle: Handle { raw }, host: config.server_name.clone(), deadline })
+        (p.issuer, slot)
+    }
+    http.TlsStream.mint(cap, index.to_u32(), 0)
+}
+
+priv fn lookup(pool: std.sync.Shared<std.sync.Mutex<Pool>>, s: http.TlsStream) -> (u64, Connection) fails { http.ClientError } {
+    let found: Option<(u64, Connection)> = pool.with_mutex { mut p =>
+        let .Some((index, _)) = http.TlsStream.parts(p.issuer, s) else { return .None }
+        let .Some(c) = p.slots[index.to_u64()] else { return .None }
+        .Some((index.to_u64(), c.clone()))
+    }
+    found ?? fail tls_error(.Closed)
+}
+
+priv fn wait_ms(timeout: Option<u64>) -> i32 {
+    (std.num.min(timeout ?? 50_000_000u64, 50_000_000u64) / 1_000_000).to_i32()
+}
+
+priv fn drain(move pool: std.sync.Shared<std.sync.Mutex<Pool>>) needs { Secure } {
+    defer std.sync.Shared.release_mutex(move pool)
+    pool.with_mutex { mut p =>
+        for slot in p.slots { if slot is .Some(c) { Secure.close(c.handle) } }
+    }
+}
+
+/// HTTP/1.1 provider for HttpStream.open_with_cancel. Each issuer owns its slots.
+pub layer Verified(roots: str): http.Tls needs { Secure, std.sys.Clock } {
+    let pool: std.sync.Shared<std.sync.Mutex<Pool>> = std.sync.Shared.new_mutex(Pool { issuer: http.TlsIssuer.next() })
+    defer drain(move pool)
+
+    fn connect(_fd: u64, _config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        // This adapter only supports cancellable streaming. Caller still owns fd.
+        fail tls_error(.Disabled)
+    }
+    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        start(pool, fd, config, roots)?
+    }
+    fn handshake_within(s: http.TlsStream, timeout: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let (index, c) = lookup(pool, s)?
+        if c.established { return .Some(.None) }
+        if std.sys.Clock.now() >= c.deadline { fail http.ClientError.Request { method: .Get, url: "", kind: .Timeout { phase: .Connect } } }
+        let result = Secure.handshake(c.handle, wait_ms(timeout))
+        check_io(result)?
+        if result == -1 { return .None }
+        if result != 1 { fail tls_error(.Handshake) }
+        c.established = true
+        pool.with_mutex { mut p => p.slots[index] = .Some(c.clone()) }
+        .Some(.None)
+    }
+    fn read_within(s: http.TlsStream, max: u64, timeout: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let (_, c) = lookup(pool, s)?
+        if !c.established { fail tls_error(.Protocol) }
+        if max == 0 { return .Some([]) }
+        let buf = Vec.filled(std.num.min(max, 16_384u64), 0u8)
+        let n = Secure.read(c.handle, mut buf, wait_ms(timeout))
+        check_io(n)?
+        if n == -1 { return .None }
+        buf.truncate(n.to_u64())
+        .Some(move buf)
+    }
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let (_, c) = lookup(pool, s)?
+        if !c.established { fail tls_error(.Protocol) }
+        if data.is_empty() { return .Some(0) }
+        let n = Secure.write(c.handle, data[..std.num.min(data.len(), 16_384u64)], wait_ms(timeout))
+        check_io(n)?
+        if n == -1 { .None } else { .Some(n.to_u64()) }
+    }
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        let (_, c) = lookup(pool, s)?
+        if !c.established { fail tls_error(.Protocol) }
+        http.TlsPeerInfo { server_name: c.host.clone(), alpn: .None }
+    }
+    fn close(move s: http.TlsStream) {
+        let cap = pool.with_mutex { mut p => p.issuer }
+        let .Some((index, _)) = http.TlsStream.unpack(cap, move s) else { return }
+        let slot = pool.with_mutex { mut p => std.mem.replace(mut p.slots[index.to_u64()], .None) }
+        if slot is .Some(c) { Secure.close(c.handle) }
+    }
+}

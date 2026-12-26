@@ -1,0 +1,72 @@
+namespace integrity
+
+// Simulated browser stays in this process. State and verifier never go to stdout.
+priv fn callback(state: str, cancel: std.tasks.CancelToken) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 1455 }
+    for _ in 0..200 {
+        let opened = try std.sys.Net.connect(addr, .None)
+        let .Ok(conn) = move opened else {
+            if cancel.wait_timeout(5_000_000) { return false }
+            continue
+        }
+        defer std.sys.Net.close_quiet(move conn)
+        let line = "GET /auth/callback?code=synthetic-code&state=$state HTTP/1.1\r\nHost: localhost:1455\r\n\r\n"
+        if (try std.sys.Net.send(conn, line)).is_err() { return false }
+        let bytes = std.bytes.Bytes.new()
+        return (std.sys.Net.recv_upto(conn, mut bytes, 1024) ?? 0) > 0
+    }
+    false
+}
+
+priv fn transport(c: codex.Client, mode: str, source: std.tasks.CancelSource)
+    needs { codex.Secure, http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { codex.Failure } {
+    if mode == "web-out" { c.sign_out()?; return }
+    if mode == "web-stop-models" {
+        scope {
+            let worker = fork { try c.models(source.token()) }
+            let _ = try wait_key()
+            source.cancel()
+            let result = std.tasks.Task.join_ok(move worker)
+            if result is .Err(e) { fail e.clone() }
+        }
+        return
+    }
+    if mode == "web-twice" { let _ = try c.models(source.token()) }
+    if mode == "web-models" || mode == "web-twice" {
+        let list = c.models(source.token())?
+        if list.len() != 1 || list[0].name != "fixture" { fail codex.Failure.Reply { message: "invalid list" } }
+        return
+    }
+    if mode == "web-delta" {
+        let request = codex.Request { model: "fixture", thread: "test", instructions: "test", items: [] }
+        let answer = c.respond(request, source.token(), { u =>
+            if u is .Text { delta } && delta == "split🩸" { std.sys.Stdio.eprintln("delta") }
+        })?
+        if answer.usage.output != 2 { fail codex.Failure.Reply { message: "usage" } }
+        return
+    }
+    let login = c.start_login()?
+    let tail = std.text.split_once(login.url, "&state=") ?? { codex.Login.discard(move login); return }
+    let state = tail.after.split("&")[0].clone()
+    if mode == "web-stop-listener" {
+        scope {
+            let worker = fork { let _ = try wait_key(); source.cancel() }
+            let result = try c.finish_login(move login, source.token())
+            std.tasks.Task.join_ok(move worker)
+            if result is .Err(e) { fail e.clone() }
+        }
+    } else if mode == "web-listen" || mode == "web-timeout" {
+        let wrong = mode == "web-timeout"
+        scope {
+            let browser = fork { callback(if wrong { "wrong" } else { state }, source.token()) }
+            let result = try c.finish_login(move login, source.token())
+            if !std.tasks.Task.join_ok(move browser) { fail codex.Failure.Network { message: "fixture callback" } }
+            if result is .Err(e) { fail e.clone() }
+        }
+    } else {
+        if mode == "web-cancel" { source.cancel() }
+        let given = if mode == "web-invalid" { "wrong" } else { state.clone() }
+        c.finish_pasted(move login, "http://localhost:1455/auth/callback?code=synthetic-code&state=$given", source.token())?
+    }
+}

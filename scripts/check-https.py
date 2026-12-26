@@ -1,0 +1,780 @@
+"""Offline HTTPS through the actual OpenSSL provider and native integrity driver."""
+import base64
+import contextlib
+import select
+from urllib.parse import parse_qs
+import http.server
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+fixture = runpy.run_path(str(Path(__file__).with_name('check-integrity.py')))
+EXE = fixture['EXE']
+FINAL = fixture['FINAL']
+PARTIAL = fixture['PARTIAL']
+OPENSSL = '/opt/homebrew/opt/openssl/bin/openssl'
+MODELS = json.dumps({'models': [{'slug': 'fixture', 'visibility': 'list'}]})
+CLAIMS = {'https://api.openai.com/auth': {'chatgpt_account_id': 'synthetic-account'}}
+JWT = 'h.' + base64.urlsafe_b64encode(json.dumps(CLAIMS).encode()).decode().rstrip('=') + '.s'
+TOKEN = json.dumps(dict(access_token=JWT, refresh_token='rotated-synthetic', expires_in=3600))
+MARKERS = ['synthetic-'+key for key in ('access', 'refresh', 'account', 'code', 'verifier', 'state',
+                                        'callback', 'cookie', 'response')] + ['rotated-synthetic', JWT]
+ECHO = ' '.join(MARKERS)
+
+
+def certificates(root):
+    def issue(*args):
+        subprocess.run([OPENSSL, *args], cwd=root, env={'HOME': str(root)}, check=True,
+                       timeout=10, capture_output=True)
+    for ca in ('fixture-ca', 'other'):
+        issue('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+              '-nodes', '-subj', '/CN=' + ca, '-keyout', ca+'.key', '-out', ca+'.pem', '-days', '2',
+              '-addext', 'basicConstraints=critical,CA:true')
+    issue('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+          '-subj', '/CN=fixture', '-keyout', 'server.key', '-out', 'req')
+    for kind in ('trusted', 'unknown', 'wrong', 'expired'):
+        ca = 'other' if kind == 'unknown' else 'fixture-ca'
+        host = 'wrong.invalid' if kind == 'wrong' else 'localhost'
+        (root/'ext').write_text('subjectAltName=DNS:'+host+'\nextendedKeyUsage=serverAuth\n')
+        issue('x509', '-req', '-in', 'req', '-CA', ca+'.pem', '-CAkey', ca+'.key', '-CAcreateserial',
+              '-out', kind+'.pem', '-extfile', 'ext',
+              *(['-not_before', '20200101000000Z', '-not_after', '20200102000000Z']
+                if kind == 'expired' else ['-days', '1']))
+
+
+class HTTPS(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.certs = Path(tmp.name).resolve()
+        certificates(cls.certs)
+        proc = subprocess.run([EXE, 'backend'], cwd=cls.certs, env={'HOME': str(cls.certs),
+                              'MAGI_CODE_BLOOD_HOME': str(cls.certs/'state')}, capture_output=True, timeout=5, check=True)
+        print('Loaded OpenSSL version:', hex(int(proc.stderr.split()[-1])), 'PKCE RFC 7636: verified', flush=True)
+
+    def setUp(self):
+        self.case = fixture['Integrity']()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.root = self.case.root
+        self.env = self.case.env
+        (self.root/'fixture-ca.pem').write_bytes((self.certs/'fixture-ca.pem').read_bytes())
+        self.store = self.root/'auth.json'
+        self.store.write_text(json.dumps(dict(access='synthetic-access', refresh='synthetic-refresh',
+            expires_at_ms=9000000000000, account_id='synthetic-account')))
+        saved = json.loads(self.store.read_text())
+        subject = saved['account_id']
+        other = os.urandom(12).hex()
+        refresh = os.urandom(12).hex()
+        self.other = TOKEN.replace(JWT, JWT.replace(JWT.split('.')[1],
+            base64.urlsafe_b64encode(json.dumps(CLAIMS).replace(subject, other).encode()).decode().rstrip('=')))
+        self.other = self.other.replace(json.loads(TOKEN)['refresh_token'], refresh)
+        self.next_access = json.loads(self.other)['access_token']
+        self.private = [other, refresh, self.next_access]
+        self.generations = {saved['refresh']: 'original', json.loads(TOKEN)['refresh_token']: 'rotated',
+                            refresh: 'next'}
+        self.bearers = {('Bearer '+saved['access'], subject): 'original', ('Bearer '+JWT, subject): 'rotated',
+                        ('Bearer '+self.next_access, other): 'next'}
+        self.requests = []
+        self.case.check_output = self.clean
+        self.active = 0
+        self.lock = threading.Lock()
+        self.env['HTTPS_PROXY'] = 'http://127.0.0.1:1'
+        self.connections = 0
+        self.ready = threading.Event()
+        self.release = threading.Event()
+        self.disconnected = threading.Event()
+
+    def serve(self, replies, kind='trusted'):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.certs/(('trusted' if kind == 'handshake' else kind)+'.pem'), self.certs/'server.key')
+        owner = self
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+            def process_request_thread(self, request, client_address):
+                with owner.lock:
+                    owner.active += 1
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    with owner.lock:
+                        owner.active -= 1
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                owner.connections += 1
+                sock.settimeout(4)
+                if kind == 'handshake':
+                    owner.ready.set()
+                    while sock.recv(8192):
+                        pass
+                    owner.disconnected.set()
+                    sock.close()
+                    raise OSError('closed')
+                return ctx.wrap_socket(sock, server_side=True), addr
+
+            def handle_error(self, request, address):
+                # Premature client close during unwrap is normal, not proof of Stop.
+                pass
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                owner.requests.append((self.path.split('?')[0], payload, self.headers))
+                status, body = replies.pop(0) if replies else (400, 'unexpected')
+                if body == 'pause' or isinstance(body, tuple):
+                    owner.ready.set()
+                    if not owner.release.wait(8):
+                        return
+                    body = body[1] if isinstance(body, tuple) else ECHO
+                if isinstance(body, int):
+                    head = b'HTTP/1.1 200 OK\r\nConnection: close\r\nX-Fill: '
+                    self.wfile.write(head + b'x'*(body-len(head)-4) + b'\r\n\r\n')
+                    body = MODELS
+                elif body != 'headers':
+                    self.send_response(status)
+                    if status == 307:
+                        self.send_header('Location', owner.location)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Set-Cookie', 'id=synthetic-cookie')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                if body == 'gate':
+                    data = fixture['stream'](dict(type='response.output_text.delta', delta='split🩸')).encode()
+                    for byte in data:
+                        self.wfile.write(bytes([byte]))
+                    owner.ready.set()
+                    if not owner.release.wait(3):
+                        return
+                    body = FINAL
+                if body == 'hold-token':
+                    owner.ready.set()
+                    if not owner.release.wait(3):
+                        return
+                    body = TOKEN
+                if body in ('headers', 'stall'):
+                    owner.ready.set()
+                    try:
+                        if not self.connection.recv(1):
+                            owner.disconnected.set()
+                    except (ConnectionResetError, ssl.SSLEOFError):
+                        owner.disconnected.set()
+                else:
+                    if body == 'abort':
+                        self.wfile.write(PARTIAL.encode())
+                        return
+                    self.wfile.write(body.encode())
+                    owner.ready.set()
+                    self.connection.unwrap()
+            do_GET = do_POST
+
+        server = Server(('127.0.0.1', 0), Handler)
+        self.env['FIXTURE_URL'] = 'https://localhost:%d' % server.server_port
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(.02,), daemon=True).start()
+
+    @contextlib.contextmanager
+    def child(self, mode):
+        with subprocess.Popen([EXE, mode], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                yield proc
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_trusted(self):
+        self.serve([(200, FINAL)])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.connections, 1)
+        self.assertTrue('final' in str(self.case.events()))
+
+    def clean(self, data):
+        for i, marker in enumerate(MARKERS + self.private):
+            if marker in data:
+                self.fail(f'private marker index {i}')
+
+    def web(self, mode, expected='success'):
+        p = subprocess.run([EXE, 'web-'+mode], cwd=self.root, env=self.env,
+                           capture_output=True, text=True, timeout=6)
+        self.assertEqual(p.returncode, 0)
+        self.clean(p.stderr+p.stdout)
+        self.assertTrue(expected in p.stderr, expected)
+
+    def paths(self):
+        return [r[0] for r in self.requests]
+
+    def test_login(self):
+        self.store.unlink()
+        self.serve([(200, TOKEN), (200, MODELS), (200, FINAL), (200, TOKEN)])
+        self.web('invalid', 'refused')
+        self.web('cancel', 'Stopped')
+        self.web('timeout', 'timeout')
+        self.assertEqual(self.connections, 0)
+        self.web('listen')
+        self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+        with socket.socket() as probe:
+            self.assertNotEqual(probe.connect_ex(('127.0.0.1', 1455)), 0)
+        self.web('models')
+        self.case.run_fixture('reply')
+        self.web('out')
+        self.assertFalse(self.store.exists())
+        self.web('paste')
+        self.assertEqual(self.paths(), ['/token','/models','/reply','/token'])
+        for _, data, headers in [self.requests[0], self.requests[-1]]:
+            fields = parse_qs(data.decode())
+            self.assertTrue(fields['code'] == ['synthetic-code'])
+            self.assertEqual(len(fields['code_verifier'][0]), 43)
+            self.assertTrue('Authorization' not in headers)
+        self.assertTrue(self.requests[1][2].get('Authorization') == 'Bearer '+JWT)
+        self.assertTrue(self.requests[2][2].get('chatgpt-account-id') == 'synthetic-account')
+
+    def test_models(self):
+        self.serve([(200, 'invalid'), (401, ECHO), (200, TOKEN), (401, ECHO),
+                    (200, 'x' * 16_777_217), (200, MODELS)])
+        self.web('models', 'Invalid')
+        self.web('models', 'refused')
+        self.web('models', 'limit')
+        self.web('models')
+        self.assertEqual(self.paths(), ['/models','/models','/token','/models','/models','/models'])
+
+    def expire(self):
+        saved = json.loads(self.store.read_text())
+        saved['expires_at_ms'] = 1
+        self.store.write_text(json.dumps(saved))
+
+    def traffic(self):
+        # Only safe labels leave this function, even on assertion failure.
+        labels = []
+        for path, data, headers in self.requests:
+            if path == '/token':
+                fields = parse_qs(data.decode())
+                if fields.get('grant_type') == ['authorization_code']:
+                    labels.append('login')
+                elif fields.get('grant_type') == ['refresh_token']:
+                    key = fields.get('refresh_token', [''])[0]
+                    labels.append('refresh-' + self.generations.get(key, 'unknown'))
+                else:
+                    labels.append('unknown')
+            else:
+                pair = headers.get('Authorization'), headers.get('chatgpt-account-id')
+                labels.append(path + '-' + self.bearers.get(pair, 'unknown'))
+        return labels
+
+    def finish(self, p):
+        out, err = p.communicate(timeout=5)
+        self.clean((out+err).decode())
+        self.assertEqual(p.returncode, 0)
+        return err.decode()
+
+    def switch(self, mode, path, status=401):
+        self.serve([(status, 'pause'), (200, self.other), (200, MODELS if mode == 'models' else FINAL)])
+        with self.child('web-'+mode) as first:
+            self.assertTrue(self.ready.wait(3))
+            self.web('paste')
+            self.release.set()
+            result = self.finish(first)
+        self.assertEqual(self.traffic(), [path+'-original', 'login'])
+        self.assertTrue('account changed' in result)
+        self.assertTrue(json.loads(self.store.read_text())['access'] == self.next_access)
+
+    def test_account_responses(self):
+        self.switch('delta', '/reply')
+
+    def test_account_discovery(self):
+        self.switch('models', '/models')
+
+    def test_account_transient(self):
+        self.switch('delta', '/reply', 503)
+
+    def waiting(self, p):
+        # This descriptor opens only after selection. The server still holds the writer.
+        until = time.monotonic() + 4
+        while time.monotonic() < until and p.poll() is None:
+            seen = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-p', str(p.pid), '-Ff',
+                                   str(self.store)+'.lock'], capture_output=True, timeout=2)
+            if seen.returncode == 0 and b'\nf' in seen.stdout:
+                return
+        self.fail('credential lock waiter missing')
+
+    def test_account_lock(self):
+        self.expire()
+        short = json.loads(self.other)
+        short['expires_in'] = 1
+        self.serve([(200, ('pause', json.dumps(short))), (200, self.other), (200, MODELS)])
+        with self.child('web-paste') as login:
+            self.assertTrue(self.ready.wait(3))
+            with self.child('web-models') as waiting:
+                self.waiting(waiting)
+                self.release.set()
+                self.assertTrue('success' in self.finish(login))
+                self.assertTrue('account changed' in self.finish(waiting))
+        self.assertEqual(self.traffic(), ['login'])
+        self.assertTrue(json.loads(self.store.read_text())['access'] == self.next_access)
+
+    def test_account_rotation(self):
+        self.serve([(401, 'pause'), (401, ECHO), (200, TOKEN), (200, MODELS), (200, FINAL)])
+        with self.child('web-delta') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.web('models')
+            self.release.set()
+            self.assertTrue('success' in self.finish(first))
+        self.assertEqual(self.traffic(), ['/reply-original', '/models-original', 'refresh-original',
+                                         '/models-rotated', '/reply-rotated'])
+        self.assertTrue(self.requests[0][1] == self.requests[-1][1])
+
+    def test_account_signout(self):
+        self.serve([(401, 'pause'), (200, self.other), (200, FINAL)])
+        with self.child('web-delta') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.web('out')
+            self.release.set()
+            self.assertTrue('Not signed in' in self.finish(first))
+        self.assertFalse(self.store.exists())
+        self.assertEqual(self.traffic(), ['/reply-original'])
+        self.web('paste')
+        self.web('delta')
+        self.assertEqual(self.traffic(), ['/reply-original', 'login', '/reply-next'])
+
+    def test_account_foreign_rotation(self):
+        self.serve([(401, ECHO), (200, self.other)])
+        self.web('models', 'account changed')
+        self.assertEqual(self.traffic(), ['/models-original', 'refresh-original'])
+        self.assertTrue(self.next_access not in self.store.read_text())
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['/models-original', 'refresh-original'])
+
+    def test_recovery_restart(self):
+        self.expire()
+        self.serve([(200, 'abort')]*3)
+        with self.child('web-twice') as p:
+            again = self.finish(p)
+        with self.child('web-models') as p:
+            restart = self.finish(p)
+        self.assertEqual(self.traffic(), ['refresh-original'])
+        self.assertTrue('sign in again' in again and 'sign in again' in restart)
+
+    def assert_fenced(self):
+        self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(set(json.loads(self.store.read_text())) == {'account', 'login'})
+
+    def test_recovery_waiter(self):
+        self.expire()
+        self.serve([(200, ('pause', 'abort'))])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.assert_fenced()
+            with self.child('web-models') as waiting:
+                self.waiting(waiting)
+                self.release.set()
+                for p in (first, waiting):
+                    self.assertTrue('sign in again' in self.finish(p))
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    @contextlib.contextmanager
+    def deny_replacement(self):
+        mode = self.root.stat().st_mode & 0o777
+        self.root.chmod(0o500)
+        try:
+            yield
+        finally:
+            self.root.chmod(mode)
+
+    def test_recovery_final_save(self):
+        self.expire()
+        self.serve([(200, ('pause', TOKEN))])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.assertEqual(self.traffic(), ['refresh-original'])
+            self.assert_fenced()
+            with self.deny_replacement():
+                self.release.set()
+                self.assertTrue('storage' in self.finish(first))
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_protective_write(self):
+        self.expire()
+        self.serve([(200, TOKEN), (200, MODELS)])
+        Path(str(self.store)+'.lock').touch(mode=0o600)
+        with self.deny_replacement():
+            self.web('models', 'storage')
+        self.assertEqual(self.traffic(), [])
+        self.web('models')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def test_recovery_kill(self):
+        self.expire()
+        self.serve([(200, ('pause', TOKEN))])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            first.kill()
+            first.wait(timeout=3)
+            self.release.set()
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.web('out')
+        self.assertFalse(self.store.exists())
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_cancel(self):
+        self.expire()
+        self.serve([(200, 'stall')])
+        with self.child('web-stop-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            out, err = first.communicate(b'stop\n', timeout=3)
+            self.clean((out+err).decode())
+            self.assertTrue(err.strip() == b'Stopped.')
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_relogin(self):
+        # A stale 401 arrives after ambiguous refresh and explicit login to SAME account.
+        self.serve([(401, 'pause'), (401, ECHO), (200, 'abort'), (200, TOKEN),
+                    (200, TOKEN), (200, MODELS)])
+        with self.child('web-delta') as stale:
+            self.assertTrue(self.ready.wait(3))
+            self.web('models', 'sign in again')
+            self.assert_fenced()
+            self.web('models', 'sign in again')
+            self.web('paste')
+            self.expire()
+            self.release.set()
+            self.assertTrue('account changed' in self.finish(stale))
+        self.assertEqual(self.traffic(), ['/reply-original', '/models-original', 'refresh-original', 'login'])
+        self.web('models')
+        self.assertEqual(self.traffic()[4:], ['refresh-rotated', '/models-rotated'])
+
+    def test_recovery_omitted_refresh(self):
+        self.expire()
+        body = json.loads(TOKEN)
+        del body['refresh_token']
+        self.serve([(200, json.dumps(body)), (200, MODELS), (200, TOKEN), (200, MODELS)])
+        self.web('models')
+        self.expire()
+        self.web('models')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated']*2)
+
+    def test_recovery_invalid_refresh(self):
+        self.expire()
+        body = json.loads(TOKEN)
+        body['refresh_token'] = None
+        self.serve([(200, json.dumps(body))])
+        self.web('models', 'sign in again')
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_concurrent_rotation(self):
+        stored = json.loads(self.store.read_text())
+        stored['expires_at_ms'] = 1
+        self.store.write_text(json.dumps(stored))
+        self.serve([(200, 'hold-token'), (200, MODELS), (200, MODELS)])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(2))
+            with self.child('web-models') as second:
+                self.waiting(second)
+                self.web('out','storage')
+                self.release.set()
+                for p in (first, second):
+                    out, err = p.communicate(timeout=4)
+                    self.clean((out+err).decode())
+                    self.assertTrue(err.strip() == b'success')
+        self.assertEqual(self.paths(), ['/token','/models','/models'])
+        self.assertTrue(json.loads(self.store.read_text())['refresh'] == 'rotated-synthetic')
+        self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated', '/models-rotated'])
+        self.web('out')
+        self.assertFalse(self.store.exists())
+
+    def test_delta(self):
+        self.serve([(200, 'gate')])
+        began = time.monotonic()
+        with subprocess.Popen([EXE,'web-delta'], cwd=self.root, env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                self.assertTrue(self.ready.wait(2))
+                self.assertTrue(select.select([p.stderr], [], [], 2)[0])
+                self.assertTrue(p.stderr.readline() == b'delta\n')
+                print('first delta before release ms:', round((time.monotonic()-began)*1000, 1))
+                self.release.set()
+                self.assertTrue(p.communicate(timeout=3)[1].strip() == b'success')
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+    def rejected(self, kind, diagnostic):
+        self.serve([], kind)
+        log = self.case.run_fixture('reply')
+        self.assertEqual(len(self.requests), 0)
+        self.assertEqual(self.connections, 1)
+        self.clean(log+str(self.case.events()))
+        self.assertTrue(diagnostic in str(self.case.events()), diagnostic)
+
+    def test_wrong_identity(self):
+        self.rejected('wrong', 'identity mismatch')
+
+    def test_expired(self):
+        self.rejected('expired', 'certificate expired')
+
+    def test_redirect(self):
+        with socket.socket() as other:
+            other.bind(('127.0.0.1', 0))
+            other.listen()
+            self.location = 'http://127.0.0.1:%d/other' % other.getsockname()[1]
+            self.serve([(307, ECHO)])
+            self.case.run_fixture('reply')
+            self.assertEqual(self.connections, 1)
+            self.assertFalse(select.select([other], [], [], 0)[0])
+            self.assertTrue('Blocked provider' in str(self.case.events()))
+
+    def test_privacy(self):
+        self.serve([(503, ECHO), (429, json.dumps(dict(error=dict(code='rate_limit_exceeded',message=ECHO)))),
+                    (200, fixture['stream'](dict(type='error',message=ECHO))), (200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'send', 'Invalid or incomplete')
+        self.case.check_actor(a, 'send', 'done')
+        self.assertEqual(self.connections, 4)
+        self.clean(self.requests[-1][1].decode())
+        for path in (self.root/'state/sessions').glob('*.jsonl'):
+            self.clean(path.read_text())
+        self.assertFalse(any(headers.get('Cookie') for _, _, headers in self.requests))
+
+    def test_quota(self):
+        self.serve([(429, json.dumps(dict(error=dict(code='insufficient_quota',message=ECHO))))])
+        self.clean(self.case.run_fixture('reply')+str(self.case.events()))
+        self.assertEqual(self.connections, 1)
+
+    def test_replay(self):
+        code = "bash('echo once >> applied')"
+        accepted = fixture['stream'](fixture['call']('accepted',code), fixture['completed']())
+        self.serve([(200, PARTIAL), (200, accepted), (200, FINAL), (200, FINAL), (200, FINAL)])
+        self.case.run_fixture('reply')
+        self.case.run_fixture('resume', 'next')
+        self.case.run_fixture('resume', 'again')
+        self.assertEqual((self.root/'applied').read_text(), 'once\n')
+        self.assertFalse((self.root/'effects').exists())
+        self.assertEqual(self.connections, 5)
+        self.assertTrue('bad🩸' not in str(self.case.events()))
+        self.assertEqual([e['Used']['output'] for e in self.case.events() if 'Used' in e], [7, 3, 2, 2, 2])
+        self.assertEqual(sum('ToolOutcome' in e for e in self.case.events()), 1)
+        self.assertEqual(self.requests[-1][1].count(b'function_call_output'), 1)
+
+    def test_isolation(self):
+        project, file = self.case.project()
+        other = socket.socket()
+        self.addCleanup(other.close)
+        other.bind(('127.0.0.1', 0))
+        other.listen()
+        port = other.getsockname()[1]
+        code = f"return bash('env;printf x > /dev/tcp/127.0.0.1/{port}')"
+        self.serve([self.case.operation(code), (200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'open A', 'ok')
+        self.case.check_actor(a, 'set session isolated', 'ok supervised 100 Isolated')
+        self.case.check_actor(a, 'send', 'review bash')
+        self.case.check_actor(a, 'allow', 'done')
+        self.clean(file.read_text())
+        self.assertFalse(select.select([other], [], [], 0)[0])
+        self.assertTrue(self.env['FIXTURE_URL'] not in file.read_text())
+        self.assertTrue('Failed' in file.read_text())
+
+    def test_unavailable(self):
+        (self.root/'fixture-ca.pem').unlink()
+        self.serve([(200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'send', 'Secure transport unavailable')
+        self.assertEqual(len(self.requests), 0)
+        self.case.check_actor(a, 'set session readonly', 'ok readonly')
+        (self.root/'fixture-ca.pem').write_bytes((self.certs/'fixture-ca.pem').read_bytes())
+        self.case.check_actor(a, 'send', 'done')
+
+    def test_handshake_stop(self):
+        self.serve([], 'handshake')
+        self.case.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
+        self.assertTrue(self.disconnected.wait(1))
+
+    def test_headers_stop(self):
+        self.serve([(200,'headers'),(200,FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a,'begin','sent')
+        self.assertTrue(self.ready.wait(2))
+        began = time.monotonic()
+        self.case.check_actor(a,'stop','cancelled')
+        self.assertTrue(self.disconnected.wait(1))
+        print('stop to disconnect ms:', round((time.monotonic()-began)*1000, 1))
+        self.case.check_actor(a,'send','done')
+
+    def test_reject(self):
+        self.rejected('unknown', 'TLS verification failed')
+
+    def test_cancel_listener(self):
+        self.serve([(200, TOKEN)])
+        with self.child('web-stop-listener') as p:
+            def listening():
+                try:
+                    probe = socket.create_connection(('127.0.0.1', 1455), timeout=.1)
+                except OSError:
+                    return False
+                probe.close()
+                return True
+            self.case.until(listening)
+            with socket.create_connection(('127.0.0.1', 1455), timeout=.5):
+                self.web('out', 'storage')
+                out, err = p.communicate(b'stop\n', timeout=2)
+                self.clean((out+err).decode())
+                self.assertTrue(err.strip() == b'Stopped.')
+        self.assertEqual(self.connections, 0)
+        self.web('listen')
+        self.assertEqual(self.connections, 1)
+
+    def test_stop_models(self):
+        self.serve([(200, 'stall'), (200, MODELS)])
+        with self.child('web-stop-models') as p:
+            self.assertTrue(self.ready.wait(2))
+            out, err = p.communicate(b'stop\n', timeout=2)
+            self.clean((out+err).decode())
+            self.assertTrue(err.strip() == b'Stopped.')
+        self.assertTrue(self.disconnected.wait(1))
+        self.web('models')
+
+    def test_store_failure(self):
+        self.store.unlink()
+        self.store.mkdir()
+        self.serve([(200, TOKEN)])
+        self.web('paste', 'storage')
+        self.assertTrue(self.store.is_dir())
+        self.assertEqual(self.paths(), ['/token'])
+
+    def test_ambiguous_exchange(self):
+        self.serve([(200, 'abort')])
+        self.web('paste', 'Connection failed')
+        self.assertEqual(self.paths(), ['/token'])
+
+    def test_ambiguous_refresh(self):
+        self.serve([(401, ECHO), (200, 'abort')])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.paths(), ['/reply', '/token'])
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['/reply-original', 'refresh-original'])
+
+    def test_mixed_retries(self):
+        self.serve([(503, ECHO), (401, ECHO), (200, TOKEN), (429, 'rate'), (500, ECHO), (503, ECHO)])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.paths(), ['/reply']*2 + ['/token'] + ['/reply']*3)
+        self.clean(str(self.case.events()))
+
+    def test_truncated_retry(self):
+        self.serve([(200, 'abort'), (200, FINAL)])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.connections, 2)
+        self.assertTrue('final' in str(self.case.events()))
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_invalid_terminal(self):
+        event = fixture['completed']()
+        event['response']['status'] = 'incomplete'
+        self.serve([(200, PARTIAL + fixture['stream'](event))])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.connections, 1)
+        self.assertFalse((self.root/'effects').exists())
+        self.assertTrue('Invalid or incomplete' in str(self.case.events()))
+
+    def test_deadline(self):
+        self.serve([(200, 'stall'), (200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'set session 0 500', 'ok')
+        self.case.check_actor(a, 'send', 'Budget: Turn ms')
+        self.assertTrue(self.disconnected.wait(1))
+        self.case.check_actor(a, 'send', 'done')
+
+    def test_shutdown(self):
+        self.serve([(200, 'stall')])
+        a = self.case.actor()
+        self.case.check_actor(a, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(2))
+        a.stdin.write('quit\n')
+        a.stdin.flush()
+        self.assertTrue(self.disconnected.wait(1))
+        self.assertEqual(a.wait(timeout=2), 0)
+
+    def test_backoff_stop(self):
+        self.serve([(503, ECHO), (200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(2))
+        self.case.until(lambda: self.active == 0)
+        self.case.check_actor(a, 'stop', 'cancelled')
+        self.assertEqual(self.connections, 1)
+        self.case.check_actor(a, 'send', 'done')
+
+    def test_repeat(self):
+        self.serve([(200, FINAL)] * 12)
+        a = self.case.actor()
+        for _ in range(12):
+            self.case.check_actor(a, 'send', 'done')
+            self.case.until(lambda: self.active == 0)
+        self.assertEqual(self.connections, 12)
+        print('reused engine: 12 turns, active handlers:', self.active)
+
+    def test_header_limits(self):
+        self.serve([(200, n) for n in (65535, 65536, 65537)])
+        self.web('models')
+        self.web('models')
+        self.web('models', 'Invalid')
+
+    def test_refusal_limits(self):
+        self.serve([(403, 'x'*n) for n in (65535, 65536, 65537)])
+        self.web('models', '403')
+        self.web('models', '403')
+        self.web('models', 'limit')
+
+    def test_model_limits(self):
+        self.serve([(200, MODELS.ljust(n)) for n in (16777215, 16777216, 16777217)])
+        self.web('models')
+        self.web('models')
+        self.web('models', 'limit')
+
+    def test_sse_limits(self):
+        replies = []
+        for offset in (-1, 0, 1):
+            replies.append((200, ':'.ljust(1048576+offset)+'\n'+FINAL))
+        for offset in (-1, 0, 1):
+            # Five data lines. Count four inserted newlines in event data.
+            data = json.dumps(fixture['completed'](2)).ljust(4194304+offset-4)
+            replies.append((200, ''.join('data: '+data[i:i+900000]+'\n' for i in range(0, len(data), 900000))+'\n'))
+        self.serve(replies)
+        for _ in range(2):
+            self.web('delta')
+            self.web('delta')
+            self.web('delta', 'Invalid')
+
+    def test_cancel(self):
+        self.serve([(200, 'stall')])
+        self.case.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
+        self.assertTrue(self.disconnected.wait(1))
+
+
+if __name__ == '__main__':
+    result = unittest.main(exit=False).result
+    raise SystemExit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)

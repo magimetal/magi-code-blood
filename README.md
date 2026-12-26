@@ -40,15 +40,15 @@ The desktop app and the blood are new. Both editions can be installed together, 
 - **Two apps, one core:** the terminal app and the desktop app share the agent, the sessions, the commands and the keys.
 - **Codex integration:** sign in with `/login` using a ChatGPT subscription. No API key is needed.
 - **Sessions:** each one is a plain JSON Lines file. Close the app, and open the session again later.
-- **Blood nearly all the way down:** the agent, the terminal app, the HTTP client, TLS and the JavaScript engine are written in Blood. The desktop app is too, but Blood's own `ui` package uses some C to reach the window system.
+- **Blood application and HTTP client:** OpenSSL handles verified TLS and PKCE through a small C adapter. The macOS apps use native browser and window APIs.
 - **Real gore:** the desktop blood is a simulation. Heavy drops run down the window, leave tracks and merge. A new turn or a failed tool makes it surge.
 
 ## Quick start
 
 > [!WARNING]
-> **Experimental preview. Not for production.** Supervised asks before direct writes and shell commands. In Direct (default), shell commands run with your privileges and can bypass file controls. The JavaScript child is not a sandbox. Use a disposable VM without unrelated credentials or a host home mount. Blood's TLS and cryptography are unaudited. Sign in at your own risk. The opt-in [macOS Isolated preview](docs/isolation.md) restricts host operations. It is not a VM.
+> **Experimental preview. Not for production.** Supervised asks before direct writes and shell commands. In Direct (default), shell commands run with your privileges and can bypass file controls. The JavaScript child is not a sandbox. Use a disposable VM without unrelated credentials or a host home mount. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited. Sign in at your own risk. The opt-in [macOS Isolated preview](docs/isolation.md) restricts host operations. It is not a VM.
 
-You need [Blood](https://blood-lang.org) 0.0.22. The apps have been run only on macOS. To try the agent without an account, run the offline tests. They use a stand-in for the model:
+You need [Blood](https://blood-lang.org) 0.0.22. For live transport on Apple silicon macOS, install Homebrew OpenSSL before building. See [setup and limitations](docs/secure-transport.md). To try the agent without an account, run the offline tests. They use a stand-in for the model:
 
 ```sh
 blood test packages
@@ -123,7 +123,7 @@ These libraries work in other Blood projects without the agent or either front e
 | Package | What it does |
 | --- | --- |
 | [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and lets the caller answer named host functions. Blood fetches the vendored PsychoScript engine from the same Git commit. |
-| [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. The caller provides the HTTP services. Blood's native TLS is unaudited. |
+| [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. The caller provides the HTTP services. Use codex.Verified with system roots. |
 | [`gore`](packages/gore/README.md) | Simulates blood and paints it into RGBA pixels for a renderer. It needs no capabilities or other packages. |
 
 Before sharing a commit, run `sh scripts/check-package-distribution.sh HEAD`. It installs each library from Git into a separate temporary project and runs its README example without credentials. See [the development guide](docs/development.md#check-packages-before-sharing) for details.
