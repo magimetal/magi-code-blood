@@ -645,7 +645,13 @@ priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<
 }
 
 /// Only for the browser handoff, never for a service request or redirect.
-pub shareable extern service Browser {
+pub shareable service Browser { fn authorize(url: [u8]); }
+
+pub layer NativeBrowser: Browser needs { BrowserSys } {
+    fn authorize(url: [u8]) { BrowserSys.authorize(url) }
+}
+
+pub shareable extern service BrowserSys {
     fn authorize(url: [u8]) = "magi_open_authorization"
 }
 

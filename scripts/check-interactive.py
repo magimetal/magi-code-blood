@@ -122,14 +122,52 @@ def identify(root):
             and not check.stdout, 'wrong fixture executable')
 
 
+def restriction(port):
+    return ('(version 1)(allow default)(deny network*)'
+            '(deny file-read* file-write* (subpath "/Users"))'
+            '(deny process-exec (literal "/usr/bin/open"))'
+            f'(allow network-outbound (remote tcp "localhost:{port}"))')
+
+
+def capability(root, port):
+    # Before auth. Same executable, root, worker launch and outer policy as UI.
+    ws = root/'work'
+    identity = f'{ws.stat().st_dev}:0:{ws.stat().st_ino}:{ws}'
+    (ws/'probe').write_text('probe')
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), str(root/'interactive'), '--magi-seatbelt', identity]
+    job = dict(name='read', args='["probe"]', identity=identity)
+    reply = subprocess.run(cmd, input=(json.dumps(job)+'\n').encode(), cwd=ws,
+                           env=dict(HOME=str(root/'home'), PATH='/usr/bin:/bin'), capture_output=True, timeout=6)
+    if reply.returncode == 71 and not reply.stdout and b'sandbox_apply: Operation not permitted' in reply.stderr:
+        print('isolated capability: sandbox_apply refused (71)', flush=True)
+        return False
+    # Probe closes input after the offer, before Dispatch: expected phase EOF.
+    require(reply.returncode == 125 and not reply.stderr and reply.stdout.startswith(b'{')
+            and json.loads(reply.stdout) == dict(access='Read', path=str(ws/'probe')),
+            f'unclassified worker startup fault: {reply.returncode}')
+    return True
+
+
+def refusal(root, server, trap, fault):
+    port = server.server_address[1]
+    server.connections, server.failed, server.seen, server.replies = 0, False, [], []
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), '/usr/bin/python3', '-I', '-S',
+           str(root/'guard.py'), str(trap.getsockname()[1]), str(root/'interactive'),
+           'refuse-'+fault, str(port), str(root)]
+    check = subprocess.run(cmd, cwd=root/'work', env=dict(PATH='/usr/bin:/bin', HOME=str(root/'home'),
+                           MAGI_CODE_BLOOD_HOME=str(root/'state'), TMPDIR=str(root/'tmp')),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+    require(check.returncode == 64 and check.stderr.splitlines() == [b'guard-ready', b'refused-before-engine']
+            and not check.stdout and server.connections == 1 and not server.failed and not server.seen
+            and not select.select([trap], [], [], 0)[0], 'composition '+fault)
+    print('composition', fault, 'refused before engine; connections 0, browser 0', flush=True)
+
+
 @contextlib.contextmanager
 def launch(root, server, trap, mode, exit_case=''):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
-    profile = ('(version 1)(allow default)(deny network*)'
-               '(deny file-read* file-write* (subpath "/Users"))'
-               '(deny process-exec (literal "/usr/bin/open"))'
-               f'(allow network-outbound (remote tcp "localhost:{port}"))')
+    profile = restriction(port)
     env = dict(PATH='/usr/bin:/bin', HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
@@ -146,6 +184,26 @@ def launch(root, server, trap, mode, exit_case=''):
             source = master if terminal else proc.stdout.fileno()
             dest = master if terminal else proc.stdin.fileno()
             buf = bytearray()
+            tail = b''
+            attempts = 0
+
+            def collect(chunk):
+                nonlocal attempts, tail
+                data = tail + chunk
+                require(b'blocked-connect' not in data and b'blocked-browser' not in data, 'forbidden attempt')
+                attempts += data.count(b'fixture-connect')
+                tail = data[-14:]  # One less than the shortest marker.
+                buf.extend(chunk)
+                require(len(buf) <= 8*1024*1024, 'phase output limit')
+
+            def check_attempts():
+                while select.select([source], [], [], 0)[0]:
+                    chunk = os.read(source, 65536)
+                    if not chunk:
+                        break
+                    collect(chunk)
+                require(attempts == server.connections-1,
+                        f'connection observer: {attempts} vs {server.connections-1}')
 
             def wait(phase, test, send=b'', timeout=8):
                 buf.clear()
@@ -154,14 +212,15 @@ def launch(root, server, trap, mode, exit_case=''):
                 end = time.monotonic()+timeout
                 while time.monotonic() < end:
                     require(not server.failed, f'server failure: {phase}, requests={len(server.seen)}')
-                    if test():
-                        return
                     if proc.poll() is not None:
                         break
+                    if test():
+                        return
                     if select.select([source], [], [], .02)[0]:
-                        buf.extend(os.read(source, 65536))
-                if test():  # Process may have exited between predicate and poll.
-                    return
+                        collect(os.read(source, 65536))
+                if phase in ('shutdown', 'manual close') or phase.startswith('open writer '):
+                    if test():
+                        return
                 markers = re.findall(rb'bytes:[0-9]+ open:(?:true|false) waiting:[0-9]+ running:(?:true|false) counted:(?:true|false)', buf)
                 print('last states', markers[-3:])
                 raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
@@ -185,10 +244,12 @@ def launch(root, server, trap, mode, exit_case=''):
                     os.write(dest, b'\x03' + (b'pending' if exit_case == 'pending' else b''))
                 wait('open writer '+exit_case, lambda: proc.poll() is not None, timeout=3)
                 require(proc.wait(1) == (65 if exit_case in ('invalid','partial') else 0), 'input exit')
+                check_attempts()
                 return
             start = time.monotonic()
             wait('shutdown', lambda: proc.poll() is not None, b'\x03\x03' if terminal else b'\x04')
             require(proc.wait(2) == 0, 'exit status')
+            check_attempts()
             print(json.dumps(dict(mode=mode, scenario='shutdown',
                                   exit_ms=round((time.monotonic()-start)*1000, 2))))
             if terminal:
@@ -308,9 +369,10 @@ def journey(root, server, trap, mode, case, duration=0):
         if case == 'stale':
             replies.append((REPLY, F['FINAL']))
     if case in ('review', 'isolated'):
-        for key in (('blocked',) if case == 'isolated' else ('deny', 'allow')):
+        for key in (('blocked',) if case == 'isolated' and not server.nested else ('deny', 'allow')):
             edit = F['call'](key, "return edit('src','old','new')")
             replies += [(REPLY, F['stream'](edit, F['completed']())), (REPLY, F['FINAL'])]
+        replies.append((REPLY, F['FINAL']))
     if case == 'idle':
         replies += [(REPLY, F['FINAL'])]*2
     if case == 'unicode':
@@ -431,10 +493,12 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('wake', lambda: len(server.seen) == 4, b'\r')
             require(b'watched draft' in server.seen[3][1], 'draft lost on wake')
             print(json.dumps(dict(mode=mode, scenario='wake', capture_ms=round((time.monotonic()-start)*1000, 2))))
-        elif case == 'isolated':
+        elif case == 'isolated' and not server.nested:
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('nested Seatbelt refusal', lambda: len(server.seen) == 4, b'first\r')
             require(source.read_text() == 'old', 'nested worker mutated workspace')
+            wait('healthy after refusal', lambda: len(server.seen) == 5, b'healthy\r')
+            require(b'healthy' in server.seen[-1][1] and source.read_text() == 'old', 'worker refusal recovery')
         elif case in ('stale', 'authority', 'stop-review'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('inspect', lambda: b'review:1 ' in buf, b'inspect\r')
@@ -456,16 +520,20 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
             wait('signed out', lambda: b'signed:false' in buf and not store.exists(), b'/logout \r')
             wait('signed out draft', lambda: b'bytes:5' in buf and b'signed:false' in buf, b'draft')
-        elif case == 'review':
+        elif case in ('review', 'isolated'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
 
             def decision(n, keys):
                 def displayed():
-                    if mode == 'desktop':
-                        return f'review:{n}'.encode() in buf
-                    return b'Keys:' in re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', buf)
+                    return f'review:{n} '.encode() in buf
                 wait('decision '+str(n), displayed, keys)
                 require(source.read_text() == 'old', 'premature mutation')
+                if case == 'isolated':
+                    # At both decisions the real worker must be awaiting a phase.
+                    ids = subprocess.check_output(['/usr/bin/pgrep', '-P', str(proc.pid)], timeout=2).split()
+                    argv = subprocess.check_output(['/bin/ps', '-ww', '-p', b','.join(ids), '-o', 'command='],
+                                                   timeout=2, text=True).splitlines()
+                    require(argv.count(str(root/'interactive')+' --magi-file') == 1, 'Isolated worker absent')
 
             decision(1, b'first\r')
             until = time.monotonic()+.2
@@ -477,10 +545,21 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('denied', lambda: len(server.seen) == 4, b'\x19\x1b')
             decision(3, b'second\r')
             decision(4, b'\x12\x19')
-            wait('approved', lambda: len(server.seen) == 6, b'\x19\x12\x19')
+            wait('approved', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x19\x12\x19')
             require(source.read_text() == 'new', 'missing approved mutation')
+            wait('completed review', lambda: b'completed:1' in buf and b'grants:0' in buf, b'\x04' if mode == 'terminal' else b'\x1c')
+            wait('close review', lambda: re.search(rb'signed:true grants:0', buf), b'\x1b')
+            wait('healthy after edit', lambda: len(server.seen) == 7, b'healthy\r')
+            require(b'healthy' in server.seen[-1][1] and source.read_text() == 'new', 'edit recovery')
         else:
             wait('dismiss', lambda: server.connections == 3, b'\x1b')
+        if case in ('review', 'isolated'):
+            wanted = 2 if case == 'isolated' and not server.nested else 3
+            def healthy():
+                journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+                return journal.read_bytes().count(b'TurnEnded') == wanted
+            wait('healthy journal', healthy)
+            require(server.seen[-1][1].count(b'healthy') == 1, 'wrong next request')
         time.sleep(.2)
     require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
@@ -490,11 +569,13 @@ def journey(root, server, trap, mode, case, duration=0):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
         statuses = [str(e['ToolOutcome']['status']) for e in events if 'ToolOutcome' in e]
-        if case == 'isolated':
+        if case == 'isolated' and not server.nested:
             require(statuses == ['StartupFailed'], 'expected nested Seatbelt refusal')
             print(mode, 'Isolated positive path BLOCKED: nested Seatbelt, no fallback', flush=True)
         else:
             require(len(statuses) == 2 and 'Denied' in statuses[0] and 'Completed' in statuses[1], 'review outcomes')
+            require([e['ToolOutcome']['call_id'] for e in events if 'ToolOutcome' in e] == ['deny', 'allow'],
+                    'review call ownership')
     if case in ('stale', 'authority', 'stop-review'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
@@ -539,11 +620,14 @@ def main():
             require(probe.returncode != 0 and refused
                     and b'guard-ready' not in probe.stderr, 'unbound preflight')
         with Listener((HOST, 0), Capture) as server:
+            server.nested = capability(root, server.server_address[1])
             server.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
+                for fault in ('factory', 'missing', 'port', 'browser'):
+                    refusal(root, server, trap, fault)
                 if options.window:
                     journey(root, server, trap, 'window', 'manual')
                     return

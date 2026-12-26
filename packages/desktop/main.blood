@@ -129,7 +129,7 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, magi.app.Browser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
+    provide { std.os.Libc, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
         if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
         if magi.app.worker() is .Some(status) { return status }
         std.sys.Process.ignore_sigpipe()

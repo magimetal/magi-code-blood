@@ -199,6 +199,8 @@ pub fn Stage.reviewing(s: Stage) -> bool { s.review.is_some() || s.scene.changes
 
 pub fn Stage.review_id(s: Stage) -> u64 { if s.review is .Some(r) { r.id } else { 0 } }
 
+pub fn Stage.grant_count(s: Stage) -> u64 { s.settings.grants.len() }
+
 pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
     if id != s.review_id() { return }
     if s.review is .Some(r) {
