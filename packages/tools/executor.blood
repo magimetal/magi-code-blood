@@ -109,7 +109,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Restricted, { t => trace(t) }) }
     let .Ok(requested) = try text_arg(values, 0, "path") else { return rejected(name, .Restricted, { t => trace(t) }) }
     let .Ok(summary) = try file_summary(name, values, offer.access == .Create) else { return rejected(name, .Restricted, { t => trace(t) }) }
-    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary, remember: offer.access == .Read }
+    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: std.path.join(cwd, requested), summary, remember: name == "read" }
     let mutation = name != "read"
     if !accepts_offer(name, cwd, requested, offer) {
         return rejected(name, .Restricted, { t => trace(t) })

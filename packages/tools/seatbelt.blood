@@ -33,6 +33,9 @@ priv const SANDBOX: str = "/usr/bin/sandbox-exec"
 
 // Policy is constant. Neither path nor shell input is interpolated into SBPL.
 priv const PROFILE: str = "(version 1)(deny default)(import \"system.sb\")(allow process-exec)(allow sysctl-read)(allow file-read-metadata)(allow file-read* file-map-executable (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (literal (param \"PROGRAM\")))(deny network*)(deny mach-lookup)(deny process-fork)(deny file-write*)(allow file-read* file-write* (subpath (param \"ROOT\")))"
+// File jobs do not need Bash, PATH, HOME, temporary storage or permission
+// to execute arbitrary programs. Only the second exec into this binary.
+priv const FILE_PROFILE: str = "(version 1)(deny default)(import \"system.sb\")(allow process-exec (literal (param \"PROGRAM\")))(allow sysctl-read)(allow file-read-metadata)(allow file-read* file-map-executable (subpath \"/System/Library\") (subpath \"/usr/lib\") (literal (param \"PROGRAM\")))(deny network*)(deny mach-lookup)(deny process-fork)(deny file-write*)(allow file-read* file-write* (subpath (param \"ROOT\")))"
 
 /// Darwin sys/spawn.h. Replace this fresh launcher, never the application.
 priv const SETEXEC: i16 = 0x0040
@@ -44,8 +47,11 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
     let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return 125 }
     let .Ok(st) = try std.sys.Fs.stat(cwd) else { return 125 }
     if cwd == "/" || "${st.dev}:${st.inode_hi}:${st.inode}:$cwd" != (std.sys.Env.arg(1) ?? "") { return 125 }
-    let args: Vec<str> = [SANDBOX.clone(), "-D", "ROOT=$cwd", "-D", "PROGRAM=$program", "-p", PROFILE.clone()]
+    let args: Vec<str> = [SANDBOX.clone(), "-D", "ROOT=$cwd", "-D", "PROGRAM=$program", "-p"]
+    let env: Vec<str> = []
     if std.sys.Env.arg(2) is .Some(command) {
+        args.push(PROFILE.clone())
+        env = ["PATH=/usr/bin:/bin", "HOME=$cwd", "TMPDIR=$cwd", "LC_ALL=C"]
         args.push("/bin/bash")
         args.push("--noprofile")
         args.push("--norc")
@@ -55,6 +61,7 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
         args.push("isolated")
         args.push(command.clone())
     } else {
+        args.push(FILE_PROFILE.clone())
         args.push(program.clone())
         args.push(FILE_WORKER.clone())
     }
@@ -67,7 +74,6 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
     defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
     if std.sys.ProcSys.attrs_flags(mut attrs, SETEXEC | CLOEXEC_DEFAULT) != 0 { return 125 }
     let pid = std.sys.SpawnPid { value: 0 }
-    let env: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$cwd", "TMPDIR=$cwd", "LC_ALL=C"]
     if (try std.sys.ProcSys.spawn_attrs(mut pid, SANDBOX, .Some(actions), .Some(attrs), args, env)).is_err() { return 125 }
     125
 }
