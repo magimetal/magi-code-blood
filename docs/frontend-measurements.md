@@ -1,8 +1,84 @@
 # Frontend measurements and limits
 
+## Review rerun: 96f8970 against 1fb9d0c
+
+**Draft: G3 blocked on both adapters.** macOS refused installation of the worker profile under the independent destination restriction. No supported disposable guest with externally enforced, independently verified exact-destination filtering was available. Disconnecting a guest would not prove that the second loopback port was denied. Neither policy was relaxed. Direct success and native Isolated worker success do not establish Isolated UI success.
+
+### Final paired series
+
+Warm 200-turn planning fell **28.3%**. First terminal count rose **0.34 ms**. Short warm plans rose by less than 0.02 ms, below the 0.1 ms investigation threshold. No typing or network speedup follows from these numbers.
+
+Clean frozen release binaries at 96f8970b7aee94780a3e85de8bcb38c5a4a64c13 and 1fb9d0c69e662caa0d7ba64501e20344a2f907fa. Apple M5 Pro, macOS 27.0.1 arm64 (26A434), Blood 0.0.22 revision 609f4152. [Reproduction](development.md#interactive-frontend-verification): run scripts/probe-frontend.py with --processes 10, current directory and absolute built parent path. Order alternates each process pair. Both JSON records passed all workloads; 42 aggregates per side. Each process runs seven iterations per history size. First means iteration zero, not necessarily a cold filesystem. Median / maximum, ms except bytes.
+
+| Measure | n per side | Parent | Candidate |
+|---|---:|---:|---:|
+| 200 warm plan | 60 | 16.4535 / 16.9138 | 11.8021 / 12.0729 |
+| 200 first plan | 10 | 25.3293 / 25.4098 | 20.7208 / 20.8685 |
+| 40 warm plan | 60 | 0.8490 / 0.8842 | 0.8662 / 0.8970 |
+| 40 first plan | 10 | 1.7739 / 1.8039 | 1.7905 / 1.8137 |
+| 2 warm plan | 60 | 0.4042 / 0.4394 | 0.4096 / 0.4379 |
+| 2 first plan | 10 | 0.5496 / 0.5653 | 0.5488 / 0.5598 |
+| 200 warm tail | 60 | 0.1461 / 0.1568 | 0.1493 / 0.1554 |
+| PTY first render | 10 | 6.570 / 6.980 | 6.405 / 6.720 |
+| PTY first count | 10 | 36.750 / 39.580 | 37.090 / 37.540 |
+| PTY peak child RSS (bytes) | 10 | 44,417,024 / 44,613,632 | 44,490,752 / 44,728,320 |
+
+### Private process observations
+
+One guarded journey per mode and scenario on the measured revision. No discarded warm-up for switches or active samples. The first switch back includes a deliberate hold. The 13-byte edit follows one completed turn. These observations are not thresholds.
+
+| Measure (ms) | n per mode | PTY | Headless desktop |
+|---|---:|---:|---:|
+| Preview enqueue to start, edit | 1 | 0.03542 | 0.05650 |
+| Worker service, repair, median / max | 2 | 0.01729 / 0.02192 | 0.01277 / 0.02092 |
+| Context delivery to draw end, repair | 1 | 0.05829 | 0.05567 |
+| Active draw, median / max | 29 | 0.02054 / 0.07383 | 0.00771 / 0.01487 |
+| Edit to current estimate | 1 | 1.08 | 65.15 |
+| Stop to disconnect / journal end | 1 | 25.84 / 26.01 | 9.16 / 9.43 |
+| New / return with draft, medians | 5 each | 0.88 / 1.35 | 67.37 / 32.44 |
+| Post-repair submit to capture | 1 | 2.20 | 2.49 |
+
+During one second of streaming both adapters had 29 ticks, wakes and draws, zero jobs and zero wrap delta. Each emitted 3,277 observer bytes. Remaining output: 4,689 PTY bytes and zero desktop bytes. Quiet idle (2.2 s), paused review (0.5 s), watched draft (60 s after nine seconds settling) and prolonged fault (4.4 s after first error) had zero ticks, wakes, draws, jobs, comparisons or repeated deliveries. Review checked authority 12 times per adapter. Watched idle recorded 30 authority and 30 preview checks, 1,650 observer bytes, no other output and 0.01 CPU s each. Start and end RSS stayed at 45,792 KiB PTY and 72,192 KiB desktop. Fault checks continued twice; repair delivered once. Negative control detected one redundant terminal draw and two desktop draws. Before suppression the terminal fault test failed with two deliveries and two draws despite no other output.
+
+### Native paste and Stop limits
+
+Offline paste-probe warms one vocabulary and discards one of six passes. Five samples per step, ASCII repeated words, median ms. Each pass starts with an empty Stage. Full time includes projection, channel transfer and one indivisible count through reply. It is not measured Stop latency. Largest full time in retained samples: 6.941 ms. Other inputs and histories can cost more.
+
+| Input bytes | Queued draft bytes | Write | Preview admission | Full time |
+|---:|---:|---:|---:|---:|
+| 1,048,575 | 1,048,575 | 0.14933 | 0.03042 | 6.76750 |
+| 1,048,576 | 1,048,576 | 0.05779 | 0.03108 | 6.79517 |
+| 1,048,577 | 0 | 0.05563 | 0.01925 | Not sampled |
+
+Above limit the queued preview carries metadata only. The editor, one active preview, temporary text clone, serialized requests and worker buffers are separate from queued bytes. RSS is process memory, not a measurement of temporary allocations. Mandatory submission still plans the full input.
+
+### What the checks cover
+
+| Gate | Current evidence | Remaining limit |
+|---|---|---|
+| G0 | Same pinned toolchain, parent and workload. Clean detached builds, lock check, release guard and native suites. | macOS arm64 only. |
+| G1 | Private Local factory rejects default client, missing route, wrong port and browser before starting engine. Test Net counts actual connections; only configured numeric origin allowed. No browser calls. Wrong CA: zero HTTP. Redirect: two HTTP, no follow. | Socket counts exclude guard connection. Shipping roots still install LiveSession and system roots. |
+| G2 | Both adapters: refresh and discovery, logout and relaunch, rejected draft and /restore, second synthetic refresh before restored submit; queue, retry, Stop, settings save and conflict. Five switches back with draft. First return holds real destination acknowledgement until draft appears. | No real account, sign-in or public traffic test. Stale serial permutations in destination tests. |
+| G3 | Direct: seven HTTP captures per adapter. Separate Inspect and mutation IDs, pending navigation, Denied then Completed, one edit, completed navigation, no grant, healthy next turn. Isolated: exit 71 preflight, StartupFailed journal, unchanged bytes, five captures including recovery. | Conditional positive case requires worker offer, live file-worker child at each decision and matching journal. Not run here. A startup status alone does not identify its cause. |
+| G4 | Same-width restart tests compare both viewport edges and content, including desktop heading heights. Removed anchors clamp; zero follows bottom. Stable prefix reuse and reflow tested separately. | No 200-turn pixel recording. |
+| G5 | Quiet, watched, review, persistent failure, repair and input after rest. Real draw negative control. Both adapters revoke via keyboard and pointer; pointer starts with remembered read. Conflict preserves second writer, draft and cursor. Changed effort changes estimate; restoring settings restores previous count. | PTY and headless only; physical devices, system IME and scale changes remain separate. |
+| G6 | One pending draft and one notification. Held mandatory original, middle and winner counts, manual compact and shutdown. Live channel stays open through completion. Next plan receives distinct reply. Held obsolete preview and 400 navigation keys without admission covered separately. | Controlled worker replies exercise planner, not instrumented cancellation inside tokenizer. |
+| G7 | Exact wire parity, checked limits, full verification of selected cut, journal and recovery tests, byte-identical retry. | No provider parity claim beyond local fixtures. |
+| G8 | Matched process series and separate private observations below. No hardware latency threshold in CI. | No compositor, allocation trace, physical typing or network speed claim. |
+
+### How to read the observations
+
+Private observer records numeric markers on existing work. No snapshot timer or wake. Quiet intervals reject draws, pump wakes, ticks, comparisons, preview starts, deliveries and token jobs, including identical frames. Authority checks continue. Output from the observer is not screen output. Wrap delta counts blocks processed between first and last draw, including unresolved blocks. Direct comparison marker follows unified diff construction, not navigation. Child process comparisons are not observed. The headless feeder polls every 50 ms for shutdown; it does not post idle UI events.
+
+The command driver measures monotonic input write to matching state marker (after PTY draw or desktop turn), not physical display. Private timings cover admission just before slot lock to engine preview start, count receive to computed result, pump context signal to next draw end, and draw callback body. They include instrumentation and scheduling overhead. A phase can start or end mid-pair. Only complete pairs contribute to latency. Neither presentation nor tokenization is preempted.
+
+### Historical series
+
+Reviewed f027e43: warm 200-turn median 16.4537 → 11.5121 ms (60 per side); first PTY count 36.645 → 36.995 ms (10 per side). Hosted job 160609239029 tested merge 3ca6546: 154 package, 75 HTTPS, 107 integrity passed. Both Isolated UI positives blocked. Earlier series and limits follow; these are not current-head results.
+
 Warm planning for 200 turns fell 27% in this workload. This measures local planning, not network latency or typing speed. Interactive Isolated approval remains blocked. Do not remove outbound restrictions to get a passing result.
 
-## Method
+## Historical method and results
 
 [Reproduction](development.md#interactive-frontend-verification). Apple M5 Pro, macOS 27.0.1 arm64 (26A434), Blood 0.0.22 (609f4152), magi_tokenizer 0.2.0 (bab9fafb1ffb8ec37def9616e9f391f4937727d3). Release, frozen, no live account. No controlled background load. Headless window, no physical screen scale. PTY xterm-256color 120×40. Fixed synthetic inputs, disposable paths. Probe prints JSON per checkout; interactive runs emit JSON measurements and scenario counts. No p95 from short series.
 
@@ -22,7 +98,7 @@ Parent 1fb9d0c69e662caa0d7ba64501e20344a2f907fa vs 627578a381cad9c75599cf6ceb1ae
 
 Untreated warm plan median / max: 16.448 / 16.583 ms. Target set before tuning: improve median at least 10%; investigate short-session regressions over 0.1 ms. Earlier matched warm 200-turn medians: 16.416 → 11.775 ms. PTY outliers start before first render: earlier candidate 125.56 / 157.12 ms for render / count, fresh untreated launch 122.16 / 153.84 ms. Count minus render stayed near 32 ms. No startup improvement claim. CI gates sample completeness and behavior, not timings.
 
-## Interactive observations
+## Historical interactive observations
 
 Clean 77add6e82a8fd85883f74a71a472a2710e5acfa0, one journey per mode. Monotonic input write to a matching semantic marker after terminal draw or desktop turn. Includes observer formatting and I/O, event batching and up to 20 ms polling for process/server conditions. Not pixel presentation. The 17 actions differ; their distribution is not a repeated keystroke benchmark. Stop measures server-side stream close and observation of second TurnEnded, not internal cancellation time.
 
@@ -44,7 +120,7 @@ Intermediate cuts used to recount every diagnostic field even though search cons
 
 The 1,000-edit test without consumption measures 998 pending replacements + one invalidation at Revoke + one start. One notice moves behind Revoke. Peak pending draft 1,000 bytes in this run; over 1 MiB retains no preview text. In the held-count case, first result drains after supersession. One full-display delivery fails without blocking, then one publication succeeds. These are attempts, not two completed drafts. A mandatory job receives its own reply. Four hundred cursor and page moves cause no new admission. Count-cache stress reaches 147,456 charged bytes and clears on overflow. No bound on total RSS, history size, mandatory FIFO length or duration of a single tokenizer call.
 
-## Verification map
+## Historical verification map
 
 | Gate | Test and observation | Limit |
 |---|---|---|
@@ -65,3 +141,5 @@ Shipping roots use LiveSession → serve_live. Only the private target selects L
 The real nested worker profile returns `sandbox_apply: Operation not permitted` (worker probe exit 71). The interactive test requires StartupFailed, unchanged file and no Direct fallback. Do not weaken the outer profile. Foreground procedure documented but not run. Physical key repeat, mouse, system IME and display-scale changes remain unverified.
 
 Historical M6 incident: three synthetic terminal attempts overrode setup before serve_live rebuilt the client. No loopback capture; outbound production traffic cannot be excluded. No real sign-in, account data or owner project used. Temporary detached launchers switched to explicit fixture trust and serve, captured seven local requests each and were reverted. A clean checkout does not undo historical edits or independently verify shell side effects. This remains experimental software: unaudited TLS and crypto, plaintext session records, platform-specific isolation and no crash guarantee.
+
+Earlier work also edited and reverted M3 launchers, policy, M5 tokenizer placement and M6 probes. M7 included discarded implementation attempts, test-only mapping corrections, a temporary headless coordinate probe and reverted diagnostic output. Git status does not establish complete restoration of prior edits or shell effects. No system trust changes were needed for this rerun.
