@@ -37,7 +37,7 @@ pub struct Scene {
     priv unsaved: bool = false
     priv confirm: bool = false
     priv held: bool = false
-    pub mode: str = "supervised"
+    pub mode: str = "Checking execution…"
     priv section: Section = .Skills
     priv profile: str = ""
     priv warmth: f32 = 1.0

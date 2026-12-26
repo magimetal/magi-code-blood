@@ -4,7 +4,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
-        Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "gore" }
         Dep { name: "ui.tokens", source: .Blood }

@@ -1,5 +1,12 @@
 namespace magi.app
 
+pub fn worker() -> Option<u8> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let arg = std.sys.Env.arg(0) ?? ""
+    if arg == magi.tools.LAUNCH { return .Some(magi.tools.launch()) }
+    if arg == magi.tools.FILE_WORKER { return .Some(magi.tools.file_worker()) }
+    .None
+}
+
 /// Where the program keeps its files and how it reaches the provider.
 pub struct Setup {
     /// Directory for the sign-in, the settings and the sessions.
@@ -89,20 +96,26 @@ priv fn workspace_id(cwd: str) -> str needs { std.sys.Fs } {
     "${info.dev}:${info.inode_hi}:${info.inode}:$path"
 }
 
-priv fn resolve(settings: Settings, cwd: str, revision: u64) -> magi.core.Controls needs { std.sys.Fs } {
+priv fn resolve(setup: Setup, settings: Settings, cwd: str, revision: u64) -> magi.core.Controls needs { std.sys.Fs, std.sys.Process } {
     let identity = workspace_id(cwd)
     let workspace = magi.core.Overrides {}
     for w in settings.workspaces { if w.identity == identity { workspace = w.overrides.clone() } }
-    magi.core.Controls { global: settings.global.clone(), workspace, identity, revision }
+    magi.core.Controls { backend: magi.tools.backend(cwd, setup.home), global: settings.global.clone(), workspace, identity, revision }
 }
 
 priv const CONFLICT: str = "Settings changed, unavailable or invalid. Check settings.json and reopen before retrying."
 
 priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.core.Controls, command: Command) -> str needs { std.sys.Fs } {
-    let .Configure { scope, draft, revision, permissions } = command else { return CONFLICT.clone() }
+    let .Configure { scope, draft, revision, section } = command else { return CONFLICT.clone() }
     if scope == .Default || revision != c.revision || !draft.valid() || c.identity.is_empty() || c.identity != workspace_id(cwd) { return CONFLICT.clone() }
     let values: magi.core.Overrides = c.at(scope).to_owned()
-    if permissions { values.permissions = draft.permissions.clone() } else { values.budgets = draft.budgets.clone() }
+    let permissions = section != .Budgets
+    match section {
+        .Execution => values.execution = draft.execution
+        .Permissions => values.permissions = draft.permissions.clone()
+        .Budgets => values.budgets = draft.budgets.clone()
+        .Skills => return CONFLICT.clone()
+    }
     if scope != .Session {
         let next = settings.clone()
         if scope == .Global {
@@ -112,7 +125,7 @@ priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.co
             // Retain a revision even after reset: an old approval must not become valid again.
             let permission_epoch = if permissions { settings.generation.saturating_add(1) } else { workspace_epoch(settings, c.identity) }
             next.workspaces.retain({ w => w.identity != c.identity })
-            if permission_epoch != 0 || !values.permissions.is_empty() || !values.budgets.is_empty() {
+            if permission_epoch != 0 || values.execution.is_some() || !values.permissions.is_empty() || !values.budgets.is_empty() {
                 next.workspaces.push(WorkspaceSettings { identity: c.identity.clone(), overrides: values.clone(), permission_epoch })
             }
         }
@@ -127,10 +140,21 @@ priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.co
 /// Longest `AGENTS.md` that is sent.
 const MAX_RULES_BYTES: u64 = 65_536
 
+// A previous workspace command can replace the next turn's instructions.
+priv fn project_rules(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(std.path.join(cwd, "AGENTS.md"), .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if stat.kind != .File || stat.nlink > 1 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, 0, MAX_RULES_BYTES, mut bytes)).is_err() { return .None }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
 priv fn instructions(cwd: str, user_home: str, settings: Settings) -> str needs { std.sys.Fs } {
     let out = "You are magi-code, a coding agent that works in the user's project.\n\nYou have one tool, code_mode. Do all file and shell work in scripts, and combine related steps in one script. Return only what you need to see. Read a file before you change it. Prefer edit to write for existing files. After a change, run the narrowest check that proves it.\n\nWork until the request is complete. Keep answers short and factual, and say what you could not verify.\n\nWorking directory: $cwd\n"
-    let rules: Option<str> = try std.sys.Fs.read_text(std.path.join(cwd, "AGENTS.md"))
-    if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n${magi.tools.shorten(text, MAX_RULES_BYTES)}\n") }
+    let rules = project_rules(cwd)
+    if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n$text\n") }
     append_skills(mut out, discover_skills(cwd, user_home, settings.skill_dirs), settings.skill_policy)
     out
 }

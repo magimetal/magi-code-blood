@@ -22,7 +22,7 @@ priv struct Request {
     priv data: std.sys.FileId
 }
 
-priv struct Roots { priv cwd: str, priv home: str }
+priv struct Roots { priv cwd: str, priv home: str, priv base: str = "/" }
 
 priv fn prepare(roots: Roots, name: str, json: str) -> Request
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Refused, std.json.Bad } {
@@ -37,7 +37,7 @@ priv fn prepare(roots: Roots, name: str, json: str) -> Request
         return Request { action: .Shell { timeout: number_option(args, 1, "timeout_ms") }, path: command, target: .None, access: .Shell, summary: "Arbitrary shell can bypass file controls", root, data }
     }
     let path = std.path.join(cwd, text_arg(args, 0, "path")?)
-    let t = inspect(path, root, data)?
+    let t = inspect(path, roots.base, root, data)?
     let access: magi.core.Access = if name == "read" {
         if t.inside { .Read } else { .ExternalRead }
     } else if !t.inside { .ExternalWrite } else if t.file.is_none() && name == "write" { .Create } else { .Modify }
@@ -63,10 +63,10 @@ priv fn prepare(roots: Roots, name: str, json: str) -> Request
     Request { action, path, target: .Some(move t), access, summary, root, data }
 }
 
-priv fn Request.valid(r: Request, cwd: str, home: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+priv fn valid_request(r: Request, cwd: str, home: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     try {
         if std.sys.Fs.stat(cwd)?.file_id() != .Some(r.root) || std.sys.Fs.stat(std.sys.Fs.resolve(home)?)?.file_id() != .Some(r.data) { return false }
-        if r.target is .Some(t) { return inspect(r.path, r.root, r.data)? == t }
+        if r.target is .Some(t) { return inspect(r.path, t.base, r.root, r.data)? == t }
         true
     } catch { std.sys.IoError { .. } => false, std.os.Errno { .. } => false }
 }
@@ -121,14 +121,33 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     (reply, status)
 }
 
+priv fn decide(rule: magi.core.Rule, proposal: magi.core.Proposal,
+    cancel: std.tasks.CancelToken, mut m: magi.core.Meter) -> magi.core.Status needs { Approval, std.sys.Clock, std.tasks.Tasks } {
+    if m.expired(std.sys.Clock.now()) { return .TimedOut }
+    if Approval.interruption() is .Some(reason) { cancel.cancel(); return reason }
+    if cancel.is_cancelled() { return .Cancelled }
+    if rule == .Deny { return .Refused }
+    if rule == .Allow { return .Requested }
+    let start = std.sys.Clock.now()
+    let until = m.review_until(start)
+    let decision = Approval.ask(proposal, until, cancel)
+    let now = std.sys.Clock.now()
+    if m.expired(now) || now >= until {
+        m.stop(.Approval, now.saturating_sub(start) / 1_000_000)
+        return .TimedOut
+    }
+    match decision {
+        .Deny => .Denied
+        .Once | .Remember => .Requested
+        .Interrupted { status } => status
+    }
+}
+
 priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut m: magi.core.Meter,
     step: |magi.core.Trace| -> magi.core.Permit from { step },
 ) -> codemode.Reply needs { Approval, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cwd = roots.cwd
     let home = roots.home
-    if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) { return codemode.Reply.error("Stopped") }
-    if Approval.interruption().is_some() { cancel.cancel(); return codemode.Reply.error("Stopped") }
-    m.attempt(match name { "bash" => .Shell, "write" | "edit" => .Mutation, _ => .Request })
     let request: Option<Request> = if m.reason.is_empty() { try prepare(roots, name, args) } else { .None }
     let status = magi.core.Status.Refused
     let detail = "unverified target"
@@ -146,25 +165,9 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         if sensitive && rule != .Deny { rule = m.controls.rule(.Sensitive).0 }
         // A direct rewrite of settings, sessions or locks would defeat the authority boundary.
         if sensitive && !(r.action is .Read { .. }) { rule = .Deny }
-        if rule == .Allow { status = .Requested }
-        if rule == .Ask {
-            let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: r.path.clone(), summary: r.summary.clone(), remember: !sensitive && r.access == .Read }
-            let start = std.sys.Clock.now()
-            let until = m.review_until(start)
-            let decision = Approval.ask(proposal, until, cancel)
-            let now = std.sys.Clock.now()
-            if m.expired(now) || now >= until {
-                m.stop(.Approval, now.saturating_sub(start) / 1_000_000)
-                status = .TimedOut
-            } else {
-                status = match decision {
-                    .Deny => .Denied
-                    .Once | .Remember => .Requested
-                    .Interrupted { status: reason } => reason
-                }
-            }
-        }
-        if status == .Requested && !r.valid(cwd, home) { status = .Refused }
+        let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: r.path.clone(), summary: r.summary.clone(), remember: !sensitive && r.access == .Read }
+        status = decide(rule, proposal, cancel, mut m)
+        if status == .Requested && !valid_request(r, cwd, home) { status = .Refused }
     }
     let safe_name = match name { "read" | "write" | "edit" | "bash" => name.clone(), _ => "invalid" }
     if step(.Intent { tool: safe_name, detail, status }) == .Refuse { return codemode.Reply.error("Action refused") }
@@ -172,7 +175,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
     let elapsed: u64 = 0
     if request is .Some(r) && status == .Requested {
         if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
-        else if !r.valid(cwd, home) { status = .Refused }
+        else if !valid_request(r, cwd, home) { status = .Refused }
         else if cancel.is_cancelled() { status = .Cancelled }
         else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
         else {
@@ -187,7 +190,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             status = pair.1
             if r.access == .Shell {
                 m.charge_shell(elapsed)
-                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { .Cancelled } }
+                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { Approval.interruption() ?? .Cancelled } }
             }
         }
     }

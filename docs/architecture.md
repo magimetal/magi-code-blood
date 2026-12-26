@@ -37,7 +37,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 
 PsychoScript enforces time and heap limits, but `const o = { get a() { return this.a } }; o.a` overflows the native stack and ends the process with SIGSEGV (seen on Blood 0.0.22). Blood cannot catch that. Each script therefore gets its own child process. The child has no file, network or process access. It asks the parent to run each tool call. The parent must pass an explicit environment, because a child inherits the full environment by default.
 
-`bash` runs with the user's privileges. Code mode is not a sandbox for tools.
+Code Mode itself is not a sandbox. The application supplies an empty script environment. Per host request, magi.tools selects one Executor from the turn snapshot: Direct uses host privileges, Seatbelt uses fresh sandboxed workers. Only the parent can approve, persist intent, charge the turn and accept results. Isolated file inspection runs in the worker before approval; content work waits for a dispatch message. See [decision and limits](isolation.md).
 
 The time limit counts only the time that a script computes. Time in a tool call does not count, because `bash` has its own limit.
 

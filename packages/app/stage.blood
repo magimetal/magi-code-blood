@@ -170,6 +170,13 @@ priv fn Stage.refresh_slash(mut s: Stage) {
     // Leading whitespace is fine, as in read_entry, but trailing whitespace starts arguments.
     if !prefix.starts_with("/") || !text.ends_with(prefix) { return }
     s.slash.start = text.len() - prefix.len()
+    if prefix.starts_with("/execution ") {
+        for option in ["direct", "isolated", "status", "reset"] {
+            let name = "/execution $option"
+            if name != prefix && name.starts_with(prefix) { s.slash.matches.push(Help { name, about: "preview" }) }
+        }
+        return
+    }
     if prefix.starts_with("/permissions ") {
         for profile in ["readonly", "supervised", "workspace", "full", "custom", "reset"] {
             let name = "/permissions $profile"

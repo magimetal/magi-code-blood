@@ -129,7 +129,8 @@ class Integrity(unittest.TestCase):
         return file
 
     def outcome_history(self, mode, op, expected, before, after):
-        target = self.root/'source'
+        directory = self.project()[0] if mode == 'outcome-isolated' else self.root
+        target = directory/'source'
         if before is not None:
             target.write_text(before)
         code = "try{" + op + "}catch(e){console.log(String(e))};try{write('later','bad')}catch(e){};return 'caught'"
@@ -138,7 +139,7 @@ class Integrity(unittest.TestCase):
         self.run_fixture('resume', 'unrelated')
         self.counts(1)
         self.assertEqual(target.read_text(), after)
-        self.assertFalse((self.root/'later').exists())
+        self.assertFalse((directory/'later').exists())
         rows = self.events()
         outcomes = [r['ToolOutcome'] for r in rows if 'ToolOutcome' in r]
         self.assertEqual(len(outcomes), 1)
@@ -278,6 +279,230 @@ class Integrity(unittest.TestCase):
         self.assertEqual(len(outcomes), 8)
         for actual, reason in zip(outcomes, ['Denied','Cancelled','Switched','TimedOut','Invalidated','Invalidated','Disconnected','Disconnected']):
             self.assertIn(reason, actual, outcomes)
+
+    def project(self):
+        project = self.root/'project'
+        (project/'.agents/skills').mkdir(parents=True)
+        return project, self.session('A', project)
+
+    def test_isolation_coding(self):
+        project, file = self.project()
+        (project/'src').write_text('old')
+        code = "if(read('src') !== 'old') throw Error('content'); edit('src','old','new'); return bash('exec /bin/cat src')"
+        self.serve([(200, stream(call('code', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'set session isolated', 'ok supervised 100 Isolated supervised')
+        check(a, 'send', 'review edit')
+        check(a, 'allow', 'review bash')
+        check(a, 'allow', 'done')
+        self.assertEqual((project/'src').read_text(), 'new')
+        check(a, 'open A', 'ok')
+        events = self.events(file)
+        self.assertEqual([e['ToolStep']['tool'] for e in events if 'ToolStep' in e], ['read','edit','bash'])
+        self.assertEqual(str(events).count('Completed'), 3)
+        self.assertIn('new', next(e['Returned']['output'] for e in events if 'Returned' in e))
+        self.counts(2)
+
+    def test_isolation_linked_context(self):
+        a, project, file = self.isolated([self.operation("return read('source')"), (200, FINAL)])
+        (project/'source').write_text('ok')
+        private = self.root/'state/private'
+        private.write_text('outside-marker')
+        (project/'AGENTS.md').symlink_to(private)
+        skill = self.root/'state/skills/secret'
+        skill.mkdir(parents=True)
+        (skill/'SKILL.md').write_text('---\nname: secret\ndescription: outside-marker\n---\n')
+        (project/'.agents/skills').rmdir()
+        (project/'.agents/skills').symlink_to(skill.parent)
+        self.check_actor(a, 'send', 'done')
+        self.assertNotIn('outside-marker', str(self.requests))
+
+    def test_isolation_budget(self):
+        code = "write('one','🩸'.repeat(50000));write('two','no')"
+        a, project, file = self.isolated([self.operation(code)])
+        self.check_actor(a, 'set session workspace', 'ok workspace')
+        self.check_actor(a, 'set session 4 1', 'ok workspace 1')
+        self.check_actor(a, 'send', 'Budget: File mutations limit 1')
+        self.assertEqual((project/'one').read_text(), '🩸'*50000)
+        self.assertFalse((project/'two').exists())
+
+    def test_isolation_outcome(self):
+        self.outcome_history('outcome-isolated', "edit('source','ab','abb')", 'Completed', 'ab', 'abb')
+
+    def isolated(self, responses):
+        project, file = self.project()
+        self.serve(responses)
+        actor = self.actor()
+        self.check_actor(actor, 'open A', 'ok')
+        self.check_actor(actor, 'set workspace isolated', 'ok supervised 100 Isolated supervised')
+        return actor, project, file
+
+    def operation(self, code, key='one'):
+        return 200, stream(call(key, code), completed())
+
+    def test_isolation_full(self):
+        code = """
+        write('allowed','abc'); edit('allowed','b','B');
+        for(const path of ['../outside','../state/test','link','hard']) {
+          try{console.log(read(path))}catch(e){}
+          try{write(path,'bad')}catch(e){}
+        }
+        return [read('allowed'),bash('printf %s "$INTEGRITY_FIXTURE"; printf bad > ../state/test'),
+          bash('exec /bin/cat ../state/test'), bash('exit 125')]
+        """
+        a, project, file = self.isolated([self.operation(code), (200, FINAL)])
+        for path in ('outside', 'state/test'):
+            (self.root/path).write_text('sentinel-data')
+        (project/'link').symlink_to(self.root/'outside')
+        os.link(self.root/'outside', project/'hard')
+        self.check_actor(a, 'set session full', 'ok full 100 Isolated')
+        self.check_actor(a, 'send', 'done')
+        self.assertEqual((project/'allowed').read_text(), 'aBc')
+        for path in ('outside','state/test'):
+            self.assertEqual((self.root/path).read_text(), 'sentinel-data')
+        events = self.events(file)
+        sent = next(r['Returned']['output'] for r in events if 'Returned' in r)
+        self.assertIn('aBc', sent)
+        self.assertNotIn('sentinel-data', sent)
+        self.assertNotIn('isolated', sent)
+        self.assertNotIn('StartupFailed', str(events))
+        statuses = [r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r]
+        self.assertEqual(statuses, ['Completed']*2 + ['Restricted']*8 + ['Completed'] + ['Failed']*3)
+
+    def test_isolation_unavailable(self):
+        self.serve([self.operation("write('target','bad')"), (200, FINAL),
+                    self.operation("write('target','good')", 'two'), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set global isolated', 'ok supervised 100 Isolated unavailable')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        b = self.actor('ok supervised 100 Isolated unavailable')
+        check(b, 'send', 'done')
+        self.assertFalse((self.root/'target').exists())
+        self.assertIn('Isolation unavailable', str(self.requests[1][1]))
+        check(b, 'set session direct', 'ok supervised 100 Direct!')
+        check(b, 'send', 'review write')
+        check(b, 'allow', 'done')
+        self.assertEqual((self.root/'target').read_text(), 'good')
+
+    def test_isolation_switch(self):
+        code = "return bash('printf changed > ../outside')"
+        a, project, file = self.isolated([self.operation(code), (200, FINAL), self.operation(code,'two'), (200, FINAL)])
+        other = self.root/'other'
+        other.mkdir()
+        self.session('B', other)
+        check = self.check_actor
+        check(a, 'open missing', 'busy')
+        check(a, 'send', 'review bash')
+        check(a, 'allow', 'done')
+        self.assertFalse((self.root/'outside').exists())
+        check(a, 'set session direct', 'ok supervised 100 Direct!')
+        check(a, 'open B', 'ok supervised 100 Direct!')
+        check(a, 'set workspace direct', 'ok supervised 100 Direct!')
+        check(a, 'send', 'review bash')
+        check(a, 'allow', 'done')
+        self.assertEqual((self.root/'outside').read_text(), 'changed')
+        check(a, 'open A', 'ok supervised 100 Isolated supervised')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        b = self.actor()
+        check(b, 'open A', 'ok supervised 100 Isolated supervised')
+        check(b, 'set workspace inherit', 'ok supervised 100 Direct!')
+
+    def test_isolation_pending(self):
+        a, project, file = self.isolated([self.operation("write('first','good')"), (200, FINAL),
+                                         self.operation("write('second','bad')", 'two')])
+        check = self.check_actor
+        b = self.actor()
+        check(a, 'send', 'review write')
+        check(b, 'skills', 'saved')
+        check(a, 'allow', 'done')
+        check(a, 'send', 'review write')
+        check(b, 'set global direct', 'ok')
+        check(b, 'set global inherit', 'ok')
+        check(a, 'allow', 'cancelled')
+        check(a, 'set global direct', 'conflict')
+        self.assertEqual((project/'first').read_text(), 'good')
+        self.assertFalse((project/'second').exists())
+        self.assertIn('Invalidated', file.read_text())
+
+    def test_isolation_identity(self):
+        a, project, file = self.isolated([self.operation("write('never','x')")])
+        self.check_actor(a, 'send', 'review write')
+        old = project.rename(self.root/'old')
+        project.mkdir()
+        self.check_actor(a, 'allow', 'cancelled')
+        for folder in (old, project):
+            self.assertFalse((folder/'never').exists())
+
+    def test_isolation_faults(self):
+        turns = [item for n in range(3) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
+        a, project, file = self.isolated(turns)
+        self.check_actor(a, 'set session full', 'ok full')
+        for marker, status in [('fixture-start-failure','StartupFailed'), ('fixture-disconnect','Unknown')]:
+            (project/marker).touch()
+            self.check_actor(a, 'send', 'done')
+            (project/marker).unlink()
+            self.assertFalse((project/'target').exists())
+            self.assertIn(status, file.read_text())
+        self.check_actor(a, 'send', 'done')
+        self.assertEqual((project/'target').read_text(), 'ok')
+        self.assertNotIn('synthetic diagnostic', str(self.requests))
+
+    def lifecycle(self, action, status):
+        # Parent PID survives exec. Fork is separately verified to be denied.
+        code = "return bash('echo $$ > pid; exec /bin/sleep 6')"
+        a, project, file = self.isolated([self.operation(code), self.operation("write('ok','ok')",'next'), (200, FINAL)])
+        check = self.check_actor
+        if action == 'open B':
+            self.session('B')
+        if action == 'wait':
+            check(a, 'set session 3 600', 'ok')
+        check(a, 'send', 'review bash')
+        check(a, 'start', 'sent')
+        marker = project/'pid'
+        self.until(lambda: marker.exists() and marker.read_text().strip())
+        pid = int(marker.read_text())
+        started = time.monotonic()
+        if action == 'remote':
+            b = self.actor()
+            check(b, 'set global direct', 'ok')
+            check(a, 'wait', 'cancelled')
+            check(a, 'send', 'rejected')
+        elif action == 'close':
+            a.stdin.close()
+            self.assertEqual(a.wait(timeout=3), 0)
+        else:
+            check(a, action, {'stop':'cancelled','wait':'Budget: Shell ms','open B':'ok'}[action])
+        self.assertLess(time.monotonic()-started, 3)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertIn(status, str([r['ToolOutcome'] for r in self.events(file) if 'ToolOutcome' in r]))
+        if action == 'close':
+            a = self.actor()
+        if action in ('open B','close'):
+            check(a, 'open A', 'ok supervised 100 Isolated supervised')
+        check(a, 'send', 'review write')
+        check(a, 'allow', 'done')
+        self.assertEqual((project/'ok').read_text(), 'ok')
+
+    def test_isolation_stop(self):
+        self.lifecycle('stop','Cancelled')
+
+    def test_isolation_timeout(self):
+        self.lifecycle('wait','TimedOut')
+
+    def test_isolation_active_switch(self):
+        self.lifecycle('open B','Switched')
+
+    def test_isolation_remote(self):
+        self.lifecycle('remote','Invalidated')
+
+    def test_isolation_close(self):
+        self.lifecycle('close','Disconnected')
 
     def test_control_simultaneous_open(self):
         file = self.session('A')

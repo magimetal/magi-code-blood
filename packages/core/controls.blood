@@ -52,6 +52,7 @@ pub struct Permission { pub key: Access, pub value: Rule }
 pub struct Budget { pub key: Limit, pub value: u64 }
 @derive(Eq, Show, std.Json)
 pub struct Overrides {
+    pub execution: Option<Execution> = .None
     pub permissions: Vec<Permission> = []
     pub budgets: Vec<Budget> = []
 }
@@ -82,11 +83,25 @@ pub fn Overrides.set_limit(mut o: Overrides, key: Limit, value: u64) {
 
 @derive(Eq, Show)
 pub struct Controls {
+    pub backend: Backend = .Unsupported
     pub global: Overrides = Overrides {}
     pub workspace: Overrides = Overrides {}
     pub session: Overrides = Overrides {}
     pub identity: str = ""
     pub revision: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Execution { Direct, Isolated }
+
+@derive(Copy, Eq, Show)
+pub enum Backend { Unsupported, Overlap, Unverified, Seatbelt }
+
+pub fn Controls.execution(c: Controls) -> (Execution, Scope) {
+    for scope in [Scope.Session, Scope.Workspace, Scope.Global] {
+        if c.at(scope).execution is .Some(value) { return (value, scope) }
+    }
+    (.Direct, .Default)
 }
 
 pub fn Controls.at(c: Controls, scope: Scope) -> view Overrides {

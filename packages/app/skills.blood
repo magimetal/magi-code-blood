@@ -83,7 +83,7 @@ priv fn load_skill(dir: str, name: str) -> Option<Skill> needs { std.sys.Fs } {
     let .Ok(fd) = move opened else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
     let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
-    if stat.kind != .File { return .None }
+    if stat.kind != .File || stat.nlink > 1 { return .None }
     let head = std.bytes.Bytes.new()
     let .Ok(_) = try std.sys.Fs.read_at(fd, 0, SKILL_HEAD_BYTES, mut head) else { return .None }
     parse_skill(head.view_of(), name, path)
@@ -140,7 +140,8 @@ priv fn project_root(cwd: str) -> str needs { std.sys.Fs } {
 /// The first definition of a name wins: repository, user, then extra roots in listed order.
 priv fn discover_skills(cwd: str, user_home: str, extra: [str]) -> Vec<Skill> needs { std.sys.Fs } {
     let skills: Vec<Skill> = []
-    scan_skills(std.path.join(project_root(cwd), ".agents/skills"), mut skills)
+    let local = std.path.join(project_root(cwd), ".agents/skills")
+    if (std.sys.Fs.resolve(local) ?? "") == local { scan_skills(local, mut skills) }
     if !user_home.is_empty() { scan_skills(std.path.join(user_home, ".agents/skills"), mut skills) }
     for path in extra {
         if path.starts_with("~/") {

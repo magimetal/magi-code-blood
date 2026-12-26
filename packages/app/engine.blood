@@ -16,6 +16,7 @@ priv struct Gate {
     priv busy: bool = false
     priv awaiting: u64 = 0
     priv switching: bool = false
+    priv isolated: bool = false
     priv interrupted: magi.core.Status = .Cancelled
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
@@ -45,15 +46,16 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
-    if command is .Revoke || command is .Configure { permissions: true, .. } || command is .Open { .. } || command is .New || command is .Abandon {
+    if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) || command is .Open { .. } || command is .New || command is .Abandon {
         e.gate.with_mutex { mut g =>
-            if command is .Revoke || command is .Configure { permissions: true, .. } {
+            if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) {
                 g.grants.clear()
                 if g.busy && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
             }
             if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) {
                 g.switching = true
                 if !g.source.is_cancelled() { g.interrupted = .Switched }
+                if g.isolated { g.source.cancel() }
             }
             if g.awaiting != 0 { g.source.cancel() }
         }
@@ -102,6 +104,7 @@ priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
         g.unbegun = g.unbegun.saturating_sub(1)
         g.busy = true
         g.switching = false
+        g.isolated = false
         g.interrupted = .Cancelled
         .Some(g.source.share())
     }
@@ -214,7 +217,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         tell(out, .Problem { text: CONFLICT.clone() })
         Settings {}
     } }
-    let controls = resolve(settings, setup.cwd, 1)
+    let controls = resolve(setup, settings, setup.cwd, 1)
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let offers: Vec<magi.core.Offer> = []
     let desk = Desk.fresh(setup.cwd)
@@ -259,7 +262,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
                     ready = same_authority(settings, latest, controls)
                     if latest != settings {
-                        let next = resolve(latest, desk.cwd, controls.revision + 1)
+                        let next = resolve(setup, latest, desk.cwd, controls.revision + 1)
                         next.session = controls.session.clone()
                         controls = move next
                         settings = latest.clone()
@@ -277,7 +280,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        "Permissions changed in another window. Review /permissions, then /restore before sending."
+                        "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending."
                     } else { CONFLICT.clone() }
                     tell(out, .Problem { text: message })
                     continue
@@ -288,9 +291,9 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             }
             .Stop | .Decide { .. } => {}
             .Revoke => tell(out, .Grants { list: [] })
-            .Configure { permissions, .. } => {
+            .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command)
-                if permissions { tell(out, .Grants { list: [] }) }
+                if section != .Budgets { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
             .New | .Open { .. } | .Save | .Abandon => {
@@ -317,7 +320,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                             tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         }
                     } else { tell(out, .Problem { text: CONFLICT.clone() }) }
-                    controls = resolve(settings, desk.cwd, controls.revision + 1)
+                    controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
@@ -459,13 +462,28 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
 }
 
 priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+    e.gate.with_mutex { mut g =>
+        g.isolated = controls.execution().0 == .Isolated
+        if g.isolated && g.switching { g.source.cancel() }
+    }
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
     let finished = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move finished)
     scope {
+        let cwd = desk.cwd.clone()
         let timer = fork {
-            if !finished.token().wait_timeout(deadline.saturating_sub(std.sys.Clock.now())) { cancel.cancel() }
+            loop {
+                let left = deadline.saturating_sub(std.sys.Clock.now())
+                if finished.token().wait_timeout(std.num.min(left, 200_000_000u64)) { break }
+                if std.sys.Clock.now() >= deadline { cancel.cancel(); break }
+                if !authority_current(setup, cwd, settings, controls) {
+                    e.gate.with_mutex { mut g =>
+                        if !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
+                    }
+                    break
+                }
+            }
         }
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {

@@ -5,6 +5,6 @@ Package {
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
     ]
-    caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio]
+    caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env]
     ffi: Ffi {}
 }

@@ -13,7 +13,7 @@ pub enum TurnEnd {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown, Switched, Invalidated, Disconnected }
+pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown, Switched, Invalidated, Disconnected, Restricted, Unavailable, StartupFailed }
 
 pub fn Status.label(s: Status) -> str {
     match s {
@@ -28,6 +28,9 @@ pub fn Status.label(s: Status) -> str {
         .Switched => "Session change"
         .Invalidated => "Permission invalidated"
         .Disconnected => "Interface disconnected"
+        .Restricted => "Isolation restriction"
+        .Unavailable => "Isolation unavailable"
+        .StartupFailed => "Isolation startup failed"
     }
 }
 

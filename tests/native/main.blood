@@ -53,14 +53,26 @@ priv layer Fault(mode: str, steps: std.sync.Shared<std.sync.Mutex<u64>>, gate: s
 priv fn exercise(mode: str, source: std.tasks.CancelSource, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, magi.core.Model, magi.core.Tools, std.tasks.Tasks } fails { magi.core.SaveError, std.sys.IoError, std.Malformed, magi.core.Damaged } {
     let steps = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move steps)
-    let history: Vec<magi.core.Event> = [.Opened { id: "session", cwd: "/test", at_ms: 1 }, .Used { input: 10, cached: 2, output: 7 }]
+    let isolated = mode == "outcome-isolated"
+    let cwd = if isolated { std.sys.Fs.resolve("project")? } else { "/test" }
+    let controls = magi.core.Controls {}
+    if isolated {
+        let st = std.sys.Fs.stat(cwd)?
+        controls.identity = "${st.dev}:${st.inode_hi}:${st.inode}:$cwd"
+        controls.backend = .Seatbelt
+        controls.session.execution = .Some(.Isolated)
+    }
+    let history: Vec<magi.core.Event> = [.Opened { id: "session", cwd, at_ms: 1 }, .Used { input: 10, cached: 2, output: 7 }]
     let pending: Vec<magi.core.Event> = []
     provide { magi.core.Journal.File("session.jsonl") } {
         for event in history { magi.core.Journal.append(event)? }
         let gate = std.sync.Shared.new_mutex(source.share())
         defer std.sync.Shared.release_mutex_with(move gate, { move s => std.tasks.CancelSource.close(move s) })
         let result = provide { Fault(mode, steps, gate) } {
-            try magi.core.run_turn(mut history, mut pending, if mode.starts_with("prompt-") { "LOCAL-ONLY" } else { "go" }, source.token(), out)
+            if isolated {
+                let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
+                try magi.core.run_metered(mut history, mut pending, "go", source.token(), out, mut meter)
+            } else { try magi.core.run_turn(mut history, mut pending, if mode.starts_with("prompt-") { "LOCAL-ONLY" } else { "go" }, source.token(), out) }
         }
         let prompt_fault = mode.starts_with("prompt-") && mode != "prompt-cancel"
         if result.is_err() != (prompt_fault || mode.starts_with("outcome") || mode == "result" || mode == "call" || mode == "step") { return false }
@@ -116,9 +128,23 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
         let mode = std.sys.Env.arg(0) ?? ""
         if mode == codemode.CHILD_ARG { return codemode.child_main() }
+        if mode == magi.tools.LAUNCH {
+            if std.sys.Fs.exists("fixture-start-failure") ?? false { return 125 }
+            return magi.tools.launch()
+        }
+        if mode == magi.tools.FILE_WORKER {
+            if std.sys.Fs.exists("fixture-disconnect") ?? false {
+                let bytes = std.bytes.Bytes.new()
+                if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 { return 125 }
+                if (try std.sys.Stdio.write_out("{\"access\":\"Create\",\"path\":\"test\",\"summary\":\"test\"}\n")).is_err() { return 125 }
+                if (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 { std.sys.Stdio.eprintln("synthetic diagnostic") }
+                return 125
+            }
+            return magi.tools.file_worker()
+        }
         std.sys.Process.ignore_sigpipe()
         let program = std.sys.Env.arg(1) ?? ""
         let code = std.sys.Env.arg(2) ?? ""
@@ -169,7 +195,7 @@ pub fn main() -> u8 {
         }
         scope {
             let worker = fork {
-                provide { AllowFixture, magi.tools.CodeMode(std.sys.Fs.resolve(".") ?? "", program.clone(), "state") } {
+                provide { AllowFixture, magi.tools.CodeMode(std.sys.Fs.resolve(if mode == "outcome-isolated" { "project" } else { "." }) ?? "", program.clone(), "state") } {
                     if url.is_empty() {
                         provide { Script(code) } { exercise(mode, source, out) ?? false }
                     } else {
