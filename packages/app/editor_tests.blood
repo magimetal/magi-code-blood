@@ -1,0 +1,84 @@
+namespace magi.app
+
+test "permission shortcuts preview only, Backspace cannot break rules, confirmed scope cycles independently" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    let c = magi.core.Controls { revision: 1, identity: "verified" }
+    c.session.set_rule(.Read, .Allow)
+    s.hear(.Signal { signal: .ControlsChanged { controls: c.clone(), error: "", ack: false } })
+    for profile in ["readonly", "supervised", "workspace", "full", "custom", "reset"] {
+        s.write("/permissions $profile")
+        let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+        assert s.settings.section == .Permissions
+        assert s.settings.active == c
+        if profile == "full" {
+            assert s.settings.preview.profile() == "full"
+            s.control(e, .Apply, 0)
+            assert s.settings.confirm && !s.settings.saving
+            assert std.text.join(s.lines(28), " ").contains("No sandbox")
+        }
+        let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
+        assert s.settings.active == c
+    }
+    s.write("my draft")
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.control(e, .Tab, 0)
+    s.control(e, .Scope, 0)
+    s.control(e, .Scope, 0)
+    let _ = s.press(e, ui.tokens.KEY_BACKSPACE, 0)
+    s.control(e, .Change, 0)
+    s.control(e, .Change, 0)
+    assert s.settings.preview.global.permissions[0].value == .Deny
+    assert s.settings.preview.rule(.Read).0 == .Allow
+    s.control(e, .Close, 0)
+    assert s.input.text() == "my draft"
+}
+
+test "budget draft validates, previews scope reset and waits for acknowledgement" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.write("/budgets ")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    assert s.settings.section == .Budgets
+    for bad in ["0", "", "9000000000000000000000", "-1", "2a"] {
+        s.control(e, .Change, 0)
+        s.write(bad)
+        s.control(e, .Apply, 0)
+        assert !s.settings.error.is_empty() && !s.settings.saving
+        s.control(e, .Inherit, 0)
+    }
+    for key in magi.core.limits() {
+        s.write("17")
+        s.control(e, .Next, 0)
+        assert s.settings.preview.limit(key).0 == 17
+    }
+    s.control(e, .Reset, 0)
+    assert s.settings.preview == s.settings.active
+    s.write("90")
+    s.control(e, .Apply, 0)
+    s.control(e, .Apply, 0)
+    assert s.settings.saving && s.settings.active.limit(.Duration).0 != 90
+    s.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls {}, ack: true, error: "conflict" } })
+    assert s.settings.error == "conflict" && !s.settings.saving
+}
+
+test "approval is modal, escaped, paged and never consumes the prompt" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.write("draft")
+    s.hear(.Signal { signal: .Review { proposal: magi.core.Proposal { id: 5, cwd: "/test", operation: "bash", target: "one\n🩸two\nthree", summary: "shell", remember: false } } })
+    let first = s.lines(5)
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    s.write("yes")
+    s.control(e, .Next, 4)
+    assert s.lines(5) == first
+    s.control(e, .Next, 5)
+    assert s.lines(5) != first
+    s.hear(.Signal { signal: .Dismiss { id: 4 } })
+    assert s.review_id() == 5 && s.input.text() == "draft"
+    s.hear(.Signal { signal: .Dismiss { id: 5 } })
+    assert s.review_id() == 0 && s.input.text() == "draft"
+}

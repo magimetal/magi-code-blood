@@ -37,6 +37,9 @@ pub struct Scene {
     priv unsaved: bool = false
     priv confirm: bool = false
     priv held: bool = false
+    pub mode: str = "supervised"
+    priv section: Section = .Skills
+    priv profile: str = ""
     priv warmth: f32 = 1.0
 }
 
@@ -49,6 +52,7 @@ pub fn Scene.new(seed: u64, drips: u64) -> Scene {
 
 pub fn Scene.hear(mut s: Scene, beat: Beat) {
     match beat {
+        .Click { .. } => {}
         .Tick => {
             let fall = TICK_MS.to_f32() / 3000.0
             s.warmth = if s.state.running { 1.0 } else { std.num.max<f32>(0.0, s.warmth - fall) }
@@ -172,7 +176,8 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             s.mark_effort(.None)
             engine.send(.ListModels)
         }
-        .ShowSettings => s.picking = .Settings
+        .ShowSettings => { s.picking = .Settings; s.section = .Skills; s.profile = "" }
+        .Controls { section, profile } => { s.picking = .Settings; s.section = section; s.profile = profile.clone() }
         .ShowSkills => {
             s.picking = .Skills
             s.picked = 0

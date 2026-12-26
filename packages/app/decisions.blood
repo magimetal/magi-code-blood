@@ -10,12 +10,13 @@ priv fn settings_current(setup: Setup, cwd: str, settings: Settings, controls: m
 
 priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn current() -> bool {
-        let active = gate.with_mutex { mut g => !g.closing && !g.source.is_cancelled() }
+        let active = gate.with_mutex { mut g => !g.switching && !g.closing && !g.source.is_cancelled() }
         active && settings_current(setup, cwd, settings, controls)
     }
 
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
         let id = gate.with_mutex { mut g =>
+            if g.switching { g.source.cancel() }
             if proposal.remember && g.grants.contains(proposal.target) { return 0u64 }
             g.next += 1
             g.awaiting = g.next

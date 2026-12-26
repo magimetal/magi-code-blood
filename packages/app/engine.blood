@@ -15,6 +15,7 @@ priv struct Gate {
     priv stop_next: bool = false
     priv busy: bool = false
     priv awaiting: u64 = 0
+    priv switching: bool = false
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
     priv grants: Vec<str> = []
@@ -45,6 +46,7 @@ pub fn Engine.send(e: Engine, command: Command) {
     if command is .Revoke || command is .Configure { permissions: true, .. } || command is .Open { .. } || command is .New || command is .Abandon {
         e.gate.with_mutex { mut g =>
             if command is .Revoke || command is .Configure { permissions: true, .. } { g.grants.clear(); if g.busy { g.source.cancel() } }
+            if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) { g.switching = true }
             if g.awaiting != 0 { g.source.cancel() }
         }
     }
@@ -90,6 +92,7 @@ priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
         g.stop_next = false
         g.unbegun = g.unbegun.saturating_sub(1)
         g.busy = true
+        g.switching = false
         .Some(g.source.share())
     }
 }
@@ -270,11 +273,13 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                 }
                 let changed = desk.change(setup, command, serial, out)
-                if changed && !(command is .Save) {
+                if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
                     controls = resolve(settings, desk.cwd, controls.revision + 1)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
+                } else if changed && command is .Open { .. } {
+                    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                 }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))

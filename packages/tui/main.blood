@@ -36,7 +36,8 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
             mut rt, mut screen, config, wake, inbox,
             { mut s, mut v => draw(mut s.stage, mut s.blood, mut v) },
             { mut s, move beat =>
-                s.stage.hear(beat)
+                if beat is .Click { action, id } { s.stage.control(engine, action, id) }
+                else { s.stage.hear(beat) }
                 .Redraw
             },
             { mut s, event, raw => on_event(mut s.stage, engine, event, raw) },

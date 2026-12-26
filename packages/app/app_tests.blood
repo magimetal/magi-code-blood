@@ -97,6 +97,7 @@ test "provider output survives the way into a session and back" {
     let events = to_events(answer)
     assert events[4] == magi.core.Event.Used { input: 7, cached: 3, output: 2 }
     events.push(.ToolStep { call_id: "c1", tool: "read", detail: "README.md" })
+    events.push(.ToolOutcome { call_id: "c1", ordinal: 1, status: .Denied, elapsed_ms: 0 })
     let items = to_items(events)
     // Readable reasoning and tool steps stay here.
     assert items == [answer.items[0].clone(), answer.items[2].clone(), answer.items[3].clone()]
@@ -141,6 +142,9 @@ test "the book wraps finished blocks once and hides long results" {
     book.lay(state, 40, false)
     assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Requested]", ink: .Step }
     assert book.done_blocks == 1
+    state.apply(.ToolOutcome { call_id: "c", ordinal: 1, status: .Failed, elapsed_ms: 3 })
+    book.lay(state, 40, false)
+    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Failed]", ink: .Step }
 
     state.apply(.Returned { id: "c", output: "1\n2\n3\n4\n5\n6\n7", ok: true })
     state.apply(.TurnEnded { end: .Done })

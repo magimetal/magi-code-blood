@@ -19,6 +19,16 @@ pub struct SettingsPanel {
     pub error: str = ""
     priv dirs: Option<Vec<str>> = .None
     priv saving: bool = false
+    pub section: Section = .Skills
+    priv active: magi.core.Controls = magi.core.Controls {}
+    priv preview: magi.core.Controls = magi.core.Controls {}
+    priv index: u64 = 0
+    priv scope: magi.core.Scope = .Session
+    priv confirm: bool = false
+    priv resetting: bool = false
+    priv selection: str = ""
+    priv number: Option<str> = .None
+    priv grants: Vec<str> = []
 }
 
 pub fn SettingsPanel.hint(p: SettingsPanel) -> str {
@@ -27,7 +37,7 @@ pub fn SettingsPanel.hint(p: SettingsPanel) -> str {
     "One absolute or ~/ path per line. Ctrl-S saves; Esc closes."
 }
 
-priv fn SettingsPanel.reset(mut p: SettingsPanel) {
+fn SettingsPanel.reset(mut p: SettingsPanel) {
     p.input.clear()
     p.error = ""
     if p.dirs is .Some(dirs) { let _ = p.input.paste(std.text.join(dirs, "\n")) }
@@ -54,6 +64,8 @@ pub struct Stage {
     pub slash: SlashPicker = SlashPicker {}
     pub settings: SettingsPanel
     priv rejected: Vec<str> = []
+    priv review: Option<magi.core.Proposal> = .None
+    priv page: u64 = 0
 }
 
 pub fn Stage.new(seed: u64, drips: u64) -> Stage {
@@ -63,6 +75,21 @@ pub fn Stage.new(seed: u64, drips: u64) -> Stage {
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
     match beat {
+        .Signal { signal: .Review { proposal } } => { s.review = .Some(proposal.clone()); s.page = 0 }
+        .Signal { signal: .Dismiss { id } } => if id == s.review_id() { s.review = .None }
+        .Signal { signal: .Grants { list } } => s.settings.grants = list.clone()
+        .Signal { signal: .ControlsChanged { controls, error, ack } } => {
+            s.scene.mode = mode(controls)
+            s.settings.active = controls.clone()
+            if ack {
+                s.settings.saving = false
+                s.settings.error = error.clone()
+                if error.is_empty() { s.scene.picking = .Nothing }
+                else if s.scene.picking != .Settings { s.scene.state.receive(.Problem { text: error.clone() }) }
+            } else if s.scene.picking == .Settings && s.settings.section != .Skills {
+                s.settings.open(s.scene.section, s.scene.profile)
+            }
+        }
         .Signal { signal: .Rejected { prompt } } => {
             s.rejected.push(prompt.clone())
             s.scene.hear(beat)
@@ -70,7 +97,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         .Signal { signal: .SkillDirs { dirs, saved } } => {
             s.settings.dirs = .Some(dirs.clone())
             s.settings.saving = false
-            if s.scene.picking == .Settings {
+            if s.scene.picking == .Settings && s.settings.section == .Skills {
                 if saved { s.scene.picking = .Nothing }
                 else { s.settings.reset() }
             }
@@ -84,13 +111,38 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
     }
 }
 
-priv fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
+fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
     let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
     if code == ui.tokens.KEY_ESCAPE || (ctrl && code == 'c') {
         s.scene.picking = .Nothing
         return
     }
-    if s.settings.saving || s.settings.dirs.is_none() { return }
+    if s.settings.saving { return }
+    if code == ui.tokens.KEY_TAB { s.settings.act(engine, .Tab); return }
+    if s.settings.section != .Skills {
+        let action: Control = match code {
+            ui.tokens.KEY_UP => .Previous
+            ui.tokens.KEY_DOWN => .Next
+            ui.tokens.KEY_LEFT => .Inherit
+            ui.tokens.KEY_RIGHT => .Change
+            's' if ctrl || (mods & ui.tokens.MOD_SUPER) != 0 => .Apply
+            'r' if ctrl => .Reset
+            'l' if ctrl => .Scope
+            'p' if ctrl => .Preset
+            'g' if ctrl => .Revoke
+            ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets => {
+                let text = s.settings.number ?? ""
+                s.settings.number = .Some(text[..text.len().saturating_sub(1)].clone())
+                s.settings.confirm = false
+                return
+            }
+            n if n >= '0' && n <= '9' => { s.settings.type_number("${n - '0'}"); return }
+            _ => return
+        }
+        s.settings.act(engine, action)
+        return
+    }
+    if s.settings.dirs.is_none() { return }
     if code == 's' && (mods & (ui.tokens.MOD_CTRL | ui.tokens.MOD_SUPER)) != 0 {
         match read_skill_dirs(s.settings.input.text()) {
             .Ok(dirs) => {
@@ -122,6 +174,26 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+    if s.review.is_some() {
+        let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
+        let action: Control = match code {
+            ui.tokens.KEY_ESCAPE => .Deny
+            ui.tokens.KEY_UP => .Previous
+            ui.tokens.KEY_DOWN => .Next
+            'y' if ctrl => .Once
+            'g' if ctrl => .Remember
+            'c' if ctrl => .Stop
+            _ => return .Stay
+        }
+        let id = s.review_id()
+        s.control(engine, action, id)
+        return .Stay
+    }
+    if code == ',' && (mods & ui.tokens.MOD_CTRL) != 0 {
+        s.scene.picking = .Settings
+        s.settings.open(.Skills, "")
+        return .Stay
+    }
     if s.scene.picking == .Settings {
         s.press_settings(engine, code, mods)
         return .Stay
@@ -190,7 +262,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
             let next = s.scene.submit(line, engine)
             if !s.scene.held { s.input.clear() }
             s.slash = SlashPicker {}
-            if s.scene.picking == .Settings { s.settings.reset() }
+            if s.scene.picking == .Settings { s.settings.open(s.scene.section, s.scene.profile) }
             next
         }
         .Cancel => {
@@ -204,7 +276,9 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
 
 /// Puts typed or pasted text at the caret. An open list takes no text.
 pub fn Stage.write(mut s: Stage, text: str) {
+    if s.review.is_some() { return }
     if s.scene.picking == .Settings {
+        if s.settings.section != .Skills { s.settings.type_number(text); return }
         if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.error = "" }
     } else if s.scene.picking == .Nothing && s.input.paste(text) { s.refresh_slash() }
 }

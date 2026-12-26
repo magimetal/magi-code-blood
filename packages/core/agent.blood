@@ -106,10 +106,13 @@ priv fn steps(
             .Err(.Failed { message }) => return .Failed { message }
         }
         let first = history.len()
+        let reply_error: Option<SaveError> = .None
         for event in move reply {
             if event is .Used { input, output, .. } { meter.charge(input, output) }
-            record(mut history, mut pending, move event, out)?
+            if reply_error.is_some() { pending.push(move event) }
+            else if (try record(mut history, mut pending, move event, out)) is .Err(error) { reply_error = .Some(error.clone()) }
         }
+        if reply_error is .Some(error) { fail error.clone() }
         if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         let calls: Vec<(str, str, str)> = []
         for i in first..history.len() {

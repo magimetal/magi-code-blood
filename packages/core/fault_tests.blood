@@ -90,6 +90,7 @@ priv fn inject(at: u64, persistent: bool, full: bool) needs { std.sys.Fs, std.ta
         }
     }
     assert pending.is_empty() && unanswered(history).is_empty()
+    if at >= 3 { assert history.contains(Event.Used { input: 2, cached: 1, output: 1 }) }
     assert effects.with_mutex({ mut n => n }) == std.num.min<u64>(3, at.saturating_sub(6))
     assert replies.with_mutex({ mut r => r.len() }) == if at <= 2 { 2 } else if at <= 9 { 1 } else { 0 }
     if at >= 9 { assert history[8] == Event.Returned { id: "a", output: "known", ok: true } }

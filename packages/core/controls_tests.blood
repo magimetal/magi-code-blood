@@ -1,0 +1,60 @@
+namespace magi.core
+
+test "limits never mean unlimited and scoped defaults resolve independently" {
+    let c = Controls {}
+    assert c.profile() == "supervised"
+    for k in limits() {
+        assert c.limit(k) == (k.initial(), Scope.Default)
+        for n in [0u64, 1u64, k.maximum(), k.maximum() + 1, std.u64.MAX] {
+            let o = Overrides {}
+            o.set_limit(k, n)
+            assert o.valid() == (n >= 1 && n <= k.maximum())
+        }
+        c.global.set_limit(k, 5)
+        c.workspace.set_limit(k, 4)
+        c.session.set_limit(k, 3)
+        assert c.limit(k) == (3u64, Scope.Session)
+    }
+    c.session = Overrides {}
+    c.workspace.set_rule(.Sensitive, .Allow)
+    assert !c.workspace.valid()
+    assert c.limit(.Steps) == (4u64, Scope.Workspace)
+}
+
+test "monotonic deadline and reported usage stop at equality and saturate" {
+    provide { std.sys.Clock.Test } {
+        let c = Controls {}
+        c.session.set_limit(.Duration, 2)
+        c.session.set_limit(.Input, 3)
+        c.session.set_limit(.Output, 3)
+        let m = Meter.start(c, std.sys.Clock.now())
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert !m.expired(std.sys.Clock.now())
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert m.expired(std.sys.Clock.now())
+        assert m.expired(std.u64.MAX)
+        for n in [2u64, 3u64, 4u64] {
+            let a = Meter.start(c, 0)
+            a.charge(n, 1)
+            assert a.expired(0) == (n >= 3)
+            a.charge(std.u64.MAX, 0)
+            assert a.input == std.u64.MAX
+            let b = Meter.start(c, 0)
+            b.charge(0, n)
+            assert b.expired(0) == (n >= 3)
+        }
+    }
+}
+
+test "ordinal is local to each occurrence; unfinished activity stays unknown" {
+    let rows: Vec<Event> = []
+    for status in [Status.Completed, Status.Failed, Status.Unknown] {
+        rows.push(.Called { id: "same", name: "code_mode", args: "{}" })
+        rows.push(.ToolStep { call_id: "same", tool: "read", detail: "Read" })
+        if status != .Unknown { rows.push(.ToolOutcome { call_id: "same", ordinal: 1, status, elapsed_ms: 5 }) }
+        rows.push(.Returned { id: "same", output: "ok", ok: true })
+    }
+    let s = State.replay(rows)
+    assert s.calls.len() == 3 && s.calls[0].steps[0].status == .Completed
+    assert s.calls[1].steps[0].status == .Failed && s.calls[2].steps[0].status == .Unknown
+}

@@ -1,0 +1,253 @@
+namespace magi.app
+
+@derive(Copy, Eq, Show)
+pub enum Section { Skills, Permissions, Budgets }
+
+/// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
+@derive(Copy, Eq, Show)
+pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, Revoke, Apply, Close, Deny, Once, Remember, Stop }
+
+pub struct Button { pub action: Control, pub label: str }
+
+priv fn scope_label(scope: magi.core.Scope) -> str {
+    match scope { .Default => "Default", .Session => "Session", .Workspace => "Workspace", .Global => "Global" }
+}
+
+priv fn rule_label(r: magi.core.Rule) -> str { match r { .Allow => "Allow", .Ask => "Ask", .Deny => "Deny" } }
+priv fn access_label(k: magi.core.Access) -> str {
+    match k {
+        .Read => "Read"
+        .Create => "Create"
+        .Modify => "Modify"
+        .ExternalRead => "Outside read"
+        .ExternalWrite => "Outside write"
+        .Shell => "Shell"
+        .Sensitive => "App data"
+    }
+}
+
+pub fn mode(c: magi.core.Controls) -> str {
+    let elevated = c.rule(.Shell).0 == .Allow || c.rule(.ExternalWrite).0 == .Allow || c.rule(.ExternalRead).0 == .Allow
+    if elevated { "! ${c.profile()}" } else { c.profile() }
+}
+
+priv fn SettingsPanel.set_profile(mut p: SettingsPanel, name: str) {
+    p.confirm = false
+    p.error = ""
+    p.resetting = name == "reset"
+    p.selection = name.clone()
+    let values = p.preview.at(p.scope).to_owned()
+    if p.resetting {
+        if p.section == .Permissions { values.permissions.clear() } else { values.budgets.clear() }
+    } else if name != "custom" && !name.is_empty() {
+        for key in magi.core.accesses() { values.set_rule(key, magi.core.preset(name, key)) }
+    }
+    p.preview.put(p.scope, move values)
+}
+
+fn SettingsPanel.open(mut p: SettingsPanel, section: Section, profile: str) {
+    p.section = section
+    p.scope = .Session
+    p.index = 0
+    p.preview = p.active.clone()
+    p.number = .None
+    p.set_profile(profile)
+    if section == .Skills { p.reset() }
+}
+
+priv fn SettingsPanel.commit_number(mut p: SettingsPanel) -> bool {
+    let .Some(raw) = p.number else { return true }
+    let key = magi.core.limits()[p.index]
+    let n = std.num.parse_u64(raw) ?? 0
+    if raw.is_empty() || n == 0 || n > key.maximum() || raw != "$n" {
+        p.error = "Enter 1–${key.maximum()} (no leading zeros)."
+        return false
+    }
+    let values = p.preview.at(p.scope).to_owned()
+    values.set_limit(key, n)
+    p.preview.put(p.scope, move values)
+    p.number = .None
+    true
+}
+
+fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
+    if p.section != .Budgets || p.saving { return }
+    let raw = p.number ?? ""
+    p.error = ""
+    p.confirm = false
+    p.resetting = false
+    if text.len() > 20 || raw.len() + text.len() > 20 { p.number = .Some(""); p.error = "Number too long"; return }
+    for ch in text.chars() { if ch < '0' || ch > '9' { p.number = .Some(""); p.error = "Digits only"; return } }
+    p.number = .Some("$raw$text")
+}
+
+fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
+    if p.saving { return }
+    p.error = ""
+    if action != .Apply { p.confirm = false }
+    if action == .Tab {
+        p.open(match p.section { .Skills => .Permissions, .Permissions => .Budgets, .Budgets => .Skills }, "")
+        return
+    }
+    if action == .Scope {
+        p.scope = match p.scope { .Session => .Workspace, .Workspace => .Global, _ => .Session }
+        p.preview = p.active.clone()
+        p.number = .None
+        let profile = p.selection.clone()
+        p.set_profile(profile)
+        return
+    }
+    if action == .Reset { p.number = .None; p.set_profile("reset"); return }
+    if action == .Revoke { engine.send(.Revoke); return }
+    let permissions = p.section == .Permissions
+    if action == .Preset && permissions {
+        let name = match p.selection { "readonly" => "supervised", "supervised" => "workspace", "workspace" => "full", "full" => "custom", _ => "readonly" }
+        if name == "custom" { p.preview = p.active.clone() }
+        p.set_profile(name)
+        return
+    }
+    if action == .Inherit { p.number = .None }
+    if !p.commit_number() { return }
+    let count = if permissions { magi.core.accesses().len() } else { magi.core.limits().len() }
+    if action == .Next { p.index = (p.index + 1) % count; return }
+    if action == .Previous { p.index = (p.index + count - 1) % count; return }
+    let values = p.preview.at(p.scope).to_owned()
+    if action == .Apply {
+        if !p.confirm {
+            p.confirm = true
+            p.error = "Confirm ${scope_label(p.scope)}: Save again to apply"
+            return
+        }
+        p.confirm = false
+        p.saving = true
+        engine.send(.Configure { scope: p.scope, draft: move values, revision: p.preview.revision, permissions })
+        return
+    }
+    if action != .Change && action != .Inherit { return }
+    p.resetting = false
+    if permissions {
+        p.selection = "custom"
+        let key = magi.core.accesses()[p.index]
+        if action == .Inherit { values.permissions.retain({ r => r.key != key }) } else {
+            let current = p.preview.rule(key).0
+            for rule in values.permissions { if rule.key == key { current = rule.value } }
+            let next: magi.core.Rule = match current {
+                .Allow => .Ask
+                .Ask => .Deny
+                .Deny => if key == .Sensitive { .Ask } else { .Allow }
+            }
+            values.set_rule(key, next)
+        }
+    } else {
+        let key = magi.core.limits()[p.index]
+        if action == .Inherit { values.budgets.retain({ r => r.key != key }) } else { p.number = .Some("") }
+    }
+    p.preview.put(p.scope, move values)
+}
+
+/// Escape controls, invisible directional changes and non-ASCII characters before layout.
+priv fn quoted(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str_with(mut bytes, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    bytes.to_str() ?? "[invalid]"
+}
+
+pub fn Stage.review_id(s: Stage) -> u64 { if s.review is .Some(r) { r.id } else { 0 } }
+
+pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
+    if id != s.review_id() { return }
+    if s.review is .Some(r) {
+        if action == .Next { s.page = s.page.saturating_add(1); return }
+        if action == .Previous { s.page = s.page.saturating_sub(1); return }
+        if action == .Stop { engine.send(.Stop); return }
+        let answer: magi.core.Decision = match action {
+            .Once => .Once
+            .Remember if r.remember => .Remember
+            .Deny | .Close => .Deny
+            _ => return
+        }
+        engine.send(.Decide { id: r.id, answer })
+        return
+    }
+    if s.scene.picking != .Settings { return }
+    if action == .Close { s.scene.picking = .Nothing; return }
+    if action == .Apply && s.settings.section == .Skills { s.press_settings(engine, 's', ui.tokens.MOD_CTRL); return }
+    s.settings.act(engine, action)
+}
+
+pub fn Stage.buttons(s: Stage) -> Vec<Button> {
+    let buttons: Vec<Button> = []
+    if s.review is .Some(r) {
+        buttons.push(Button { action: .Deny, label: "Esc Deny" })
+        buttons.push(Button { action: .Once, label: "Ctrl-Y Allow once" })
+        if r.remember { buttons.push(Button { action: .Remember, label: "Ctrl-G Session read" }) }
+        buttons.push(Button { action: .Stop, label: "Ctrl-C Stop" })
+    } else {
+        buttons.push(Button { action: .Tab, label: "Tab Section" })
+        buttons.push(Button { action: .Scope, label: "Ctrl-L Scope" })
+        if s.settings.section == .Permissions { buttons.push(Button { action: .Preset, label: "Ctrl-P Preset" }) }
+        buttons.push(Button { action: .Change, label: "Right Edit" })
+        buttons.push(Button { action: .Inherit, label: "Left Inherit" })
+        buttons.push(Button { action: .Reset, label: "Ctrl-R Reset" })
+        if !s.settings.grants.is_empty() { buttons.push(Button { action: .Revoke, label: "Ctrl-G Revoke all" }) }
+        buttons.push(Button { action: .Apply, label: if s.settings.confirm { "Ctrl-S Confirm" } else { "Ctrl-S Save" } })
+        buttons.push(Button { action: .Close, label: "Esc Close" })
+    }
+    buttons.push(Button { action: .Previous, label: "↑ Prev" })
+    buttons.push(Button { action: .Next, label: "↓ Next" })
+    buttons
+}
+
+pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.review is .Some(r) {
+        lines.push("REVIEW ${r.operation} • one request")
+        lines.push(r.summary.clone())
+        let body = "cwd: ${quoted(r.cwd)}  target: ${quoted(r.target)}"
+        let width = std.num.max(1u64, cells)
+        let pages = (body.len() + width * 4 - 1) / (width * 4)
+        let page = std.num.min(s.page, pages.saturating_sub(1))
+        lines.push("Page ${page + 1}/$pages • ↑↓ inspect")
+        for i in 0..4 {
+            let start = (page * 4 + i) * width
+            if start < body.len() { lines.push(body[start..std.num.min(start + width, body.len())].clone()) }
+        }
+        if r.remember { lines.push("Session: read this path until revoked") }
+        return lines
+    }
+    let p = s.settings
+    let title = if p.section == .Permissions { "Permissions" } else { "Budgets" }
+    let dirty = p.active != p.preview || p.number.is_some()
+    lines.push("$title • ${scope_label(p.scope)} ${if dirty { "* draft" } else { "" }}")
+    if p.saving { lines.push("Saving settings…") } else if !p.error.is_empty() { lines.push(p.error.clone()) }
+    lines.push("Workspace: ${quoted(s.scene.state.cwd)}")
+    if p.section == .Permissions {
+        lines.push("${p.selection} → effective: ${mode(p.preview)}")
+        lines.push("Shell bypasses file controls. No sandbox.")
+        if p.resetting { lines.push("Reset may increase access.") }
+        let keys = magi.core.accesses()
+        for i in 0..keys.len() {
+            let (value, source) = p.preview.rule(keys[i])
+            let marker = if i == p.index { ">" } else { " " }
+            let stored = "inherit"
+            for rule in p.preview.at(p.scope).permissions { if rule.key == keys[i] { stored = rule_label(rule.value) } }
+            lines.push("$marker ${access_label(keys[i])}: $stored → ${rule_label(value)} · ${scope_label(source)}")
+        }
+        if !p.grants.is_empty() { lines.push("Session reads (${p.grants.len()}): ${quoted(p.grants[0])}") }
+    } else {
+        lines.push("Effective next turn • value · source")
+        let keys = magi.core.limits()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let (value, source) = p.preview.limit(key)
+            let marker = if i == p.index { ">" } else { " " }
+            let field = if i == p.index && p.number is .Some(raw) { "$raw|" } else { "$value" }
+            let stored = "inherit"
+            for limit in p.preview.at(p.scope).budgets { if limit.key == key { stored = "${limit.value}" } }
+            lines.push("$marker ${key.label()}: $stored → $field · ${scope_label(source)}")
+        }
+        let key = keys[p.index]
+        lines.push("1–${key.maximum()} • default ${key.initial()}")
+    }
+    lines
+}
