@@ -19,7 +19,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             pending = msg.clone()
             if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
             else if msg == "new" { engine.send(.New) }
+            else if msg == "draft g" || msg == "draft go" {
+                stage.scene.picking = .Nothing
+                stage.input.clear()
+                stage.write(msg[6..])
+                stage.update_context(engine)
+            }
             else if msg == "preview" {
+                stage.input.clear()
+                stage.scene.picking = .Nothing
                 stage.write("/compact ")
                 let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
                 stage.update_context(engine)
@@ -145,6 +153,11 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         }
         stage.hear(.Signal { signal: signal.clone() })
         let response = match signal {
+            .Context { status, rows, .. } if pending.starts_with("draft ") => {
+                let wire = ""
+                for line in rows { if line.contains("ordinary o200k_base") { wire = line.clone() } }
+                "cost $status$wire"
+            }
             .Context { ticket: key, rows, .. } if pending == "preview" && !key.is_empty() => {
                 ticket = key.clone()
                 if rows.len() < 3 { return false }

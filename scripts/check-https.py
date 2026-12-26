@@ -874,6 +874,56 @@ class HTTPS(unittest.TestCase):
     def test_context_error(self):
         self.refused_prompt([(200, 'abort'), (200, self.failed_stream('error'))])
 
+    def test_context_warm_review_threshold(self):
+        path = self.history(8, 450)
+        original = path.read_bytes()
+        code = "for(let i=0;i<4;i++)write('src'+i,'new')"
+        accepted = fixture['stream'](fixture['call']('writes', code), fixture['completed']())
+        self.serve([(200, accepted), (200, FINAL), (200, FINAL)] * 2)
+        check = self.case.check_actor
+        for evict in (False, True):
+            path.write_bytes(original)
+            before = 'LOCAL_ONLY\n' + ('\x01'*1000+'\n')*60 if evict else 'old'
+            for i in range(4):
+                (self.root/f'src{i}').write_text(before)
+            actor = self.reopen()
+            check(actor, 'send', 'review write')
+            for i in range(4):
+                check(actor, 'allow', 'review write' if i < 3 else 'done')
+            if evict:
+                check(actor, 'diff', 'local')
+                self.assertIn('LOCAL_ONLY', check(actor, 'hunks', 'local'))
+                for _ in range(3):
+                    last = check(actor, 'nextfile', 'local')
+                self.assertIn('evicted', last)
+                check(actor, 'closediff', 'local')
+            check(actor, 'set policy session 0:2 1:100000', 'ok')
+            def cost(draft):
+                row = check(actor, 'draft '+draft, 'cost local ~')
+                return int(row.split('~')[1].split()[0]), int(row.split('| ')[1].split()[0]), int(row.split('; ')[1].split()[0])
+            before_cost = cost('go')
+            ceiling = (before_cost[0] + 32)*10//9
+            check(actor, f'set policy session 0:2 1:{ceiling}', 'ok')
+            check(actor, 'preview', 'Wire:')
+            cost('g')
+            self.assertEqual(cost('go'), before_cost)
+            check(actor, 'set session readonly', 'ok')
+            cold = cost('go')  # Configure clears Warm and forces a full plan.
+            cost('g')
+            self.assertEqual(cost('go'), cold)
+            self.assertGreater(cold[2], before_cost[2])
+            self.assertTrue(0 < ceiling*90//100 - cold[0] < 32)
+            check(actor, 'apply', 'Context changed')
+            self.assertNotIn('Checkpoint', path.read_text())
+            check(actor, 'send', 'done')
+            self.finish_actor(actor)
+            body = self.requests[-1][1]
+            self.assertEqual(len(body), cold[1])
+            self.assertIn('Shell: deny', json.loads(body)['instructions'])
+            self.assertNotIn(b'LOCAL_ONLY', body + path.read_bytes())
+        self.assertEqual(len(self.requests), 6)
+        self.assertTrue([x[1] for x in self.requests[:3]] == [x[1] for x in self.requests[3:]])
+
     def test_context_review_control(self):
         path = self.history(40, 450)
         original = path.read_bytes()
