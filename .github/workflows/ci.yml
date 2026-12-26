@@ -44,6 +44,13 @@ jobs:
           blood lint packages
           git diff --exit-code -- package.lock
 
+      - name: Native execution and streaming (offline)
+        timeout-minutes: 5
+        run: |
+          mkdir -p dist
+          blood build integrity.main --release -o dist/integrity
+          python3 -B scripts/check-integrity.py -v
+
       - name: Build both front ends
         run: |
           blood build magi.tui.main --release -o "$RUNNER_TEMP/magi-code-blood"

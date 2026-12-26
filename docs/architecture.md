@@ -55,6 +55,13 @@ Every program that uses `codemode` must first test whether argument 0 is `codemo
 
 One event per line. State is rebuilt by replaying events through the same reducer that the live app uses, so a resumed session and a live one cannot differ in logic.
 
+- The shared scene accepts a prompt into the worker queue only after all destination changes have replies. A failed switch requires explicit confirmation. Each queued prompt either starts with a saved `TurnStarted` or returns as a rejection. A fresh desk shows its intended directory before the first write.
+- The worker saves the opening record and user text before contacting the provider. Only `response.completed` accepts a stream. Retry discards speculative items and resets live text and thoughts, not prior usage. All reply records precede tool dispatch.
+- The synchronous step callback must allow a host action before it starts. A failed write refuses that action and all later actions in the script. A known script result stays pending until saved. A result must be committed before another provider request.
+- Blood 0.0.22 opens for append, writes the JSON line including its newline, then closes. Only success publishes a fact. A reported failure can still leave a complete line. Recovery compares decoded events by position, repairs a torn tail by atomic replacement and retries only the missing suffix. Invalid committed lines stop recovery. Neither append nor atomic repair promises power-loss durability (no fsync). This protocol assumes a single writer.
+
+Opening a session validates the first record, identifier and absolute directory. Missing call results get an unsuccessful interruption record with unknown completion before any further requests. Recovery never replays side effects. Exactly-once dispatch applies only to accepted calls within a provider retry, not across crashes or independent requests.
+
 ### The desktop window is woken from another thread
 
 `Runner.next` waits for window events. The pump runs in another task, so it posts an empty event through `WakeSys`. This is the only native function that magi-code declares itself.

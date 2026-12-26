@@ -38,6 +38,8 @@ Scripts have no modules, network or timers.
 | Time of a `bash` command | 2 minutes by default, 1 hour at most |
 | Output kept from a `bash` command | At least the newest 1 MiB |
 
+Waiting for the script child to read or write a protocol message uses the script time budget. Host function time does not. A stop request interrupts pipe waits. If a step cannot be saved, the host refuses that action and all later actions in the script, even after a JavaScript catch. This does not roll back earlier changes.
+
 ## Safety
 
 Each script runs in its own process with an empty environment. That process cannot open files, use the network or start programs. It sends each function call to magi-code, which does the work.
