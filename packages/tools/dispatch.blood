@@ -90,22 +90,33 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     let writing = !(r.action is .Read { .. })
     if writing { m.mutations += 1 }
     let fd = bound(t, r.root, r.data, writing)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let reply = match r.action {
-        .Read { offset, limit } => codemode.Reply.text(select_lines(contents(fd)?, offset, limit))
-        .Write { content } => { replace_contents(fd, content)?; codemode.Reply.value("null") }
-        .Edit { old, new, all } => {
-            let text = contents(fd)?
-            let n = occurrences(text, old, all)?
-            if new.len() > old.len() && n > MAX_FILE_BYTES.saturating_sub(text.len()) / (new.len() - old.len()) { fail Refused { message: "edit too large" } }
-            let body = std.text.replace(text, old, new)
-            if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || t.file != .Some(std.sys.Fs.stat_fd(fd)?) { fail Refused { message: "edit interrupted" } }
-            replace_contents(fd, body)?
-            codemode.Reply.value("$n")
-        }
-        .Shell { .. } => fail Refused { message: "invalid operation" }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if r.action is .Read { offset, limit } {
+        let text = select_lines(contents(fd)?, offset, limit)
+        std.sys.Fs.close_quiet(move fd)
+        return (codemode.Reply.text(text), .Completed)
     }
-    (reply, .Completed)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let original = snapshot(fd)?
+    let body = ""
+    let value = "null"
+    if r.action is .Edit { old, new, all } {
+        let text = original.to_str() catch { std.Malformed { .. } => fail Refused { message: "not UTF-8 text" } }
+        let n = occurrences(text, old, all)?
+        if new.len() > old.len() && n > MAX_FILE_BYTES.saturating_sub(text.len()) / (new.len() - old.len()) { fail Refused { message: "edit too large" } }
+        body = std.text.replace(text, old, new)
+        value = "$n"
+    } else if r.action is .Write { content } { body = content.clone() }
+    if t.file.is_some() && (cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || t.file != .Some(std.sys.Fs.stat_fd(fd)?)) {
+        fail Refused { message: "replacement interrupted" }
+    }
+    let status = replace_contents(move fd, original.view_of(), body, t.file.is_some())
+    let reply = match status {
+        .Completed => codemode.Reply.value(value)
+        .Failed => codemode.Reply.error("Replacement failed; original bytes restored")
+        _ => codemode.Reply.error("Write completion unknown; inspect file before retrying")
+    }
+    (reply, status)
 }
 
 priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut m: magi.core.Meter,

@@ -178,6 +178,30 @@ class Integrity(unittest.TestCase):
         self.assertEqual(target.stat().st_size, 8)
         self.assertEqual(target.read_text(), 'original')
 
+    def test_regression_partial_edit(self):
+        target = self.root/'source'
+        target.write_text('replace')
+        self.run_fixture(code="try{edit('source','replace','x'.repeat(32768))}catch(e){return String(e)}", file_limit=8192)
+        self.assertEqual(target.read_text(), 'replace')
+        self.assertIn('original bytes restored', str(self.events()))
+
+    def test_regression_failed_rollback(self):
+        target = self.root/'source'
+        target.write_bytes(b'a'*16384)
+        self.run_fixture(code="try{write('source','x'.repeat(32768))}catch(e){return String(e)}", file_limit=8192)
+        self.assertIn('completion unknown', str(self.events()))
+        outcome, = [r['ToolOutcome'] for r in self.events() if 'ToolOutcome' in r]
+        self.assertIn('Unknown', str(outcome['status']))
+
+    def test_regression_bound_binary_replacement(self):
+        target = self.root/'source'
+        target.write_bytes(bytes(range(256)))
+        target.chmod(0o751)
+        before = target.stat()
+        self.run_fixture(code="write('source','abc')")
+        self.assertEqual(target.read_text(), 'abc')
+        self.assertEqual((before.st_ino, before.st_mode), (target.stat().st_ino, target.stat().st_mode))
+
     def test_regression_unrelated_saves(self):
         other = self.root/'elsewhere'
         other.mkdir()
