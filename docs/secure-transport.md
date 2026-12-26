@@ -66,7 +66,7 @@ is no experimental TLS retry. Callers are in packages/codex unless noted.
 | app.sign_in -> start_login, OS launcher | Browser to https://auth.openai.com/oauth/authorize via macOS Launch Services. Public client ID, random state and S256 challenge; no verifier. Browser owns navigation, cookies and trust. | URL intentionally visible and copyable. No shell, no app-supplied argv. Manual open if launch fails. Synthetic flow only. |
 | finish_login or finish_pasted, formerly reusable challenge | GET /auth/callback at 127.0.0.1:1455. Registered redirect uses localhost. Code and matching state required. Pasted address only via package API. | 180 s listener, 2 s per head within that limit, 16 KiB; Stop closes it. Linear challenge consumed once. test_login, test_cancel_listener. |
 | redeem -> post_form | POST https://auth.openai.com/oauth/token with code, verifier, client ID and redirect. No bearer. | Standard budget below; no automatic replay. test_login, test_store_failure, test_ambiguous_exchange. |
-| fresh_tokens -> post_form | Same endpoint with refresh token and client ID. Expiry within 60 s or rejected access triggers locked re-read. | Standard budget plus cancellable lock acquisition up to 60 s. No token request retry. test_concurrent_rotation, test_ambiguous_refresh. |
+| locked_tokens -> post_form | Same endpoint with refresh token and client ID. Expiry within 60 s or rejected access triggers a locked re-read and a private recovery marker before POST. | Standard budget plus cancellable lock acquisition up to 60 s. No automatic replay of an uncertain generation. test_concurrent_rotation, test_recovery_restart, test_recovery_waiter. |
 | app.ask_offers -> models | GET https://chatgpt.com/backend-api/codex/models?client_version=0.177.3 with bearer and account ID. | Standard budget, one 401 recovery. test_models, test_stop_models, test_model_limits. |
 | app.Codex -> respond | POST https://chatgpt.com/backend-api/codex/responses with bearer, account, thread, model, instructions, history and tool results. | Streaming budget and application retries below. test_delta, test_mixed_retries, test_replay, test_privacy. |
 
@@ -139,11 +139,53 @@ malformed replies are terminal. Abrupt transport EOF can retry, never as success
 The fixture verifies one accepted effect after a replaced partial call, usage,
 two reloads and subsequent model input. No general exactly-once guarantee.
 
-Login holds the private store lock through exchange or discard. Refresh
-rechecks after acquiring it and rejects a changed account in the response.
-Atomic 0600 replacement; sign-out reports contention rather than racing a write.
-A lost token response or failed save can require a new login. No provider error
-body in Failure.text. Trust errors suggest clock, hostname or network checks;
+## Credential continuity and recovery
+
+One Responses or discovery call pins the account and login at first selection,
+before waiting for refresh. Every explicit login creates a new random local
+login stamp, even for the same account. Legacy files default to an empty stamp.
+Rotation retains the stamp. A caller checks both values before using a fast
+replacement, after acquiring the lock and on every retry, including after
+backoff. A changed login or sign-out stops that call. A later explicit request
+can use the new login and the existing conversation. There is no permanent
+session binding. The lock does not cover a stream. A change after selection
+cannot retract an in-flight request, but it cannot change its headers either.
+
+Login holds the private store lock through exchange or discard. Sign-out
+removes the store, including a recovery marker, or reports contention.
+Cooperating processes use the same path and lock. Use a private local directory
+and upgrade all clients together. Old writers, hostile processes, restored
+backups and storage that ignores locks or flushes are outside this guarantee.
+
+1. Ready: under the lock, re-read the file. Reuse a usable replacement for
+   the original login. Otherwise keep the refresh credential in memory only.
+2. Pending: replace the file with just the original account and login stamp.
+   No access or refresh credential remains in this record. If publication or
+   sync fails, do not POST. Readers who see pending wait for the lock and
+   re-read. If still pending, require explicit login. The instantaneous status
+   reports no usable sign-in during this interval.
+3. Send once. Only a complete, successful reply with the original account can
+   replace pending with ready. An omitted refresh field authorizes retaining
+   the old value; a present null, empty or non-string value does not. A rotated
+   generation or a confirmed continuation can later refresh normally.
+4. An interrupted, refused, malformed or foreign reply, or failure to publish
+   the replacement, leaves pending. No rollback or delayed cleanup writes.
+   A crash after publishing pending but before sending also requires login.
+   Cancellation before staging leaves ready intact. Once staged, even a local
+   transport or trust failure can cost a login: the caller does not infer
+   non-delivery from cancellation, timeout or EOF. Successful explicit login
+   replaces pending. Even a delayed same-account 401 cannot use that login.
+
+Each publication uses an exclusive sibling (0600 less umask), stable file
+sync, close, atomic rename and parent directory sync. Rename commits visibility.
+A directory-sync error after rename reports a storage failure but cannot undo
+publication: the new complete record may already be visible. In particular,
+the marker must pass both syncs before any POST. Process death can strand a
+private staging file, never read for recovery. No secret journal, secure erase,
+power-loss test or guarantee against filesystem rollback. Sign-out is a locked
+unlink, not a guarantee of durable erasure.
+
+No provider error body in Failure.text. Trust errors suggest clock, hostname or network checks;
 missing transport suggests checking OpenSSL and roots. Settings and local sessions
 remain available. Normal prompts, model text and tool data are not sanitized.
 
@@ -153,7 +195,14 @@ Follow [development](development.md). Run python3 -B scripts/check-https.py -v
 on the release integrity executable. Python ssl serves disposable certificates
 issued with Homebrew openssl; leave loopback 1455 free. No user trust changes,
 accounts or debug logs. Missing backend, fixture or empty selection fails the lane.
-On macOS 27.0.1 arm64 with OpenSSL 4.1.1: 33 HTTPS and 90 original native cases
+MemFs tests cover legacy decoding, typed transitions and failed staging at both
+writes. Native test_account_* and test_recovery_* cases use independent processes,
+loopback barriers and bounded lock-descriptor observation with macOS lsof.
+Run as an ordinary user: two cases deny directory writes before or after POST.
+They check header pairs and count generations in memory; no private payloads
+belong in logs. A killed process tests restart, not sudden power loss.
+
+On macOS 27.0.1 arm64 with OpenSSL 4.1.1: 49 HTTPS and 90 original native cases
 passed. One run measured 12.0 ms to first delta before final release and 50.7 ms
 from Stop to observed disconnect. Twelve turns on one engine left zero active
 server handlers. These are local observations, not service targets or proof of

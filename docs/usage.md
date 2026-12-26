@@ -9,6 +9,10 @@ Enter `/login` and submit it. magi-code opens the ChatGPT sign-in page in your b
 
 `/logout` deletes the saved sign-in. Stop any active sign-in or refresh before retrying a busy sign-out. Keep the browser address and clipboard private. Do not paste a callback into a prompt.
 
+If the account changed, check the active account and conversation before sending again. A new request can send prior conversation history to that account. Use `/new` to start without it. Signing in does not resend a failed prompt or clear a draft.
+
+If refresh was not confirmed, let any active refresh finish. Otherwise use `/login`. An interrupted refresh can require sign-in even if you pressed Stop or no data reached the server. If storage failed, check directory permissions and free space first. Do not restore an old token file. `/logout` also clears pending recovery state.
+
 If secure transport is unavailable, history and local settings still work. Check the [OpenSSL installation and system roots](secure-transport.md). For certificate failures, check the clock and network. Do not disable verification. No proxy support.
 
 ## Give it work
@@ -137,7 +141,7 @@ Monotonic turn time includes retries, backoff, approvals and operations. Retries
 
 | Path | Content |
 | --- | --- |
-| `~/.magi-code-blood/auth.json` | Sign-in tokens, readable only by you |
+| `~/.magi-code-blood/auth.json` | Private sign-in tokens or pending refresh state |
 | `~/.magi-code-blood/settings.json` | Model, effort, skills, global and workspace execution controls |
 | `~/.magi-code-blood/sessions/*.jsonl` | One file for each session |
 
