@@ -190,7 +190,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             status = pair.1
             if r.access == .Shell {
                 m.charge_shell(elapsed)
-                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { .Cancelled } }
+                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { Approval.interruption() ?? .Cancelled } }
             }
         }
     }

@@ -19,12 +19,13 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     listener.listen()
     with external.open() as source:
+        identity = f'{ws.stat().st_dev}:0:{ws.stat().st_ino}:{ws}'
         def run(cmd, success):
-            result = subprocess.run([exe, '--magi-seatbelt', ws, cmd], cwd=ws, timeout=5,
+            result = subprocess.run([exe, '--magi-seatbelt', identity, cmd], cwd=ws, timeout=5,
                                     pass_fds=(source.fileno(),), stdin=subprocess.DEVNULL,
                                     capture_output=True, env=dict(HOME=str(root/'home'),
                                     MAGI_CODE_BLOOD_HOME=str(root/'state'), TEST_PRIVATE='synthetic'))
-            assert result.stdout.startswith(b'!'), (cmd, result.stderr[:180])
+            assert result.stdout.startswith(b'!'), (cmd, result.returncode, result.stderr[:180])
             assert (result.returncode == 0) == success, (cmd, result.returncode, result.stderr[:180])
             return result.stdout[1:]
         run('printf inside > new', True)

@@ -6,6 +6,9 @@ pub fn backend(cwd: str, home: str) -> magi.core.Backend needs { std.sys.Fs, std
     let .Ok(data) = try std.sys.Fs.resolve(home) else { return .Unverified }
     let .Ok(root) = try std.sys.Fs.resolve(cwd) else { return .Unverified }
     if root != cwd || root == "/" || root.len() > 4096 { return .Unverified }
+    for dir in ["/System/Library", "/usr/lib", "/usr/bin", "/bin"] {
+        if data == dir || data.starts_with("$dir/") { return .Unverified }
+    }
     let .Ok(program) = try std.sys.Process.self_path() else { return .Unverified }
     let .Ok(binary) = try std.sys.Fs.resolve(program) else { return .Unverified }
     let .Ok(project) = try std.sys.Fs.stat(root) else { return .Unverified }
@@ -29,7 +32,7 @@ pub const FILE_WORKER: str = "--magi-file"
 priv const SANDBOX: str = "/usr/bin/sandbox-exec"
 
 // Policy is constant. Neither path nor shell input is interpolated into SBPL.
-priv const PROFILE: str = "(version 1)(deny default)(import \"system.sb\")(allow process-exec)(allow sysctl-read)(allow file-read-metadata)(allow file-read* file-map-executable (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/System\") (subpath \"/usr/lib\") (literal (param \"PROGRAM\")))(deny network*)(deny mach-lookup)(deny process-fork)(deny file-write*)(allow file-read* file-write* (subpath (param \"ROOT\")))"
+priv const PROFILE: str = "(version 1)(deny default)(import \"system.sb\")(allow process-exec)(allow sysctl-read)(allow file-read-metadata)(allow file-read* file-map-executable (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (literal (param \"PROGRAM\")))(deny network*)(deny mach-lookup)(deny process-fork)(deny file-write*)(allow file-read* file-write* (subpath (param \"ROOT\")))"
 
 /// Darwin sys/spawn.h. Replace this fresh launcher, never the application.
 priv const SETEXEC: i16 = 0x0040
@@ -39,7 +42,8 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
     if !(std.os.target() is .MacOs) { return 125 }
     let .Ok(program) = try std.sys.Process.self_path() else { return 125 }
     let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return 125 }
-    if cwd == "/" || cwd != (std.sys.Env.arg(1) ?? "") { return 125 }
+    let .Ok(st) = try std.sys.Fs.stat(cwd) else { return 125 }
+    if cwd == "/" || "${st.dev}:${st.inode_hi}:${st.inode}:$cwd" != (std.sys.Env.arg(1) ?? "") { return 125 }
     let args: Vec<str> = [SANDBOX.clone(), "-D", "ROOT=$cwd", "-D", "PROGRAM=$program", "-p", PROFILE.clone()]
     if std.sys.Env.arg(2) is .Some(command) {
         args.push("/bin/bash")

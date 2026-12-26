@@ -305,6 +305,29 @@ class Integrity(unittest.TestCase):
         self.assertIn('new', next(e['Returned']['output'] for e in events if 'Returned' in e))
         self.counts(2)
 
+    def test_isolation_linked_context(self):
+        a, project, file = self.isolated([self.operation("return read('source')"), (200, FINAL)])
+        (project/'source').write_text('ok')
+        private = self.root/'state/private'
+        private.write_text('outside-marker')
+        (project/'AGENTS.md').symlink_to(private)
+        skill = self.root/'state/skills/secret'
+        skill.mkdir(parents=True)
+        (skill/'SKILL.md').write_text('---\nname: secret\ndescription: outside-marker\n---\n')
+        (project/'.agents/skills').rmdir()
+        (project/'.agents/skills').symlink_to(skill.parent)
+        self.check_actor(a, 'send', 'done')
+        self.assertNotIn('outside-marker', str(self.requests))
+
+    def test_isolation_budget(self):
+        code = "write('one','🩸'.repeat(50000));write('two','no')"
+        a, project, file = self.isolated([self.operation(code)])
+        self.check_actor(a, 'set session workspace', 'ok workspace')
+        self.check_actor(a, 'set session 4 1', 'ok workspace 1')
+        self.check_actor(a, 'send', 'Budget: File mutations limit 1')
+        self.assertEqual((project/'one').read_text(), '🩸'*50000)
+        self.assertFalse((project/'two').exists())
+
     def test_isolation_outcome(self):
         self.outcome_history('outcome-isolated', "edit('source','ab','abb')", 'Completed', 'ab', 'abb')
 
@@ -444,7 +467,12 @@ class Integrity(unittest.TestCase):
         self.until(lambda: marker.exists() and marker.read_text().strip())
         pid = int(marker.read_text())
         started = time.monotonic()
-        if action == 'close':
+        if action == 'remote':
+            b = self.actor()
+            check(b, 'set global direct', 'ok')
+            check(a, 'wait', 'cancelled')
+            check(a, 'send', 'rejected')
+        elif action == 'close':
             a.stdin.close()
             self.assertEqual(a.wait(timeout=3), 0)
         else:
@@ -469,6 +497,9 @@ class Integrity(unittest.TestCase):
 
     def test_isolation_active_switch(self):
         self.lifecycle('open B','Switched')
+
+    def test_isolation_remote(self):
+        self.lifecycle('remote','Invalidated')
 
     def test_isolation_close(self):
         self.lifecycle('close','Disconnected')

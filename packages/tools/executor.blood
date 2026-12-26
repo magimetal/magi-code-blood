@@ -60,7 +60,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     let cmd = std.sys.command(program)
     cmd.env = .Some([])
     cmd.cwd = cwd.clone()
-    cmd.args = [LAUNCH.clone(), cwd.clone()]
+    cmd.args = [LAUNCH.clone(), m.controls.identity.clone()]
     if name == "bash" {
         let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Refused, { t => trace(t) }) }
         let .Ok(command) = try text_arg(values, 0, "command") else { return rejected(name, .Refused, { t => trace(t) }) }
