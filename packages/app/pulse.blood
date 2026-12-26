@@ -2,7 +2,7 @@ namespace magi.app
 
 /// Scalar events only. Live roots supply no clock, output or storage here.
 @derive(Copy)
-pub enum Pulse { Tick, Wake, BeginDraw, Draw, Enqueue, Start, Delivery, Job, Counted, Diff, Poll, Watch }
+pub enum Pulse { Tick, Wake, BeginDraw, Draw, Enqueue, Start, Delivery, Destination, Job, Counted, Diff, Poll, Watch }
 
 pub shareable service Observer {
     fn mark(point: Pulse, value: u64);
@@ -15,6 +15,7 @@ pub layer Quiet: Observer {
 pub fn observe_beat(beat: Beat) needs { Observer } {
     if beat is .Tick { Observer.mark(.Tick, 0) }
     if beat is .Signal { signal: .Context { revision, .. } } { Observer.mark(.Delivery, revision) }
+    if beat is .Signal { signal: .Destination { serial, .. } } { Observer.mark(.Destination, serial) }
     Observer.mark(.Wake, 0)
 }
 

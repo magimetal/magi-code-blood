@@ -466,6 +466,11 @@ def journey(root, server, trap, mode, case, duration=0):
         skill.mkdir(parents=True, exist_ok=True)
         (skill/'SKILL.md').write_text('---\nname: example\ndescription: SKILL_FIXTURE\n---\nNO_BODY')
         replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
+    if case == 'grant':
+        read = F['call']('remember', "return read('src')")
+        replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
+    if case == 'restore':
+        replies += [(TOKEN, HTTPS['TOKEN']), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
     if case == 'manual':
         replies += [(REPLY, F['stream'](F['call']('edit', "return edit('src','old','new')"),
@@ -561,7 +566,12 @@ def journey(root, server, trap, mode, case, duration=0):
                 opened = time.monotonic()
                 wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
                 chosen = time.monotonic()
-                wait('draft restored', lambda: re.search(rb'bytes:6 [^\n]*counted:true [^\n]*history:true', buf), b'\rfrom-B')
+                if i == 0:
+                    wait('hold destination', lambda: b'ack-held' in buf, b'\r')
+                wait('draft restored', lambda: re.search(rb'bytes:6 [^\n]*counted:true [^\n]*history:true', buf),
+                     b'from-B' if i == 0 else b'\rfrom-B')
+                if i == 0:
+                    require(b'ack-released' in buf, 'destination arrived before draft')
                 print(json.dumps(dict(mode=mode, scenario='switch', iteration=i,
                                       new_ms=round((opened-start)*1000, 2),
                                       restored_ms=round((time.monotonic()-chosen)*1000, 2))))
@@ -599,6 +609,47 @@ def journey(root, server, trap, mode, case, duration=0):
                     keys = b''
             wait('dismiss decision', lambda: b'review:0 ' in buf and b'running:false' in buf, keys)
             require(source.read_text() == expected, 'invalidated write')
+        elif case == 'restore':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            settings = root/'state/settings.json'
+            original = settings.read_bytes()
+            settings.write_bytes(b'{')
+            wait('reject', lambda: re.search(rb'bytes:0 open:false waiting:0 running:false [^\n]*unavailable:true', buf), b'hold-me\r')
+            settings.write_bytes(original)
+            wait('restored draft', lambda: b'bytes:7 open:false waiting:0 running:false counted:true' in buf, b'/restore \r')
+            require(len(server.seen) == 2, 'dispatched refused draft')
+            store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
+                                             expires_at_ms=1, account_id='synthetic-account')))
+            wait('refresh after restore', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\r')
+            require(server.seen[-1][1].count(b'hold-me') == 1, 'restored draft ownership')
+        elif case == 'grant':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('read proposal', lambda: b'review:1 ' in buf, b'read\r')
+            wait('remember read', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf), b'\x12\x07')
+            wait('read draft', lambda: re.search(rb'cursor:13 estimate:[1-9]', buf), b'watched draft')
+            before = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
+            wait('skills', lambda: b'pick:settings bytes:13' in buf, b'\x1b[44;5u' if mode == 'terminal' else b'\x1d')
+            wait('permission buttons', lambda: b'permissions:true' in buf, b'\t')
+            if mode == 'terminal':
+                # Assert button present before SGR click in fixed 120x40 PTY.
+                wait_for = time.monotonic()+.4
+                previous_frame = bytes(buf)
+                wait('layout', lambda: time.monotonic() >= wait_for)
+                frame = previous_frame + bytes(buf)
+                pos = frame.find(b'Ctrl-X Revoke')
+                require(pos >= 0, 'no revoke button')
+            keys = b'\x1b[<0;36;26M\x1b[<0;36;26m' if mode == 'terminal' else b'\x1e'
+            wait('pointer revoke', lambda: b'grants:0' in buf and b'@m:Delivery:' in buf, keys)
+            wait('dismiss grant', lambda: b'pick:none bytes:13' in buf, b'\x1b')
+            settings = root/'state/settings.json'
+            original = settings.read_bytes()
+            settings.write_bytes(b'{')
+            wait('pointer invalidation', lambda: b'cursor:13 estimate:0 unavailable:true' in buf)
+            settings.write_bytes(json.dumps(dict(json.loads(original), effort='high')).encode())
+            wait('pointer recovery', lambda: re.search(rb'grants:0 offset:0 cursor:13 estimate:[1-9]', buf))
+            after = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
+            require(before != after and snapshot(mode, 'pointer', buf)['Delivery'] == 1, 'pointer rearm')
+            require(len(server.seen) == 4, 'pointer dispatch')
         elif case == 'logout':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
             wait('signed out', lambda: b'signed:false' in buf and not store.exists(), b'/logout \r')
@@ -628,7 +679,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 require(snapshot(mode, 'inspect', buf)['Diff'] == 1, 'missing comparison')
             wait('pending next', lambda: b'offset:1 ' in buf, down)
             require(snapshot(mode, 'navigate', buf)['Diff'] == 0, 'recomputed patch')
-            wait('denied', lambda: len(server.seen) == 4, b'\x19\x1b')
+            wait('denied', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\x19\x1b')
             decision(3, b'second\r')
             decision(4, b'\x12\x19')
             wait('approved', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x19\x12\x19')
@@ -727,6 +778,8 @@ def main():
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
+                    journey(root, server, trap, mode, 'restore')
+                    journey(root, server, trap, mode, 'grant')
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
