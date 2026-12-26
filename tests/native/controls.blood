@@ -1,0 +1,77 @@
+namespace integrity
+
+/// Single request / single response barrier. Only the independent watchdog writes stdin.
+priv fn report(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let stage = magi.app.Stage.new(1, 0)
+    let controls = magi.core.Controls {}
+    let last: u64 = 0
+    let pending = "start"
+    loop {
+        if pending.is_empty() {
+            let raw = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut raw)? == 0 { return true }
+            let msg = (raw.to_str() ?? "").trim()
+            pending = msg.clone()
+            if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
+            else if msg == "new" { engine.send(.New) }
+            else if msg == "send" { engine.send(.Send { text: "go" }) }
+            else if msg == "allow" { stage.control(engine, .Once, last) }
+            else if msg == "deny" { stage.control(engine, .Deny, last) }
+            else if msg == "remember" { stage.control(engine, .Remember, last) }
+            else if msg == "revoke" { engine.send(.Revoke) }
+            else if msg == "stop" { engine.send(.Stop); engine.send(.Decide { id: last, answer: .Once }) }
+            else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
+            else if msg == "wait" {}
+            else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
+            else if msg == "quit" { return true }
+            else if msg.starts_with("set ") {
+                let parts = msg.split(" ")
+                if parts.len() < 3 { return false }
+                let scope: magi.core.Scope = match parts[1] { "global" => .Global, "workspace" => .Workspace, _ => .Session }
+                let draft = controls.at(scope).to_owned()
+                let permissions = parts.len() == 3
+                if permissions {
+                    draft.permissions.clear()
+                    if parts[2] == "askread" { draft.set_rule(.Read, .Ask) }
+                    else if parts[2] != "reset" { for k in magi.core.accesses() { draft.set_rule(k, magi.core.preset(parts[2], k)) } }
+                } else {
+                    let index = std.num.parse_u64(parts[2]) ?? 8
+                    if index >= 8 { return false }
+                    draft.set_limit(magi.core.limits()[index], std.num.parse_u64(parts[3]) ?? 0)
+                }
+                engine.send(.Configure { scope, draft, permissions, revision: controls.revision })
+                if stage.review_id() != 0 && !permissions { pending = ""; report("queued")?; continue }
+                if permissions { engine.send(.Decide { id: last, answer: .Once }) }
+            } else { return false }
+        }
+        let .Ok(signal) = signals.recv_timeout(8_000_000_000) else { return false }
+        stage.hear(.Signal { signal: signal.clone() })
+        let response = match signal {
+            .ControlsChanged { controls: c, error, ack } => {
+                controls = c.clone()
+                if ack && !pending.starts_with("set ") && pending != "wait" { continue }
+                if error.is_empty() { "ok ${c.profile()} ${c.limit(.Mutations).0}" } else { "conflict" }
+            }
+            .Destination { error, .. } => {
+                if !error.is_empty() { "busy" } else { continue }
+            }
+            .SkillDirs { saved: true, .. } => "saved"
+            .SkillDirsFailed { .. } => "conflict"
+            .Grants { .. } if pending == "revoke" => "revoked"
+            .Review { proposal } => { last = proposal.id; "review ${proposal.operation}" }
+            .Fact { event: .TurnEnded { end } } => {
+                if pending.starts_with("set ") || pending.starts_with("open ") || pending == "new" { continue }
+                match end { .Done => "done", .Cancelled => "cancelled", .Failed { message } => message.clone() }
+            }
+            .Rejected { .. } => "rejected"
+            .Unsaved { .. } => "unsaved"
+            _ => continue
+        }
+        report(response)?
+        pending = ""
+    }
+}
