@@ -39,7 +39,7 @@ Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without su
 
 **Before using an existing session:** older binaries cannot read a session after its first checkpoint, including an automatic one. Keep a protected backup if you need to go back. Compaction does not delete local data. Tool results, user input and usage remain in the session file.
 
-Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels. Enter applies the proposed view; R restores the original view. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. An optional second pass removes repeated assistant lines. No model writes summaries.
+Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels. Enter applies the proposed view; R restores the original view. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
 
 After a local size refusal before dispatch, use `/restore` for the oldest unsent prompt. Shorten it, reduce project rules or start `/new`. After tool work, inspect effects before continuing; do not repeat an edit blindly. A provider context refusal ends the turn. On a storage failure, `/save` retries storage only. Review a changed preview before applying again.
 

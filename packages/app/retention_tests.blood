@@ -53,13 +53,15 @@ test "late counts cannot cross draft changes or session switches" {
     assert s.scene.status.is_empty() && s.input.text() == "🩸more"
 }
 
-test "extractive summary keeps every unique line and failed output" {
-    let summary = extract("Decision: wait\n".repeat(1000))
-    assert summary.contains("Decision: wait") && summary.len() < 200
+test "legacy repeated-line checkpoints never alter assistant content" {
     let events = long_turns(5)
     events[4] = .Returned { id: "call0", output: "denied".repeat(500), ok: false }
     events[5] = .Said { role: .Assistant, text: "unresolved\n".repeat(200) }
-    let items = selected_items(events, View { cut: eligible(events), summarize: true })
+    let original = events.clone()
+    let point = checkpoint(events, "test", "model", eligible(events), true)
+    events.push(.Checkpoint { point })
+    assert active_view(events, "test", "model").cut == 0
+    let items = selected_items(original, View { cut: eligible(original) })
     assert items[2] is .Output { text, .. } && text.len() == 3000
     assert items[3] is .Assistant { text } && text == "unresolved\n".repeat(200)
 }

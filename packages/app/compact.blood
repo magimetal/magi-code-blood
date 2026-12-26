@@ -7,7 +7,6 @@ priv fn explain(decision: Plan) -> str {
         .Unavailable => "Tokenizer unavailable."
         .Oversized => "Too large. Shorten input or rules, or use /new."
         .Results => "Replace bulky successes in [0, ${decision.selected.cut}) with references."
-        .Extract => "Reduce results and repeated lines in [0, ${decision.selected.cut})."
     }
 }
 
@@ -26,10 +25,10 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, counter: Counter, 
         if active_view(desk.history, desk.id, choice.model).cut == 0 { return "Already using original history." }
     } else {
         let result = plan(counter, choice, rules, desk.id, desk.history, "", true, window_for(choice.model))
-        if result.reason != .Results && result.reason != .Extract { return explain(result) }
+        if result.reason != .Results { return explain(result) }
         selected = result.selected
     }
-    let point = checkpoint(desk.history, desk.id, choice.model, selected.cut, selected.summarize)
+    let point = checkpoint(desk.history, desk.id, choice.model, selected.cut, false)
     let .Ok(current) = try checked_settings(setup) else { return stale }
     if settings != current || instructions(desk.cwd, setup.user_home, current) != rules { return stale }
     if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.switching || g.closing }) { return "Stopped. View unchanged." }

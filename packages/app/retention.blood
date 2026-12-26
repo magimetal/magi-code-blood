@@ -1,7 +1,7 @@
 namespace magi.app
 
 @derive(Copy, Eq)
-priv struct View { cut: u64 = 0, summarize: bool = false }
+priv struct View { cut: u64 = 0 }
 
 /// Prefix ends after a closed turn; always keep three completed turns and
 /// everything newer. Refuse cuts across incomplete or misordered groups.
@@ -65,21 +65,6 @@ priv fn omitted(index: u64, text: str) -> str {
     "{\"context_omission\":\"Historical successful tool result. Original retained locally. Inspect before relying on it.\",\"source_event\":$index,\"original_bytes\":${text.len()}}"
 }
 
-/// Extractive second pass: collapse only consecutive *identical* lines.
-/// Never guess which unique decisions or outstanding questions may be lost.
-priv fn extract(text: str) -> str {
-    if text.len() < 512 { return text.clone() }
-    let lines: Vec<str> = []
-    let count: u64 = 0
-    for line in text.split_views("\n") {
-        if !lines.is_empty() && lines[lines.len()-1] == line { count += 1; continue }
-        lines.push(line.to_owned())
-    }
-    if count == 0 { return text.clone() }
-    let result = "[Historical excerpt: $count repeated lines omitted]\n${std.text.join(lines, "\n")}"
-    if result.len() < text.len() { result } else { text.clone() }
-}
-
 priv fn prefix_digest(history: [magi.core.Event]) -> str {
     let hash = std.hash.Blake3.new()
     for event in history { hash.update(std.json.encode(event)); hash.update("\n") }
@@ -95,13 +80,13 @@ priv fn active_view(history: [magi.core.Event], session: str, model: str) -> Vie
     while i > 0 {
         i -= 1
         let .Checkpoint { point } = history[i] else { continue }
-        if point.version != 1 || point.prefix != i || point.session != session || i == 0 { continue }
+        if point.version != 1 || point.summarize || point.prefix != i || point.session != session || i == 0 { continue }
         if !(history[0] is .Opened { id, .. } && id == session) { continue }
         if point.cut != 0 && point.model != model { continue }
         if point.digest != prefix_digest(history[..i]) { continue }
         if point.cut == 0 && !point.summarize { return View {} }
         if point.model == model && point.cut > 0 && point.cut == eligible(history[..i]) {
-            return View { cut: point.cut, summarize: point.summarize }
+            return View { cut: point.cut }
         }
     }
     View {}
@@ -110,7 +95,7 @@ priv fn active_view(history: [magi.core.Event], session: str, model: str) -> Vie
 priv fn fits(w: Window, n: u64) -> bool { !w.mapped || w.capacity == 0 || n <= usable_input(w) }
 
 @derive(Copy, Eq)
-priv enum Reason { Original, Results, Extract, Oversized, Invalid, Unavailable }
+priv enum Reason { Original, Results, Oversized, Invalid, Unavailable }
 
 priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
 
@@ -124,18 +109,14 @@ priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history
     let room = usable_input(w)
     if !manual && (!w.mapped || w.capacity == 0 || before.next < room * 9 / 10) { return answer }
     let cut = eligible(history)
-    if cut > 0 {
-        for summarize in [false, true] {
-            let selected = View { cut, summarize: summarize || current.summarize }
-            if selected == current || selected == answer.selected { continue }
-            let smaller = projection(choice, rules, session, history, draft, selected)
-            let cost = estimate(counter, move smaller, draft, w)
-            if cost.bytes < answer.cost.bytes && cost.next.saturating_add(32) < answer.cost.next {
-                answer.cost = cost
-                answer.selected = selected
-                answer.reason = if selected.summarize { .Extract } else { .Results }
-                if !manual && answer.cost.next <= room * 3 / 4 { break }
-            }
+    if cut > current.cut {
+        let selected = View { cut }
+        let smaller = projection(choice, rules, session, history, draft, selected)
+        let cost = estimate(counter, move smaller, draft, w)
+        if cost.quality != .Unavailable && cost.bytes < before.bytes && cost.next.saturating_add(32) < before.next {
+            answer.cost = cost
+            answer.selected = selected
+            answer.reason = .Results
         }
     }
     if !manual && !fits(w, answer.cost.next) { answer.reason = .Oversized }

@@ -660,6 +660,52 @@ class HTTPS(unittest.TestCase):
         self.assertTrue(path.read_bytes().startswith(saved))
         self.assertEqual(self.connections, 3)
 
+    def repeated(self, size):
+        path = self.history(6, size)
+        text = ('if ok:\r\n    for k in keys:\r\n' + '        step(k)  \r\n'*80 +
+                '\nrun twice 🩸\nrun twice 🩸\n' + 'cmd --again\n'*30 +
+                '{"key":1}\n'*20 + '\n\nintentional\nintentional\n')
+        events = [json.loads(x) for x in path.read_text().splitlines()]
+        events[5]['Said']['text'] = text
+        events.insert(3, dict(Kept=dict(json='{"type":"reasoning","id":"raw1"}')))
+        path.write_text(''.join(json.dumps(x, ensure_ascii=False)+'\n' for x in events))
+        return path, text
+
+    def test_context_repetition(self):
+        path, text = self.repeated(450)
+        self.serve([(200, FINAL)]*3)
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        self.finish_actor(actor)
+        for n in range(2):
+            actor = self.reopen()
+            check(actor, 'send', 'done')
+            items = json.loads(self.requests[-1][1])['input']
+            self.assertTrue(items[4]['content'][0]['text'].encode() == text.encode())
+            self.assertEqual(items[1]['id'], 'raw1')
+            self.assertEqual(items[2]['call_id'], items[3]['call_id'])
+            self.assertTrue('context_omission' in items[3]['output'])
+            self.assertTrue('retain constraint' in items[0]['content'][0]['text'])
+            self.finish_actor(actor)
+        actor = self.reopen()
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'restore', 'Original context')
+        check(actor, 'send', 'done')
+        self.assertNotIn(b'context_omission', self.requests[-1][1][:20000])
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 2)
+
+    def test_context_repetition_only(self):
+        path, _ = self.repeated(1)
+        original = path.read_bytes()
+        self.serve([])
+        actor = self.reopen()
+        self.case.check_actor(actor, 'preview', 'Wire:')
+        self.case.check_actor(actor, 'apply', 'No useful')
+        self.assertTrue(path.read_bytes() == original)
+        self.assertEqual(self.connections, 0)
+
     def test_context_auto(self):
         path = self.history(200, 450)
         prefix = path.read_bytes()

@@ -635,10 +635,10 @@ test "compact stop and workspace switch invalidate pending publication" {
         defer std.sync.Channel.release(move ch)
         let out = ch.sink()
         defer std.sync.Sink.release(move out)
-        // A late, otherwise useful three-pass result must not reach Journal.
+        // A late, otherwise useful result must not reach Journal.
         let counter = Counter { jobs: std.sync.Channel.new(3), results: std.sync.Channel.new(3) }
         defer Counter.release(move counter)
-        for n in [8000u64, 4000u64, 2000u64] {
+        for n in [8000u64, 4000u64] {
             assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
         }
         assert compact(engine, setup, mut desk, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."

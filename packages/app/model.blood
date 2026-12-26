@@ -37,7 +37,7 @@ priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex
                 if after < history.len() && history[after] is .TurnEnded { end } && end != .Done { continue }
                 items.push(.User { text: text.clone() })
             }
-            .Said { role: .Assistant, text } => items.push(.Assistant { text: if reduce && view_plan.summarize { extract(text) } else { text.clone() } })
+            .Said { role: .Assistant, text } => items.push(.Assistant { text: text.clone() })
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
             .Returned { id, output, ok } => {
@@ -96,8 +96,8 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
             .Invalid => fail magi.core.ModelError.Failed { message: "Incomplete or mismatched tool history. Check session before sending." }
             .Oversized => fail magi.core.ModelError.Oversized
             .Unavailable => if w.mapped && w.capacity > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
-            .Results | .Extract => {
-                let point = checkpoint(history, thread, choice.model, decision.selected.cut, decision.selected.summarize)
+            .Results => {
+                let point = checkpoint(history, thread, choice.model, decision.selected.cut, false)
                 if source is .Some(setup) {
                     let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
                     if current.model != choice.model || current.effort != choice.effort ||
