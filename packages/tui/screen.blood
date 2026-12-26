@@ -123,7 +123,8 @@ priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut panel: magi.app.Settin
         padding: .x(1), width: .Percent { percent: 85 }, backdrop_alpha: 160,
     }) { mut v =>
         v.text("SETTINGS", .{ foreground: ink(magi.app.ARTERY), bold: true })
-        v.button("sections", "Skill directories • Tab: Permissions / Budgets", .Click { action: .Tab, id: 0 })
+        v.text("Skill directories • Tab: Permissions / Budgets", .{ foreground: ink(magi.app.BONE), bold: true })
+        v.on_click(.Click { action: .Tab, id: 0 })
         v.text(panel.hint(), .{ foreground: ink(magi.app.ASH), wrap: true, width: .Fill })
         if !panel.error.is_empty() { v.text_untrusted(panel.error, .{ foreground: ink(magi.app.ARTERY), wrap: true, width: .Fill }) }
         tui.text_input(mut v, "skill-dirs", mut panel.input, "No extra directories", tui.TextInputOptions {
@@ -194,9 +195,10 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                 let buttons = s.buttons()
                 let per = std.num.clamp(width / 22, 1u64, 5u64)
                 for row in 0..((buttons.len() + per - 1) / per) {
-                    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                    v.row(tui.Box { gap: 1, width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
                         for i in row * per..std.num.min(row * per + per, buttons.len()) {
-                            v.button("action-$i", buttons[i].label, .Click { action: buttons[i].action, id: s.review_id() })
+                            v.text(buttons[i].label, .{ foreground: ink(magi.app.BONE), background: ink(magi.app.SCAB) })
+                            v.on_click(.Click { action: buttons[i].action, id: s.review_id() })
                         }
                     }
                 }

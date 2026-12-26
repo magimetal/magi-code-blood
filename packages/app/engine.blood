@@ -147,10 +147,12 @@ fn Desk.fresh(cwd: str) -> Desk needs { std.sys.Clock, std.sys.Random } {
 /// The lock name, unlike the journal inode, survives tail repair. Never unlink it.
 priv fn claim(setup: Setup, id: str, fresh: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = magi.core.session_path(setup.sessions(), id)
+    if !(std.os.target() is .MacOs || std.os.target() is .Linux) { fail std.sys.io(.Invalid, path) }
     if id.is_empty() || id.contains("/") || id.contains("\0") { fail std.sys.io(.Invalid, path) }
     let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.nlink != 1 || info.file_id().is_none() { fail std.sys.io(.Invalid, path) }
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     if fresh {
         if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
@@ -305,7 +307,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ConfigureSkills { change } => {
                 let next = settings.clone()
                 apply_skill_change(mut next.skill_policy, change)
-                if (try save_settings(setup, settings, next)) is .Err(_) {
+                if (try save_settings(setup, settings, mut next)) is .Err(_) {
                     tell(out, .SkillChangeFailed { text: CONFLICT.clone() })
                 } else {
                     settings = move next
@@ -315,7 +317,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .SaveSkillDirs { dirs } => {
                 let next = settings.clone()
                 next.skill_dirs = dirs.clone()
-                if (try save_settings(setup, settings, next)) is .Err(_) {
+                if (try save_settings(setup, settings, mut next)) is .Err(_) {
                     tell(out, .SkillDirsFailed { text: CONFLICT.clone() })
                 } else {
                     settings = move next
@@ -342,7 +344,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let next = settings.clone()
                 next.model = wanted.model.clone()
                 next.effort = wanted.effort.clone()
-                if (try save_settings(setup, settings, next)) is .Err(_) {
+                if (try save_settings(setup, settings, mut next)) is .Err(_) {
                     tell(out, .Problem { text: CONFLICT.clone() })
                     continue
                 }
@@ -415,7 +417,7 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
     }
 }
 
-priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
     let finished = std.tasks.CancelSource.new()
@@ -424,15 +426,15 @@ priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, settings: Settings
         let timer = fork {
             if !finished.token().wait_timeout(deadline.saturating_sub(std.sys.Clock.now())) { cancel.cancel() }
         }
-    let path = magi.core.session_path(setup.sessions(), desk.id)
-    provide {
-        magi.core.Journal.File(path)
-        Decisions(_e.gate, out, setup, settings, controls, desk.cwd)
-        magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-        Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
-    } {
-        desk.execute(text, mut meter, cancel, out)
-    }
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        provide {
+            magi.core.Journal.File(path)
+            Decisions(e.gate, out, setup, settings, controls, desk.cwd)
+            magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
+        } {
+            desk.execute(text, mut meter, cancel, out)
+        }
         finished.cancel()
         std.tasks.Task.join_ok(move timer)
     }

@@ -59,7 +59,8 @@ test "settings still load old model preferences and persist skill paths alongsid
         apply_skill_change(mut settings.skill_policy, .Default { enabled: false })
         apply_skill_change(mut settings.skill_policy, .Override { name: "docs", enabled: .Some(true) })
         apply_skill_change(mut settings.skill_policy, .Override { name: "review", enabled: .Some(false) })
-        save_settings(setup, previous, settings)?
+        save_settings(setup, previous, mut settings)?
+        assert settings.generation == 1
         assert checked_settings(setup)? == settings
     }
 }

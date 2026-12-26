@@ -5,7 +5,7 @@ pub enum Section { Skills, Permissions, Budgets }
 
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
-pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, Revoke, Apply, Close, Deny, Once, Remember, Stop }
+pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop }
 
 pub struct Button { pub action: Control, pub label: str }
 
@@ -98,6 +98,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
         return
     }
     if action == .Reset { p.number = .None; p.set_profile("reset"); return }
+    if action == .Grant { p.grant_index = p.grant_index.saturating_add(1); return }
     if action == .Revoke { engine.send(.Revoke); return }
     let permissions = p.section == .Permissions
     if action == .Preset && permissions {
@@ -189,7 +190,10 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
         buttons.push(Button { action: .Change, label: "Right Edit" })
         buttons.push(Button { action: .Inherit, label: "Left Inherit" })
         buttons.push(Button { action: .Reset, label: "Ctrl-R Reset" })
-        if !s.settings.grants.is_empty() { buttons.push(Button { action: .Revoke, label: "Ctrl-G Revoke all" }) }
+        if !s.settings.grants.is_empty() {
+            buttons.push(Button { action: .Grant, label: "Ctrl-N Grants" })
+            buttons.push(Button { action: .Revoke, label: "Ctrl-X Revoke" })
+        }
         buttons.push(Button { action: .Apply, label: if s.settings.confirm { "Ctrl-S Confirm" } else { "Ctrl-S Save" } })
         buttons.push(Button { action: .Close, label: "Esc Close" })
     }
@@ -206,7 +210,7 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         let body = "cwd: ${quoted(r.cwd)}  target: ${quoted(r.target)}"
         let width = std.num.max(1u64, cells)
         let pages = (body.len() + width * 4 - 1) / (width * 4)
-        let page = std.num.min(s.page, pages.saturating_sub(1))
+        let page = s.page % pages
         lines.push("Page ${page + 1}/$pages • ↑↓ inspect")
         for i in 0..4 {
             let start = (page * 4 + i) * width
@@ -233,7 +237,10 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
             for rule in p.preview.at(p.scope).permissions { if rule.key == keys[i] { stored = rule_label(rule.value) } }
             lines.push("$marker ${access_label(keys[i])}: $stored → ${rule_label(value)} · ${scope_label(source)}")
         }
-        if !p.grants.is_empty() { lines.push("Session reads (${p.grants.len()}): ${quoted(p.grants[0])}") }
+        if !p.grants.is_empty() {
+            let i = p.grant_index % p.grants.len()
+            lines.push("Read grant ${i + 1}/${p.grants.len()}: ${quoted(p.grants[i])}")
+        }
     } else {
         lines.push("Effective next turn • value · source")
         let keys = magi.core.limits()

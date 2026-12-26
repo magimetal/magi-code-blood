@@ -29,6 +29,7 @@ pub struct SettingsPanel {
     priv selection: str = ""
     priv number: Option<str> = .None
     priv grants: Vec<str> = []
+    priv grant_index: u64 = 0
 }
 
 pub fn SettingsPanel.hint(p: SettingsPanel) -> str {
@@ -113,6 +114,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
 
 fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
     let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
+    if ctrl && code == 'c' && s.scene.state.running { engine.send(.Stop); return }
     if code == ui.tokens.KEY_ESCAPE || (ctrl && code == 'c') {
         s.scene.picking = .Nothing
         return
@@ -129,7 +131,8 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             'r' if ctrl => .Reset
             'l' if ctrl => .Scope
             'p' if ctrl => .Preset
-            'g' if ctrl => .Revoke
+            'x' if ctrl => .Revoke
+            'n' if ctrl => .Grant
             ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets => {
                 let text = s.settings.number ?? ""
                 s.settings.number = .Some(text[..text.len().saturating_sub(1)].clone())
