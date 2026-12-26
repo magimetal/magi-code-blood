@@ -290,7 +290,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let .Some(source) = e.begin() else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 let message = if lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
-                    else { compact(e, setup, mut desk, counter, ticket, restore, source.token(), out) }
+                    else { compact(e, setup, mut desk, controls, counter, ticket, restore, source.token(), out) }
                 e.rest()
                 tell(out, .Problem { text: message })
                 watching = .None
@@ -552,7 +552,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter, e, .Some(snapshot))
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter, e, .Some(snapshot), controls.clone())
         } {
             desk.execute(text, mut meter, cancel, out)
         }
@@ -630,7 +630,8 @@ test "compact stop and workspace switch invalidate pending publication" {
             history.push(.TurnEnded { end: .Done })
         }
         let desk = Desk { history, id: "test", cwd: "/repo", saved: true }
-        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}))
+        let controls = magi.core.Controls {}
+        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls)
         let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move ch)
         let out = ch.sink()
@@ -641,7 +642,7 @@ test "compact stop and workspace switch invalidate pending publication" {
         for n in [8000u64, 4000u64] {
             assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
         }
-        assert compact(engine, setup, mut desk, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."
+        assert compact(engine, setup, mut desk, controls, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."
         assert desk.history.len() == 17 && desk.pending.is_empty() && ch.try_recv().is_err()
     }
     engine.send(.Stop)

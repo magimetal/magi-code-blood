@@ -344,7 +344,9 @@ pub fn Scene.listing(s: Scene) -> Listing {
     if s.picking == .Model {
         for offer in s.state.models {
             let now = if offer.name == s.state.model { "  (in use)" } else { "" }
-            rows.push("${offer.name}  [${std.text.join(offer.efforts, " ")}]$now")
+            let w = window_for(offer.name)
+            let suffix = if w.evidence == .Unknown { "" } else { " • ${planning_label(w)}" }
+            rows.push("${offer.name}  [${std.text.join(offer.efforts, " ")}]$now$suffix")
         }
         let empty = if s.state.running { "The list comes after this turn." } else { "Asking the server..." }
         return Listing { title: "THE VOICES", hint: "up/down, enter chooses, esc leaves", empty, rows }

@@ -723,10 +723,27 @@ class HTTPS(unittest.TestCase):
         self.assertTrue(self.requests[0][1] == self.requests[1][1])
         doc = json.loads(self.requests[-1][1])
         self.assertTrue(doc['input'][-1]['content'][0]['text'] == 'go')
-        self.assertEqual(self.requests[0][1].count(b'context_omission'), 197)
+        self.assertEqual(self.requests[0][1].count(b'context_omission'), 122)
+        print('stress automatic bytes', len(self.requests[0][1]))
         self.assertEqual(self.requests[0][1].count(b'function_call_output'), 200)
         self.assertEqual(self.requests[0][1].count(b'retain constraint'), 200)
         self.assertEqual(self.requests[0][1].count(b'decision '), 200)
+
+    def test_context_default_local(self):
+        path = self.history(40, 450)
+        self.serve([(200, FINAL)]*2)
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'send', 'done')
+        self.assertFalse(b'context_omission' in self.requests[-1][1])
+        self.finish_actor(actor)
+        policy = [dict(key='Mode', value=2), dict(key='Ceiling', value=30000)]
+        (self.root/'state/settings.json').write_text(json.dumps({'global': dict(context=policy)}))
+        check(self.reopen(), 'send', 'done')
+        self.assertEqual(json.loads(self.requests[-1][1])['model'], 'gpt-6.2-sol')
+        self.assertTrue(b'context_omission' in self.requests[-1][1])
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        self.assertEqual(self.connections, 2)
 
     def refused_prompt(self, responses, turns=1):
         path = self.history(turns, 450)
@@ -780,7 +797,7 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.connections, 2)
 
     def test_context_effect(self):
-        path = self.history(110, 450)
+        path = self.history(100, 450)
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
         original = path.read_bytes()
         script = "bash('echo once >> applied'); console.log('🩸'.repeat(16000))"
@@ -802,7 +819,7 @@ class HTTPS(unittest.TestCase):
         usage = [e['Used'] for e in events[len(original.splitlines()):] if isinstance(e, dict) and 'Used' in e]
         self.assertEqual(len(usage), 3)
         self.assertEqual(usage[0], dict(input=20, cached=15, output=3))
-        self.assertEqual(self.requests[1][1].count(b'context_omission'), 107)
+        self.assertEqual(self.requests[1][1].count(b'context_omission'), 39)
         self.assertTrue(self.requests[1][1] == self.requests[2][1])
         for _, data, _ in self.requests[1:]:
             self.assertEqual(sum(x.get('call_id') == 'effect' and x['type'] == 'function_call_output'
@@ -851,9 +868,9 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), int(expected == 'done'))
 
     def test_context_after_tool(self):
-        self.after_tool(110, 450, 'done')
+        self.after_tool(100, 450, 'done')
         self.assertEqual(self.connections, 2)
-        self.assertEqual(self.requests[1][1].count(b'context_omission'), 107)
+        self.assertEqual(self.requests[1][1].count(b'context_omission'), 39)
         output = json.loads(self.requests[1][1])['input'][-1]
         self.assertEqual(output['call_id'], 'large')
         self.assertEqual(output['output'].count('🩸'), 16000)

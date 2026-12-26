@@ -221,7 +221,7 @@ pub fn main() -> u8 {
                     if url.is_empty() {
                         provide { Script(code) } { exercise(mode, source, out) ?? false }
                     } else {
-                        provide { magi.app.Codex(client, magi.app.Choice {}, "test", "session", counter, direct, .None) } {
+                        provide { magi.app.Codex(client, magi.app.Choice {}, "test", "session", counter, direct, .None, magi.core.Controls {}) } {
                             if mode == "resume" { resume(code, source.token(), out) ?? false }
                             else { exercise(mode, source, out) ?? false }
                         }

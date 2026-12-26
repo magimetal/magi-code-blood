@@ -1,0 +1,52 @@
+namespace magi.core
+
+/// Sparse values use the same scope chain as budgets, never the budget meter.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ContextKey { Mode, Ceiling, Trigger, Target, Reserve, Safety, Recent, Outputs, Minimum }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ContextValue { pub key: ContextKey, pub value: u64 }
+
+pub fn context_keys() -> Vec<ContextKey> {
+    [.Mode, .Ceiling, .Trigger, .Target, .Reserve, .Safety, .Recent, .Outputs, .Minimum]
+}
+
+pub fn ContextKey.initial(k: ContextKey) -> u64 {
+    match k {
+        .Mode | .Ceiling | .Outputs => 0
+        .Trigger => 90
+        .Target => 75
+        .Reserve => 16384
+        .Safety => 8192
+        .Recent => 3
+        .Minimum => 2048
+    }
+}
+
+pub fn ContextKey.maximum(k: ContextKey) -> u64 {
+    match k {
+        .Mode => 2
+        .Outputs => 1
+        .Trigger | .Target => 100
+        .Recent => 1000
+        .Reserve | .Safety => 250000
+        .Ceiling => 1000000
+        .Minimum => 16777216
+    }
+}
+
+pub fn ContextKey.accepts(k: ContextKey, n: u64) -> bool {
+    n <= k.maximum() && (n > 0 || k == .Mode || k == .Outputs)
+}
+
+pub fn Overrides.set_context(mut o: Overrides, key: ContextKey, value: u64) {
+    o.context.retain({ entry => entry.key != key })
+    o.context.push(ContextValue { key, value })
+}
+
+pub fn Controls.context(c: Controls, key: ContextKey) -> (u64, Scope) {
+    for scope in [Scope.Session, Scope.Workspace, Scope.Global] {
+        for entry in c.at(scope).context { if entry.key == key { return (entry.value, scope) } }
+    }
+    (key.initial(), .Default)
+}

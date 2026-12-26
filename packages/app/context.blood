@@ -4,20 +4,80 @@ namespace magi.app
 @derive(Copy, Eq)
 priv enum Quality { Estimate, UnknownEncoding, Opaque, Unavailable }
 
-@derive(Copy)
-priv struct Window { capacity: u64, mapped: bool, reserve: u64 = 16384, safety: u64 = 8192 }
+@derive(Copy, Eq, Show, std.Json)
+priv enum Automatic { Verified, Off, Local }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum Evidence { Catalog, Mapping, Both, Unknown }
+
+// Catalog is the Codex route's nominal context_window, not max_context_window
+// or an API model page. Apply the pinned Codex default effective percent once.
+@derive(Eq, Show, std.Json)
+priv struct Window {
+    capacity: u64
+    mapped: bool
+    evidence: Evidence = .Unknown
+    revision: u64 = 2
+    mode: Automatic = .Verified
+    ceiling: u64 = 0
+    reserve: u64 = 16384
+    safety: u64 = 8192
+    recent: u64 = 3
+    minimum: u64 = 2048
+    preserve: bool = false
+    trigger: u64 = 90
+    target: u64 = 75
+}
 
 priv fn window_for(model: str) -> Window {
     match model {
-        "gpt-5.5" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" => Window { capacity: 272000, mapped: true }
-        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => Window { capacity: 500000, mapped: false }
-        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" => Window { capacity: 272000, mapped: false }
-        "gpt-4o" | "gpt-5" => Window { capacity: 0, mapped: true }
+        "gpt-5.5" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" => Window { capacity: 258400, mapped: true, evidence: .Both }
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => Window { capacity: 475000, mapped: false, evidence: .Catalog }
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" => Window { capacity: 258400, mapped: false, evidence: .Catalog }
+        "gpt-4o" | "gpt-5" => Window { capacity: 0, mapped: true, evidence: .Mapping }
         _ => Window { capacity: 0, mapped: false }
     }
 }
 
-priv fn usable_input(w: Window) -> u64 { w.capacity.saturating_sub(w.reserve).saturating_sub(w.safety) }
+priv fn policy(model: str, c: magi.core.Controls) -> Window {
+    let w = window_for(model)
+    w.mode = match c.context(.Mode).0 { 0 => .Verified, 2 => .Local, _ => .Off }
+    w.ceiling = c.context(.Ceiling).0
+    w.reserve = c.context(.Reserve).0
+    w.safety = c.context(.Safety).0
+    w.recent = c.context(.Recent).0
+    w.minimum = c.context(.Minimum).0
+    w.preserve = c.context(.Outputs).0 == 1
+    w.trigger = c.context(.Trigger).0
+    w.target = c.context(.Target).0
+    w
+}
+
+priv fn valid_policy(w: Window) -> bool {
+    w.target < w.trigger && (w.mode != .Local || w.ceiling > 0) &&
+        (w.capacity == 0 || w.reserve.saturating_add(w.safety) < w.capacity)
+}
+
+priv fn usable_input(w: Window) -> u64 {
+    let verified = if w.mapped { w.capacity.saturating_sub(w.reserve).saturating_sub(w.safety) } else { 0u64 }
+    if w.mode != .Local { return verified }
+    if verified == 0 { w.ceiling } else { std.num.min(verified, w.ceiling) }
+}
+
+priv fn automatic(w: Window) -> bool { w.mode != .Off && !w.preserve && usable_input(w) > 0 }
+
+priv fn planning_label(w: Window) -> str {
+    if w.mode == .Local { return "Local o200k_base; not provider occupancy" }
+    if w.mapped { "Verified encoding; framing estimated" } else { "Unknown provider encoding" }
+}
+
+priv fn current_controls(settings: Settings, c: magi.core.Controls) -> magi.core.Controls {
+    let effective = c.clone()
+    effective.global = settings.global.clone()
+    effective.workspace = magi.core.Overrides {}
+    for entry in settings.workspaces { if entry.identity == effective.identity { effective.workspace = entry.overrides.clone() } }
+    effective
+}
 
 priv fn fingerprint(text: str) -> str { std.enc.hex_str(std.hash.blake3(text)) }
 
@@ -133,7 +193,7 @@ pub fn Counter.release(move counter: Counter) {
 priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: Window) -> Cost {
     // Channel closure is not a usable estimate, even when a snapshot existed.
     let bytes: u64 = 0
-    let job = CountJob.Whole { request: move request, draft: draft.clone(), window: w }
+    let job = CountJob.Whole { request: move request, draft: draft.clone(), window: w.clone() }
     if counter.jobs.send(move job).is_err() { return Cost { bytes } }
     counter.results.recv() ?? Cost { bytes }
 }

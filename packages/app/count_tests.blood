@@ -45,3 +45,23 @@ test "draft tail deltas exactly match unsegmented wire recounts across edits" {
         assert cost.draft == t.count_ordinary(draft)
     }
 }
+
+test "explicit local ceilings never enlarge effective Codex constraints" {
+    let c = magi.core.Controls {}
+    assert !automatic(policy(DEFAULT_MODEL, c))
+    assert !automatic(policy("gpt-5.5-fake", c))
+    c.session.set_context(.Mode, 2)
+    assert !valid_policy(policy(DEFAULT_MODEL, c))
+    c.session.set_context(.Ceiling, 1000000)
+    let local = policy(DEFAULT_MODEL, c)
+    assert automatic(local) && !local.mapped && local.capacity == 475000
+    assert usable_input(local) == 1000000
+    let verified = policy("gpt-5.5", c)
+    assert verified.capacity == 258400 && usable_input(verified) == 233824
+    assert fits(verified, 233824) && !fits(verified, 233825)
+    c.session.set_context(.Mode, 1)
+    assert !automatic(policy("gpt-5.5", c)) && !fits(policy("gpt-5.5", c), 233825)
+    c.session.set_context(.Reserve, 250000)
+    c.session.set_context(.Safety, 20000)
+    assert !valid_policy(policy("gpt-5.5", c))
+}

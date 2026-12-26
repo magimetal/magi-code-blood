@@ -1,9 +1,9 @@
 namespace magi.app
 
 @derive(Copy, Eq)
-priv struct View { cut: u64 = 0 }
+priv struct View { cut: u64 = 0, minimum: u64 = 2048 }
 
-/// Prefix ends after a closed turn; always keep three completed turns and
+/// Prefix ends after a closed turn; keep the configured recent turns and
 /// everything newer. Refuse cuts across incomplete or misordered groups.
 priv fn coherent(history: [magi.core.Event]) -> bool {
     let calls: Vec<str> = []
@@ -31,7 +31,9 @@ priv fn coherent(history: [magi.core.Event]) -> bool {
     next == calls.len()
 }
 
-priv fn eligible(history: [magi.core.Event]) -> u64 {
+priv fn eligible(history: [magi.core.Event]) -> u64 { protected_cut(history, 3) }
+
+priv fn protected_cut(history: [magi.core.Event], recent: u64) -> u64 {
     let closed: Vec<u64> = []
     let running = false
     for i in 0..history.len() {
@@ -41,8 +43,8 @@ priv fn eligible(history: [magi.core.Event]) -> u64 {
             _ => {}
         }
     }
-    if closed.len() <= 3 || !coherent(history) { return 0 }
-    closed[closed.len() - 4]
+    if closed.len() <= recent || !coherent(history) { return 0 }
+    closed[closed.len() - recent - 1]
 }
 
 /// Do not abstract an interrupted, unsuccessful or unresolved effect.
@@ -76,23 +78,44 @@ priv fn checkpoint(history: [magi.core.Event], session: str, model: str, cut: u6
 }
 
 priv fn active_view(history: [magi.core.Event], session: str, model: str) -> View {
+    retained(history, session, model, window_for(model))
+}
+
+priv fn retention_digest(prefix: str, cut: u64, w: Window) -> str {
+    fingerprint("v2:$prefix:$cut:${w.recent}:${w.minimum}")
+}
+
+priv fn saved_view(history: [magi.core.Event], session: str, model: str, cut: u64, w: Window) -> magi.core.Checkpoint {
+    let point = checkpoint(history, session, model, cut, false)
+    if cut > 0 {
+        point.version = 2
+        point.digest = retention_digest(point.digest, cut, w)
+    }
+    point
+}
+
+priv fn retained(history: [magi.core.Event], session: str, model: str, w: Window) -> View {
+    if w.preserve { return View {} }
     let i = history.len()
     while i > 0 {
         i -= 1
         let .Checkpoint { point } = history[i] else { continue }
-        if point.version != 1 || point.summarize || point.prefix != i || point.session != session || i == 0 { continue }
+        if point.summarize || point.prefix != i || point.session != session || i == 0 { continue }
         if !(history[0] is .Opened { id, .. } && id == session) { continue }
         if point.cut != 0 && point.model != model { continue }
-        if point.digest != prefix_digest(history[..i]) { continue }
-        if point.cut == 0 && !point.summarize { return View {} }
-        if point.model == model && point.cut > 0 && point.cut == eligible(history[..i]) {
-            return View { cut: point.cut }
+        if point.version == 1 {
+            if point.digest != prefix_digest(history[..i]) { continue }
+            if point.cut == 0 { return View {} }
+            if w.recent == 3 && w.minimum == 2048 && point.cut == eligible(history[..i]) { return View { cut: point.cut } }
+        } else if point.version == 2 && point.cut > 0 && point.cut <= i && history[point.cut-1] is .TurnEnded { .. } {
+            if point.digest != retention_digest(prefix_digest(history[..i]), point.cut, w) { continue }
+            if point.cut <= protected_cut(history[..i], w.recent) { return View { cut: point.cut, minimum: w.minimum } }
         }
     }
     View {}
 }
 
-priv fn fits(w: Window, n: u64) -> bool { !w.mapped || w.capacity == 0 || n <= usable_input(w) }
+priv fn fits(w: Window, n: u64) -> bool { usable_input(w) == 0 || n <= usable_input(w) }
 
 @derive(Copy, Eq)
 priv enum Reason { Original, Results, Oversized, Invalid, Unavailable }
@@ -100,23 +123,46 @@ priv enum Reason { Original, Results, Oversized, Invalid, Unavailable }
 priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
 
 priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window) -> Plan {
-    let current = active_view(history, session, choice.model)
+    let current = retained(history, session, choice.model, w)
     let request = projection(choice, rules, session, history, draft, current)
     let before = estimate(counter, move request, draft, w)
     let answer = Plan { selected: current, before: before.clone(), cost: before.clone(), reason: .Original }
     if !coherent(history) { answer.reason = .Invalid; return answer }
     if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
     let room = usable_input(w)
-    if !manual && (!w.mapped || w.capacity == 0 || before.next < room * 9 / 10) { return answer }
-    let cut = eligible(history)
+    if !manual && (!automatic(w) || before.next < room * w.trigger / 100) {
+        if !fits(w, before.next) { answer.reason = .Oversized }
+        return answer
+    }
+    if w.preserve { return answer }
+    let cut = protected_cut(history, w.recent)
     if cut > current.cut {
-        let selected = View { cut }
+        let selected = View { cut, minimum: w.minimum }
         let smaller = projection(choice, rules, session, history, draft, selected)
         let cost = estimate(counter, move smaller, draft, w)
         if cost.quality != .Unavailable && cost.bytes < before.bytes && cost.next.saturating_add(32) < before.next {
-            answer.cost = cost
+            answer.cost = cost.clone()
             answer.selected = selected
             answer.reason = .Results
+            // When the maximum cut beats target, keep as many complete turns
+            // as bounded search permits. Every accepted candidate is recounted.
+            if !manual && cost.next <= room * w.target / 100 {
+                let low = current.cut
+                let high = cut
+                for _ in 0..8 {
+                    let mid = low + (high - low) / 2
+                    while mid > low && !(history[mid-1] is .TurnEnded { .. }) { mid -= 1 }
+                    if mid <= low { break }
+                    let option = View { cut: mid, minimum: w.minimum }
+                    let body = projection(choice, rules, session, history, draft, option)
+                    let sample = estimate(counter, move body, draft, w)
+                    if sample.quality != .Unavailable && sample.bytes < before.bytes && sample.next.saturating_add(32) < before.next && sample.next <= room * w.target / 100 {
+                        answer.cost = sample
+                        answer.selected = option
+                        high = mid
+                    } else { low = mid }
+                }
+            }
         }
     }
     if !manual && !fits(w, answer.cost.next) { answer.reason = .Oversized }
