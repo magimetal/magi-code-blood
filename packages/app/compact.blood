@@ -5,6 +5,7 @@ priv fn explain(decision: Plan) -> str {
         .Original => "No useful safe reduction."
         .Invalid => "Unmatched call or result. Check original history."
         .Unavailable => "Tokenizer unavailable."
+        .Cancelled | .Superseded => "Stopped. View unchanged."
         .Oversized => "Too large. Shorten input or rules, or use /new."
         .Results => "Replace bulky successes in [0, ${decision.selected.cut}) with references."
     }
@@ -28,7 +29,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     if restore {
         if retained(desk.history, desk.id, choice.model, w).cut == 0 { return "Already using original history." }
     } else {
-        let result = plan(counter, choice, rules, desk.id, desk.history, "", true, w)
+        let result = mandatory_plan(counter, choice, rules, desk.id, desk.history, "", true, w, cancel)
         if result.reason != .Results { return explain(result) }
         selected = result.selected
     }

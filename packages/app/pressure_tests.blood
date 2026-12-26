@@ -28,7 +28,7 @@ test "held preview drains before mandatory count and saturated publication never
             assert !current_preview(e, first)
             assert c.results.send(Cost { bytes: 20, next: 999, quality: .Estimate }).is_ok()
             let result = std.tasks.Task.join_ok(move task)
-            assert result.reason == .Unavailable
+            assert result.reason == .Superseded
             assert c.jobs.try_recv().is_err() && c.results.try_recv().is_err()
             let latest = next_preview(e)
             assert latest.draft == "ABC" && current_preview(e, latest)
@@ -255,7 +255,7 @@ test "held candidate cannot cross switch round trip, policy, stop or shutdown" {
                 assert !current_preview(e, work)
                 assert c.results.send(Cost { bytes: 900, next: 600, quality: .Estimate }).is_ok()
                 let result = std.tasks.Task.join_ok(move task)
-                assert result.reason == .Unavailable && c.jobs.try_recv().is_err() && c.results.try_recv().is_err()
+                assert result.reason == .Superseded && c.jobs.try_recv().is_err() && c.results.try_recv().is_err()
                 if action != "close" {
                     e.send(.Send { text: "next" })
                     assert e.commands.try_recv() is .Ok(.Send { text: "next" })

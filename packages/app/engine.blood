@@ -685,3 +685,57 @@ test "compact stop and workspace switch invalidate pending publication" {
     engine.send(.Stop)
     assert source.is_cancelled()
 }
+
+test "mandatory Stop drains exactly one held reply and skips later search" {
+    for phase in ["original", "middle", "winner", "manual", "shutdown"] {
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let c = Counter.new()
+        defer Counter.release(move c)
+        let manual = phase == "manual"
+        e.send(if manual { Command.Compact { ticket: "current", restore: false } } else { Command.Send { text: "question" } })
+        let _ = e.commands.try_recv()
+        let .Some(source) = e.begin() else { assert false; return }
+        defer std.tasks.CancelSource.close(move source)
+        let history = long_turns(12)
+        let w = Window { mapped: true, capacity: 1000, reserve: 0, safety: 0 }
+        let choice = Choice { model: "gpt-5.5" }
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let task = fork { mandatory_plan(c, choice, "rules", "test", history, "", manual, w, source.token()) }
+                let held = false
+                let jobs = 0u64
+                while jobs < 12 {
+                    let .Ok(job) = c.jobs.recv_timeout(2_000_000_000) else { assert false; break }
+                    jobs += 1
+                    if jobs == 1 { assert job is .Whole { .. } }
+                    if !held && ((phase == "original" || phase == "shutdown") || (phase == "middle" && jobs == 3) || (jobs > 1 && job is .Whole { .. })) {
+                        if phase == "middle" { assert job is .Candidate { .. } }
+                        if phase == "shutdown" { e.close() } else { e.send(.Stop) }
+                        assert source.is_cancelled()
+                        held = true
+                    }
+                    let cost = if jobs == 1 { Cost { bytes: 2000, next: 999, quality: .Estimate } }
+                        else { Cost { bytes: 900, next: 600, quality: .Estimate } }
+                    assert c.results.send(cost).is_ok()
+                    if held { break }
+                }
+                // Close admission so a regression cannot hang a guarded test.
+                c.close()
+                let result = std.tasks.Task.join_ok(move task)
+                assert held && c.results.try_recv().is_err() && c.jobs.try_recv().is_err()
+                assert result.reason == .Cancelled
+                e.rest()
+                if phase == "shutdown" { assert e.gate.with_mutex({ mut g => g.closing }) }
+                else {
+                    e.send(.Send { text: "healthy" })
+                    let .Some(next) = e.begin() else { assert false; return }
+                    defer std.tasks.CancelSource.close(move next)
+                    assert !next.is_cancelled()
+                    e.rest()
+                    e.close()
+                }
+            }
+        }
+    }
+}

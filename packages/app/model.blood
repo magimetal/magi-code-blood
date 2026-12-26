@@ -91,12 +91,13 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
         let w = policy(choice.model, controls)
         if !valid_policy(w) { fail magi.core.ModelError.Failed { message: "Invalid context policy. Review /context settings." } }
-        let decision = plan(counter, choice, instructions, thread, history, "", false, w)
+        let decision = mandatory_plan(counter, choice, instructions, thread, history, "", false, w, cancel)
         if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
         if source is .Some(snapshot) && !authority_current(snapshot.0, snapshot.0.cwd, snapshot.1, controls) {
             fail magi.core.ModelError.Cancelled
         }
         match decision.reason {
+            .Cancelled | .Superseded => fail magi.core.ModelError.Cancelled
             .Invalid => fail magi.core.ModelError.Failed { message: "Incomplete or mismatched tool history. Check session before sending." }
             .Oversized => fail magi.core.ModelError.Oversized
             .Unavailable => if usable_input(w) > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
@@ -111,6 +112,7 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
                         fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
                     }
                 }
+                if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
                 fail magi.core.ModelError.Prepare { point }
             }
             .Original => {}
