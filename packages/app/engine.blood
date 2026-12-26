@@ -243,10 +243,33 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         }
                     }
                 }
-                if !settings_current(setup, desk.cwd, settings, controls) {
+                // Refresh between turns only. Do not silently dispatch a prompt under new authority.
+                let current: Option<Settings> = try checked_settings(setup)
+                let ready = false
+                if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
+                    ready = same_authority(settings, latest, controls)
+                    if latest != settings {
+                        let next = resolve(latest, desk.cwd, controls.revision + 1)
+                        next.session = controls.session.clone()
+                        controls = move next
+                        settings = latest.clone()
+                        choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+                        tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+                        tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
+                        tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                    }
+                    if !ready {
+                        e.gate.with_mutex { mut g => g.grants.clear() }
+                        tell(out, .Grants { list: [] })
+                    }
+                }
+                if !ready {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    tell(out, .Problem { text: CONFLICT.clone() })
+                    let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
+                        "Permissions changed in another window. Review /permissions, then /restore before sending."
+                    } else { CONFLICT.clone() }
+                    tell(out, .Problem { text: message })
                     continue
                 }
                 e.turn(setup, choice, settings, controls, mut desk, text, source.token(), out)
@@ -276,6 +299,14 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 }
                 let changed = desk.change(setup, command, serial, out)
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
+                    if (try checked_settings(setup)) is .Ok(latest) {
+                        if latest != settings {
+                            settings = latest.clone()
+                            choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+                            tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+                            tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
+                        }
+                    } else { tell(out, .Problem { text: CONFLICT.clone() }) }
                     controls = resolve(settings, desk.cwd, controls.revision + 1)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }

@@ -223,6 +223,18 @@ class Integrity(unittest.TestCase):
         check(a, 'send', 'Budget: Input tokens limit 10')
         self.counts(3)
 
+    def test_regression_refresh_on_switch(self):
+        other = self.root/'other'
+        other.mkdir()
+        self.session('B', other)
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(b, 'open B', 'ok')
+        check(b, 'set workspace readonly', 'ok readonly')
+        check(b, 'set workspace 4 3', 'ok readonly 3')
+        check(b, 'new', 'ok supervised')
+        check(a, 'open B', 'ok readonly 3')
+
     def test_regression_approval_reason(self):
         turns = []
         for i in range(8):
