@@ -295,6 +295,8 @@ def journey(root, server, trap, mode, case, duration=0):
             replies += [(REPLY, F['stream'](edit, F['completed']())), (REPLY, F['FINAL'])]
     if case == 'idle':
         replies += [(REPLY, F['FINAL'])]*2
+    if case == 'switch':
+        replies += [(REPLY, F['FINAL'])]*2
     if case == 'queue':
         skill = root/'work/.agents/skills/example'
         skill.mkdir(parents=True, exist_ok=True)
@@ -355,6 +357,30 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('cancel and resume', lambda: server.stopped.is_set() and len(server.seen) == 4, b'\x03')
             require(b'alpha' in server.seen[2][1] and b'beta' not in server.seen[2][1]
                     and b'beta' in server.seen[3][1] and b'streaming' not in server.seen[3][1], 'queue ownership')
+        elif case == 'switch':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('settings', lambda: b'pick:settings' in buf, b'/settings \r')
+            start = time.monotonic()
+            wait('save', lambda: b'pick:none bytes:0' in buf, b'~/extra\x13')
+            require(b'extra' in (root/'state/settings.json').read_bytes(), 'missing save')
+            print(json.dumps(dict(mode=mode, scenario='save', ack_ms=round((time.monotonic()-start)*1000, 2))))
+            wait('first saved turn', lambda: re.search(rb'running:false counted:true [^\n]*history:true saved:true', buf),
+                 b'from-A\r')
+            for i in range(5):
+                start = time.monotonic()
+                wait('new session', lambda: re.search(rb'bytes:0 [^\n]*counted:true [^\n]*history:false', buf), b'/new \r')
+                opened = time.monotonic()
+                wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
+                chosen = time.monotonic()
+                wait('draft restored', lambda: re.search(rb'bytes:6 [^\n]*counted:true [^\n]*history:true', buf), b'\rfrom-B')
+                print(json.dumps(dict(mode=mode, scenario='switch', iteration=i,
+                                      new_ms=round((opened-start)*1000, 2),
+                                      restored_ms=round((time.monotonic()-chosen)*1000, 2))))
+                require(len(server.seen) == 3, 'switch submitted draft')
+                if i != 4:
+                    wait('clear draft', lambda: b'pick:none bytes:0' in buf, b'\x03')
+            wait('submit restored', lambda: len(server.seen) == 4, b'\r')
+            require(all(server.seen[3][1].count(value) == 1 for value in (b'from-A', b'from-B')), 'wrong history')
         elif case == 'idle':
             rest(mode, wait, proc, buf, slave, duration, server, root, previous)
             start = time.monotonic()
@@ -377,6 +403,11 @@ def journey(root, server, trap, mode, case, duration=0):
                 require(source.read_text() == 'old', 'premature mutation')
 
             decision(1, b'first\r')
+            until = time.monotonic()+.2
+            wait('review settling', lambda: time.monotonic() >= until)
+            until = time.monotonic()+.5
+            wait('review paused', lambda: time.monotonic() >= until)
+            require(not buf, 'output while awaiting review')
             decision(2, b'\x12\x19')
             wait('denied', lambda: len(server.seen) == 4, b'\x19\x1b')
             decision(3, b'second\r')
@@ -454,7 +485,7 @@ def main():
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
-                    for case in ('isolated', 'queue', 'review', 'run', 'redirect', 'relaunch'):
+                    for case in ('isolated', 'queue', 'switch', 'review', 'run', 'redirect', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:
                 server.shutdown()

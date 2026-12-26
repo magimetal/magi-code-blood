@@ -21,6 +21,7 @@ priv fn frame(s: magi.app.Stage, mut last: str) needs { std.sys.Stdio } {
             row.push(" override:${listing.rows[1].contains("(override)")}")
         }
     }
+    row.push(" history:${!s.scene.state.blocks.is_empty()} saved:${!s.scene.state.sessions.is_empty()}")
     if row != last { std.sys.Stdio.eprintln(row); last = row }
 }
 
