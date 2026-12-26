@@ -172,6 +172,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             }
         }
     }
-    if step(.Finish { status, elapsed_ms: elapsed / 1_000_000 }) == .Refuse { return codemode.Reply.error("Action refused") }
+    // Failure latches further work, but this reply describes an operation that already ran.
+    let _ = step(.Finish { status, elapsed_ms: elapsed / 1_000_000 })
     move reply
 }

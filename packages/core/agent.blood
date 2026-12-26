@@ -86,6 +86,8 @@ pub fn run_metered(mut history: Vec<Event>, mut pending: Vec<Event>, prompt: str
     end
 }
 
+priv enum UnsavedStep { Intent, Outcome { status: Status } }
+
 priv fn steps(
     mut history: Vec<Event>,
     mut pending: Vec<Event>,
@@ -121,7 +123,7 @@ priv fn steps(
         if calls.is_empty() { return .Done }
         for call in move calls {
             if cancel.is_cancelled() { return .Cancelled }
-            let lost: Option<SaveError> = .None
+            let lost: Option<(SaveError, UnsavedStep)> = .None
             meter.requests = 0
             let ordinal: u64 = 0
             let deadline = meter.deadline
@@ -136,7 +138,14 @@ priv fn steps(
                     .Finish { status, elapsed_ms } => Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms }
                 }
                 if (try record(mut history, mut pending, move event, out)) is .Err(error) {
-                    lost = .Some(error.clone())
+                    let phase = match trace {
+                        .Intent { .. } => {
+                            pending.push(.ToolOutcome { call_id: call.0.clone(), ordinal, status: .Refused, elapsed_ms: 0 })
+                            UnsavedStep.Intent
+                        }
+                        .Finish { status, .. } => UnsavedStep.Outcome { status }
+                    }
+                    lost = .Some((error.clone(), phase))
                     return .Refuse
                 }
                 // Stop can arrive during the append. The step records intent, not permission.
@@ -144,14 +153,18 @@ priv fn steps(
                     if trace is .Intent { .. } {
                         let status: Status = if std.sys.Clock.now() >= deadline { .TimedOut } else { .Cancelled }
                         let closed = Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms: 0 }
-                        if (try record(mut history, mut pending, move closed, out)) is .Err(error) { lost = .Some(error.clone()) }
+                        if (try record(mut history, mut pending, move closed, out)) is .Err(error) { lost = .Some((error.clone(), .Outcome { status })) }
                     }
                     return .Refuse
                 }
                 .Run
             })
-            if lost is .Some(error) {
-                let output = "Step not saved; this and later actions refused. Script output: ${result.output}"
+            if lost is .Some((error, phase)) {
+                let notice = match phase {
+                    .Intent => "Intent not saved; this operation was refused before dispatch."
+                    .Outcome { status } => "Operation $ordinal: ${status.label()}. Outcome append failed; check effects before repeating."
+                }
+                let output = "$notice Later actions blocked. Script output: ${result.output}"
                 pending.push(.Returned { id: call.0.clone(), output, ok: false })
                 fail error.clone()
             }
