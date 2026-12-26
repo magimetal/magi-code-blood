@@ -60,16 +60,17 @@ priv fn tool_list() -> str {
 }
 
 /// Answers with a ChatGPT subscription.
+/// Both previews and persisted turns enter here. A draft has no journal record.
+priv fn project(choice: Choice, rules: str, thread: str, history: [magi.core.Event], draft: str) -> codex.Request {
+    let items = to_items(history)
+    if !draft.is_empty() { items.push(.User { text: draft.clone() }) }
+    codex.Request { model: choice.model.clone(), effort: choice.effort.clone(), instructions: rules.clone(),
+        thread: thread.clone(), items, tools: tool_list() }
+}
+
 pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
-        let request = codex.Request {
-            model: choice.model.clone(),
-            effort: choice.effort.clone(),
-            instructions: instructions.clone(),
-            thread: thread.clone(),
-            items: to_items(history),
-            tools: tool_list(),
-        }
+        let request = project(choice, instructions, thread, history, "")
         let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
             let flow: magi.core.Flow = match update {
                 .Text { delta } => .Text { delta: delta.clone() }

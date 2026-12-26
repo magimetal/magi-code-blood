@@ -1,6 +1,7 @@
 """Offline HTTPS through the actual OpenSSL provider and native integrity driver."""
 import base64
 import contextlib
+import hashlib
 import select
 from urllib.parse import parse_qs
 import http.server
@@ -563,6 +564,39 @@ class HTTPS(unittest.TestCase):
         self.serve([(429, json.dumps(dict(error=dict(code='insufficient_quota',message=ECHO))))])
         self.clean(self.case.run_fixture('reply')+str(self.case.events()))
         self.assertEqual(self.connections, 1)
+
+    def test_context_projection(self):
+        (self.root/'AGENTS.md').write_text('RULE_FIXTURE')
+        skill = self.root/'.agents/skills/example'
+        skill.mkdir(parents=True)
+        (skill/'SKILL.md').write_text('---\nname: example\ndescription: SKILL_FIXTURE\n---\nNO_BODY')
+        path = self.case.session('mixed')
+        raw = '{"type":"reasoning", "id":"opaque"}'
+        events = ['TurnStarted', dict(Said=dict(role='User', text='NO_SEND')),
+                  dict(TurnEnded=dict(end='Cancelled')), 'TurnStarted',
+                  dict(Said=dict(role='User', text='previous')), dict(Kept=dict(json=raw)),
+                  dict(Thought=dict(text='NO_THOUGHT')), dict(Said=dict(role='Assistant', text='answer'))]
+        events += [dict(Called=dict(id=i, name='code_mode', args='{}')) for i in ('first','second')]
+        events += [dict(Returned=dict(id=i, output='result', ok=i=='first')) for i in ('first','second')]
+        events.append(dict(TurnEnded=dict(end='Done')))
+        with path.open('a') as f:
+            for event in events:
+                print(json.dumps(event), file=f)
+        self.serve([(200, FINAL)])
+        actor = self.case.actor()
+        self.case.check_actor(actor, 'open mixed', 'ok')
+        self.case.check_actor(actor, 'send', 'done')
+        body = self.requests[0][1].decode().replace(str(self.root), '/workspace')
+        doc = json.loads(body)
+        self.assertTrue(all(x in body for x in ('RULE_FIXTURE', 'SKILL_FIXTURE', raw)))
+        self.assertTrue(all(x not in body for x in ('NO_BODY', 'NO_SEND', 'NO_THOUGHT')))
+        self.assertTrue([i['type'] for i in doc['input']] == ['message', 'reasoning', 'message',
+                        'function_call', 'function_call', 'function_call_output', 'function_call_output', 'message'])
+        self.assertTrue(len(doc['tools']) == 1 and doc['tools'][0]['name'] == 'code_mode')
+        # Captured from 6c8a681. Normalize only the disposable workspace path.
+        self.assertEqual(len(body.encode()), 2755)
+        self.assertTrue(hashlib.sha256(body.encode()).hexdigest() ==
+                        '8097aaf3519838afa8eb832d9acd1ef6bcbba4e6de022b406fef1a8b1de9318b')
 
     def test_replay(self):
         code = "bash('echo once >> applied')"
