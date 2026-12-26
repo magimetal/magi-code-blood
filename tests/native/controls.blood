@@ -28,6 +28,10 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "wait" {}
             else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
             else if msg == "model" { engine.send(.Use { model: "next", effort: "high" }) }
+            else if msg == "effort" { engine.send(.SetEffort { effort: "" }) }
+            else if msg == "skills" { engine.send(.ConfigureSkills { change: .Default { enabled: false } }) }
+            else if msg == "offline" { signals.close(); engine.send(.Send { text: "go" }); report("offline")?; pending = ""; continue }
+            else if msg == "duplicate" { engine.send(.Decide { id: last, answer: .Deny }); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "quit" { return true }
             else if msg.starts_with("set ") {
                 let parts = msg.split(" ")
@@ -54,6 +58,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         let response = match signal {
             .ControlsChanged { controls: c, error, ack } => {
                 controls = c.clone()
+                if pending == "send" || pending == "allow" { continue }
                 if ack && !pending.starts_with("set ") && pending != "wait" { continue }
                 if error.is_empty() { "ok ${c.profile()} ${c.limit(.Mutations).0}" } else { "conflict" }
             }
@@ -62,12 +67,13 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             }
             .SkillDirs { saved: true, .. } => "saved"
             .SkillDirsFailed { .. } => "conflict"
-            .Using { .. } if pending == "model" => "saved"
+            .Using { .. } if pending == "model" || pending == "effort" => "saved"
+            .Skills { .. } if pending == "skills" => "saved"
             .Problem { .. } if pending == "model" => "conflict"
             .Grants { .. } if pending == "revoke" => "revoked"
             .Review { proposal } => { last = proposal.id; "review ${proposal.operation}" }
             .Fact { event: .TurnEnded { end } } => {
-                if pending.starts_with("set ") || pending.starts_with("open ") || pending == "new" { continue }
+                if pending == "revoke" || pending.starts_with("set ") || pending.starts_with("open ") || pending == "new" { continue }
                 match end { .Done => "done", .Cancelled => "cancelled", .Failed { message } => message.clone() }
             }
             .Rejected { .. } => "rejected"

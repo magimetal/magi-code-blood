@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 import select
+import resource
+import signal
 import shlex
 import tempfile
 import threading
@@ -48,7 +50,7 @@ class Integrity(unittest.TestCase):
         self.requests = []
         self.ready = threading.Event()
 
-    def run_fixture(self, mode='script', code='', child='', ready=None, timeout=12):
+    def run_fixture(self, mode='script', code='', child='', ready=None, timeout=12, file_limit=None):
         program = EXE
         if child:
             program = self.root / 'child'
@@ -58,7 +60,12 @@ class Integrity(unittest.TestCase):
             program = self.root/'dispatch'
             program.write_text('#!/bin/sh\necho $$ > child-$$.pid\nexec ' + shlex.quote(str(EXE)) + ' "$@"\n')
             program.chmod(0o700)
+        def limit_writes():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+
         with subprocess.Popen([EXE, mode, program, code], env=self.env, cwd=self.root,
+                              preexec_fn=limit_writes if file_limit else None,
                               stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
                 if ready:
@@ -120,6 +127,121 @@ class Integrity(unittest.TestCase):
         file.parent.mkdir(exist_ok=True)
         file.write_text(json.dumps(dict(Opened=dict(id=key, cwd=str(cwd or self.root), at_ms=1)))+'\n')
         return file
+
+    def outcome_history(self, mode, op, expected, before, after):
+        target = self.root/'source'
+        if before is not None:
+            target.write_text(before)
+        code = "try{" + op + "}catch(e){console.log(String(e))};try{write('later','bad')}catch(e){};return 'caught'"
+        self.run_fixture(mode, code)
+        self.serve([(200, FINAL)])
+        self.run_fixture('resume', 'unrelated')
+        self.counts(1)
+        self.assertEqual(target.read_text(), after)
+        self.assertFalse((self.root/'later').exists())
+        rows = self.events()
+        outcomes = [r['ToolOutcome'] for r in rows if 'ToolOutcome' in r]
+        self.assertEqual(len(outcomes), 1)
+        self.assertIn(expected, str(outcomes[0]['status']))
+        result, = [r['Returned'] for r in rows if 'Returned' in r]
+        self.assertFalse(result['ok'])
+        items = self.requests[0][1]['input']
+        sent, = [r for r in items if r.get('type') == 'function_call_output']
+        self.assertEqual(sent['output'], result['output'])
+        self.assertIn(expected, sent['output'])
+        self.assertIn('caught', sent['output'])
+        self.assertNotIn('Action refused', sent['output'])
+        self.assertNotIn('this and later actions refused', sent['output'])
+        self.assertNotIn('ToolOutcome', str(items))
+
+    def test_regression_write_outcome(self):
+        self.outcome_history('outcome-empty', "write('source','abc')", 'Completed', None, 'abc')
+
+    def test_regression_edit_outcome(self):
+        self.outcome_history('outcome-short', "edit('source','a','b')", 'Completed', 'a', 'b')
+
+    def test_regression_shell_outcome(self):
+        self.outcome_history('outcome-full', "bash('echo once >> source')", 'Completed', None, 'once\n')
+
+    def test_regression_failed_outcome(self):
+        self.outcome_history('outcome-empty', "edit('source','absent','b')", 'Failed', 'a', 'a')
+
+    def test_regression_partial_replace(self):
+        target = self.root/'source'
+        target.write_text('original')
+        target.chmod(0o640)
+        before = target.stat()
+        self.run_fixture(code="try{write('source','x'.repeat(32768))}catch(e){}", file_limit=8192)
+        outcome, = [r['ToolOutcome'] for r in self.events() if 'ToolOutcome' in r]
+        self.assertIn('Failed', str(outcome['status']))
+        self.assertEqual((target.stat().st_ino, target.stat().st_mode), (before.st_ino, before.st_mode))
+        self.assertEqual(target.stat().st_size, 8)
+        self.assertEqual(target.read_text(), 'original')
+
+    def test_regression_unrelated_saves(self):
+        other = self.root/'elsewhere'
+        other.mkdir()
+        self.session('B', other)
+        code = "write('allowed','ok')"
+        self.serve([(200, stream(call('one', code), completed())), (200, FINAL), (200, FINAL)])
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'send', 'review write')
+        for cmd in ['model', 'effort', 'skills', 'dirs']:
+            check(b, cmd, 'saved')
+        check(b, 'set global 5 10', 'ok')
+        check(b, 'set workspace 4 2', 'ok')
+        check(b, 'open B', 'ok')
+        check(b, 'set workspace readonly', 'ok readonly')
+        check(a, 'allow', 'done')
+        self.assertEqual((self.root/'allowed').read_text(), 'ok')
+        check(a, 'set global full', 'conflict')
+        check(a, 'send', 'Budget: Input tokens limit 10')
+        self.counts(3)
+
+    def test_regression_approval_reason(self):
+        turns = []
+        for i in range(8):
+            turns.append((200, stream(call(str(i), "write('never','bad')"), completed())))
+            if i == 0:
+                turns.append((200, FINAL))
+        self.serve(turns)
+        file = self.session('A')
+        self.session('B')
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        for action, expected in [('duplicate', 'done'), ('stop','cancelled'), ('open B','ok')]:
+            check(a, 'send', 'review write')
+            check(a, action, expected)
+        check(a, 'open A', 'ok')
+        check(a, 'set session 7 100', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'wait', 'Budget: Approval ms')
+        check(a, 'set session 7 5000', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review write')
+        check(b, 'set workspace readonly', 'ok readonly')
+        check(a, 'allow', 'cancelled')
+        check(b, 'set workspace reset', 'ok supervised')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        check(b, 'open A', 'ok')
+        check(b, 'send', 'review write')
+        b.stdin.close()
+        self.assertEqual(b.wait(timeout=3), 0)
+        c = self.actor()
+        check(c, 'open A', 'ok')
+        check(c, 'offline', 'offline')
+        self.until(lambda: file.read_text().count('TurnEnded') == 8)
+        c.stdin.close()
+        self.assertEqual(c.wait(timeout=3), 0)
+        self.assertFalse((self.root/'never').exists())
+        outcomes = [str(e['ToolOutcome']['status']) for e in self.events(file) if 'ToolOutcome' in e]
+        self.assertEqual(len(outcomes), 8)
+        for actual, reason in zip(outcomes, ['Denied','Cancelled','Switched','TimedOut','Invalidated','Invalidated','Disconnected','Disconnected']):
+            self.assertIn(reason, actual, outcomes)
 
     def test_control_simultaneous_open(self):
         file = self.session('A')
