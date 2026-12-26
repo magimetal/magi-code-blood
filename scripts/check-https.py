@@ -136,11 +136,11 @@ class HTTPS(unittest.TestCase):
                 payload = self.rfile.read(int(self.headers.get('Content-Length', 0)))
                 owner.requests.append((self.path.split('?')[0], payload, self.headers))
                 status, body = replies.pop(0) if replies else (400, 'unexpected')
-                if body == 'pause':
+                if body == 'pause' or isinstance(body, tuple):
                     owner.ready.set()
                     if not owner.release.wait(8):
                         return
-                    body = ECHO
+                    body = body[1] if isinstance(body, tuple) else ECHO
                 if isinstance(body, int):
                     head = b'HTTP/1.1 200 OK\r\nConnection: close\r\nX-Fill: '
                     self.wfile.write(head + b'x'*(body-len(head)-4) + b'\r\n\r\n')
@@ -301,6 +301,61 @@ class HTTPS(unittest.TestCase):
 
     def test_account_transient(self):
         self.switch('delta', '/reply', 503)
+
+    def waiting(self, p):
+        # This descriptor opens only after selection. The server still holds the writer.
+        until = time.monotonic() + 4
+        while time.monotonic() < until and p.poll() is None:
+            seen = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-p', str(p.pid), '-Ff',
+                                   str(self.store)+'.lock'], capture_output=True, timeout=2)
+            if seen.returncode == 0 and b'\nf' in seen.stdout:
+                return
+        self.fail('credential lock waiter missing')
+
+    def test_account_lock(self):
+        self.expire()
+        short = json.loads(self.other)
+        short['expires_in'] = 1
+        self.serve([(200, ('pause', json.dumps(short))), (200, self.other), (200, MODELS)])
+        with self.child('web-paste') as login:
+            self.assertTrue(self.ready.wait(3))
+            with self.child('web-models') as waiting:
+                self.waiting(waiting)
+                self.release.set()
+                self.assertTrue('success' in self.finish(login))
+                self.assertTrue('account changed' in self.finish(waiting))
+        self.assertEqual(self.traffic(), ['login'])
+        self.assertTrue(json.loads(self.store.read_text())['access'] == self.next_access)
+
+    def test_account_rotation(self):
+        self.serve([(401, 'pause'), (401, ECHO), (200, TOKEN), (200, MODELS), (200, FINAL)])
+        with self.child('web-delta') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.web('models')
+            self.release.set()
+            self.assertTrue('success' in self.finish(first))
+        self.assertEqual(self.traffic(), ['/reply-original', '/models-original', 'refresh-original',
+                                         '/models-rotated', '/reply-rotated'])
+        self.assertTrue(self.requests[0][1] == self.requests[-1][1])
+
+    def test_account_signout(self):
+        self.serve([(401, 'pause'), (200, self.other), (200, FINAL)])
+        with self.child('web-delta') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.web('out')
+            self.release.set()
+            self.assertTrue('Not signed in' in self.finish(first))
+        self.assertFalse(self.store.exists())
+        self.assertEqual(self.traffic(), ['/reply-original'])
+        self.web('paste')
+        self.web('delta')
+        self.assertEqual(self.traffic(), ['/reply-original', 'login', '/reply-next'])
+
+    def test_account_foreign_rotation(self):
+        self.serve([(401, ECHO), (200, self.other)])
+        self.web('models', 'account changed')
+        self.assertEqual(self.traffic(), ['/models-original', 'refresh-original'])
+        self.assertTrue(self.next_access not in self.store.read_text())
 
     def test_recovery_restart(self):
         self.expire()

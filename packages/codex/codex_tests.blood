@@ -150,3 +150,16 @@ test "a failed storage operation never reports a sign-in" {
         assert !c.is_signed_in()
     }
 }
+
+test "legacy credentials keep an empty login stamp until explicit sign-in" {
+    provide { std.sys.MemFs } {
+        let c = Client { store: "/auth" }
+        std.sys.write_text(c.store, "{\"access\":\"a\",\"refresh\":\"b\",\"account_id\":\"c\",\"expires_at_ms\":1}")?
+        let t = load_tokens(c)?
+        assert t.login_id.is_empty()
+        let original = identity_of(t)
+        t.login_id = "changed"
+        save_tokens(c, t)?
+        assert (try checked_tokens(c, original)) is .Err(.AccountChanged)
+    }
+}

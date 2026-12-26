@@ -46,10 +46,10 @@ priv fn ask_models(c: Client, tokens: Tokens, cancel: std.tasks.CancelToken) -> 
 
 /// The models that this account can use now, in the order of the server.
 pub fn Client.models(c: Client, cancel: std.tasks.CancelToken) -> Vec<Model> needs { Web, std.sys.Fs } fails { Failure } {
-    let tokens = fresh_tokens(c, "", cancel)?
+    let tokens = select_tokens(c, cancel)?
     match (try ask_models(c, tokens, cancel)) {
         .Ok(models) => models.clone()
-        .Err(.Refused { status: 401, .. }) => ask_models(c, fresh_tokens(c, tokens.access, cancel)?, cancel)?
+        .Err(.Refused { status: 401, .. }) => ask_models(c, retry_tokens(c, identity_of(tokens), tokens.access, cancel)?, cancel)?
         .Err(e) => fail e.clone()
     }
 }

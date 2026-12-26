@@ -228,7 +228,8 @@ priv fn is_passing(f: Failure) -> bool {
 /// Streams one reply. It refreshes the sign-in when needed and repeats after passing faults.
 pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web, std.sys.Fs } fails { Failure } {
     let body = r.body()
-    let tokens = fresh_tokens(c, "", cancel)?
+    let tokens = select_tokens(c, cancel)?
+    let original = identity_of(tokens)
     let refreshed = false
     let tries: u64 = 1
     loop {
@@ -238,9 +239,10 @@ pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: 
         }
         if failure is .Refused { status: 401, .. } && !refreshed {
             refreshed = true
-            tokens = fresh_tokens(c, tokens.access, cancel)?
+            tokens = retry_tokens(c, original, tokens.access, cancel)?
         } else if is_passing(failure) && tries < MAX_ATTEMPTS {
             if cancel.wait_timeout(c.retry_ns << (tries - 1)) { fail Failure.Cancelled }
+            tokens = retry_tokens(c, original, "", cancel)?
             tries += 1
         } else {
             fail failure
