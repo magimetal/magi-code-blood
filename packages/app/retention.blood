@@ -122,6 +122,10 @@ priv enum Reason { Original, Results, Oversized, Invalid, Unavailable }
 
 priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
 
+priv fn saves_enough(before: Cost, after: Cost) -> bool {
+    after.quality != .Unavailable && after.bytes < before.bytes && after.next.saturating_add(32) < before.next
+}
+
 priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window) -> Plan {
     search_plan(counter, choice, rules, session, history, draft, manual, w, true, { _ => true })
 }
@@ -147,7 +151,7 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
         let smaller = projection(choice, rules, session, history, draft, selected)
         let cost = estimate(counter, move smaller, draft, w, fast && !manual)
         if !proceed(cut) { answer.reason = .Unavailable; return answer }
-        if cost.quality != .Unavailable && cost.bytes < before.bytes && cost.next.saturating_add(32) < before.next {
+        if saves_enough(before, cost) {
             answer.cost = cost.clone()
             answer.selected = selected
             answer.reason = .Results
@@ -164,7 +168,7 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
                     let body = projection(choice, rules, session, history, draft, option)
                     let sample = estimate(counter, move body, draft, w, fast)
                     if !proceed(mid) { answer.reason = .Unavailable; return answer }
-                    if sample.quality != .Unavailable && sample.bytes < before.bytes && sample.next.saturating_add(32) < before.next && sample.next <= room * w.target / 100 {
+                    if saves_enough(before, sample) && sample.next <= room * w.target / 100 {
                         answer.cost = sample
                         answer.selected = option
                         high = mid

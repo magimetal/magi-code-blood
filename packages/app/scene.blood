@@ -416,7 +416,7 @@ pub fn Scene.prompt_status(s: Scene) -> str {
 /// Keep space for the mode and any notice; details remain in /context.
 pub fn Scene.status_for(s: Scene, cells: u64) -> str {
     let detail = s.prompt_status()
-    if detail.len() + 48 <= cells { return detail }
+    if std.text.str_width(detail) + 48 <= cells { return detail }
     if cells >= 68 { return s.status.trim() }
     ""
 }

@@ -2,7 +2,10 @@ namespace magi.app
 
 // Bound optional owned drafts. Larger prompts still take the mandatory full path.
 const PREVIEW_BYTES: u64 = 1_048_576
-priv struct Preview { revision: u64, session: str, draft: str, watch: bool, manual: bool, epoch: u64 = 0, oversized: bool = false }
+priv struct Preview {
+    revision: u64, session: str, draft: str, watch: bool, manual: bool,
+    epoch: u64 = 0, generation: u64 = 0, oversized: bool = false
+}
 
 priv struct PreviewStats {
     submitted: u64 = 0
@@ -17,7 +20,7 @@ priv struct PreviewStats {
 }
 
 priv fn current_preview(e: Engine, p: Preview) -> bool {
-    e.gate.with_mutex { mut g => !g.closing && g.epoch == p.epoch && g.preview.is_none() }
+    e.gate.with_mutex { mut g => !g.closing && g.epoch == p.epoch && g.stats.submitted == p.generation }
 }
 
 // A notification can straddle a mandatory command. Move it behind the command
@@ -57,6 +60,7 @@ pub fn Stage.update_context(mut s: Stage, e: Engine) {
         g.stats.high_bytes = std.num.max<u64>(g.stats.high_bytes, update.draft.len())
         if g.preview.is_some() { g.stats.replaced += 1 }
         update.epoch = g.epoch
+        update.generation = g.stats.submitted
         g.preview = .Some(move update)
         if g.notified { 0u64 } else { g.notified = true; g.epoch }
     }

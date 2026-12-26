@@ -80,3 +80,16 @@ test "two hundred turns agree with fresh layout during late results and independ
     compare_rows(mut s, 67, 42)
     assert s.back == 0 && s.state.id == "B"
 }
+
+test "multibyte model uses cells not bytes at status threshold" {
+    let s = Scene.new(73, 1)
+    s.state.model = "界🩸"
+    s.status = "~10 next | "
+    let full = s.prompt_status()
+    let width = std.text.str_width(full) + 48
+    assert s.status_for(67) == ""
+    assert s.status_for(68) == "~10 next |"
+    assert s.status_for(width-1) == "~10 next |"
+    assert s.status_for(width) == full
+    assert s.status_for(full.len()+48) == full
+}
