@@ -125,6 +125,27 @@ fn Desk.fresh(cwd: str) -> Desk needs { std.sys.Clock, std.sys.Random } {
     Desk { history: [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }], id, cwd: cwd.clone(), saved: false }
 }
 
+/// The lock name, unlike the journal inode, survives tail repair. Never unlink it.
+priv fn claim(setup: Setup, id: str, fresh: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = magi.core.session_path(setup.sessions(), id)
+    if id.is_empty() || id.contains("/") || id.contains("\0") { fail std.sys.io(.Invalid, path) }
+    let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if fresh {
+        if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    } else {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.nlink != 1 { fail std.sys.io(.Invalid, path) }
+    }
+    move fd
+}
+
+priv fn release_lease(move lease: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lease { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
 fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
     if id.is_empty() || id.contains("/") { return .None }
     let path = magi.core.session_path(setup.sessions(), id)
@@ -162,6 +183,8 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let offers: Vec<magi.core.Offer> = []
     let desk = Desk.fresh(setup.cwd)
+    let lease: Option<std.os.Fd> = .None
+    defer release_lease(move lease)
     let serial: u64 = 0
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
@@ -183,6 +206,17 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Rejected { prompt: text.clone() })
                     continue
                 }
+                if lease.is_none() {
+                    match (try claim(setup, desk.id, true)) {
+                        .Ok(fd) => release_lease(std.mem.replace(mut lease, .Some(move fd)))
+                        .Err(_) => {
+                            e.rest()
+                            tell(out, .Rejected { prompt: text.clone() })
+                            tell(out, .Problem { text: "Session busy or unavailable. Check storage, then use /new or /restore." })
+                            continue
+                        }
+                    }
+                }
                 e.turn(setup, choice, settings, mut desk, text, source.token(), out)
                 e.rest()
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
@@ -190,7 +224,22 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Stop => {}
             .New | .Open { .. } | .Save | .Abandon => {
                 serial += 1
-                desk.change(setup, command, serial, out)
+                let before = desk.id.clone()
+                let candidate: Option<std.os.Fd> = .None
+                if command is .Open { id } && desk.pending.is_empty() && (id != before || lease.is_none()) {
+                    match (try claim(setup, id, false)) {
+                        .Err(_) => {
+                            tell(out, .Destination { serial, events: [], storage_only: false, error: "Session busy or unavailable. Still in ${desk.cwd}. Check before sending." })
+                            release_lease(move candidate)
+                            continue
+                        }
+                        .Ok(fd) => release_lease(std.mem.replace(mut candidate, .Some(move fd)))
+                    }
+                }
+                let changed = desk.change(setup, command, serial, out)
+                if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
+                    release_lease(std.mem.replace(mut lease, move candidate))
+                } else { release_lease(move candidate) }
             }
             .SignIn => {
                 let .Some(source) = e.begin() else { continue }
@@ -272,7 +321,7 @@ priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.c
     }
 }
 
-fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let error = ""
     if !d.pending.is_empty() {
         match command {
@@ -292,7 +341,9 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     }
     let events: Vec<magi.core.Event> = if error.is_empty() { d.history.clone() } else { [] }
     if !error.is_empty() { error.push(" Still in ${d.cwd}. Check before sending.") }
+    let accepted = error.is_empty()
     let _ = out.send(.Destination { serial, events, error, storage_only: command is .Save })
+    accepted
 }
 
 fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks } {
