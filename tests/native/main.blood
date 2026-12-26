@@ -138,7 +138,7 @@ pub fn main() -> u8 {
             if version == 0 || codex.Secure.digest("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", mut digest) != 1 { return 1 }
             return if std.enc.base64_str(digest, .UrlNoPad) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" { 0 } else { 1 }
         }
-        if mode == codemode.CHILD_ARG { return codemode.child_main() }
+        if magi.tools.script_child() is .Some(status) { return status }
         if mode == magi.tools.LAUNCH {
             if std.sys.Fs.exists("fixture-start-failure") ?? false { return 125 }
             return magi.tools.launch()

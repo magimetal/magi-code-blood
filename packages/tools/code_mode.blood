@@ -39,6 +39,7 @@ pub layer CodeMode(cwd: str, program: str, home: str): magi.core.Tools needs { s
             std.json.Bad { .. } => return magi.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
         }
         let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
+        if std.os.target() is .MacOs && meter.controls.execution().0 == .Isolated { options.cwd = "/" }
         let roots = Roots { cwd: cwd.clone(), home: home.clone() }
         let blocked = false
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>

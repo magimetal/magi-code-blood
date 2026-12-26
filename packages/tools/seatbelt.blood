@@ -65,6 +65,21 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
         args.push(program.clone())
         args.push(FILE_WORKER.clone())
     }
+    replace_launcher(SANDBOX, args, env)
+}
+
+/// Remove inherited descriptors before reading any script bytes. This is
+/// launch hygiene, not OS confinement of the interpreter.
+pub fn script_child() -> Option<u8> needs { std.sys.Process, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Clock } {
+    let arg = std.sys.Env.arg(0) ?? ""
+    if arg == "--magi-interpreter" { return .Some(codemode.child_main()) }
+    if arg != codemode.CHILD_ARG { return .None }
+    if !(std.os.target() is .MacOs) { return .Some(codemode.child_main()) }
+    let .Ok(program) = try std.sys.Process.self_path() else { return .Some(125) }
+    .Some(replace_launcher(program, [program.clone(), "--magi-interpreter"], []))
+}
+
+priv fn replace_launcher(path: str, args: Vec<str>, env: Vec<str>) -> u8 needs { std.sys.ProcSys } {
     let actions = std.sys.SpawnActions { words: [0; 12] }
     if std.sys.ProcSys.actions_init(mut actions) != 0 { return 125 }
     defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
@@ -74,6 +89,6 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
     defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
     if std.sys.ProcSys.attrs_flags(mut attrs, SETEXEC | CLOEXEC_DEFAULT) != 0 { return 125 }
     let pid = std.sys.SpawnPid { value: 0 }
-    if (try std.sys.ProcSys.spawn_attrs(mut pid, SANDBOX, .Some(actions), .Some(attrs), args, env)).is_err() { return 125 }
+    if (try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), args, env)).is_err() { return 125 }
     125
 }
