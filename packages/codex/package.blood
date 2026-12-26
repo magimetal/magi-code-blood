@@ -1,6 +1,6 @@
 /// `codex`: signs in with a ChatGPT subscription and streams replies from the Codex Responses API.
 ///
-/// The caller provides `http.Tls`, so the transport can be replaced.
+/// Use Verified(SYSTEM_CA) at the root. No automatic transport fallback.
 Package {
     name: "codex"
     version: "0.1.0"

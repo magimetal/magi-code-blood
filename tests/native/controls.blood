@@ -19,6 +19,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
             else if msg == "new" { engine.send(.New) }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
+            else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
             else if msg == "allow" { stage.control(engine, .Once, last) }
             else if msg == "start" { stage.control(engine, .Once, last); report("sent")?; pending = ""; continue }
             else if msg == "deny" { stage.control(engine, .Deny, last) }

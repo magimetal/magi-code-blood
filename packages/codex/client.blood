@@ -13,6 +13,7 @@ pub struct Client {
     pub allow_loopback: bool = false
     /// Delay before the first transient retry. Each subsequent delay doubles.
     pub retry_ns: u64 = 1_000_000_000
+    pub callback_ms: u64 = 180_000
 }
 
 bundle Web = { http.Tls, Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }

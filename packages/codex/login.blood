@@ -91,13 +91,13 @@ priv fn request_target(conn: std.os.Fd, cancel: std.tasks.CancelToken) -> str ne
     ""
 }
 
-priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+priv fn wait_for_code(login: Login, timeout_ms: u64, cancel: std.tasks.CancelToken) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
     let address = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: CALLBACK_PORT }
     let bound = try std.sys.Net.listen(address, std.sys.ListenOptions {})
     let .Ok(listener) = move bound else { fail Failure.Network { message: "port $CALLBACK_PORT is in use" } }
     defer std.sys.Net.close_quiet(move listener)
     if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { fail Failure.Network { message: "cannot wait for the browser" } }
-    let end = std.sys.Clock.now().saturating_add(180_000_000_000)
+    let end = std.sys.Clock.now().saturating_add(std.num.min(timeout_ms, 180_000u64) * 1_000_000)
     loop {
         if cancel.is_cancelled() { fail Failure.Cancelled }
         if std.sys.Clock.now() >= end { fail Failure.Timeout }
@@ -124,7 +124,7 @@ priv fn wait_for_code(login: Login, cancel: std.tasks.CancelToken) -> str needs 
 /// Waits for the browser, then stores the sign-in.
 pub fn Client.finish_login(c: Client, move login: Login, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
     defer Login.discard(move login)
-    c.redeem(login, wait_for_code(login, cancel)?, cancel)?
+    c.redeem(login, wait_for_code(login, c.callback_ms, cancel)?, cancel)?
 }
 
 /// Finishes a sign-in with the address that the browser ended on. For a browser on another computer.
