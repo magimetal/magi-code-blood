@@ -675,6 +675,38 @@ class Integrity(unittest.TestCase):
         for folder in (old, project):
             self.assertFalse((folder/'never').exists())
 
+    def test_review_private_frames(self):
+        project, _ = self.project()
+        stat = project.stat()
+        identity = f'{stat.st_dev}:0:{stat.st_ino}:{project}'
+        src = project/'src'
+        original = ('\x01'*1000+'\n')*60
+        src.write_text(original)
+        job = dict(name='write', args=json.dumps(['src','new']), identity=identity)
+        for before, after in [('CommitReviewed', None), ('Inspect', 'Dispatch'), ('Inspect', 'Inspect')]:
+            with subprocess.Popen([EXE, '--magi-seatbelt', identity], cwd=project, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                try:
+                    def exchange(message):
+                        child.stdin.write((json.dumps(message)+'\n').encode())
+                        child.stdin.flush()
+                        self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                        return child.stdout.readline()
+                    self.assertEqual(json.loads(exchange(job))['access'], 'Modify')
+                    frame = exchange(before)
+                    if after:
+                        self.assertGreater(len(frame), 350000)
+                        self.assertLessEqual(len(frame), 400000)
+                        self.assertLessEqual(len(json.loads(frame)['patch']), 65536)
+                        self.assertFalse(exchange(after))
+                    else:
+                        self.assertFalse(frame)
+                    child.wait(timeout=3)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertEqual(src.read_text(), original)
+
     def test_isolation_faults(self):
         faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-disconnect', 'Unknown'),
                   ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused')]

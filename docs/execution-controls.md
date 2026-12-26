@@ -54,7 +54,7 @@ A reviewed shell command can bypass these checks. See [security](../SECURITY.md)
 Settings writers compare the full typed file and generation under `Fs.with_lock`.
 Every persistent save advances generation. Permission saves additionally stamp a global
 or workspace epoch, even on reset. Empty workspace entries retain this stamp. The worker
-compares only relevant permission rules, epochs and workspace identity while running.
+checks relevant permission rules, epochs, workspace identity and isolated backend eligibility while running.
 Unrelated saves no longer cancel work. Budgets remain frozen. Refresh happens before
 the next turn and on destination change. A stale save fails instead of overwriting.
 There is no lock across a review. The worker checks for cancellation and stale policy
@@ -62,6 +62,18 @@ at most 40 ms apart while awaiting a decision, then checks again before dispatch
 Settings cannot retract an action already dispatched. The timer cancels cooperative
 waits, not a blocked filesystem syscall. Journal errors retain unsaved work first;
 otherwise the first budget reason wins over cancellation at the terminal check.
+
+## Local file review
+
+First validate the target and mutation policy. For an eligible write or edit, acknowledge one host intent **before** optional content access. This records a request, not authorization. Inspection uses a verified read-only descriptor. For an existing file it requires Read or ExternalRead. With both decisions set to Ask, inspection precedes a separate mutation prompt. Denial ends that attempt. Automatic mutation never prompts just to collect history. No authorized read → metadata only, no baseline, hash or counts. Execution still uses its private rollback snapshot. A new file has no original to disclose.
+
+No lock spans a decision. Before dispatch check the active request, cancellation, authority and deadlines again. Rewalk the parent and verify identity. Under exclusive descriptor lock, compare the entire original with any reviewed baseline and repeat the same edit transform. Commit through that handle; create exclusively for an absent file. A mismatch ends the attempt. Request a fresh proposal with a new ID; there is no automatic retry. Rollback is reported only when verified, including close status. Lost completion after dispatch → Unknown. These checks do not make replacement crash-atomic or stop non-cooperating writers.
+
+Comparison limits per side: 131,072 bytes, 2,048 lines, 8,192 bytes per line. Result limits: 65,536 bytes, 2,048 rows and 128 hunks. Unsupported inputs or excessive output omit the patch rather than presenting a clipped diff. Execution limits remain separate. Complete patches use fixed labels and three context lines. Counts come from the same patch rows. Patches are never applied to disk.
+
+One pending decision, one active and one latest completed turn. Each turn tracks up to 64 ordered attempts with a 1 MiB detail budget (escaped bytes plus estimated row and entry overhead, not a process memory limit). Later details or attempts that do not fit are marked. Net zero requires the same path, file identity and matching consecutive byte digests, with no observed gap. There is no aggregate across shell work, missing baselines or uncertain outcomes. This is not a Git comparison or undo log.
+
+Revocation, departure and reload discard local detail. While idle after work, the engine checks authority at two-second intervals. On replay, only existing journal facts remain. No historical file reads. This is not secure erasure: scripts, ordinary read results, prompts and responses can already contain source in plaintext.
 
 ## Verification map
 
