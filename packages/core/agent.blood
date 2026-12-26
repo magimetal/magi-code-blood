@@ -20,7 +20,7 @@ pub service Model {
 pub enum Permit { Run, Refuse }
 
 pub shareable service Tools {
-    fn run(name: str, args: str, cancel: std.tasks.CancelToken, step: |str, str| -> Permit) -> Outcome;
+    fn run(name: str, args: str, cancel: std.tasks.CancelToken, mut meter: Meter, step: |Trace| -> Permit) -> Outcome;
 }
 
 /// Saves events in order.
@@ -31,8 +31,6 @@ pub shareable service Journal {
 /// There may have been side effects even when the result is missing.
 pub const INTERRUPTED: str = "Interrupted. Completion unknown; check for changes before repeating."
 
-/// A runaway model stops here.
-const MAX_STEPS: u64 = 200
 
 priv fn record(mut history: Vec<Event>, mut pending: Vec<Event>, move event: Event, out: std.sync.Sink<Signal>) needs { Journal } fails { SaveError } {
     if (try Journal.append(event)) is .Err(error) {
@@ -70,9 +68,17 @@ pub fn run_turn(
     prompt: str,
     cancel: std.tasks.CancelToken,
     out: std.sync.Sink<Signal>,
-) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks } fails { SaveError } {
+) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
+    let meter = Meter.start(Controls {}, std.sys.Clock.now())
+    run_metered(mut history, mut pending, prompt, cancel, out, mut meter)?
+}
+
+pub fn run_metered(mut history: Vec<Event>, mut pending: Vec<Event>, prompt: str, cancel: std.tasks.CancelToken,
+    out: std.sync.Sink<Signal>, mut meter: Meter,
+) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
     if !pending.is_empty() { fail SaveError { message: "Save pending events first." } }
-    let end = steps(mut history, mut pending, prompt, cancel, out)?
+    let end = steps(mut history, mut pending, prompt, cancel, out, mut meter)?
+    if meter.expired(std.sys.Clock.now()) { end = .Failed { message: meter.reason.clone() } }
     if end != .Done {
         for event in move missing(history, "Not started.") { record(mut history, mut pending, move event, out)? }
     }
@@ -86,10 +92,13 @@ priv fn steps(
     prompt: str,
     cancel: std.tasks.CancelToken,
     out: std.sync.Sink<Signal>,
-) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks } fails { SaveError } {
+    mut meter: Meter,
+) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
     record(mut history, mut pending, .TurnStarted, out)?
     record(mut history, mut pending, .Said { role: .User, text: prompt.clone() }, out)?
-    for _ in 0..MAX_STEPS {
+    let maximum = meter.controls.limit(.Steps).0
+    for _ in 0..maximum {
+        if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         if cancel.is_cancelled() { return .Cancelled }
         let reply = match (try Model.reply(history, cancel, out)) {
             .Ok(events) => events
@@ -97,7 +106,11 @@ priv fn steps(
             .Err(.Failed { message }) => return .Failed { message }
         }
         let first = history.len()
-        for event in move reply { record(mut history, mut pending, move event, out)? }
+        for event in move reply {
+            if event is .Used { input, output, .. } { meter.charge(input, output) }
+            record(mut history, mut pending, move event, out)?
+        }
+        if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         let calls: Vec<(str, str, str)> = []
         for i in first..history.len() {
             if history[i] is .Called { id, name, args } { calls.push((id.clone(), name.clone(), args.clone())) }
@@ -106,9 +119,18 @@ priv fn steps(
         for call in move calls {
             if cancel.is_cancelled() { return .Cancelled }
             let lost: Option<SaveError> = .None
-            let result = Tools.run(call.1, call.2, cancel, { (tool: str, detail: str) -> Permit =>
-                if lost.is_some() || cancel.is_cancelled() { return .Refuse }
-                let event = Event.ToolStep { call_id: call.0.clone(), tool: tool.clone(), detail: detail.clone() }
+            meter.requests = 0
+            let ordinal: u64 = 0
+            let result = Tools.run(call.1, call.2, cancel, mut meter, { (trace: Trace) -> Permit =>
+                if lost.is_some() { return .Refuse }
+                let event = match trace {
+                    .Intent { tool, detail } => {
+                        if cancel.is_cancelled() { return .Refuse }
+                        ordinal += 1
+                        Event.ToolStep { call_id: call.0.clone(), tool: tool.clone(), detail: detail.clone() }
+                    }
+                    .Finish { status, elapsed_ms } => Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms }
+                }
                 if (try record(mut history, mut pending, move event, out)) is .Err(error) {
                     lost = .Some(error.clone())
                     return .Refuse
@@ -122,7 +144,10 @@ priv fn steps(
                 fail error.clone()
             }
             record(mut history, mut pending, .Returned { id: call.0.clone(), output: result.output.clone(), ok: result.ok }, out)?
+            if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
+            if cancel.is_cancelled() { return .Cancelled }
         }
     }
-    .Failed { message: "Stopped after $MAX_STEPS model steps." }
+    meter.stop(.Steps, maximum)
+    .Failed { message: meter.reason.clone() }
 }

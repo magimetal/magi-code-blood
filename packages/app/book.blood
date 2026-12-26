@@ -165,7 +165,9 @@ priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: b
     b.peek(script ?? call.args.clone(), .CallCode)
     for step in call.steps {
         let detail = step.detail.replace("\n", "\\n").replace("\r", "\\r")
-        b.wrap(rail, b.inset(), "STEP ${step.tool} $detail", .Step)
+        let timing = if b.opened && step.status != .Requested && step.status != .Unknown { " ${step.elapsed_ms}ms" } else { "" }
+        let effects = if b.opened && step.tool == "bash" { " (effects unknown)" } else { "" }
+        b.wrap(rail, b.inset(), "STEP ${step.tool} $detail [${step.status.label()}$timing]$effects", .Step)
     }
     if call.result is .Some(done) {
         let body = if done.ok { Ink.Output } else { Ink.Failure }

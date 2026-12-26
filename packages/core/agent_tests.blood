@@ -10,8 +10,8 @@ priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): 
 }
 
 priv layer Echo: Tools {
-    fn run(name: str, args: str, _cancel: std.tasks.CancelToken, step: |str, str| -> Permit) -> Outcome {
-        assert step("read", "x.txt") == .Run
+    fn run(name: str, args: str, _cancel: std.tasks.CancelToken, mut _meter: Meter, step: |Trace| -> Permit) -> Outcome {
+        assert step(.Intent { tool: "read", detail: "x.txt" }) == .Run
         Outcome { output: "$name $args", ok: true }
     }
 }
@@ -31,7 +31,7 @@ priv fn play(move replies: Vec<Vec<Event>>, cancelled: bool) -> (TurnEnd, Vec<Ev
     if cancelled { source.cancel() }
     let history: Vec<Event> = []
     let pending: Vec<Event> = []
-    let end = provide { Scripted(shared), Echo, Journal.File("/s.jsonl") } {
+    let end = provide { std.sys.Clock.Fixed, Scripted(shared), Echo, Journal.File("/s.jsonl") } {
         run_turn(mut history, mut pending, "go", source.token(), out)?
     }
     (end, history, load_session("/s.jsonl")?)

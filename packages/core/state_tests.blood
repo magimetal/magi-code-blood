@@ -18,7 +18,7 @@ test "a call collects its steps and its result" {
     s.receive(.Fact { event: .ToolStep { call_id: "a", tool: "read", detail: "x.txt" } })
     s.receive(.Fact { event: .Returned { id: "a", output: "ok", ok: true } })
     assert s.blocks == [Block.Call { index: 0 }]
-    assert s.calls[0].steps == [Step { tool: "read", detail: "x.txt" }]
+    assert s.calls[0].steps == [Step { tool: "read", detail: "x.txt", status: .Unknown }]
     assert s.calls[0].result == Option.Some(Outcome { output: "ok", ok: true })
 }
 

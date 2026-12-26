@@ -139,7 +139,7 @@ test "the book wraps finished blocks once and hides long results" {
 
     state.apply(.ToolStep { call_id: "c", tool: "read", detail: "README.md" })
     book.lay(state, 40, false)
-    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md", ink: .Step }
+    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Requested]", ink: .Step }
     assert book.done_blocks == 1
 
     state.apply(.Returned { id: "c", output: "1\n2\n3\n4\n5\n6\n7", ok: true })
@@ -168,7 +168,7 @@ test "reopened tool cards keep step labels and distinguish errors from unfinishe
         Row { text: "╭ TOOL #1 code_mode [error]", ink: .CallError },
         Row { text: "│ ARGUMENTS", ink: .CallLabel },
         Row { text: "│   {}", ink: .CallCode },
-        Row { text: "│ STEP bash printf hello", ink: .Step },
+        Row { text: "│ STEP bash printf hello [Unknown]", ink: .Step },
         Row { text: "│ ERROR", ink: .Failure },
         Row { text: "│   bad script", ink: .Failure },
         Row { text: "", ink: .Blank },

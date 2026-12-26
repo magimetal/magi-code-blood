@@ -12,6 +12,28 @@ pub enum TurnEnd {
     Failed { message: str },
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown }
+
+pub fn Status.label(s: Status) -> str {
+    match s {
+        .Requested => "Requested"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Denied => "Denied"
+        .Refused => "Refused"
+        .Cancelled => "Cancelled"
+        .TimedOut => "Timed out"
+        .Unknown => "Unknown"
+    }
+}
+
+@derive(Eq, Show)
+pub enum Trace {
+    Intent { tool: str, detail: str },
+    Finish { status: Status, elapsed_ms: u64 },
+}
+
 /// One durable fact in a session. A session file holds one event per line.
 @derive(Eq, Show, std.Json)
 pub enum Event {
@@ -25,6 +47,7 @@ pub enum Event {
     Called { id: str, name: str, args: str },
     /// One function invoked by a script. Display only, not provider history.
     ToolStep { call_id: str, tool: str, detail: str },
+    ToolOutcome { call_id: str, ordinal: u64, status: Status, elapsed_ms: u64 },
     Returned { id: str, output: str, ok: bool },
     Used { input: u64, cached: u64, output: u64 },
     TurnEnded { end: TurnEnd },
@@ -63,6 +86,10 @@ pub struct SkillCatalog { pub enabled_by_default: bool, pub list: Vec<SkillStatu
 @derive(Eq, Show)
 pub enum Signal {
     Fact { event: Event },
+    Review { proposal: Proposal },
+    Dismiss { id: u64 },
+    ControlsChanged { controls: Controls, error: str, ack: bool },
+    Grants { list: Vec<str> },
     Stream { flow: Flow },
     /// Another session is on the screen now. A new one has no events.
     Switched { events: Vec<Event> },
