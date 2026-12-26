@@ -21,7 +21,7 @@ def summarize(values):
     return dict(n=len(values), median=round(statistics.median(values), 4), maximum=round(max(values), 4))
 
 
-def sample(path, series):
+def sample(path, series, terminal):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(HOME=tmp, MAGI_CODE_BLOOD_HOME=tmp+'/state', INTEGRITY_FIXTURE='isolated', PATH='/usr/bin:/bin')
         p = subprocess.run([path/'dist/integrity', 'context-probe'], cwd=tmp, env=env,
@@ -35,7 +35,7 @@ def sample(path, series):
                 if i != 2 or not row[1]:
                     series.setdefault(f'{row[0]}.{phase}.{name}_ms', []).append(row[i]/1e6)
         p = subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('check-context-ui.py').resolve()),
-                            path/'dist/magi-code-blood'], cwd=tmp, env=env, timeout=30, capture_output=True,
+                            terminal or path/'dist/magi-code-blood'], cwd=tmp, env=env, timeout=30, capture_output=True,
                            text=True, check=True)
         for key in ('render_ms', 'count_ms', 'peak_child_rss'):
             match = re.findall(key+r' ([0-9.]+)', p.stdout)
@@ -47,12 +47,15 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument('checkout', nargs='+', type=Path)
     cli.add_argument('--processes', type=int, default=3)
+    cli.add_argument('--terminal', type=Path, help='absolute shipping binary for one CI checkout')
     args = cli.parse_args()
     require(args.processes > 0, 'empty workload')
+    if args.terminal:
+        require(len(args.checkout) == 1 and args.terminal.is_absolute(), 'single absolute CI binary')
     sides = {p.resolve(): {} for p in args.checkout}
     for iteration in range(args.processes):
         for path in list(sides)[::1 if iteration % 2 == 0 else -1]:
-            sample(path, sides[path])
+            sample(path, sides[path], args.terminal)
     for path, series in sides.items():
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=path, text=True).strip()
         print(json.dumps(dict(scenario='M7.1', outcome='pass', seed='fixed', revision=revision,

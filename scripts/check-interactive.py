@@ -1,4 +1,6 @@
 """Private, fail-closed PTY and window runner. No fallback to a shipping binary."""
+import argparse
+from typing import NamedTuple
 import contextlib
 import fcntl
 import http.server
@@ -176,7 +178,64 @@ TOKEN = ('POST', '/token')
 REPLY = ('POST', '/reply')
 
 
-def journey(root, server, trap, mode, case):
+def resources(pid):
+    raw = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'time=', '-o', 'rss='], timeout=2, text=True)
+    cpu, rss = raw.split()
+    minutes, seconds = cpu.split(':')
+    return int(minutes)*60+float(seconds), int(rss)
+
+
+def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
+    wait('close picker', lambda: True, b'\x1b')
+    time.sleep(.2)
+    def closed():
+        paths = set((root/'state/sessions').glob('*.jsonl')) - previous
+        return len(paths) == 1 and b'TurnEnded' in next(iter(paths)).read_bytes()
+    wait('establish watched session', closed, b'begin\r')
+    require(len(server.seen) == 3, 'establish count')
+    if mode == 'terminal':
+        for h, w in [(13, 67), (14, 68), (23, 69), (24, 80), (40, 120)]:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', h, w, 0, 0))
+            os.kill(proc.pid, signal.SIGWINCH)
+            wait('resize', lambda: len(buf) > 0)
+    keys = b'\x1b[200~watched draft\x1b[201~' if mode == 'terminal' else b'watched draft'
+    until = time.monotonic()+9
+    wait('settle', lambda: time.monotonic() >= until, keys, 12)
+    cpu, rss = resources(proc.pid)
+    start = time.monotonic()
+    wait('watched idle', lambda: time.monotonic() >= start+duration, timeout=duration+3)
+    after, end_rss = resources(proc.pid)
+    require(not buf, 'idle output')
+    print(json.dumps(dict(mode=mode, scenario='watched', seconds=duration, warmup=9,
+        cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss], emitted_bytes=len(buf))), flush=True)
+
+
+class Step(NamedTuple):
+    action: bytes
+    observation: bytes
+
+
+# Sent to the posted window event queue or to a real PTY, never to a reducer.
+STEPS = (
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'/mode\r', b'pick:none bytes:6'),
+    Step(b'\x03', b'pick:none bytes:0'),
+    Step(b'/settings \r', b'pick:settings'),
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'/execution \r', b'pick:settings'),
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'/skills \r', b'pick:skills'),
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'draft', b'pick:none bytes:5'),
+    Step(b'\x0b', b'pick:context bytes:5'),
+    Step(b'\x1b', b'pick:none bytes:5'),
+    Step(b'\x0f', b'pick:none bytes:5 open:true'),
+    Step(b'\x0f', b'pick:none bytes:5 open:false'),
+    Step(b'\x03', b'pick:none bytes:0'),
+)
+
+
+def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
     server.seen = []
@@ -191,12 +250,19 @@ def journey(root, server, trap, mode, case):
         replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop')]
     source = root/'work/src'
     source.write_text('old')
-    (root/'state/settings.json').write_text(json.dumps({'global': {'permissions': [{'key':'Read', 'value':'Ask'}]}}))
+    rules = dict(permissions=[dict(key='Read', value='Ask')])
+    if case == 'isolated':
+        rules['execution'] = 'Isolated'
+    (root/'state/settings.json').write_text(json.dumps({'global': rules}))
     previous = set((root/'state/sessions').glob('*.jsonl'))
-    if case == 'review':
-        for key in ('deny', 'allow'):
+    if case in ('review', 'isolated'):
+        for key in (('blocked',) if case == 'isolated' else ('deny', 'allow')):
             edit = F['call'](key, "return edit('src','old','new')")
             replies += [(REPLY, F['stream'](edit, F['completed']())), (REPLY, F['FINAL'])]
+    if case == 'idle':
+        replies += [(REPLY, F['FINAL'])]*2
+    if case == 'queue':
+        replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
@@ -212,15 +278,31 @@ def journey(root, server, trap, mode, case):
         wait('discovery', lambda: len(server.seen) >= 2, b'/model \r')
         require([r for r, _ in server.seen] == [TOKEN, MODELS], 'first capture')
         if case == 'run':
-            wait('dismiss', lambda: server.connections == 3, b'\x1b')
-            time.sleep(.2)  # Terminal disambiguates lone Escape from a control sequence.
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('retry', lambda: len(server.seen) == 4, b'hello\r')
             require(server.seen[2][1] == server.seen[3][1], 'retry body')
             wait('stream', server.streaming.is_set, b'stop now\r')
             wait('stop', server.stopped.is_set, b'\x03')
+        elif case == 'queue':
+            for i, step in enumerate(STEPS):
+                wait('step '+str(i), lambda: step.observation in buf, step.action)
+            wait('first stream', server.streaming.is_set, b'alpha\r')
+            wait('queued prompt', lambda: b'waiting:1 running:true' in buf, b'beta\r')
+            wait('cancel and resume', lambda: server.stopped.is_set() and len(server.seen) == 4, b'\x03')
+            require(b'alpha' in server.seen[2][1] and b'beta' not in server.seen[2][1]
+                    and b'beta' in server.seen[3][1] and b'streaming' not in server.seen[3][1], 'queue ownership')
+        elif case == 'idle':
+            rest(mode, wait, proc, buf, slave, duration, server, root, previous)
+            start = time.monotonic()
+            wait('wake', lambda: len(server.seen) == 4, b'\r')
+            require(b'watched draft' in server.seen[3][1], 'draft lost on wake')
+            print(json.dumps(dict(mode=mode, scenario='wake', capture_ms=round((time.monotonic()-start)*1000, 2))))
+        elif case == 'isolated':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('nested Seatbelt refusal', lambda: len(server.seen) == 4, b'first\r')
+            require(source.read_text() == 'old', 'nested worker mutated workspace')
         elif case == 'review':
-            wait('dismiss', lambda: server.connections == 3, b'\x1b')
-            time.sleep(.2)
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
 
             def decision(n, keys):
                 def displayed():
@@ -242,15 +324,25 @@ def journey(root, server, trap, mode, case):
         time.sleep(.2)
     require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
-    if case == 'review':
+    if case in ('review', 'isolated'):
+        route = b'Executor: Isolated' if case == 'isolated' else b'Executor: Direct'
+        require(all(body.count(route) == 1 for _, body in server.seen[2:]), 'execution guidance')
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
         statuses = [str(e['ToolOutcome']['status']) for e in events if 'ToolOutcome' in e]
-        require(len(statuses) == 2 and 'Denied' in statuses[0] and 'Completed' in statuses[1], 'review outcomes')
+        if case == 'isolated':
+            require(statuses == ['StartupFailed'], 'expected nested Seatbelt refusal')
+            print(mode, 'Isolated positive path BLOCKED: nested Seatbelt, no fallback', flush=True)
+        else:
+            require(len(statuses) == 2 and 'Denied' in statuses[0] and 'Completed' in statuses[1], 'review outcomes')
     print(mode, case, 'captures', len(replies), 'guard 1', flush=True)
 
 
 def main():
+    args = argparse.ArgumentParser()
+    args.add_argument('--idle', type=int, default=0, help='only run settled wake probe, in seconds')
+    duration = args.parse_args().idle
+    require(duration >= 0, 'duration')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='m7-ui-') as tmp, socket.socket() as trap:
         root = Path(tmp)
@@ -283,12 +375,15 @@ def main():
             worker.start()
             try:
                 for mode in ('terminal', 'desktop'):
+                    if duration:
+                        journey(root, server, trap, mode, 'idle', duration)
+                        continue
                     server.ctx.load_cert_chain(root/'unknown.pem', root/'server.key')
                     journey(root, server, trap, mode, 'wrong-ca')
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
-                    for case in ('review', 'run', 'redirect', 'relaunch'):
+                    for case in ('isolated', 'queue', 'review', 'run', 'redirect', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:
                 server.shutdown()

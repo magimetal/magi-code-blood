@@ -80,7 +80,7 @@ priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
 }
 
 /// Shows the window until the user closes it. Returns the process exit status.
-pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready: |u64| -> (), presented: |u64| -> ()) -> u8 needs {
+pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready: |u64| -> (), presented: |magi.app.Stage| -> ()) -> u8 needs {
     magi.app.SessionTask, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, WakeSys
 } {
     let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.new(16)
@@ -111,7 +111,7 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
                 r.invalidate(ui.app.MAIN)
             }
             if !turn(mut r, mut desk, engine) { break }
-            presented(desk.displayed)
+            presented(desk.stage)
             if desk.clip != .Idle {
                 use_clipboard(mut desk, host)
                 r.invalidate(ui.app.MAIN)
