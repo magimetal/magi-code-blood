@@ -165,7 +165,12 @@ priv fn steps(
                         ordinal += 1
                         Event.ToolStep { call_id: call.0.clone(), tool: tool.clone(), detail: detail.clone() }
                     }
-                    .Finish { status, elapsed_ms } => Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms }
+                    .Finish { status, elapsed_ms, change } => {
+                        if change is .Some(view) {
+                            let _ = out.send(.LocalChange { call_id: call.0.clone(), ordinal, change: view.clone() })
+                        }
+                        Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms }
+                    }
                 }
                 if (try record(mut history, mut pending, move event, out)) is .Err(error) {
                     let phase = match trace {

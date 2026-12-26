@@ -34,10 +34,10 @@ pub fn Status.label(s: Status) -> str {
     }
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub enum Trace {
     Intent { tool: str, detail: str, status: Status },
-    Finish { status: Status, elapsed_ms: u64 },
+    Finish { status: Status, elapsed_ms: u64, change: Option<Change> = .None },
 }
 
 /// Derived view only. No output text, instructions or credentials.
@@ -102,11 +102,12 @@ pub struct SkillStatus { pub name: str, pub enabled: Option<bool> }
 pub struct SkillCatalog { pub enabled_by_default: bool, pub list: Vec<SkillStatus> }
 
 /// What the agent sends to a front end.
-@derive(Eq, Show)
+@derive(Eq)
 pub enum Signal {
     Context { revision: u64, session: str, status: str, rows: Vec<str>, ticket: str },
     Fact { event: Event },
     Review { proposal: Proposal },
+    LocalChange { call_id: str, ordinal: u64, change: Change },
     Dismiss { id: u64 },
     ControlsChanged { controls: Controls, error: str, ack: bool },
     Grants { list: Vec<str> },

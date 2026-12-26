@@ -10,7 +10,7 @@ const AFTERGLOW_NS: u64 = 8_000_000_000
 const REST_NS: u64 = 3_600_000_000_000
 
 /// What a front end hears.
-@derive(Eq, Show)
+@derive(Eq)
 pub enum Beat {
     Signal { signal: magi.core.Signal },
     /// Time to move the blood. It comes only while something moves, so an idle program sleeps.
