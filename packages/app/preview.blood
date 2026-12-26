@@ -44,8 +44,8 @@ priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
     if c.quality == .Unavailable { rows.push("Tokenizer unavailable"); return "estimate unavailable | " }
     let label = "~${c.next} next"
     if c.quality == .UnknownEncoding { label = "Unknown encoding: estimate unavailable" }
-    if c.quality == .Opaque { label.push(" (opaque items, uncertain)") }
     if w.mode == .Local { label = "Local ~${c.next} next (wire + allowances)" }
+    if c.opaque != 0 { label.push(" (${c.opaque} opaque, uncertain)") }
     rows.push(label)
     rows.push("${c.bytes} bytes; ${c.ordinary} ordinary o200k_base (wire)")
     rows.push("Rules + skills ${c.rules} | tools ${c.tools} | draft ${c.draft}")

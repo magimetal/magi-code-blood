@@ -66,6 +66,23 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "offline" { signals.close(); engine.send(.Send { text: "go" }); report("offline")?; pending = ""; continue }
             else if msg == "duplicate" { engine.send(.Decide { id: last, answer: .Deny }); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "quit" { return true }
+            else if msg.starts_with("set policy ") {
+                let parts = msg.split(" ")
+                if parts.len() < 4 { return false }
+                let scope: magi.core.Scope = match parts[2] { "global" => .Global, "workspace" => .Workspace, _ => .Session }
+                let values = controls.at(scope).to_owned()
+                if parts[3] == "reset" { values.context.clear() }
+                else {
+                    for i in 3..parts.len() {
+                        let pair = parts[i].split(":")
+                        if pair.len() != 2 { return false }
+                        let key = std.num.parse_u64(pair[0]) ?? 99
+                        if key >= magi.core.context_keys().len() { return false }
+                        values.set_context(magi.core.context_keys()[key], std.num.parse_u64(pair[1]) ?? 0)
+                    }
+                }
+                engine.send(.Configure { scope, draft: move values, revision: controls.revision, section: .Context })
+            }
             else if msg.starts_with("set ") {
                 let parts = msg.split(" ")
                 if parts.len() < 3 { return false }

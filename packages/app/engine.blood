@@ -352,7 +352,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command)
-                if section != .Budgets { tell(out, .Grants { list: [] }) }
+                if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
             .New | .Open { .. } | .Save | .Abandon => {
@@ -448,6 +448,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let next = settings.clone()
                 next.model = wanted.model.clone()
                 next.effort = wanted.effort.clone()
+                if !valid_scopes(wanted.model, settings, controls) {
+                    tell(out, .Problem { text: "Invalid context limits for that model. Review /context settings." })
+                    continue
+                }
                 if (try save_settings(setup, settings, mut next)) is .Err(_) {
                     tell(out, .Problem { text: CONFLICT.clone() })
                     continue

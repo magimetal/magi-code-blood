@@ -20,6 +20,7 @@ pub struct SettingsPanel {
     priv dirs: Option<Vec<str>> = .None
     priv saving: bool = false
     pub section: Section = .Skills
+    priv model: str = DEFAULT_MODEL
     priv active: magi.core.Controls = magi.core.Controls {}
     priv preview: magi.core.Controls = magi.core.Controls {}
     priv index: u64 = 0
@@ -84,6 +85,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
     }
     match beat {
+        .Signal { signal: .Using { model, .. } } => { s.settings.model = model.clone(); s.scene.hear(beat) }
         .Signal { signal: .Review { proposal } } => { s.review = .Some(proposal.clone()); s.page = 0 }
         .Signal { signal: .Dismiss { id } } => if id == s.review_id() { s.review = .None }
         .Signal { signal: .Grants { list } } => s.settings.grants = list.clone()
@@ -147,7 +149,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             'p' if ctrl => .Preset
             'x' if ctrl => .Revoke
             'n' if ctrl => .Grant
-            ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets => {
+            ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets || (s.settings.section == .Context && s.settings.index != 0 && s.settings.index != 7) => {
                 let text = s.settings.number ?? ""
                 s.settings.number = .Some(text[..text.len().saturating_sub(1)].clone())
                 s.settings.confirm = false
@@ -184,6 +186,12 @@ priv fn Stage.refresh_slash(mut s: Stage) {
     // Leading whitespace is fine, as in read_entry, but trailing whitespace starts arguments.
     if !prefix.starts_with("/") || !text.ends_with(prefix) { return }
     s.slash.start = text.len() - prefix.len()
+    if prefix.starts_with("/context ") {
+        if prefix != "/context settings" && "/context settings".starts_with(prefix) {
+            s.slash.matches.push(Help { name: "/context settings", about: "edit policy" })
+        }
+        return
+    }
     if prefix.starts_with("/execution ") {
         for option in ["direct", "isolated", "status", "reset"] {
             let name = "/execution $option"

@@ -728,6 +728,71 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.requests[0][1].count(b'function_call_output'), 200)
         self.assertEqual(self.requests[0][1].count(b'retain constraint'), 200)
         self.assertEqual(self.requests[0][1].count(b'decision '), 200)
+    def test_context_scopes(self):
+        path = self.history(40, 450)
+        self.serve([(200, FINAL)]*5)
+        check = self.case.check_actor
+        actor = self.reopen()
+        check(actor, 'set policy global 0:2', 'conflict')
+        check(actor, 'set policy global 0:2 1:30000', 'ok')
+        check(actor, 'set policy workspace 7:1 0:1', 'ok')
+        check(actor, 'send', 'done')
+        self.assertFalse(b'context_omission' in self.requests[-1][1])
+        check(actor, 'set policy session 7:0 0:2', 'ok')
+        check(actor, 'send', 'done')
+        self.assertTrue(b'context_omission' in self.requests[-1][1])
+        check(actor, 'set policy session 7:1', 'ok')
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'set policy session 7:0', 'ok')
+        check(actor, 'apply', 'Context changed')
+        self.finish_actor(actor)
+        actor = self.reopen()
+        check(actor, 'send', 'done')
+        self.assertFalse(b'context_omission' in self.requests[-1][1])
+        check(actor, 'set policy workspace reset', 'ok')
+        check(actor, 'set policy session 0:1', 'ok')
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'restore', 'Original context')
+        check(actor, 'send', 'done')
+        self.assertFalse(b'context_omission' in self.requests[-1][1])
+        check(actor, 'set policy session reset', 'ok')
+        check(actor, 'send', 'done')
+        self.assertTrue(b'context_omission' in self.requests[-1][1])
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 3)
+        self.assertEqual(self.connections, 5)
+
+    def test_context_write_failure(self):
+        self.serve([])
+        actor = self.case.actor()
+        lock = self.root/'state/settings.json.lock'
+        lock.mkdir()
+        self.case.check_actor(actor, 'set policy global 1:50000', 'conflict')
+        self.assertFalse((self.root/'state/settings.json').exists())
+        lock.rmdir()
+        self.case.check_actor(actor, 'set policy global 1:50000', 'ok')
+        self.assertEqual(self.connections, 0)
+
+    def test_context_unrelated_400(self):
+        self.serve([(400, json.dumps(dict(error=dict(code='other'))))])
+        actor = self.case.actor()
+        self.case.check_actor(actor, 'send', 'Codex refused request (400)')
+        self.case.check_actor(actor, 'empty', 'empty')
+        self.assertEqual(self.connections, 1)
+
+    def test_context_conflict(self):
+        self.history(8)
+        self.serve([])
+        check = self.case.check_actor
+        actor = self.reopen()
+        other = self.case.actor()
+        check(actor, 'set policy global 2:70', 'conflict')
+        check(actor, 'set policy global 1:50000', 'ok')
+        check(other, 'set policy global 1:80000', 'conflict')
+        saved = json.loads((self.root/'state/settings.json').read_text())
+        self.assertEqual(saved['global']['context'][0]['value'], 50000)
+        self.assertEqual(saved.get('permission_epoch', 0), 0)
+        self.assertEqual(self.connections, 0)
+
 
     def test_context_default_local(self):
         path = self.history(40, 450)

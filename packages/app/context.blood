@@ -119,6 +119,7 @@ priv fn ordinary(mut counts: Counts, t: magi_tokenizer.Tokenizer, text: str) -> 
 
 priv struct Cost {
     quality: Quality = .Unavailable
+    opaque: u64 = 0
     bytes: u64
     ordinary: u64 = 0
     next: u64 = 0
@@ -143,6 +144,7 @@ priv fn measure(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.
         if item is .Raw { .. } { raw += 1; if w.mapped { cost.quality = .Opaque } }
     }
     if !draft.is_empty() { cost.conversation = cost.conversation.saturating_sub(ordinary(mut counts, t, request.items[request.items.len()-1].wire())) }
+    cost.opaque = raw
     cost.next = cost.ordinary.saturating_add(256).saturating_add(request.items.len() * 16).saturating_add(raw * 512)
     cost
 }
