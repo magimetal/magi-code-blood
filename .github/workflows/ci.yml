@@ -103,3 +103,12 @@ jobs:
         env:
           LANE: ${{ matrix.lane }}
         run: python3 -B scripts/check-interactive.py --isolated "$LANE"
+
+  xpc-probe:
+    name: App Sandbox capability probe (no project grant)
+    runs-on: macos-15
+    timeout-minutes: 4
+    steps:
+      - *checkout
+      - name: Check seals, XPC peers, denials and exit in disposable account
+        run: python3 -B scripts/probe-xpc.py --disposable-account
