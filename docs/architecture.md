@@ -57,6 +57,8 @@ Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_li
 
 Before a provider call, the model layer can return `Prepare`. Core records the checkpoint through the existing journal and invokes preparation once more on acknowledged events, without charging a model step. The manual path uses the same publication function. Original events still drive the transcript, tool recovery and metering. A checkpoint is neither a user instruction nor proof that an effect occurred.
 
+Core resolves each context override separately. App combines effective controls with pinned model evidence. Disk settings and session overrides participate in preview identity, not permission epochs. A typed provider context refusal ends the turn. Only first-step refusal offers editable recovery. Stage keeps refused prompts by session in submission order and ignores duplicate recovery signals.
+
 ### Sessions are append-only JSON Lines
 
 One event per line. State is rebuilt by replaying events through the same reducer that the live app uses, so a resumed session and a live one cannot differ in logic.

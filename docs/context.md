@@ -8,17 +8,21 @@ One Codex request projection feeds the existing serializer. The input includes c
 
 Ordinary o200k_base tokens cover the entire uncompressed JSON body, not the provider's internal representation. The estimate adds 256 tokens plus 16 per item and 512 per raw item for uncertain framing. These are policy margins, not measured overhead or an upper bound. Opaque input is explicitly uncertain; keep it byte-for-byte. Component counts are independent diagnostics. Only accepted provider usage charges Meter; cached input is part of reported input, not a second charge or a discount against capacity.
 
-Model evidence: [Codex model catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/models.json) and [tiktoken mappings](https://github.com/openai/tiktoken/blob/79dc2c0533685b893616c78160b5d9e40876e724/tiktoken/model.py). Exact allowlist; no wildcard at runtime.
+### Evidence (policy revision 2)
 
-| Model IDs | Capacity | Encoding |
+The [Codex catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/models.json) gives nominal context_window. Codex [defaults to 95%](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs#L410-L412) and [computes usable context](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs#L621-L625) once. For gpt-6.2-sol use 500000, not max_context_window 872000 or the [public API](https://developers.openai.com/api/docs/models/gpt-6.2-sol) window 1050000. These are not interchangeable routes or an account-specific guarantee. Discovery reads slug, visibility and reasoning levels, not authoritative capacity or tokenizer metadata. It cannot expand this list.
+
+| Exact IDs | Nominal → effective | Encoding |
 | --- | ---: | --- |
-| gpt-5.5, gpt-5.6-sol, gpt-5.6-luna, gpt-5.6-terra | 272000 | o200k_base (GPT-5 mapping) |
-| gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra | 500000 | unknown |
-| gpt-6.3-astra, gpt-6.2-astra, gpt-6-astra, gpt-6-sol, gpt-6-luna | 272000 | unknown |
+| gpt-5.5, gpt-5.6-sol, gpt-5.6-luna, gpt-5.6-terra | 272000 → 258400 | o200k_base |
+| gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra | 500000 → 475000 | unknown |
+| gpt-6.3-astra, gpt-6.2-astra, gpt-6-astra, gpt-6-sol, gpt-6-luna | 272000 → 258400 | unknown |
 | gpt-4o, gpt-5 | unknown | o200k_base |
 | all others | unknown | unknown |
 
-Unknown encoding means reference wire count only. Unknown capacity means no percentage. Either disables automatic reduction, not manual review. Tokenizer failure disables reduction and blocks dispatch when the app should enforce a known window.
+[Official tiktoken mapping](https://github.com/openai/tiktoken/blob/79dc2c0533685b893616c78160b5d9e40876e724/tiktoken/model.py#L6-L38) and [lookup](https://github.com/openai/tiktoken/blob/79dc2c0533685b893616c78160b5d9e40876e724/tiktoken/model.py#L88-L106) resolve the four catalog GPT-5 IDs via its published gpt-5 rule, not individual literal entries. No runtime prefix matching here. No verified GPT-6 encoding. A vocabulary being available does not prove a model uses it.
+
+Verified only (default) needs both values for automatic reduction. Off still checks known comparable limits. With either value unknown, manual review works. Local explicitly uses the reference estimate against a user-specified input ceiling, not a provider denominator. The ceiling already represents usable input. Clamp it to verified usable input when both values are known. Never subtract reserves twice. Tokenizer failure blocks reduction and dispatch under an enforced limit. [Ranges, scope and reset](usage.md#change-context-settings).
 
 ## Ownership and invalidation
 
@@ -26,29 +30,31 @@ Unknown encoding means reference wire count only. Unknown capacity means no perc
 
 One scoped actor owns borrowed vocabulary tables. One job and result slot, one engine producer. Count cache stores at most 2048 BLAKE3 hex keys and counts; clear on capacity. Reuse immutable byte counts only under the same tokenizer. Split long strings at scanner-piece boundaries around 8192 bytes; leave long pieces intact. Warm edits replace the final user text suffix and request trailer from a fixed word/punctuation boundary, not independent BPE sums. History is not scanned per frame. At or above trigger use the full planner again.
 
-Stage rejects stale session or revision results. Edits replace a single pending preview. Commands separate notification generations and invalidate the one warm prefix. The engine checks effective workspace, settings, model, effort, controls revision, instructions, skill metadata, history length and schema. Provider, tokenizer and policy are fixed for this process. The engine is the sole writer; history changes only during commands. It polls settings and rules every two seconds while watching a draft or panel, without counting an unchanged snapshot. No periodic count for an idle empty editor. One in-progress count can delay subsequent engine commands, not keyboard input or drawing. Dispatch reconstructs the projection at each step with the turn's settings and instructions.
+Stage rejects stale session or revision results. Edits replace a single pending preview. Commands invalidate the warm prefix. Identity includes workspace, settings, model, effort, controls revision, effective policy, instructions, skill metadata, history length and schema. The engine is the sole writer. It polls settings and rules every two seconds while watching a draft or panel. No periodic count for an idle empty editor. An in-progress count can delay engine commands, not keyboard input or drawing. Dispatch rebuilds the projection at each step with the turn's controls and instructions.
 
 ## Reduction and durability
 
-Usable input = capacity minus 16384 reply and 8192 safety, saturating at zero. For 272000 this gives 247424, trigger 222681 (90% rounded down), target 185568 (75%). The target is not a guarantee. Keep the active chain and three newest closed turns; require ordered call/result pairs. Never drop a call ID, user message or raw record. In older successful completed turns only, replace successful results over 2048 bytes with JSON references to original event and byte count. Failed or uncertain work stays intact. Assistant messages stay byte-for-byte intact, including repeated lines. No summary model, tools, extra request, or recursive summarization. A reference cannot convey all dependencies in a result: inspect the original before relying on details.
+Verified usable input = effective capacity minus reply and safety reserves. Defaults: 258400 − 16384 − 8192 = 233824, trigger 210441 (90% rounded down), target 175368 (75%). At trigger, try the full eligible cut, then up to eight search steps at completed turn boundaries to retain more history if target permits. Manual review tries the full eligible cut. Recount each candidate; require fewer bytes and over 32 tokens saved. Target is not guaranteed. If the request still exceeds the enforced limit, stop.
 
-Recount after each candidate. Require fewer bytes and more than 32 tokens saved. No useful reduction means unchanged view or a terminal refusal if even the smallest accepted candidate cannot fit. A recognized provider context-length error is terminal. No automatic replay of effects.
+Keep the active chain and three newest closed turns by default. Require ordered call/result pairs. Keep IDs, user and assistant text (including all repetitions), opaque input, failed and uncertain work. References replace only older successful results above the byte threshold. They identify original event and byte count, not all dependencies. Preserve all bypasses reduction. No summary model, tool or extra provider request. A provider context refusal ends the turn. Only before accepted work can /restore retrieve that submitted prompt for editing. No automatic replay.
 
-A version 1 Checkpoint records session ID, model, prefix length, BLAKE3 of the typed JSON events with newlines, exclusive cut and extraction flag. The version defines Codex projection and retention policy. A zero cut restores originals. Validate against the original prefix and recomputed eligible range, newest first. Ignore version 1 checkpoints with summarize=true, incompatible or stale typed checkpoints. Invalid committed JSON remains a journal error. The digest detects stale data; it does not authenticate history. Recheck manual preview ticket and active configuration before publication. One acknowledged checkpoint at most per step. Failed append follows normal pending repair; no model or tool work during repair. Older binaries cannot read the new event. Checkpoints are not deletion or private-data retention controls.
+Read checkpoints newest first. Validate session, prefix length, model for reductions, complete-turn cut and BLAKE3 of typed JSON events with newlines. Ignore v1 summarize=true. Accept other v1 reductions only for the original retention defaults and recomputed eligible cut. A v1 zero cut restores across models. New v2 reductions bind the prefix digest to cut, protected turns and minimum bytes. Changing those settings excludes incompatible views, not the original events. Stale or unsupported points fall back to earlier valid history. Invalid committed JSON remains a journal error. The digest does not authenticate history.
+
+Manual tickets bind history, disk settings, session context, control revision and instructions. Revalidate before publication. One acknowledged checkpoint at most per step. Failed append follows pending repair; no model or tool work during repair. Older binaries cannot read the checkpoint event. Compaction never deletes original data.
 
 ## Reproduce
 
 Apple M5 Pro, arm64 macOS 27.0.1, Blood 0.0.22 (609f4152), release builds. Commands in [development](development.md#context-verification). Synthetic data only. Timings in milliseconds, median / maximum, not percentiles or service guarantees.
 
-Run the integrity context-probe five times. Each process uses 2, 40 and 200 completed turns, each with one 4500-byte Unicode result and one decision. A 40000-byte draft gets a one-digit edit. Each iteration also replaces the last result's final digit. Rows on stderr: turns, iteration, tokenizer init, projection plus serialization, full unsegmented count, complete component estimate, draft tail, automatic plan, changed result estimate (durations in ns), full ordinary count, selected estimate and cache entries. The probe alone owns a second tokenizer for independent comparison. First reference initialization 43.925 / 46.647 ms including contention with actor startup. Five cold component estimates per size, 30 warm per size. Actor persists across sizes. No mismatches in 105 full-count assertions.
+Final source c632342. Five context-probe processes, each with 2, 40 and 200 closed turns, one 4500-byte Unicode result and decision per turn. Edit one digit in a 40000-byte draft and the last result. Stderr columns: turns, iteration, tokenizer init, projection plus serialization, full unsegmented count, complete component estimate, draft tail, automatic plan, changed result estimate (times in ns), full ordinary count, selected estimate and cache entries. Only the probe owns a second tokenizer for comparison. First reference initialization 40.855/71.719 ms including contention with actor startup. Five cold and 30 warm estimates per size, actor persists across sizes. All 105 full-count assertions passed.
 
 | Turns | Cold estimate | Warm estimate | Materialize warm | Full wire recount | Draft tail warm | Plan warm | Change last output warm |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | .499/.510 | .352/.367 | .011/.015 | .081/.091 | .145/.149 | .395/.431 | .331/.379 |
-| 40 | 1.901/2.157 | .842/.912 | .053/.068 | .360/.384 | .146/.150 | .850/.862 | .818/.875 |
-| 200 | 7.745/8.660 | 2.894/3.537 | .237/.447 | 1.560/1.972 | .146/.193 | 3.838/3.975 | 2.902/3.235 |
+| 2 | .504/.604 | .357/.529 | .012/.036 | .083/.135 | .148/.213 | .414/2.900 | .339/.570 |
+| 40 | 1.837/2.340 | .852/1.114 | .055/.099 | .365/.492 | .147/.463 | .864/1.035 | .831/1.087 |
+| 200 | 7.693/8.818 | 2.884/3.846 | .233/.460 | 1.567/2.041 | .148/.216 | 16.622/18.442 | 2.901/3.555 |
 
-Cache peaked at 970 entries in the probe. Full estimates include separate item counts and are slower than a wire-only count. The tail path avoids this work below trigger. At stress size the planner includes reduction: 393320 ordinary before, 58347 estimated after including margins. The separate HTTPS test_context_auto (no draft) measured 968994 → 114644 preview bytes, 377439 → 29394 ordinary in one run. Temporary paths vary. All 200 pairs retained, 197 results replaced. Same body on retry. Synthetic usage is not paired model evidence. Five test_context_manual runs, eight turns: replan plus append and acknowledgement 1.18/1.23 ms; ten new processes through reopen 6.74/7.92 ms (validation on next projection, not included).
+Peak 970 cache entries. Warm 200-turn plan rose from 3.838 to 16.622 ms median with target search. Iteration zero: 393319 ordinary before, 174914 estimated after including margins (reviewed 58346). Separate HTTPS stress without draft: 968994 → 114644 manual preview bytes, 377439 → 29394 ordinary. Automatic request 439944 bytes. All 200 pairs retained. Automatic selection replaced 122 results instead of 197; manual still replaces 197. Identical retry body. Repetition-only input now saves zero bytes and writes no checkpoint. Synthetic usage tests arithmetic, not accuracy.
 
 Five separate PTY launches per build, same 120×40 fixture, time to /login and first context indicator. Pass --baseline for M4. File cache not flushed. First launch outliers included. Peak RSS is maximum child process RSS in bytes, not total system memory.
 
@@ -56,6 +62,9 @@ Five separate PTY launches per build, same 120×40 fixture, time to /login and f
 | --- | ---: | ---: | ---: | ---: |
 | M4 6c8a681 rebuilt | 6.95/113.11 | n/a | 10354688 | 5972819 |
 | Estimates ef28168 | 7.39/123.85 | 68.71/171.92 | 44302336 | 8351252 |
-| M5 | 7.21/8.19 | 42.51/46.43 | 44433408 | 9953324 |
+| Reviewed a5f726b | 7.21/8.19 | 42.51/46.43 | 44433408 | 9953324 |
+| Revised c632342 | 7.15/107.87 | 41.18/148.42 | 44744704 | 10002876 |
 
-Original baseline artifacts: terminal 5956268, desktop 6861332, fixture 5458502 bytes. M5 desktop 10841764, fixture 7936246. Material cost: about 34 MB additional terminal RSS already present with estimates alone. Vocabulary is loaded once, not per draft. Mach-O __TEXT grew from 5849088 to 8208384 to 9797632 bytes. The embedded tokenizer accounts for much of the increase, but not all; these are build comparisons, not per-symbol attribution. No budget or production performance claim.
+Reviewed → revised desktop 10841764 → 10891268 bytes, integrity 7936246 → 7985846. The first revised launch accounts for both PTY maxima. Roughly 34 MB additional terminal RSS versus M4 already appeared with estimates alone. Vocabulary loads once, not per draft. Build comparisons do not attribute cost to individual symbols.
+
+Dependency-only c5e8113: terminal 9969888, desktop 10858228, integrity 7952742 bytes; one cold launch 151.58/185.11 ms render/count, RSS 44269568. Against a5f726b, identical iteration-zero (ordinary, selected estimate) for 2/40/200 turns: (20089, 20489), (91719, 94551), (393319, 58346). The subsequent selection change comes from policy, not tokenizer IDs. [Upstream release checks](https://github.com/magimetal/magi-tokenizer/pull/33) cover generation and six encodings.
