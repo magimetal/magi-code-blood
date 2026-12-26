@@ -123,7 +123,7 @@ def identify(root):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode):
+def launch(root, server, trap, mode, exit_case=''):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = ('(version 1)(allow default)(deny network*)'
@@ -172,6 +172,19 @@ def launch(root, server, trap, mode):
             yield wait, buf, proc, slave
             if mode == 'window':
                 require(proc.wait(5) == 0, 'window exit')
+                return
+            if mode == 'desktop' and exit_case:
+                if exit_case == 'eof':
+                    proc.stdin.close()
+                elif exit_case == 'invalid':
+                    os.write(dest, b'\xff')
+                elif exit_case == 'partial':
+                    os.write(dest, b'\xf0\x9f')
+                    proc.stdin.close()
+                else:
+                    os.write(dest, b'\x03' + (b'pending' if exit_case == 'pending' else b''))
+                wait('open writer '+exit_case, lambda: proc.poll() is not None, timeout=3)
+                require(proc.wait(1) == (65 if exit_case in ('invalid','partial') else 0), 'input exit')
                 return
             start = time.monotonic()
             wait('shutdown', lambda: proc.poll() is not None, b'\x03\x03' if terminal else b'\x04')
@@ -300,6 +313,8 @@ def journey(root, server, trap, mode, case, duration=0):
             replies += [(REPLY, F['stream'](edit, F['completed']())), (REPLY, F['FINAL'])]
     if case == 'idle':
         replies += [(REPLY, F['FINAL'])]*2
+    if case == 'unicode':
+        replies.append((REPLY, F['FINAL']))
     if case == 'switch':
         replies += [(REPLY, F['FINAL'])]*2
     if case == 'queue':
@@ -315,7 +330,7 @@ def journey(root, server, trap, mode, case, duration=0):
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account')))
-    with launch(root, server, trap, mode) as (wait, buf, proc, slave):
+    with launch(root, server, trap, mode, case if case in ('quit','pending','invalid','eof','partial') else '') as (wait, buf, proc, slave):
         if case == 'wrong-ca':
             wait('TLS refusal', lambda: server.connections >= 2, b'/model \r')
             time.sleep(.2)
@@ -336,7 +351,18 @@ def journey(root, server, trap, mode, case, duration=0):
             return
         wait('discovery', lambda: len(server.seen) >= 2, b'/model \r')
         require([r for r, _ in server.seen] == [TOKEN, MODELS], 'first capture')
-        if case == 'run':
+        if case == 'unicode':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            draft = b''
+            for i in (1, 2, 3):
+                value = '🩸'.encode()
+                draft += b'a'
+                wait('prefix '+str(i), lambda: f'bytes:{len(draft)} '.encode() in buf, b'a'+value[:i])
+                draft += value + b'b'
+                wait('suffix '+str(i), lambda: f'bytes:{len(draft)} '.encode() in buf, value[i:]+b'b')
+            wait('submit split text', lambda: len(server.seen) == 3, b'\r')
+            require(server.seen[-1][1].count(draft) == 1, 'split UTF-8 ownership')
+        elif case == 'run':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('retry', lambda: len(server.seen) == 4, b'hello\r')
             require(server.seen[2][1] == server.seen[3][1], 'retry body')
@@ -530,6 +556,9 @@ def main():
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
+                    if mode == 'desktop':
+                        for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
+                            journey(root, server, trap, mode, case)
                     for case in ('isolated', 'queue', 'switch', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
