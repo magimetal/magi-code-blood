@@ -120,3 +120,43 @@ test "candidate parity at trigger target and usable boundaries includes diagnost
         }
     }
 }
+
+test "closed counter cannot satisfy mandatory cost from previous reply or strand a later sender" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    let history = long_turns(4)
+    assert c.results.send(Cost { quality: .Estimate, bytes: 9, next: 10 }).is_ok()
+    c.close()
+    assert plan(c, choice, "rules", "test", history, "", false, w).reason == .Unavailable
+    assert c.results.try_recv() is .Ok(Cost { next: 10, .. })
+    c.results.close()
+    assert draft_tail(c, choice, "test", "draft").quality == .Unavailable
+}
+
+test "one thousand drafts across mandatory work retain one bounded notice and no stale decision" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(73, 0)
+    s.hear(.Signal { signal: .Switched { events: [.Opened { id: "test", cwd: "/repo", at_ms: 1 }] } })
+    for i in 0..1000 {
+        if i == 500 { e.send(.Revoke) }
+        s.write("a")
+        s.update_context(e)
+    }
+    let .Ok(.Preview { epoch }) = e.commands.try_recv() else { assert false; return }
+    assert take_preview(e, epoch).is_none()
+    assert e.commands.try_recv() is .Ok(.Revoke)
+    let job = next_preview(e)
+    assert job.draft.len() == 1000 && e.commands.try_recv().is_err()
+    let stats = e.gate.with_mutex { mut g => g.stats.clone() }
+    assert stats.submitted == 1000 && stats.high_bytes == 1000
+    assert stats.started == 1 && stats.replaced == 998 && stats.rejected == 1
+    s.write("a".repeat(1_048_576))
+    s.update_context(e)
+    let large = next_preview(e)
+    assert large.oversized && large.draft.is_empty() && !current_preview(e, job)
+    e.close()
+    assert !current_preview(e, large)
+}

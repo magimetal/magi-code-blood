@@ -30,3 +30,30 @@ test "posted Unicode and slash completion survive picker dismissal and focus cha
         assert d.stage.scene.picking == .Nothing
     }
 }
+
+// Headless hosts expose read-only preedit. Deliver toolkit snapshots through
+// the actual adapter, then commit via the host event queue.
+test "preedit cancellation keeps draft and posted commit is inserted once" {
+    provide { ui.WindowHost, WakeSys } {
+        let e = magi.app.Engine.new()
+        defer magi.app.Engine.release(move e)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(73, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(73) }
+        assert open(mut r, mut d, e)
+        let host = r.window_handle(ui.app.MAIN)
+        type_letter(host, 'a')
+        flush_review(mut r, mut d, e)
+        for text in ["ka", "", "ka"] {
+            let event = ui.InputEvent { kind: .Composing { text: text.clone(), caret: text.len() }, x: 0.0, y: 0.0,
+                rect: ui.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, mods: ui.Mods {}, time_ns: 73 }
+            let .Send(msg) = on_input(move event) else { assert false; return }
+            assert r.send(mut d, ui.app.MAIN, move msg, { mut s, move m, mut cmds => act(mut s, e, move m, mut cmds) })
+            flush_review(mut r, mut d, e)
+            assert d.composing == text && d.stage.input.text() == "a" && d.stage.scene.waiting == 0
+        }
+        type_letter(host, 'か')
+        flush_review(mut r, mut d, e)
+        assert d.composing.is_empty() && d.stage.input.text() == "aか" && d.stage.scene.waiting == 0
+    }
+}

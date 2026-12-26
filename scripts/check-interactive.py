@@ -151,8 +151,12 @@ def launch(root, server, trap, mode):
                 raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
                                    f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
 
-            wait('start', lambda: b'guard-ready' in buf and (b'window-ready' in buf if not terminal else b'\x1b[' in buf))
+            wait('start', lambda: b'guard-ready' in buf and (mode == 'window' or (
+                b'window-ready' in buf if not terminal else b'\x1b[' in buf)))
             yield wait, buf, proc, slave
+            if mode == 'window':
+                require(proc.wait(5) == 0, 'window exit')
+                return
             wait('shutdown', lambda: proc.poll() is not None, b'\x03\x03' if terminal else b'\x04')
             require(proc.wait(2) == 0, 'exit status')
             if terminal:
@@ -264,6 +268,10 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'queue':
         replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
+    if case == 'manual':
+        replies += [(REPLY, F['stream'](F['call']('edit', "return edit('src','old','new')"),
+                                         F['completed']())), (REPLY, F['FINAL'])]
+        server.replies = replies.copy()
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account')))
@@ -274,6 +282,17 @@ def journey(root, server, trap, mode, case, duration=0):
             require(not server.seen, 'HTTP reached wrong CA')
             wait('dismiss', lambda: True, b'\x1b')
             time.sleep(.2)
+            return
+        if mode == 'window':
+            print('Fixture PID', proc.pid, 'Enter /model plus a space and Return.', flush=True)
+            wait('manual discovery', lambda: len(server.seen) == 2, timeout=90)
+            print('Captured refresh and discovery. Esc, type go and Return. Inspect and approve once.', flush=True)
+            wait('manual effect', lambda: len(server.seen) == 4, timeout=180)
+            require(source.read_text() == 'new', 'manual effect')
+            print('Edit confirmed. Close fixture window.', flush=True)
+            wait('manual close', lambda: proc.poll() is not None, timeout=60)
+            require(not server.replies and server.connections == 5 and not server.failed, 'manual captures')
+            require(not select.select([trap], [], [], 0)[0], 'manual trap')
             return
         wait('discovery', lambda: len(server.seen) >= 2, b'/model \r')
         require([r for r, _ in server.seen] == [TOKEN, MODELS], 'first capture')
@@ -341,7 +360,10 @@ def journey(root, server, trap, mode, case, duration=0):
 def main():
     args = argparse.ArgumentParser()
     args.add_argument('--idle', type=int, default=0, help='only run settled wake probe, in seconds')
-    duration = args.parse_args().idle
+    args.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
+    options = args.parse_args()
+    duration = options.idle
+    require(not (options.window and duration), 'choose one mode')
     require(duration >= 0, 'duration')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='m7-ui-') as tmp, socket.socket() as trap:
@@ -374,6 +396,9 @@ def main():
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
+                if options.window:
+                    journey(root, server, trap, 'window', 'manual')
+                    return
                 for mode in ('terminal', 'desktop'):
                     if duration:
                         journey(root, server, trap, mode, 'idle', duration)
