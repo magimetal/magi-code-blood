@@ -49,12 +49,15 @@ jobs:
         run: |
           mkdir -p dist
           blood build integrity.main --release -o dist/integrity
+          python3 -B scripts/check-seatbelt.py
           python3 -B scripts/check-integrity.py -v
 
       - name: Build both front ends
         run: |
           blood build magi.tui.main --release -o "$RUNNER_TEMP/magi-code-blood"
           blood build magi.desktop.main --release -o "$RUNNER_TEMP/magi-code-blood-desktop"
+          python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood"
+          python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood-desktop"
 
       - name: Verify standalone packages
         run: sh scripts/check-package-distribution.sh HEAD

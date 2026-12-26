@@ -20,6 +20,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "new" { engine.send(.New) }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "allow" { stage.control(engine, .Once, last) }
+            else if msg == "start" { stage.control(engine, .Once, last); report("sent")?; pending = ""; continue }
             else if msg == "deny" { stage.control(engine, .Deny, last) }
             else if msg == "remember" { stage.control(engine, .Remember, last) }
             else if msg == "revoke" { engine.send(.Revoke) }
@@ -38,6 +39,11 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 if parts.len() < 3 { return false }
                 let scope: magi.core.Scope = match parts[1] { "global" => .Global, "workspace" => .Workspace, _ => .Session }
                 let draft = controls.at(scope).to_owned()
+                if parts[2] == "isolated" || parts[2] == "direct" || parts[2] == "inherit" {
+                    draft.execution = match parts[2] { "isolated" => .Some(.Isolated), "direct" => .Some(.Direct), _ => .None }
+                    engine.send(.Configure { scope, draft, section: .Execution, revision: controls.revision })
+                    continue
+                }
                 let permissions = parts.len() == 3
                 if permissions {
                     draft.permissions.clear()
@@ -48,7 +54,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                     if index >= 8 { return false }
                     draft.set_limit(magi.core.limits()[index], std.num.parse_u64(parts[3]) ?? 0)
                 }
-                engine.send(.Configure { scope, draft, permissions, revision: controls.revision })
+                engine.send(.Configure { scope, draft, section: if permissions { .Permissions } else { .Budgets }, revision: controls.revision })
                 if stage.review_id() != 0 && !permissions { pending = ""; report("queued")?; continue }
                 if permissions { engine.send(.Decide { id: last, answer: .Once }) }
             } else { return false }
@@ -60,7 +66,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 controls = c.clone()
                 if pending == "send" || pending == "allow" { continue }
                 if ack && !pending.starts_with("set ") && pending != "wait" { continue }
-                if error.is_empty() { "ok ${c.profile()} ${c.limit(.Mutations).0}" } else { "conflict" }
+                if error.is_empty() { "ok ${c.profile()} ${c.limit(.Mutations).0} ${magi.app.mode(c)}" } else { "conflict" }
             }
             .Destination { error, .. } => {
                 if !error.is_empty() { "busy" } else { continue }

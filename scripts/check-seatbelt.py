@@ -24,8 +24,9 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
                                     pass_fds=(source.fileno(),), stdin=subprocess.DEVNULL,
                                     capture_output=True, env=dict(HOME=str(root/'home'),
                                     MAGI_CODE_BLOOD_HOME=str(root/'state'), TEST_PRIVATE='synthetic'))
+            assert result.stdout.startswith(b'!'), (cmd, result.stderr[:180])
             assert (result.returncode == 0) == success, (cmd, result.returncode, result.stderr[:180])
-            return result.stdout
+            return result.stdout[1:]
         run('printf inside > new', True)
         assert run('exec /bin/cat new', True) == b'inside'
         run('exec /bin/cat link', False)
@@ -33,8 +34,16 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
         run('printf bad > ../sentinel', False)
         run('sleep 1 & wait', False)
         run('printf bad > /dev/tcp/127.0.0.1/'+str(listener.getsockname()[1]), False)
+        listener.setblocking(False)
+        try:
+            conn, _ = listener.accept()
+        except BlockingIOError:
+            pass
+        else:
+            conn.close()
+            raise AssertionError('sandbox contacted listener')
         assert run('printf %s "$TEST_PRIVATE$MAGI_CODE_BLOOD_HOME"', True) == b''
-        assert run('read value <&'+str(source.fileno())+'; printf %s "$value"', True) != b'outside'
+        assert run('read value <&'+str(source.fileno())+'; printf %s "$value"', True) == b''
         assert external.read_text() == 'outside'
         assert run('printf %s "$HOME:$TMPDIR"', True) == f'{ws}:{ws}'.encode()
 print('seatbelt: workspace, external, links, fork, network, environment, descriptors verified')
