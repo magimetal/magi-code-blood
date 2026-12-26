@@ -22,7 +22,7 @@ Unknown encoding means reference wire count only. Unknown capacity means no perc
 
 ## Ownership and invalidation
 
-[Tokenizer provenance](../vendor/tokenizer/README.md): Blood 0.0.22, magi-tokenizer blood-v0.1.1 at a833f25da8436ec0293268bd56c7686742742847. External tagged consumer built successfully. Namespace magi conflicts with magi.* in this workspace; no package aliases on this compiler. Local relocation, no additional grants, no lockfile change, no dependency on a compiler upgrade.
+[magi_tokenizer 0.2.0](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) replaces the temporary 0.1.1 relocation. Apache-2.0; see upstream LICENSE and NOTICE. Blood 0.0.22 resolves blood-v0.2.0 without aliases, new grants, scripts or FFI.
 
 One scoped actor owns borrowed vocabulary tables. One job and result slot, one engine producer. Count cache stores at most 2048 BLAKE3 hex keys and counts; clear on capacity. Reuse immutable byte counts only under the same tokenizer. Split long strings at scanner-piece boundaries around 8192 bytes; leave long pieces intact. Warm edits replace the final user text suffix and request trailer from a fixed word/punctuation boundary, not independent BPE sums. History is not scanned per frame. At or above trigger use the full planner again.
 

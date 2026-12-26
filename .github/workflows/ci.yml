@@ -40,7 +40,6 @@ jobs:
         run: |
           blood pkg fetch
           blood test packages
-          blood test tokenizer
           blood check
           blood lint packages
           blood lint tests/native
@@ -50,7 +49,7 @@ jobs:
         timeout-minutes: 5
         run: |
           mkdir -p dist
-          blood build integrity.main --release -o dist/integrity
+          blood build integrity.main --release -o dist/integrity --frozen
           /opt/homebrew/opt/openssl/bin/openssl version
           python3 -B scripts/check-https.py -v
           python3 -B scripts/check-seatbelt.py
@@ -58,8 +57,8 @@ jobs:
 
       - name: Build both front ends
         run: |
-          blood build magi.tui.main --release -o "$RUNNER_TEMP/magi-code-blood"
-          blood build magi.desktop.main --release -o "$RUNNER_TEMP/magi-code-blood-desktop"
+          blood build magi.tui.main --release -o "$RUNNER_TEMP/magi-code-blood" --frozen
+          blood build magi.desktop.main --release -o "$RUNNER_TEMP/magi-code-blood-desktop" --frozen
           python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood"
           python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood-desktop"
 

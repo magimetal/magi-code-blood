@@ -53,7 +53,7 @@ Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_li
 
 ### Next request and retained history
 
-`magi.app` uses the same event selection and Codex request serializer for preview, planning and dispatch. Only the app imports the [relocated tokenizer](../vendor/tokenizer/README.md). The engine owns an independent scoped counting task, never a vocabulary per edit. Both adapters invalidate through Stage. Rendering does not scan history. See [policy, identity and measurements](context.md).
+`magi.app` uses the same event selection and Codex request serializer for preview, planning and dispatch. Only the app imports the [published tokenizer](context.md#ownership-and-invalidation). The engine owns an independent scoped counting task, never a vocabulary per edit. Both adapters invalidate through Stage. Rendering does not scan history. See [policy, identity and measurements](context.md).
 
 Before a provider call, the model layer can return `Prepare`. Core records the checkpoint through the existing journal and invokes preparation once more on acknowledged events, without charging a model step. The manual path uses the same publication function. Original events still drive the transcript, tool recovery and metering. A checkpoint is neither a user instruction nor proof that an effect occurred.
 

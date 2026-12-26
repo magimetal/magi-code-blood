@@ -8,7 +8,6 @@ Run these in the root of the repository. The toolchain version is pinned in `wor
 
 ```sh
 blood test packages          # every test of our packages
-blood test tokenizer         # vendored tests outside packages/
 blood test gore              # tests of one package
 blood check                 # finish gate: types and capabilities, including untested code
 blood lint                  # finish gate: lint the workspace

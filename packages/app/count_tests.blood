@@ -1,7 +1,7 @@
 namespace magi.app
 
 test "warm edits match full ordinary encoding and evict without stale counts" {
-    let t = tokenizer.Tokenizer.new()?
+    let t = magi_tokenizer.Tokenizer.new()?
     let counts = Counts {}
     let base = "code(24); 🇯🇵 Привет \n🩸".repeat(1200)
     for tail in ["a", "b", "", "   !🫶", "12345"] {
@@ -15,7 +15,7 @@ test "warm edits match full ordinary encoding and evict without stale counts" {
 }
 
 test "encoding evidence and capacity evidence are independent" {
-    let t = tokenizer.Tokenizer.new()?
+    let t = magi_tokenizer.Tokenizer.new()?
     let cache = Counts {}
     for model in ["unknown", DEFAULT_MODEL, "gpt-4o", "gpt-5.5"] {
         let w = window_for(model)
@@ -28,7 +28,7 @@ test "encoding evidence and capacity evidence are independent" {
 }
 
 test "draft tail deltas exactly match unsegmented wire recounts across edits" {
-    let t = tokenizer.Tokenizer.new()?
+    let t = magi_tokenizer.Tokenizer.new()?
     let counts = Counts {}
     let choice = Choice { model: "gpt-5.5", effort: "high" }
     let history = long_turns(8)

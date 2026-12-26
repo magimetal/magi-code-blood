@@ -28,7 +28,7 @@ priv fn sample_context(counter: Counter, turns: u64) needs { std.sys.Stdio } {
     let w = window_for(choice.model)
     let draft = "edit 🩸 ".repeat(4000)
     let start = std.perf.now_ns()
-    let .Ok(t) = try tokenizer.Tokenizer.new() else { return }
+    let .Ok(t) = try magi_tokenizer.Tokenizer.new() else { return }
     let init = std.perf.now_ns() - start
     let cache = Counts {}
     for i in 0..7 {

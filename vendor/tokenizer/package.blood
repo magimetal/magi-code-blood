@@ -1,6 +1,0 @@
-// magi-code: relocated package namespace to tokenizer.
-Package {
-    name: "tokenizer"
-    version: "0.1.1"
-    caps: []
-}

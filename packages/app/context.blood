@@ -28,7 +28,7 @@ priv struct Counts {
     evictions: u64 = 0
 }
 
-priv fn cached(mut counts: Counts, t: tokenizer.Tokenizer, text: str) -> u64 {
+priv fn cached(mut counts: Counts, t: magi_tokenizer.Tokenizer, text: str) -> u64 {
     let key = fingerprint(text)
     if counts.values.get_cloned(key) is .Some(found) { counts.hits += 1; return found }
     let n = t.count_ordinary(text)
@@ -40,7 +40,7 @@ priv fn cached(mut counts: Counts, t: tokenizer.Tokenizer, text: str) -> u64 {
 
 /// Cut only at the tokenizer's own piece boundaries. Never add independently
 /// tokenized JSON fields to obtain the wire count. Very long pieces stay whole.
-priv fn ordinary(mut counts: Counts, t: tokenizer.Tokenizer, text: str) -> u64 {
+priv fn ordinary(mut counts: Counts, t: magi_tokenizer.Tokenizer, text: str) -> u64 {
     if text.len() <= 8192 { return cached(mut counts, t, text) }
     let scan = t.pieces(text)
     let start: u64 = 0
@@ -69,7 +69,7 @@ priv struct Cost {
     draft: u64 = 0
 }
 
-priv fn measure(mut counts: Counts, t: tokenizer.Tokenizer, request: codex.Request, draft: str, w: Window) -> Cost {
+priv fn measure(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.Request, draft: str, w: Window) -> Cost {
     let body = request.body()
     let cost = Cost { bytes: body.len(), quality: if w.mapped { .Estimate } else { .UnknownEncoding } }
     cost.ordinary = ordinary(mut counts, t, body)
@@ -104,7 +104,7 @@ pub fn Counter.new() -> Counter {
 }
 
 pub fn Counter.run(c: Counter) {
-    let vocab: Option<tokenizer.Tokenizer> = try tokenizer.Tokenizer.new()
+    let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
     let counts = Counts {}
     while (try c.jobs.recv()) is .Ok(job) {
         let cost = match job {
@@ -140,7 +140,7 @@ priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: W
 
 /// Cut between the final field name and its closing quote. In o200k_base
 /// this ASCII word and the punctuation after it cannot share a scanner piece.
-priv fn tail_count(mut counts: Counts, t: tokenizer.Tokenizer, draft: str, trailer: str) -> Cost {
+priv fn tail_count(mut counts: Counts, t: magi_tokenizer.Tokenizer, draft: str, trailer: str) -> Cost {
     let item = codex.Item.User { text: draft.clone() }.wire()
     let .Ok(split) = try item.find("\"text\":") else { return Cost { bytes: 0 } }
     let tail = "${item[split+5..item.len()]}$trailer"
