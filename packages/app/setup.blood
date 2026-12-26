@@ -157,12 +157,19 @@ priv fn project_rules(cwd: str) -> Option<str> needs { std.sys.Fs } {
     .Some(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
-priv fn instructions(cwd: str, user_home: str, settings: Settings) -> str needs { std.sys.Fs } {
+priv fn instructions(cwd: str, user_home: str, settings: Settings, controls: magi.core.Controls = magi.core.Controls {}) -> str needs { std.sys.Fs } {
     let out = "You are magi-code, a coding agent that works in the user's project.\n\nYou have one tool, code_mode. Do all file and shell work in scripts, and combine related steps in one script. Return only what you need to see. Read a file before you change it. Prefer edit to write for existing files. After a change, run the narrowest check that proves it.\n\nWork until the request is complete. Keep answers short and factual, and say what you could not verify.\n\nWorking directory: $cwd\n"
+    out.push("\n${magi.tools.guidance(magi.tools.capabilities(controls))}\n")
     let rules = project_rules(cwd)
     if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n$text\n") }
     append_skills(mut out, discover_skills(cwd, user_home, settings.skill_dirs), settings.skill_policy)
     out
+}
+
+priv fn live_controls(setup: Setup, cwd: str, settings: Settings, controls: magi.core.Controls) -> magi.core.Controls needs { std.sys.Fs, std.sys.Process } {
+    let current = current_controls(settings, controls)
+    if current.execution().0 == .Isolated { current.backend = magi.tools.backend(cwd, setup.home) }
+    current
 }
 
 /// Validate every inherited layer, including overrides hidden by this session.

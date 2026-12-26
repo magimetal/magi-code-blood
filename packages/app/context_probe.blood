@@ -54,3 +54,25 @@ priv fn sample_context(counter: Counter, turns: u64) needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln("$turns $i $init ${b-a} ${c-b} ${d-c} ${e-d} ${f-e} ${g-f} $full ${decision.cost.next} ${cache.values.len()}")
     }
 }
+
+/// Compare complete serialized bodies, not standalone token counts.
+pub fn guidance_probe() -> u8 needs { std.sys.Stdio } {
+    let .Ok(t) = try magi_tokenizer.Tokenizer.new() else { return 1 }
+    let choice = Choice { model: "gpt-5.5" }
+    let root = "Working directory: /repo\n"
+    let rules = "\nRules of this project, from AGENTS.md:\nfixture\n"
+    let body = project(choice, "$root$rules", "test", [], "go").body()
+    for mode in [magi.core.Execution.Direct, .Isolated] {
+        for name in ["supervised", "readonly", "workspace", "full", "unavailable"] {
+            if mode == .Direct && name == "unavailable" { continue }
+            let c = magi.core.Controls {}
+            c.session.execution = .Some(mode)
+            c.backend = if name == "unavailable" { .Unsupported } else { .Seatbelt }
+            if name != "unavailable" { for key in magi.core.accesses() { c.session.set_rule(key, magi.core.preset(name, key)) } }
+            let block = magi.tools.guidance(magi.tools.capabilities(c))
+            let updated = project(choice, "$root\n$block\n$rules", "test", [], "go").body()
+            std.sys.Stdio.eprintln("$mode $name ${updated.len()-body.len()} ${t.count_ordinary(updated)-t.count_ordinary(body)}")
+        }
+    }
+    0
+}

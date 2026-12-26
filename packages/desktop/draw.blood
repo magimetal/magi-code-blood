@@ -172,7 +172,8 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
     let panel = d.stage.settings
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.78)) })
     let wide = d.width * 0.86
-    let inner = wide - 32.0
+    let pad = if d.stage.reviewing() { 8.0f32 } else { 16.0f32 }
+    let inner = wide - pad*2.0
     let text_w = inner - 20.0
     let text = panel.input.text()
     let caret = panel.input.caret()
@@ -186,11 +187,11 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
     let first = (prompt.row + 1).saturating_sub(rows)
     v.col("settings-shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
-        v.col("settings", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(16.0), gap: 4.0 }) { mut v =>
+        v.col("settings", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(pad), gap: if d.stage.reviewing() { 2.0 } else { 4.0 } }) { mut v =>
             let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
             let label = text_style(mut v, d.faces, magi.app.BONE, true)
             let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
-            if d.stage.review_id() != 0 || panel.section != .Skills {
+            if d.stage.reviewing() || panel.section != .Skills {
                 let cells = cells_in(inner, d.cell)
                 let lines = d.stage.lines(cells)
                 for i in 0..lines.len() {
@@ -203,10 +204,14 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                 for row in 0..((buttons.len() + 2) / 3) {
                     v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
                         for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
-                            v.row_ix(i, ui.Box { style: button, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                            // Pointer down belongs to one proposal, never a replacement at the same location.
+                            v.row_ix(d.stage.review_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
                                 v.on_click(.Control { action: buttons[i].action, id: d.stage.review_id() })
                                 v.text("t", buttons[i].label, label)
                             }
+                            // A canceled click leaves this child focused. Intercept
+                            // its keys before toolkit Enter/Space activation.
+                            if d.stage.reviewing() { v.on_input({ move e => on_input(move e) }) }
                         }
                     }
                 }
@@ -294,7 +299,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
             if rows > 0 { draw_slash(mut v, d, rows) }
             draw_prompt(mut v, d)
         }
-        if scene.picking == .Settings || d.stage.review_id() != 0 { draw_settings(mut v, d) }
+        if scene.picking == .Settings || d.stage.reviewing() { draw_settings(mut v, d) }
         else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
     v.on_input({ move e => on_input(move e) })

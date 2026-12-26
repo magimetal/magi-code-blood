@@ -152,7 +152,26 @@ pub fn Controls.profile(c: Controls) -> str {
 
 @derive(Copy, Eq, Show)
 pub enum Decision { Deny, Once, Remember, Interrupted { status: Status } }
-@derive(Eq, Show)
+
+/// Local only. No Show or persistence codec on the path to the interface.
+@derive(Copy, Eq, std.Json)
+pub enum Coverage { Complete, NoRead, Binary, Large, LongLine, ManyLines, Limited, Invalid }
+@derive(Copy, Eq, std.Json)
+pub enum ChangeKind { Create, Modify, Same, Unverified }
+@derive(Eq)
+pub struct Change {
+    pub path: str
+    pub kind: ChangeKind = .Unverified
+    pub coverage: Coverage = .NoRead
+    pub patch: str = ""
+    pub adds: u64 = 0
+    pub deletes: u64 = 0
+    pub before: str = ""
+    pub after: str = ""
+    pub restored: bool = false
+}
+
+@derive(Eq)
 pub struct Proposal {
     pub id: u64
     pub operation: str
@@ -160,6 +179,7 @@ pub struct Proposal {
     pub target: str
     pub summary: str
     pub remember: bool
+    pub change: Option<Change> = .None
 }
 
 /// One turn. The deadline shares the monotonic clock domain with child and shell waits.

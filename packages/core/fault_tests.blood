@@ -173,3 +173,89 @@ test "checkpoint append failure only repairs storage, including acknowledged byt
         }
     }
 }
+
+// Independent of the display pipe: publish evidence of the attempted append.
+priv layer ObserveOutcome(proof: std.sync.Sink<bool>, reject: bool): Journal needs { Journal } {
+    fn append(event: Event) fails { SaveError } {
+        if event is .ToolOutcome { .. } {
+            if !reject { Journal.append(event)? }
+            let _ = proof.send(true)
+            if reject { fail SaveError { message: "outcome fault" } }
+        } else { Journal.append(event)? }
+    }
+}
+
+priv layer ReviewedEdit(effects: std.sync.Shared<std.sync.Mutex<u64>>, reject: bool, drained: std.sync.Channel<bool>): Tools {
+    fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, mut _meter: Meter, step: |Trace| -> Permit) -> Outcome {
+        assert drained.recv_timeout(2_000_000_000).is_ok()
+        let action = Trace.Intent { tool: "edit", detail: "fixture", status: .Requested }
+        assert step(action) == .Run
+        effects.with_mutex { mut n => n += 1 }
+        let view = Change { path: "fixture", patch: "private" }
+        let _ = step(.Finish { status: .Completed, elapsed_ms: 1, change: .Some(view) })
+        if reject { assert step(action) == .Refuse }
+        Outcome { output: "known", ok: true }
+    }
+}
+
+test "a full display cannot delay a known outcome or its storage failure" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        for mode in ["full", "fault", "room", "stop", "close"] {
+            let path = "/$mode"
+            let effects = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move effects)
+            let replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>> = std.sync.Shared.new_mutex([[call("a")], [say("done")]])
+            defer std.sync.Shared.release_mutex(move replies)
+            let display: std.sync.Channel<Signal> = std.sync.Channel.new(if mode == "room" { 2 } else { 1 })
+            defer std.sync.Channel.release(move display)
+            let out = display.sink()
+            defer std.sync.Sink.release(move out)
+            let proof: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move proof)
+            let evidence = proof.sink()
+            defer std.sync.Sink.release(move evidence)
+            let drained: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move drained)
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let history: Vec<Event> = []
+            let pending: Vec<Event> = []
+            let reject = mode == "fault"
+            scope {
+                let observer = fork {
+                    for _ in 0..3 { assert (try display.recv()).is_ok() }
+                    assert drained.send(true).is_ok()
+                    // Intent occupies last slot. No further draining before append.
+                    let observed = proof.recv_timeout(2_000_000_000).is_ok()
+                    if mode == "stop" { source.cancel() }
+                    if mode == "close" { display.close() }
+                    let detail = false
+                    let finished = false
+                    while (try display.recv()) is .Ok(signal) {
+                        if signal is .LocalChange { ordinal: 1, .. } { assert !finished; detail = true }
+                        if signal is .Fact { event: .ToolOutcome { .. } } { finished = true }
+                    }
+                    (observed, detail, finished)
+                }
+                provide { Scripted(replies), ReviewedEdit(effects, reject, drained), Journal.File(path), ObserveOutcome(evidence, reject) } {
+                    let result = try run_turn(mut history, mut pending, "go", source.token(), out)
+                    assert result.is_err() == reject
+                }
+                display.close()
+                let (observed, detail, finished) = std.tasks.Task.join_ok(move observer)
+                assert observed
+                assert detail == (mode == "room")
+                if mode != "close" { assert finished == !reject }
+            }
+            provide { Journal.File(path) } {
+                for _ in 0..2 {
+                    reconcile(path, mut history, mut pending)?
+                    assert load_session(path)?.events == history
+                }
+            }
+            let outcomes = 0u64
+            for event in history { if event is .ToolOutcome { status: .Completed, .. } { outcomes += 1 } }
+            assert outcomes == 1 && effects.with_mutex({ mut n => n }) == 1
+        }
+    }
+}

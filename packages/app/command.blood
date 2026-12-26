@@ -41,6 +41,7 @@ pub enum Entry {
     Run { command: Command },
     Context,
     Compact,
+    Diff,
     /// Show the saved sessions.
     ShowSessions,
     /// Show the models that the server offers.
@@ -63,6 +64,7 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/sessions", about: "raise an old session" },
         Help { name: "/context", about: "Ctrl-K inspect; /context settings" },
         Help { name: "/compact", about: "preview reduction or restore originals" },
+        Help { name: "/diff", about: "Ctrl-D local turn changes" },
         Help { name: "/login", about: "sign the pact with ChatGPT" },
         Help { name: "/logout", about: "break the pact" },
         Help { name: "/model", about: "list models, or name [effort]" },
@@ -89,6 +91,7 @@ pub fn read_entry(line: str) -> Entry {
             else if words.len() == 2 && words[1] == "settings" { .Controls { section: .Context, profile: "" } }
             else { .Wrong { text: "Use /context or /context settings." } }
         "/compact" => if words.len() == 1 { .Compact } else { .Wrong { text: "Use /compact, then Enter to apply or R to restore." } }
+        "/diff" => if words.len() == 1 { .Diff } else { .Wrong { text: "Use /diff for local turn review." } }
         "/new" => .Run { command: .New }
         "/save" => .Run { command: .Save }
         "/abandon" => if words.len() == 1 { .Run { command: .Abandon } } else { .Wrong { text: "Use /abandon alone to discard unsaved events." } }

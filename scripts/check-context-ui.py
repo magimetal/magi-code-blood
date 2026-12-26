@@ -44,6 +44,9 @@ def run(binary, baseline):
             render = wait(b'/login')
             first = None if baseline else wait(b'context?')
             if not baseline:
+                wait(b'TURNCHANGES', b'/diff \r')
+                wait(b'/login', b'\x1b')
+                time.sleep(.15)  # Let the terminal settle after the standalone Escape.
                 wait(b'Localinputtokens', b'/context settings\r')
                 wait(b'Autouseslocallimit', b'\x1b[C\x1b[C')
                 wait(b'30000', b'\x1b[B30000')

@@ -38,6 +38,7 @@ jobs:
 
       - name: Test, check, and lint
         run: |
+          python3 -B scripts/check-markdown.py
           blood pkg fetch
           blood test packages
           blood check

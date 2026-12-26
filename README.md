@@ -30,7 +30,7 @@ The [original](https://magi-code.app) is written in Rust and has many features. 
 | Codex sign-in with a ChatGPT subscription | Claude, Antigravity and other providers |
 | Saved sessions | Compaction and rewind |
 | `AGENTS.md` project rules | Skills, hooks, MCP servers and themes |
-| The terminal app | Subagents and the diff review |
+| Terminal app and local file review | Subagents |
 
 The desktop app and the blood are new. Both editions can be installed together, because Blood Edition keeps its files in `~/.magi-code-blood`.
 
@@ -82,6 +82,7 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | `/context`, Ctrl-K | Inspect next request; Ctrl-K keeps your draft |
 | `/context settings` | Choose automatic policy, input limits and protected history |
 | `/compact` | Preview reduction, apply it or restore originals |
+| `/diff` or Ctrl-D | Inspect latest completed turn's writes and edits locally |
 | `/login`, `/logout` | Sign in or out |
 | `/model` | List the models and choose one |
 | `/model name [effort]` | Choose a model by name |
@@ -103,6 +104,8 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 The [usage guide](docs/usage.md) has the rest: settings, files, project rules and a terminal tip.
 
 **Experimental context policy:** [Check model coverage and recovery](docs/usage.md#inspect-and-reduce-context) before opening old sessions. Older binaries cannot read checkpoints. Original history stays on disk. Default `gpt-6.2-sol` lacks a verified encoding → no provider estimate or automatic reduction by default. To enable local planning, choose Local and set an explicit input ceiling. Local counts do not measure provider occupancy.
+
+Before an Ask write, inspect the proposed change against the working file. Read access and permission to change it are separate. No read authority → no original text or counts. A stale decision cannot apply to a replacement proposal. See [review controls](docs/usage.md#review-file-changes) and [limits](docs/execution-controls.md#local-file-review).
 
 ## How it works
 

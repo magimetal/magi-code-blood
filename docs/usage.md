@@ -29,6 +29,16 @@ When space permits, status shows model, effort, next input and measured usage. `
 
 In the desktop app, Command-V pastes. Command-C copies the last answer, or the sign-in address during a sign-in.
 
+## Review file changes
+
+Both apps use the same keys. Open `/diff` for the latest completed turn, even when signed out. If slash completion is open, Enter completes the command; press Enter again to run it. Ctrl-D opens it without replacing your draft. Neither action asks the provider or rereads files.
+
+- Each new decision starts unarmed. Press Ctrl-R, then Ctrl-Y to allow once. Holding a key cannot approve the next decision, even on terminals without repeat flags. An intentional button click works without Ctrl-R. Enter and Space never approve. Esc denies; Ctrl-C stops.
+- **Inspect** permits one local preview, not a script read or mutation. Ctrl-G cannot remember inspection. Denying inspection stops this attempt. At **write** or **edit**, check the quoted directory, complete target, proposed change and coverage before approving separately.
+- Up/Down or wheel pages through text. Right jumps to a hunk; repeat for the next. Left returns to the target or list. In completed review, Tab selects the next attempt, including repeated paths. Esc closes this read-only view. Hunk headers give original and proposed starting lines. Signs mark additions and deletions. Non-ASCII and invisible characters use JSON escapes; a missing final newline has its own marker.
+- **Metadata only** means no baseline was disclosed. Large, binary or long-line files may have no hunks. Automatic operations do not prompt for review. A stale target or changed permission invalidates approval → check current state and start a fresh request. Never replay an uncertain operation without checking the file.
+- Compare proposals with outcomes. A denied proposal is not an applied edit. No content change differs from creating an empty file. Shell activity can change other files; it is not a file inventory. On missing outcomes, check storage status. `/save` retries storage only. Reload, revocation or eviction can leave only status. [Scope and retention](execution-controls.md#local-file-review).
+
 ## Inspect and reduce context
 
 Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without submitting it. Use Up/Down to scroll, Esc to close. If a completion list is open, Enter first completes the command. Queued or running requests must settle before a new estimate appears.
@@ -150,7 +160,7 @@ Use `/permissions <name>` or Ctrl-P to preview a preset. Custom starts with curr
 
 App data adds a second gate. Deny always wins. Direct mutations inside the application store are refused, even in Full Access, to protect settings, credentials, locks and journals. Paths require existing parents. Linked components, multiply linked files and ambiguous paths are refused. Writes to existing files count as modifications. Replacement requires a readable original of at most 16 MiB. It writes in place and attempts rollback on error. This is not atomic. If completion is unknown, inspect the file before retrying. The policy governs model host requests, not startup discovery of project instructions or skills. Use trusted skill roots.
 
-At a review, Up/Down pages through the quoted directory and complete target or command. Newlines show as `\n`. Ctrl-Y allows once. Esc denies. Ctrl-C stops. Only a workspace read can be remembered (Ctrl-G, up to 16 exact paths in this session; includes future contents at that path). In Permissions, Ctrl-N cycles grants and Ctrl-X revokes all grants. Permission edits invalidate pending approvals. Never approve a command you do not trust. Review outcomes distinguish Denied, Cancelled, Timed out, Session change, Permission invalidated and Interface disconnected.
+At a review, Up/Down pages through the quoted directory and complete target or command. Newlines show as `\n`. Ctrl-R then Ctrl-Y allows once. Esc denies. Ctrl-C stops. Only an ordinary workspace read can be remembered (Ctrl-R then Ctrl-G, up to 16 exact paths in this session). This lets scripts return future contents of that path. In Permissions, Ctrl-N cycles grants and Ctrl-X revokes all grants. Permission edits invalidate pending approvals. Never approve a command you do not trust. Review outcomes distinguish Denied, Cancelled, Timed out, Session change, Permission invalidated and Interface disconnected.
 
 ### Budgets
 

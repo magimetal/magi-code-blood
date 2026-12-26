@@ -1,0 +1,66 @@
+namespace magi.tools
+
+/// A probe describes eligibility, never successful startup or a grant.
+@derive(Copy, Eq)
+pub struct Capabilities {
+    pub execution: magi.core.Execution
+    pub backend: magi.core.Backend
+    pub shell: magi.core.Rule
+    pub read: magi.core.Rule
+    pub create: magi.core.Rule
+    pub modify: magi.core.Rule
+    pub outside_read: magi.core.Rule
+    pub outside_write: magi.core.Rule
+    pub sensitive: magi.core.Rule
+}
+
+pub fn capabilities(c: magi.core.Controls) -> Capabilities {
+    Capabilities { execution: c.execution().0, backend: c.backend, shell: c.rule(.Shell).0,
+        read: c.rule(.Read).0, create: c.rule(.Create).0, modify: c.rule(.Modify).0,
+        outside_read: c.rule(.ExternalRead).0, outside_write: c.rule(.ExternalWrite).0, sensitive: c.rule(.Sensitive).0 }
+}
+
+priv fn permission(r: magi.core.Rule) -> str {
+    match r { .Allow => "allow", .Ask => "ask", .Deny => "deny" }
+}
+
+pub fn guidance(c: Capabilities) -> str {
+    let out = "Executor: "
+    if c.execution == .Isolated && c.backend != .Seatbelt {
+        out.push("Isolated unavailable. No host file or shell actions. Report verification not run.")
+        return out
+    }
+    if c.execution == .Direct { out.push("Direct; host authority, not containment. ") }
+    else { out.push("Isolated eligible; workspace files only, even with Full Access. ") }
+    out.push("Shell: ${permission(c.shell)}. ")
+    if c.shell == .Deny { out.push("Use permitted files only; report unrun checks. ") }
+    else if c.execution == .Isolated {
+        out.push("Shell can write workspace independently of file rules; limited system reads. Use builtins or exec one compatible program. No fork, pipelines, build trees or network. Shell stderr discarded. ")
+    }
+    out.push("Workspace read/create/modify: ${permission(c.read)}/${permission(c.create)}/${permission(c.modify)}. ")
+    if c.execution == .Direct {
+        out.push("External read/write: ${permission(c.outside_read)}/${permission(c.outside_write)}. Protected writes forbidden. Sensitive read: ${permission(c.sensitive)}. ")
+    }
+    out.push("JavaScript limits differ from shell limits. Permissions and budgets apply. Report skipped checks, denial, startup failure, timeout and program failure separately; nonzero alone does not prove denial.")
+    out
+}
+
+test "executor facts follow individual rules and live eligibility" {
+    let c = magi.core.Controls {}
+    c.global.execution = .Some(.Isolated)
+    for b in [magi.core.Backend.Unsupported, .Overlap, .Unverified, .Seatbelt] {
+        c.backend = b
+        for name in ["supervised", "readonly", "workspace", "full"] {
+            for key in magi.core.accesses() { c.workspace.set_rule(key, magi.core.preset(name, key)) }
+            let message = guidance(capabilities(c))
+            assert message.len() < 640 && !message.contains("Direct")
+            assert message.contains("unavailable") == (b != .Seatbelt)
+            assert message.contains("exec one") == (b == .Seatbelt && name != "readonly")
+        }
+    }
+    c.session.set_rule(.Shell, .Ask)
+    assert guidance(capabilities(c)).contains("Shell: ask")
+    c.session.execution = .Some(.Direct)
+    c.session.set_rule(.Shell, .Deny)
+    assert guidance(capabilities(c)).contains("Shell: deny")
+}

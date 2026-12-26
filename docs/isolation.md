@@ -35,6 +35,10 @@ workspaces without secrets, overlapping application data, untrusted mounts or ha
 links to other data. Shell can change workspace files. No CPU, disk or memory quota.
 Cancellation and deadlines terminate the owned process; effects can remain unknown.
 
+For file review the same confined worker computes the comparison and retains original bytes. The parent verifies the offered path against the requested path and derives its own summary. The offer is limited to 32 KiB, phase messages to 32 bytes and the encoded review frame to 400,000 bytes including newline. General job and answer limit: 40,000,000 bytes. Inspect cannot dispatch. After Inspect only CommitReviewed may proceed. EOF, malformed or oversized previews cannot authorize writes. The parent aborts and reaps the child on exit. A lost final reply may mean Unknown. The parent never opens the review target.
+
+Eligibility is not proof of successful launch. Unsupported, overlapping or unverified configurations cannot use host actions in Isolated. No Direct fallback. Shell denial suppresses shell suggestions. Otherwise the agent receives the single-process limits and warning that stderr is discarded. Nonzero exit alone does not prove a policy denial.
+
 Native feasibility: default-deny without runtime support aborted Bash. Importing
 system.sb and denying network, process-fork and Mach lookup allowed local creation
 and reads, blocked external read/write including symlink and loopback, and refused

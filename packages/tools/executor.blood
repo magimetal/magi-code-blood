@@ -100,27 +100,65 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     let .Ok(child) = try std.sys.spawn_io(cmd, pipes) else { return rejected(name, .StartupFailed, { t => trace(t) }) }
     defer std.sys.IoChild.abort(move child)
     let job = std.json.encode(Job { name: name.clone(), args: args.clone(), identity: m.controls.identity.clone() })
-    let header: Option<str> = try roundtrip(mut child, job, cancel, std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000)))
+    let header: Option<str> = try roundtrip(mut child, job, cancel, std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000)), 32768)
     let .Some(line) = header else {
         let failure = if m.expired(std.sys.Clock.now()) { magi.core.Status.TimedOut } else { Approval.interruption() ?? .StartupFailed }
         return rejected(name, failure, { t => trace(t) })
     }
     let .Ok(offer) = try std.json.decode<Offer>(line) else { return rejected(name, .Restricted, { t => trace(t) }) }
-    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary: offer.summary.clone(), remember: offer.access == .Read }
-    let status = decide(m.controls.rule(offer.access).0, proposal, cancel, mut m)
+    let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let .Ok(requested) = try text_arg(values, 0, "path") else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let .Ok(summary) = try file_summary(name, values, offer.access == .Create) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary, remember: offer.access == .Read }
+    let mutation = name != "read"
+    if (mutation && offer.access != .Create && offer.access != .Modify) || (!mutation && offer.access != .Read) ||
+        offer.path != std.path.join(cwd, requested) ||
+        (name == "edit" && offer.access != .Modify) || offer.path.len() > 4096 || !offer.path.starts_with("$cwd/") {
+        return rejected(name, .Restricted, { t => trace(t) })
+    }
+    let rule = m.controls.rule(offer.access).0
+    let status: magi.core.Status = if mutation { if rule == .Deny { .Refused } else { .Requested } } else { decide(rule, proposal, cancel, mut m) }
     if status != .Requested { return rejected(name, status, { t => trace(t) }) }
     if trace(.Intent { tool: name.clone(), detail: "isolated workspace file", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }
+    let phase = Phase.Dispatch
+    if mutation {
+        let (decision, inspect) = authorize_inspection(mut proposal, offer.access, offer.access == .Create, rule, cancel, mut m)
+        status = decision
+        if status == .Requested && inspect {
+            let until = std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000))
+            let data: Option<PreviewFrame> = try {
+                std.json.decode<PreviewFrame>(roundtrip(mut child, std.json.encode(Phase.Inspect), cancel, until, PREVIEW_FRAME)?)?
+            }
+            if data is .Some(v) && v.patch.len() <= DETAIL && v.before.len() <= 160 && v.after.len() <= 160 &&
+                v.adds <= ROWS && v.deletes <= ROWS && ((v.kind == .Create) == (offer.access == .Create)) {
+                proposal.change = .Some(magi.core.Change { path: offer.path.clone(), kind: v.kind, coverage: v.coverage,
+                    patch: v.patch.clone(), adds: v.adds, deletes: v.deletes, before: v.before.clone(), after: v.after.clone() })
+                phase = .CommitReviewed
+            } else {
+                status = ready(cancel, mut m)
+                if status == .Requested { status = .Refused }
+            }
+        }
+        if status == .Requested { status = decide(rule, proposal, cancel, mut m) }
+    }
     let start = std.sys.Clock.now()
     let reply = codemode.Reply.error("Isolated file operation stopped")
-    if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
+    if status != .Requested { reply = codemode.Reply.error(status.label()) }
+    else if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
     else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
     else if cancel.is_cancelled() { status = .Cancelled }
     else {
         if offer.access != .Read { m.mutations += 1 }
-        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, "dispatch", cancel, m.deadline)?)? }
-        if result is .Some(answer) { reply = answer.reply.clone(); status = answer.status }
+        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, m.deadline)?)? }
+        if result is .Some(answer) && (answer.status == .Completed || answer.status == .Failed || answer.status == .Invalidated || answer.status == .Unknown || answer.status == .TimedOut || answer.status == .Cancelled) {
+            reply = answer.reply.clone()
+            status = answer.status
+            if answer.restored && status == .Failed && proposal.change is .Some(view) {
+                let copy = view.clone(); copy.restored = true; proposal.change = .Some(move copy)
+            }
+        }
         else { status = .Unknown; reply = codemode.Reply.error("Completion unknown; inspect workspace before retrying") }
     }
-    let _ = trace(.Finish { status, elapsed_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000 })
+    let _ = trace(.Finish { status, elapsed_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000, change: move proposal.change })
     move reply
 }

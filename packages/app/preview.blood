@@ -72,17 +72,22 @@ priv fn draft_cost(base: Cost, tail: Cost) -> Cost {
     cost
 }
 
-priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, mut warm: Option<Warm>, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, mut warm: Option<Warm>, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs, std.sys.Process } {
+    if controls.identity.is_empty() || workspace_id(desk.cwd) != controls.identity {
+        previous.clear(); warm = .None
+        tell(out, .Context { revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Workspace changed"], ticket: "" })
+        return
+    }
     let .Ok(settings) = try checked_settings(setup) else {
         previous.clear()
         tell(out, .Context { revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
         return
     }
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-    let rules = instructions(desk.cwd, setup.user_home, settings)
-    let effective = current_controls(settings, controls)
+    let effective = live_controls(setup, desk.cwd, settings, controls)
+    let rules = instructions(desk.cwd, setup.user_home, settings, effective)
     let w = policy(choice.model, effective)
-    let key = fingerprint("codex:${std.json.encode(w)}:${desk.id}:${desk.cwd}:${controls.revision}:${std.json.encode(settings)}:${desk.history.len()}:${tool_list()}:$rules")
+    let key = fingerprint("codex:${std.json.encode(w)}:${desk.id}:${desk.cwd}:${controls.revision}:${effective.backend}:${std.json.encode(settings)}:${desk.history.len()}:${tool_list()}:$rules")
     if previous == key { return }
     previous = key.clone()
     if !valid_policy(w) {
@@ -119,7 +124,7 @@ priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, cou
             warm = .Some(Warm { key: previous.clone(), base, cut: current.cut, usage: usage.clone() })
         }
     }
-    let ticket = if work.manual { view_ticket(desk, settings, rules, controls) } else { "" }
+    let ticket = if work.manual { view_ticket(desk, settings, rules, effective) } else { "" }
     show_cost(work, choice, cost, w, current.cut, usage, changes, ticket, out)
 }
 

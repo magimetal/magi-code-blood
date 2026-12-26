@@ -24,6 +24,24 @@ priv struct Request {
 
 priv struct Roots { priv cwd: str, priv home: str, priv base: str = "/" }
 
+priv fn file_summary(name: str, args: std.json.Value, creating: bool) -> str fails { Refused } {
+    match name {
+        "read" => "Read text"
+        "write" => {
+            let verb = if creating { "Create" } else { "Replace" }
+            let content = text_arg(args, 1, "content")?
+            "$verb with ${content.len()} bytes"
+        }
+        "edit" => {
+            let old = text_arg(args, 1, "old")?
+            let new = text_arg(args, 2, "new")?
+            let all = flag_option(args, 3, "all")
+            "Replace ${old.len()} bytes with ${new.len()} bytes; all=$all"
+        }
+        _ => fail Refused { message: "unknown operation" }
+    }
+}
+
 priv fn prepare(roots: Roots, name: str, json: str) -> Request
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Refused, std.json.Bad } {
     let cwd = roots.cwd
@@ -41,13 +59,11 @@ priv fn prepare(roots: Roots, name: str, json: str) -> Request
     let access: magi.core.Access = if name == "read" {
         if t.inside { .Read } else { .ExternalRead }
     } else if !t.inside { .ExternalWrite } else if t.file.is_none() && name == "write" { .Create } else { .Modify }
-    let summary = "Read text"
+    let summary = file_summary(name, args, t.file.is_none())?
     let action: Action = match name {
         "read" => .Read { offset: number_option(args, 1, "offset"), limit: number_option(args, 1, "limit") }
         "write" => {
             let content = text_arg(args, 1, "content")?
-            let verb = if t.file.is_some() { "Replace" } else { "Create" }
-            summary = "$verb with ${content.len()} bytes"
             .Write { content }
         }
         "edit" => {
@@ -55,7 +71,6 @@ priv fn prepare(roots: Roots, name: str, json: str) -> Request
             let old = text_arg(args, 1, "old")?
             let new = text_arg(args, 2, "new")?
             let all = flag_option(args, 3, "all")
-            summary = "Replace ${old.len()} bytes with ${new.len()} bytes; all=$all"
             .Edit { old, new, all }
         }
         _ => fail Refused { message: "unknown operation" }
@@ -71,7 +86,15 @@ priv fn valid_request(r: Request, cwd: str, home: str) -> bool needs { std.sys.F
     } catch { std.sys.IoError { .. } => false, std.os.Errno { .. } => false }
 }
 
-priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken) -> (codemode.Reply, magi.core.Status)
+// Exclusive creation may have succeeded before a later descriptor or lock failure.
+priv fn io_failure(r: Request) -> (codemode.Reply, magi.core.Status) {
+    if r.action is .Write { .. } && r.target is .Some(t) && t.file.is_none() {
+        return (codemode.Reply.error("Creation uncertain; inspect before retrying"), .Unknown)
+    }
+    (codemode.Reply.error("I/O failure"), .Failed)
+}
+
+priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken, inspected: Option<Inspection>, mut restored: bool) -> (codemode.Reply, magi.core.Status)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
         let start = std.sys.Clock.now()
@@ -88,6 +111,8 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     }
     let .Some(t) = r.target else { fail Refused { message: "no target" } }
     let writing = !(r.action is .Read { .. })
+    if cancel.is_cancelled() { return (codemode.Reply.error("Interrupted"), .Cancelled) }
+    if m.expired(std.sys.Clock.now()) { return (codemode.Reply.error("Timed out"), .TimedOut) }
     if writing { m.mutations += 1 }
     let fd = bound(t, r.root, r.data, writing)?
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -98,23 +123,26 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     }
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     let original = snapshot(fd)?
-    let body = ""
-    let value = "null"
-    if r.action is .Edit { old, new, all } {
-        let text = original.to_str() catch { std.Malformed { .. } => fail Refused { message: "not UTF-8 text" } }
-        let n = occurrences(text, old, all)?
-        if new.len() > old.len() && n > MAX_FILE_BYTES.saturating_sub(text.len()) / (new.len() - old.len()) { fail Refused { message: "edit too large" } }
-        body = std.text.replace(text, old, new)
-        value = "$n"
+    if t.file.is_none() && !original.view_of().is_empty() {
+        std.sys.Fs.close_quiet(move fd)
+        return io_failure(r)
     }
-    if t.file.is_some() && (cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || t.file != .Some(std.sys.Fs.stat_fd(fd)?)) {
-        fail Refused { message: "replacement interrupted" }
+    if inspected is .Some(seen) && original.view_of() != seen.original.view_of() {
+        std.sys.Fs.close_quiet(move fd)
+        return stale_target()
     }
-    let status = if r.action is .Write { content } {
-        replace_contents(move fd, original.view_of(), content, t.file.is_some())
-    } else { replace_contents(move fd, original.view_of(), body, true) }
+    let next = intended(r.action, original)?
+    if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || (t.file.is_some() && t.file != .Some(std.sys.Fs.stat_fd(fd)?)) {
+        std.sys.Fs.close_quiet(move fd)
+        if t.file.is_none() { return io_failure(r) }
+        if cancel.is_cancelled() { return (codemode.Reply.error("Interrupted"), .Cancelled) }
+        if m.expired(std.sys.Clock.now()) { return (codemode.Reply.error("Timed out"), .TimedOut) }
+        return stale_target()
+    }
+    let status = replace_contents(move fd, original.view_of(), next.body, t.file.is_some())
+    restored = status == .Failed
     let reply = match status {
-        .Completed => codemode.Reply.value(value)
+        .Completed => codemode.Reply.value(next.value)
         .Failed => codemode.Reply.error("Replacement failed; original bytes restored")
         _ => codemode.Reply.error("Write completion unknown; inspect file before retrying")
     }
@@ -151,6 +179,10 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
     let request: Option<Request> = if m.reason.is_empty() { try prepare(roots, name, args) } else { .None }
     let status = magi.core.Status.Refused
     let detail = "unverified target"
+    let inspected: Option<Inspection> = .None
+    let change: Option<magi.core.Change> = .None
+    let recorded = false
+    let restored = false
     if request is .Some(r) {
         let rule = m.controls.rule(r.access).0
         let sensitive = r.target is .Some(t) && t.sensitive
@@ -166,23 +198,36 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         // A direct rewrite of settings, sessions or locks would defeat the authority boundary.
         if sensitive && !(r.action is .Read { .. }) { rule = .Deny }
         let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: r.path.clone(), summary: r.summary.clone(), remember: !sensitive && r.access == .Read }
-        status = decide(rule, proposal, cancel, mut m)
-        if status == .Requested && !valid_request(r, cwd, home) { status = .Refused }
+        if (name == "write" || name == "edit") && rule != .Deny {
+            // Acknowledge one intent before any authorized content access.
+            if step(.Intent { tool: name.clone(), detail: detail.clone(), status: .Requested }) == .Refuse { return codemode.Reply.error("Action refused") }
+            recorded = true
+            let creating = r.target is .Some(target) && target.file.is_none()
+            let (decision, inspect) = authorize_inspection(mut proposal, r.access, creating, rule, cancel, mut m)
+            status = decision
+            if status == .Requested && inspect {
+                inspected = try inspect_change(r)
+                if inspected is .Some(found) { proposal.change = .Some(found.view.clone()) }
+                else { status = .Refused }
+            }
+            if status == .Requested && !valid_request(r, cwd, home) { status = .Invalidated }
+            if status == .Requested { status = decide(rule, proposal, cancel, mut m) }
+            change = move proposal.change
+        } else { status = decide(rule, proposal, cancel, mut m) }
     }
     let safe_name = match name { "read" | "write" | "edit" | "bash" => name.clone(), _ => "invalid" }
-    if step(.Intent { tool: safe_name, detail, status }) == .Refuse { return codemode.Reply.error("Action refused") }
+    if !recorded && step(.Intent { tool: safe_name, detail, status }) == .Refuse { return codemode.Reply.error("Action refused") }
     let reply = codemode.Reply.error("Action refused")
     let elapsed: u64 = 0
     if request is .Some(r) && status == .Requested {
         if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
-        else if !valid_request(r, cwd, home) { status = .Refused }
+        else if !valid_request(r, cwd, home) { status = if recorded { .Invalidated } else { .Refused } }
         else if cancel.is_cancelled() { status = .Cancelled }
         else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
         else {
             let start = std.sys.Clock.now()
-            let pair = try { perform(r, cwd, mut m, cancel)? } catch {
-                std.sys.IoError { .. } => (codemode.Reply.error("I/O failure"), magi.core.Status.Failed)
-                std.os.Errno { .. } => (codemode.Reply.error("Target unavailable"), magi.core.Status.Failed)
+            let pair = try { perform(r, cwd, mut m, cancel, inspected, mut restored)? } catch {
+                std.sys.IoError { .. } | std.os.Errno { .. } => io_failure(r)
                 Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
             }
             elapsed = std.sys.Clock.now().saturating_sub(start)
@@ -195,6 +240,12 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         }
     }
     // Failure latches further work, but this reply describes an operation that already ran.
-    let _ = step(.Finish { status, elapsed_ms: elapsed / 1_000_000 })
+    if status == .Invalidated && !cancel.is_cancelled() { reply = stale_target().0 }
+    if restored && change is .Some(view) { let copy = view.clone(); copy.restored = true; change = .Some(move copy) }
+    let _ = step(.Finish { status, elapsed_ms: elapsed / 1_000_000, change: move change })
     move reply
+}
+
+priv fn stale_target() -> (codemode.Reply, magi.core.Status) {
+    (codemode.Reply.error("Target changed; inspect again and request a fresh decision"), .Invalidated)
 }

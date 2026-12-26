@@ -21,7 +21,7 @@ priv struct Faces { priv plain: u8 = ui.FACE_MONO, priv bold: u8 = ui.FACE_MONO 
 
 priv enum Msg {
     Focus,
-    Key { code: u32, mods: u8 },
+    Key { code: u32, mods: u8, repeat: bool },
     Text { text: str },
     /// Text that an input method has not finished.
     Compose { text: str },
@@ -39,6 +39,7 @@ priv enum Clip { Idle, Paste, Copy }
 /// The whole window: the shared stage and its size in cells.
 priv struct Desk {
     priv stage: magi.app.Stage
+    priv displayed: u64 = 0
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -129,13 +130,14 @@ priv fn arrange(mut d: Desk) {
 priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Focus => cmds.focus(ui.key("root"))
-        .Key { code, mods } => {
+        .Key { code, mods, repeat } => {
+            if d.displayed != d.stage.review_id() && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }
             let cmd = (mods & ui.tokens.MOD_SUPER) != 0
             if cmd && code == 'v' {
                 d.clip = .Paste
             } else if cmd && code == 'c' {
                 d.clip = .Copy
-            } else if d.stage.press(engine, code, mods) == .Quit {
+            } else if d.stage.press(engine, code, mods, repeat) == .Quit {
                 cmds.quit()
             }
         }
@@ -147,7 +149,8 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
         .Wheel { points } => {
             let total = d.slack + points / LINE
             let rows = std.num.max<f32>(total, 0.0 - total).to_u64()
-            if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
+            if rows > 0 && d.stage.reviewing() { d.stage.control(engine, if total < 0.0 { .Previous } else { .Next }, d.displayed) }
+            else if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {
@@ -181,11 +184,11 @@ priv fn copied(d: Desk) -> str {
 
 priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Key { key, .. } => {
+        .Key { key, repeat } => {
             // Function keys are not bound in the shared editor.
             if key is .F { .. } { return .Pass }
             let .Some(chord) = ui.KeyChord.from_key_in(key, e.mods) else { return .Pass }
-            .Send(.Key { code: chord.key_code, mods: chord.mods.to_u8() })
+            .Send(.Key { code: chord.key_code, mods: chord.mods.to_u8(), repeat })
         }
         .Text { text } => .Send(.Text { text: text.clone() })
         .Composing { text, .. } => .Send(.Compose { text: text.clone() })

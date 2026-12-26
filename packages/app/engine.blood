@@ -263,8 +263,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let watching: Option<Preview> = .None
     let previous = ""
     let warm: Option<Warm> = .None
+    let monitor = false
     loop {
-        let command = match e.commands.recv_timeout(if watching.is_some() { 2_000_000_000 } else { 3_600_000_000_000 }) {
+        let command = match e.commands.recv_timeout(if watching.is_some() || monitor { 2_000_000_000 } else { 3_600_000_000_000 }) {
             .Ok(cmd) => cmd
             .Err(.Closed) => break
             .Err(.Timeout) => Command.Preview { epoch: 0 }
@@ -272,6 +273,12 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
+        }
+        // Check retained local material off the render thread, including while idle.
+        if monitor && !authority_current(setup, desk.cwd, settings, controls) {
+            e.gate.with_mutex { mut g => g.grants.clear() }
+            tell(out, .Grants { list: [] })
+            monitor = false
         }
         if !(command is .Preview { .. }) { warm = .None; watching = .None }
         match command {
@@ -319,7 +326,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let ready = false
                 if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
                     ready = same_authority(settings, latest, controls)
-                    if latest != settings {
+                    if latest != settings || (controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend) {
                         let next = resolve(setup, latest, desk.cwd, controls.revision + 1)
                         next.session = controls.session.clone()
                         controls = move next
@@ -344,6 +351,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     continue
                 }
                 e.turn(setup, choice, settings, controls, counter, mut desk, text, source.token(), out)
+                monitor = authority_current(setup, desk.cwd, settings, controls)
+                if !monitor {
+                    e.gate.with_mutex { mut g => g.grants.clear() }
+                    tell(out, .Grants { list: [] })
+                }
                 e.rest()
                 report_account(setup.client, out)
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
@@ -556,7 +568,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter, e, .Some(snapshot), controls.clone())
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings, controls), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
         } {
             desk.execute(text, mut meter, cancel, out)
         }
@@ -624,7 +636,7 @@ test "compact stop and workspace switch invalidate pending publication" {
     defer std.tasks.CancelSource.close(move source)
     engine.send(.New)
     assert engine.gate.with_mutex({ mut g => g.switching })
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemProcess } {
         let setup = Setup { home: "/state", cwd: "/repo", client: codex.Client { store: "/state/auth.json" } }
         let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
         for i in 0..4 {

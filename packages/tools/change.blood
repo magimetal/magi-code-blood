@@ -1,0 +1,121 @@
+namespace magi.tools
+
+// Review limits are independent of the executor's 16 MiB rollback ceiling.
+priv const SIDE: u64 = 131072
+priv const DETAIL: u64 = 65536
+priv const ROWS: u64 = 2048
+
+priv struct Intended { priv body: str, priv value: str }
+
+priv fn intended(action: Action, original: std.bytes.Bytes) -> Intended fails { Refused } {
+    if action is .Write { content } { return Intended { body: content.clone(), value: "null" } }
+    let .Edit { old, new, all } = action else { fail Refused { message: "not a mutation" } }
+    let text = original.to_str() catch { std.Malformed { .. } => fail Refused { message: "not UTF-8 text" } }
+    let n = occurrences(text, old, all)?
+    if new.len() > old.len() && n > MAX_FILE_BYTES.saturating_sub(text.len()) / (new.len() - old.len()) { fail Refused { message: "edit too large" } }
+    Intended { body: std.text.replace(text, old, new), value: "$n" }
+}
+
+priv fn supported(text: [u8]) -> magi.core.Coverage {
+    if text.len() > SIDE { return .Large }
+    let start: u64 = 0
+    let lines: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == 0 { return .Binary }
+        if text[i] == '\n' { lines += 1; start = i + 1 }
+        else if i - start >= 8192 { return .LongLine }
+        if lines >= ROWS && i + 1 < text.len() { return .ManyLines }
+    }
+    .Complete
+}
+
+priv fn comparison(mut view: magi.core.Change, old: std.bytes.Bytes, body: str) {
+    let bytes: [u8] = body
+    if view.kind != .Create { view.kind = if old.view_of() == bytes { .Same } else { .Modify } }
+    view.coverage = supported(old.view_of())
+    if view.coverage != .Complete { return }
+    view.coverage = supported(bytes)
+    if view.coverage != .Complete { return }
+    if (try old.to_str()).is_err() { view.coverage = .Binary; return }
+    if old.view_of() == bytes { return }
+    let patch = diff.format_unified(old.view_of(), bytes, "before", "after", 3)
+    if patch.len() > DETAIL { view.coverage = .Limited; return }
+    let rows = diff.patch_rows(patch.view_of())
+    let hunks: u64 = 0
+    let count: u64 = 0
+    while rows.next() is .Some(row) {
+        match row {
+            .Add { .. } => view.adds += 1
+            .Delete { .. } => view.deletes += 1
+            .HunkHeader { .. } => hunks += 1
+            _ => {}
+        }
+        count += 1
+    }
+    if count > ROWS || hunks > 128 || hunks == 0 { view.coverage = .Limited; return }
+    view.patch = patch.to_str() ?? ""
+    if view.patch.is_empty() { view.coverage = .Binary }
+}
+
+test "bounded patch rows reconstruct exact bytes and preserve absent versus empty" {
+    for pair in [("", ""), ("", "created"), ("one", ""), ("x\r\nx\r\n", "x\r\ny\r\n"), ("a\na\na\n", "a\n🩸\na"), ("same", "same")] {
+        let old = std.bytes.Bytes.new()
+        old.push_str(pair.0)
+        let change = magi.core.Change { path: "fixture", kind: if pair.0.is_empty() { .Create } else { .Modify } }
+        comparison(mut change, old, pair.1)
+        assert change.coverage == .Complete
+        if pair.0.is_empty() { assert change.kind == .Create }
+        if pair.0 == pair.1 { assert change.patch.is_empty(); continue }
+        let rebuilt = diff.apply_unified(pair.0, change.patch)?
+        assert rebuilt.view_of().eq(pair.1) && change.adds + change.deletes > 0
+    }
+}
+
+test "bound work before comparison and preserve exact edit semantics" {
+    assert supported("\0") == .Binary
+    assert supported("x".repeat(8192)) == .Complete && supported("x".repeat(8193)) == .LongLine
+    assert supported("\n".repeat(ROWS)) == .Complete && supported("\n".repeat(ROWS+1)) == .ManyLines
+    let block = "x".repeat(127)
+    block.push("\n")
+    assert supported(block.repeat(1024)) == .Complete && supported(block.repeat(1025)) == .Large
+    let old = std.bytes.Bytes.new()
+    old.push_str("xx")
+    assert (try intended(.Edit { old: "x", new: "", all: false }, old)).is_err()
+    assert (try intended(.Edit { old: "", new: "", all: true }, old)).is_err()
+    let result = intended(.Edit { old: "x", new: "a", all: true }, old)?
+    assert result.body == "aa" && result.value == "2"
+}
+
+test "seeded repeated lines round trip and degrade at exact review boundaries" {
+    let seed = 17u64
+    for _ in 0..24 {
+        let left = ""
+        let right = ""
+        for i in 0..37 {
+            seed = (seed * 48271) % 2147483647
+            let row = if seed%3 == 0 { "x\r\n" } else { "\n" }
+            left.push(row)
+            if i == 18 { right.push("a\u{301}界\n") }
+            else if seed%5 != 0 { right.push(row) }
+        }
+        let old = std.bytes.Bytes.new()
+        old.push_str(left)
+        let c = magi.core.Change { path: "fixture" }
+        comparison(mut c, old, right)
+        assert c.coverage == .Complete && c.adds > 0 && c.deletes > 0
+        assert diff.apply_unified(left, c.patch)?.view_of().eq(right)
+    }
+    let full = "x".repeat(127)
+    full.push("\n")
+    let text = full.repeat(1024)
+    assert supported(text[..SIDE-1]) == .Complete && supported(text) == .Complete
+    text.push("x")
+    assert supported(text) == .Large
+    assert supported("x".repeat(8191)) == .Complete && supported("\n".repeat(ROWS-1)) == .Complete
+    let blank = std.bytes.Bytes.new()
+    for n in [ROWS-4, ROWS-3, ROWS-2] {
+        let c = magi.core.Change { path: "fixture", kind: .Create }
+        comparison(mut c, blank, "x\n".repeat(n))
+        assert (c.coverage == .Complete) == (n <= ROWS-3)
+    }
+}

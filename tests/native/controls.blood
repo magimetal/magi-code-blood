@@ -19,7 +19,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             pending = msg.clone()
             if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
             else if msg == "new" { engine.send(.New) }
+            else if msg == "draft g" || msg == "draft go" {
+                stage.scene.picking = .Nothing
+                stage.input.clear()
+                stage.write(msg[6..])
+                stage.update_context(engine)
+            }
             else if msg == "preview" {
+                stage.input.clear()
+                stage.scene.picking = .Nothing
                 stage.write("/compact ")
                 let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
                 stage.update_context(engine)
@@ -49,8 +57,35 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = ""
                 continue
             }
+            else if msg == "diff" || msg == "hunks" || msg == "nextfile" || msg == "closediff" {
+                let key = match msg { "hunks" => ui.tokens.KEY_RIGHT, "nextfile" => ui.tokens.KEY_TAB, "closediff" => ui.tokens.KEY_ESCAPE, _ => 'd' }
+                let _ = stage.press(engine, key, if msg == "diff" { ui.tokens.MOD_CTRL } else { 0 })
+                let answer = "local"
+                if stage.reviewing() {
+                    for row in stage.lines(120) {
+                        for word in ["Completed", "Denied", "Created", "Modify", "Create", "No content change", "LOCAL_ONLY", "STALE", "unavailable", "Zero net", "Shell activity", "metadata only", "evicted", "omitted", "Unknown", "restored"] {
+                            if row.contains(word) { answer.push(" $word") }
+                        }
+                    }
+                }
+                report(answer)?
+                pending = ""
+                continue
+            }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
+            else if msg == "keyallow" || msg == "keyremember" {
+                let _ = stage.press(engine, 'r', ui.tokens.MOD_CTRL)
+                let _ = stage.press(engine, if msg == "keyallow" { 'y' } else { 'g' }, ui.tokens.MOD_CTRL)
+            }
+            else if msg == "held" {
+                let keys: Vec<u32> = ['y', 'g']
+                for code in keys {
+                    for repeat in [true, false] { let _ = stage.press(engine, code, ui.tokens.MOD_CTRL, repeat) }
+                }
+                if !stage.lines(80)[1].starts_with("Keys:") { return false }
+                report("waiting")?; pending = ""; continue
+            }
             else if msg == "allow" { stage.control(engine, .Once, last) }
             else if msg == "start" { stage.control(engine, .Once, last); report("sent")?; pending = ""; continue }
             else if msg == "deny" { stage.control(engine, .Deny, last) }
@@ -97,6 +132,9 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 if permissions {
                     draft.permissions.clear()
                     if parts[2] == "askread" { draft.set_rule(.Read, .Ask) }
+                    else if parts[2] == "denyread" { draft.set_rule(.Read, .Deny) }
+                    else if parts[2] == "external" { draft.set_rule(.ExternalRead, .Ask); draft.set_rule(.ExternalWrite, .Ask) }
+                    else if parts[2] == "blind" { draft.set_rule(.Read, .Ask); draft.set_rule(.Modify, .Allow) }
                     else if parts[2] != "reset" { for k in magi.core.accesses() { draft.set_rule(k, magi.core.preset(parts[2], k)) } }
                 } else {
                     let index = std.num.parse_u64(parts[2]) ?? 8
@@ -115,6 +153,11 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         }
         stage.hear(.Signal { signal: signal.clone() })
         let response = match signal {
+            .Context { status, rows, .. } if pending.starts_with("draft ") => {
+                let wire = ""
+                for line in rows { if line.contains("ordinary o200k_base") { wire = line.clone() } }
+                "cost $status$wire"
+            }
             .Context { ticket: key, rows, .. } if pending == "preview" && !key.is_empty() => {
                 ticket = key.clone()
                 if rows.len() < 3 { return false }
@@ -136,7 +179,12 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             .Skills { .. } if pending == "skills" => "saved"
             .Problem { .. } if pending == "model" => "conflict"
             .Grants { .. } if pending == "revoke" => "revoked"
-            .Review { proposal } => { last = proposal.id; "review ${proposal.operation}" }
+            .Review { proposal } => {
+                last = proposal.id
+                let marker = proposal.change is .Some(c) && c.patch.contains("LOCAL_ONLY")
+                let size = if proposal.change is .Some(c) { c.patch.len() } else { 0u64 }
+                "review ${proposal.operation} $last $size ${if marker { "LOCAL_ONLY" } else { "" }}"
+            }
             .Fact { event: .TurnEnded { end } } => {
                 if pending == "revoke" || pending.starts_with("set ") || pending.starts_with("open ") || pending == "new" { continue }
                 match end { .Done => "done", .Cancelled => "cancelled", .Failed { message } => message.clone() }

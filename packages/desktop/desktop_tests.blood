@@ -228,3 +228,165 @@ test "desktop Enter restores a refused prompt for editing only" {
         assert desk.stage.input.text() == "revise 🩸"
     }
 }
+
+test "desktop review ignores stale pointer actions and keeps draft focus" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        d.stage.write("draft")
+        let patch = magi.core.Change { path: "file", patch: "@@ -1 +1 @@\n-old\n+new\n" }
+        let proposal = magi.core.Proposal { id: 8, operation: "edit", target: "file", cwd: "/", summary: "fixture", remember: false, change: .Some(patch) }
+        d.stage.hear(.Signal { signal: .Review { proposal } })
+        for id in [7u64, 8u64] {
+            r.send(mut d, ui.app.MAIN, .Control { action: .Change, id }, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
+            r.wake_now()
+            assert turn(mut r, mut d, engine)
+            assert d.stage.lines(32).contains("+new") == (id == 8)
+        }
+        assert d.stage.review_id() == 8 && d.stage.input.text() == "draft"
+    }
+}
+
+priv fn flush_review(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) needs { ui.WindowHost, WakeSys } {
+    r.invalidate(ui.app.MAIN)
+    for _ in 0..3 { r.wake_now(); assert turn(mut r, mut d, engine) }
+}
+
+priv fn review_key(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, key: u32, repeat: bool) needs { ui.WindowHost, WakeSys } {
+    let mods = if repeat { 8u64 | ui.engine.MOD_REPEAT.to_u64() } else { 8u64 }
+    assert WakeSys.post_event(r.window_handle(ui.app.MAIN), ui.engine.EV_KEY.to_u64(), mods, key.to_i64(), 0) == 1
+    flush_review(mut r, mut d, engine)
+}
+
+test "desktop repeated approvals cannot cross a displayed decision" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        for id in 1..8 {
+            let reading = id == 5 || id == 6
+            let operation = if reading { "read" } else if id == 1 { "inspect" } else if id == 2 { "edit" } else { "write" }
+            let proposal = magi.core.Proposal { id, cwd: "/", target: if id < 3 { "src" } else { "file$id" }, operation, summary: "fixture", remember: reading }
+            d.stage.hear(.Signal { signal: .Review { proposal } })
+            flush_review(mut r, mut d, engine)
+            let key = if reading { 'g' } else { 'y' }
+            review_key(mut r, mut d, engine, key, true)
+            review_key(mut r, mut d, engine, key, false)
+            assert d.stage.lines(40)[1].starts_with("Keys:")
+            review_key(mut r, mut d, engine, 'r', false)
+            review_key(mut r, mut d, engine, key, true)
+            assert d.stage.lines(40)[1].starts_with("Armed:")
+            if id == 1 {
+                review_key(mut r, mut d, engine, 'g', false)
+                assert d.stage.lines(40)[1].starts_with("Armed:")
+            }
+            if id != 6 {
+                review_key(mut r, mut d, engine, key, false)
+                assert d.stage.lines(40)[1] == if reading { "Sent: session read" } else { "Sent: allow once" }
+            }
+            d.stage.hear(.Signal { signal: .Dismiss { id } })
+        }
+    }
+}
+
+priv fn review_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, id: u64, button: u64, focused: bool) -> ui.Rect {
+    let key = ui.key("root").child("settings-shade").child("settings").index(100+button/3).index(id*8+button)
+    let .Some(slot) = r.take_slot(0) else { assert false; return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    if focused { assert slot.session.scene.focused() == key }
+    let rect = slot.session.scene.rect_of(key)
+    r.restore_slot(0, move slot)
+    let .Some(bounds) = rect else { assert false; return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    bounds
+}
+
+test "desktop canceled review clicks never activate on Enter or Space" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        for id in 1..7 {
+            let proposal = magi.core.Proposal { id, cwd: "/", target: "file$id", operation: "read", summary: "fixture", remember: true }
+            d.stage.hear(.Signal { signal: .Review { proposal } })
+            flush_review(mut r, mut d, engine)
+            let button = if id%2 == 1 { 1u64 } else { 2u64 }
+            let bounds = review_rect(mut r, id, button, false)
+            let x = (bounds.x+bounds.w/2.0).to_i64()
+            let y = (bounds.y+bounds.h/2.0).to_i64()
+            poke(host, ui.engine.EV_MOVE, x*16, y*16)
+            poke(host, ui.engine.EV_DOWN, x*16, y*16)
+            flush_review(mut r, mut d, engine)
+            let _ = review_rect(mut r, id, button, true)
+            if id == 5 {
+                // The new control occupies exactly the old hit rectangle.
+                d.stage.hear(.Signal { signal: .Dismiss { id } })
+                let next = magi.core.Proposal { id: 50, cwd: "/", target: "changed", operation: "read", summary: "fixture", remember: true }
+                d.stage.hear(.Signal { signal: .Review { proposal: next } })
+                flush_review(mut r, mut d, engine)
+                poke(host, ui.engine.EV_UP, x*16, y*16)
+            } else {
+                poke(host, ui.engine.EV_MOVE, 16, 16)
+                poke(host, ui.engine.EV_UP, 16, 16)
+            }
+            flush_review(mut r, mut d, engine)
+            if id != 5 { let _ = review_rect(mut r, id, button, true) }
+            for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] {
+                poke(host, ui.engine.EV_KEY, key.to_i64(), 0)
+                flush_review(mut r, mut d, engine)
+                assert d.stage.lines(40)[1].starts_with("Keys:")
+            }
+            if id <= 2 {
+                click(host, x, y)
+                flush_review(mut r, mut d, engine)
+                assert d.stage.lines(40)[1] == if id == 1 { "Sent: allow once" } else { "Sent: session read" }
+            } else if id == 3 || id == 5 {
+                poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE.to_i64(), 0)
+                flush_review(mut r, mut d, engine)
+                assert d.stage.lines(40).contains("Sent: deny")
+            } else {
+                review_key(mut r, mut d, engine, 'c', true)
+                assert d.stage.lines(40).contains("Stop requested")
+            }
+        }
+    }
+}
+
+test "desktop pending review remains reachable across minimum size resize" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        let patch = magi.core.Change { path: "src", kind: .Modify, coverage: .Complete, patch: "@@ -1 +1 @@\n-old\n+new\n" }
+        let proposal = magi.core.Proposal { id: 1, operation: "edit", target: "abc/".repeat(30), cwd: "/", summary: "fixture", remember: false, change: .Some(patch) }
+        d.stage.hear(.Signal { signal: .Review { proposal } })
+        flush_review(mut r, mut d, engine)
+        for width in [420i64, 680i64] {
+            poke(host, ui.engine.EV_RESIZE, width*16, 260*16)
+            flush_review(mut r, mut d, engine)
+            let bounds = review_rect(mut r, 1, 3, false)
+            assert bounds.y+bounds.h <= 260.0 && bounds.x+bounds.w <= width.to_f32()
+            let cells = cells_in(width.to_f32()*0.86-16.0, d.cell)
+            let rows = ""
+            for _ in 0..8 {
+                rows.push(std.text.join(d.stage.lines(cells), ""))
+                assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), ui.engine.MOD_REPEAT.to_u64(), ui.engine.HOST_KEY_DOWN.to_i64(), 0) == 1
+                flush_review(mut r, mut d, engine)
+            }
+            assert rows.contains("target:") && rows.contains("Modify:") && rows.contains("+new") && d.stage.review_id() == 1
+        }
+    }
+}

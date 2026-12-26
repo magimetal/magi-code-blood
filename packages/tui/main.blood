@@ -17,9 +17,9 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
     let rt = tui.Runtime.new<magi.app.Beat>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
-    let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move inbox)
-    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move signals)
     let out = signals.sink()
     defer std.sync.Sink.release(move out)
@@ -34,16 +34,22 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
         let pumper = fork { run_pump(signals, inbox, waker) }
         status = tui.run(
             mut rt, mut screen, config, wake, inbox,
-            { mut s, mut v => draw(mut s.stage, mut s.blood, mut v) },
+            { mut s, mut v => draw(mut s.stage, mut s.blood, mut v); s.displayed = s.stage.review_id() },
             { mut s, move beat =>
                 if beat is .Click { action, id } { s.stage.control(engine, action, id) }
                 else { s.stage.hear(beat) }
                 s.stage.update_context(engine)
                 .Redraw
             },
-            { mut s, event, raw => let result = on_event(mut s.stage, engine, event, raw); s.stage.update_context(engine); result },
+            { mut s, event, raw =>
+                if s.displayed != s.stage.review_id() && event is .Key { code, mods, .. } && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return .Redraw }
+                let result = on_event(mut s.stage, engine, event, raw)
+                s.stage.update_context(engine)
+                result
+            },
         )
         engine.close()
+        inbox.close()
         let saved = std.tasks.Task.join_ok(move worker)
         signals.close()
         std.tasks.Task.join_ok(move pumper)

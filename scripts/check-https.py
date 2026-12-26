@@ -593,6 +593,15 @@ class HTTPS(unittest.TestCase):
         self.assertTrue([i['type'] for i in doc['input']] == ['message', 'reasoning', 'message',
                         'function_call', 'function_call', 'function_call_output', 'function_call_output', 'message'])
         self.assertTrue(len(doc['tools']) == 1 and doc['tools'][0]['name'] == 'code_mode')
+        guidance = ('Executor: Direct; host authority, not containment. Shell: ask. '
+                    'Workspace read/create/modify: allow/ask/ask. External read/write: deny/deny. '
+                    'Protected writes forbidden. Sensitive read: deny. '
+                    'JavaScript limits differ from shell limits. Permissions and budgets apply. '
+                    'Report skipped checks, denial, startup failure, timeout and program failure separately; nonzero alone does not prove denial.')
+        insertion = json.dumps('\n' + guidance + '\n')[1:-1]
+        self.assertEqual(body.count(insertion), 1)
+        self.assertIn('Working directory: /workspace\\n' + insertion, body)
+        body = body.replace(insertion, '', 1)
         # Captured from 6c8a681. Normalize only the disposable workspace path.
         self.assertEqual(len(body.encode()), 2755)
         self.assertTrue(hashlib.sha256(body.encode()).hexdigest() ==
@@ -865,6 +874,87 @@ class HTTPS(unittest.TestCase):
     def test_context_error(self):
         self.refused_prompt([(200, 'abort'), (200, self.failed_stream('error'))])
 
+    def test_context_warm_review_threshold(self):
+        path = self.history(8, 450)
+        original = path.read_bytes()
+        code = "for(let i=0;i<4;i++)write('src'+i,'new')"
+        accepted = fixture['stream'](fixture['call']('writes', code), fixture['completed']())
+        self.serve([(200, accepted), (200, FINAL), (200, FINAL)] * 2)
+        check = self.case.check_actor
+        for evict in (False, True):
+            path.write_bytes(original)
+            before = 'LOCAL_ONLY\n' + ('\x01'*1000+'\n')*60 if evict else 'old'
+            for i in range(4):
+                (self.root/f'src{i}').write_text(before)
+            actor = self.reopen()
+            check(actor, 'send', 'review write')
+            for i in range(4):
+                check(actor, 'allow', 'review write' if i < 3 else 'done')
+            if evict:
+                check(actor, 'diff', 'local')
+                self.assertIn('LOCAL_ONLY', check(actor, 'hunks', 'local'))
+                for _ in range(3):
+                    last = check(actor, 'nextfile', 'local')
+                self.assertIn('evicted', last)
+                check(actor, 'closediff', 'local')
+            check(actor, 'set policy session 0:2 1:100000', 'ok')
+            def cost(draft):
+                row = check(actor, 'draft '+draft, 'cost local ~')
+                return int(row.split('~')[1].split()[0]), int(row.split('| ')[1].split()[0]), int(row.split('; ')[1].split()[0])
+            before_cost = cost('go')
+            ceiling = (before_cost[0] + 32)*10//9
+            check(actor, f'set policy session 0:2 1:{ceiling}', 'ok')
+            check(actor, 'preview', 'Wire:')
+            cost('g')
+            self.assertEqual(cost('go'), before_cost)
+            check(actor, 'set session readonly', 'ok')
+            cold = cost('go')  # Configure clears Warm and forces a full plan.
+            cost('g')
+            self.assertEqual(cost('go'), cold)
+            self.assertGreater(cold[2], before_cost[2])
+            self.assertTrue(0 < ceiling*90//100 - cold[0] < 32)
+            check(actor, 'apply', 'Context changed')
+            self.assertNotIn('Checkpoint', path.read_text())
+            check(actor, 'send', 'done')
+            self.finish_actor(actor)
+            body = self.requests[-1][1]
+            self.assertEqual(len(body), cold[1])
+            self.assertIn('Shell: deny', json.loads(body)['instructions'])
+            self.assertNotIn(b'LOCAL_ONLY', body + path.read_bytes())
+        self.assertEqual(len(self.requests), 6)
+        self.assertTrue([x[1] for x in self.requests[:3]] == [x[1] for x in self.requests[3:]])
+
+    def test_context_review_control(self):
+        path = self.history(40, 450)
+        original = path.read_bytes()
+        src = self.root/'change'
+        accepted = fixture['stream'](fixture['call']('edit', "return edit('change','old','new')"), fixture['completed']())
+        self.serve([(200, accepted), (200, 'abort'), (200, FINAL), (200, FINAL)] * 3)
+        check = self.case.check_actor
+        for state in ('closed', 'open', 'purged'):
+            path.write_bytes(original)
+            src.write_text(('CONTROL___' if state == 'closed' else 'LOCAL_ONLY') + '\nold\n')
+            actor = self.reopen()
+            review = check(actor, 'send', 'review edit')
+            self.assertEqual('LOCAL_ONLY' in review, state != 'closed')
+            check(actor, 'allow', 'done')
+            if state != 'closed':
+                check(actor, 'diff', 'local')
+                self.assertIn('LOCAL_ONLY', check(actor, 'hunks', 'local'))
+            if state == 'purged':
+                check(actor, 'revoke', 'revoked')
+                self.assertNotIn('LOCAL_ONLY', check(actor, 'hunks', 'local'))
+            check(actor, 'send', 'done')
+            self.finish_actor(actor)
+            self.assertTrue(src.read_text().endswith('\nnew\n'))
+            self.assertNotIn(b'LOCAL_ONLY', path.read_bytes())
+            self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
+        bodies = [req[1] for req in self.requests]
+        self.assertEqual(len(bodies), 12)
+        self.assertTrue(bodies[:4] == bodies[4:8] == bodies[8:])
+        self.assertTrue(bodies[1] == bodies[2])
+        self.assertNotIn(b'LOCAL_ONLY', b''.join(bodies))
+
     def test_context_refused_after_edit(self):
         path = self.history(1)
         accepted = fixture['stream'](fixture['call']('once', "bash('echo once >> applied')"), fixture['completed']())
@@ -997,6 +1087,39 @@ class HTTPS(unittest.TestCase):
         self.assertEqual([e['Used']['output'] for e in self.case.events() if 'Used' in e], [7, 3, 2, 2, 2])
         self.assertEqual(sum('ToolOutcome' in e for e in self.case.events()), 1)
         self.assertEqual(self.requests[-1][1].count(b'function_call_output'), 1)
+
+    def test_executor_guidance(self):
+        project, journal = self.case.project()
+        self.serve([(200, FINAL)]*7)
+        a = self.case.actor()
+        check = self.case.check_actor
+        check(a, 'open A', 'ok')
+
+        def verify(mode, shell):
+            check(a, 'send', 'done')
+            rules = json.loads(self.requests[-1][1])['instructions']
+            self.assertEqual(rules.count('Executor: '), 1)
+            self.assertIn('Executor: ' + mode, rules)
+            self.assertIn('Shell: ' + shell, rules)
+            self.assertEqual('exec one compatible program' in rules, mode == 'Isolated' and shell != 'deny')
+
+        verify('Direct', 'ask')
+        check(a, 'set global readonly', 'ok')
+        verify('Direct', 'deny')
+        check(a, 'set workspace full', 'ok')
+        check(a, 'set session isolated', 'ok')
+        verify('Isolated', 'allow')
+        check(a, 'set session readonly', 'ok')
+        verify('Isolated', 'deny')
+        check(a, 'open absent', 'busy')
+        verify('Isolated', 'deny')
+        check(a, 'new', 'ok')
+        verify('Direct', 'deny')
+        self.finish_actor(a)
+        a = self.case.actor(expected='ok readonly')
+        check(a, 'open A', 'ok')
+        verify('Direct', 'allow')
+        self.assertNotIn('Executor:', journal.read_text())
 
     def test_isolation(self):
         project, file = self.case.project()
@@ -1139,11 +1262,16 @@ class HTTPS(unittest.TestCase):
 
     def test_backoff_stop(self):
         self.serve([(503, ECHO), (200, FINAL)])
+        # TLS shutdown and CI scheduling can outlast the usual 50 ms retry.
+        # Hold the first retry well beyond this test's cancellation deadline.
+        self.env['FIXTURE_LONG_BACKOFF'] = '1'
         a = self.case.actor()
         self.case.check_actor(a, 'begin', 'sent')
         self.assertTrue(self.ready.wait(2))
         self.case.until(lambda: self.active == 0)
+        start = time.monotonic()
         self.case.check_actor(a, 'stop', 'cancelled')
+        self.assertLess(time.monotonic() - start, 2)
         self.assertEqual(self.connections, 1)
         self.case.check_actor(a, 'send', 'done')
 

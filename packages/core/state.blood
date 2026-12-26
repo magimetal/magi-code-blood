@@ -98,7 +98,7 @@ pub fn State.receive(mut s: State, signal: Signal) {
             s.model = model.clone()
             s.effort = effort.clone()
         }
-         .Review { .. } | .Dismiss { .. } | .ControlsChanged { .. } | .Grants { .. } | .SkillDirs { .. } | .Skills { .. } => {}
+        .LocalChange { .. } | .Review { .. } | .Dismiss { .. } | .ControlsChanged { .. } | .Grants { .. } | .SkillDirs { .. } | .Skills { .. } => {}
         .SkillDirsFailed { text } | .SkillChangeFailed { text } | .Problem { text } => s.blocks.push(.Notice { text: text.clone() })
     }
 }
