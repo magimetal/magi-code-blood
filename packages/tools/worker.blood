@@ -5,7 +5,28 @@ priv struct Job { priv name: str, priv args: str, priv identity: str }
 @derive(std.Json)
 priv struct Offer { priv access: magi.core.Access, priv path: str, priv summary: str }
 @derive(std.Json)
-priv struct Answer { priv reply: codemode.Reply, priv status: magi.core.Status }
+priv struct Answer { priv reply: codemode.Reply, priv status: magi.core.Status, priv restored: bool }
+
+// Only this private protocol can carry review bytes. Never a script reply.
+@derive(std.Json)
+priv enum Phase { Inspect, Dispatch, CommitReviewed }
+@derive(std.Json)
+priv struct PreviewFrame {
+    priv kind: magi.core.ChangeKind
+    priv coverage: magi.core.Coverage
+    priv patch: str
+    priv adds: u64
+    priv deletes: u64
+    priv before: str
+    priv after: str
+}
+priv const PREVIEW_FRAME: u64 = 400000
+
+priv fn read_phase() -> Phase needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = receive()?
+    if line.len() > 32 { fail std.sys.io(.Invalid, "phase") }
+    std.json.decode<Phase>(line)?
+}
 
 priv const MAX_FRAME: u64 = 40_000_000
 priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -31,17 +52,33 @@ priv fn exchange() needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Std
     let request: Option<Request> = try prepare(roots, job.name, job.args)
     if request is .Some(r) && (r.access == .Read || r.access == .Modify || r.access == .Create) {
         send(std.json.encode(Offer { access: r.access, path: r.path.clone(), summary: r.summary.clone() }))?
-        if receive()?.trim_view() != "dispatch" { return }
+        let inspected: Option<Inspection> = .None
+        match read_phase()? {
+            .Inspect => {
+                if r.access == .Read || !valid_request(r, cwd, cwd) { return }
+                inspected = try inspect_change(r)
+                let .Some(found) = inspected else { return }
+                let v = found.view
+                let frame = std.json.encode(PreviewFrame { kind: v.kind, coverage: v.coverage, patch: v.patch.clone(),
+                    adds: v.adds, deletes: v.deletes, before: v.before.clone(), after: v.after.clone() })
+                if frame.len() >= PREVIEW_FRAME { return }
+                send(frame)?
+                if !(read_phase()? is .CommitReviewed) { return }
+            }
+            .Dispatch => {}
+            .CommitReviewed => return
+        }
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
         let meter = magi.core.Meter.start(magi.core.Controls {}, std.sys.Clock.now())
-        let pair = if !valid_request(r, cwd, cwd) { (codemode.Reply.error("Target changed"), magi.core.Status.Refused) } else {
-            try { perform(r, cwd, mut meter, source.token())? } catch {
+        let restored = false
+        let pair = if !valid_request(r, cwd, cwd) { stale_target() } else {
+            try { perform(r, cwd, mut meter, source.token(), inspected, mut restored)? } catch {
                 std.sys.IoError { .. } | std.os.Errno { .. } => (codemode.Reply.error("Workspace I/O failed"), magi.core.Status.Failed)
                 Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
             }
         }
-        send(std.json.encode(Answer { reply: move pair.0, status: pair.1 }))?
+        send(std.json.encode(Answer { reply: move pair.0, status: pair.1, restored }))?
     } else { send("null")? }
 }
 
@@ -50,7 +87,7 @@ pub fn file_worker() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std
     if outcome.is_some() { 0 } else { 125 }
 }
 
-priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.CancelToken, deadline: u64) -> str
+priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.CancelToken, deadline: u64, limit: u64 = MAX_FRAME) -> str
     needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     if text.len() > MAX_FRAME { fail std.sys.io(.Invalid, "frame") }
     let line = "$text\n"
@@ -75,7 +112,7 @@ priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.Cance
             .Ok(0) => fail std.sys.io(.Invalid, "worker")
             .Ok(_) => {}
         }
-        if bytes.len() > MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
+        if bytes.len() > limit { fail std.sys.io(.Invalid, "worker") }
         if bytes.view_of()[bytes.len() - 1] == '\n' { return bytes.to_str()? }
     }
 }

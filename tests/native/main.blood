@@ -146,7 +146,10 @@ pub fn main() -> u8 {
             if std.sys.Fs.exists("fixture-disconnect") ?? false {
                 let bytes = std.bytes.Bytes.new()
                 if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 { return 125 }
-                if (try std.sys.Stdio.write_out("{\"access\":\"Create\",\"path\":\"test\",\"summary\":\"test\"}\n")).is_err() { return 125 }
+                let path = std.path.join(std.sys.Fs.resolve(".") ?? "", "target")
+                if (try std.sys.Stdio.write_out("{\"access\":\"Create\",\"path\":${std.json.encode(path)},\"summary\":\"test\"}\n")).is_err() { return 125 }
+                if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 { return 125 }
+                if (try std.sys.Stdio.write_out("{\"kind\":\"Create\",\"coverage\":\"Complete\",\"patch\":\"\",\"adds\":0,\"deletes\":0,\"before\":\"\",\"after\":\"\"}\n")).is_err() { return 125 }
                 if (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 { std.sys.Stdio.eprintln("synthetic diagnostic") }
                 return 125
             }

@@ -154,9 +154,9 @@ pub fn Controls.profile(c: Controls) -> str {
 pub enum Decision { Deny, Once, Remember, Interrupted { status: Status } }
 
 /// Local only. No Show or persistence codec on the path to the interface.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub enum Coverage { Complete, NoRead, Binary, Large, LongLine, ManyLines, Limited, Invalid }
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub enum ChangeKind { Create, Modify, Same, Unverified }
 @derive(Eq)
 pub struct Change {

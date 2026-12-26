@@ -294,6 +294,32 @@ class Integrity(unittest.TestCase):
         (project/'.agents/skills').mkdir(parents=True)
         return project, self.session('A', project)
 
+    def reviewed_edit(self, isolated=False):
+        project, journal = self.project()
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\nold\n')
+        self.serve([self.operation("return edit('src','old','new')"), (200, FINAL)])
+        actor = self.actor()
+        self.check_actor(actor, 'open A', 'ok')
+        if isolated:
+            self.check_actor(actor, 'set session isolated', 'ok supervised 100 Isolated')
+        review = self.check_actor(actor, 'send', 'review edit')
+        return actor, src, journal, review
+
+    def test_review_private(self):
+        actor, src, journal, review = self.reviewed_edit()
+        self.assertIn('LOCAL_ONLY', review)
+        self.check_actor(actor, 'allow', 'done')
+        self.assertEqual(src.read_text(), 'LOCAL_ONLY\nnew\n')
+        self.assertNotIn('LOCAL_ONLY', journal.read_text())
+
+    def test_review_stale(self):
+        actor, src, journal, _ = self.reviewed_edit()
+        src.write_text('NEWER_WORK\nold\n')
+        self.check_actor(actor, 'allow', 'done')
+        self.assertEqual(src.read_text(), 'NEWER_WORK\nold\n')
+        self.assertIn('Invalidated', journal.read_text())
+
     def test_isolation_coding(self):
         project, file = self.project()
         (project/'src').write_text('old')
@@ -682,7 +708,7 @@ class Integrity(unittest.TestCase):
         self.assertNotIn('SECRET_SENTINEL', str(rows))
         outcomes = [r['ToolOutcome'] for r in rows if 'ToolOutcome' in r]
         self.assertEqual([r['ordinal'] for r in outcomes], [1, 2, 3, 4])
-        for row, status in zip(outcomes, ['Denied','Completed','Refused','Failed']):
+        for row, status in zip(outcomes, ['Denied','Completed','Invalidated','Failed']):
             self.assertIn(status, str(row['status']))
         self.assertNotIn('ToolOutcome', str(self.requests[-1][1]))
         check(a, 'open A', 'ok')

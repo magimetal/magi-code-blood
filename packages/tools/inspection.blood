@@ -1,0 +1,57 @@
+namespace magi.tools
+
+/// Lives only on the executing side. The immutable request and original bytes
+/// are the binding. Neither descriptors nor locks cross an approval wait.
+priv struct Inspection {
+    priv original: std.bytes.Bytes
+    priv view: magi.core.Change
+}
+
+priv fn inspect_change(r: Request) -> Inspection needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Refused } {
+    let .Some(t) = r.target else { fail std.sys.io(.Invalid, "target") }
+    let original = std.bytes.Bytes.new()
+    let change = magi.core.Change { path: r.path.clone(), kind: .Create }
+    if t.file is .Some(st) {
+        let fd = bound(t, r.root, r.data, false)?
+        defer std.sys.Fs.close_quiet(move fd)
+        original = snapshot(fd)?
+        if std.sys.Fs.stat_fd(fd)? != st { fail std.sys.io(.Invalid, "changed") }
+        change.kind = .Modify
+        change.before = "${st.dev}:${st.inode_hi}:${st.inode}:${std.enc.hex_str(std.hash.blake3(original.view_of()))}"
+    }
+    if (try intended(r.action, original)) is .Ok(next) {
+        comparison(mut change, original, next.body)
+        if t.file is .Some(st) {
+            change.after = "${st.dev}:${st.inode_hi}:${st.inode}:${std.enc.hex_str(std.hash.blake3(next.body))}"
+        }
+    } else { change.coverage = .Invalid; change.kind = .Unverified }
+    Inspection { original: move original, view: move change }
+}
+
+priv fn ready(cancel: std.tasks.CancelToken, mut m: magi.core.Meter) -> magi.core.Status needs { Approval, std.sys.Clock, std.tasks.Tasks } {
+    if Approval.interruption() is .Some(reason) { cancel.cancel(); return reason }
+    if cancel.is_cancelled() { return .Cancelled }
+    if m.expired(std.sys.Clock.now()) { return .TimedOut }
+    .Requested
+}
+
+/// New files have no original to disclose. An automatic write never prompts
+/// for extra access. An inspection answer never authorizes dispatch.
+priv fn authorize_inspection(mut proposal: magi.core.Proposal, access: magi.core.Access, rule: magi.core.Rule,
+    cancel: std.tasks.CancelToken, mut m: magi.core.Meter) -> (magi.core.Status, bool) needs { Approval, std.sys.Clock, std.tasks.Tasks } {
+    let available = ready(cancel, mut m)
+    if available != .Requested { return (available, false) }
+    proposal.change = .Some(magi.core.Change { path: proposal.target.clone() })
+    if access == .Create { return (.Requested, true) }
+    let read = if access == .ExternalWrite { magi.core.Access.ExternalRead } else { magi.core.Access.Read }
+    let inspect = m.controls.rule(read).0
+    if inspect == .Ask && rule == .Ask {
+        let ask = magi.core.Proposal { id: 0, operation: "inspect", cwd: proposal.cwd.clone(), target: proposal.target.clone(),
+            summary: "Read for local preview only; not permission to change", remember: read == .Read }
+        let answer = decide(.Ask, ask, cancel, mut m)
+        if answer != .Requested { return (answer, false) }
+        return (ready(cancel, mut m), true)
+    }
+    (.Requested, inspect == .Allow)
+}
