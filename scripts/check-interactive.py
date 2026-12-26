@@ -1,0 +1,544 @@
+"""Private, fail-closed PTY and window runner. No fallback to a shipping binary."""
+import argparse
+from typing import NamedTuple
+import contextlib
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import runpy
+import select
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+from urllib.parse import parse_qs
+
+HTTPS = runpy.run_path(str(Path(__file__).with_name('check-https.py')))
+F = HTTPS['fixture']
+HOST = '127.0.0.1'
+BINARY = Path('dist/interactive').resolve(strict=True)
+
+
+def require(ok, phase):
+    if not ok:
+        raise RuntimeError(phase)
+
+
+# Runs INSIDE Seatbelt. An unexpected result must never reach exec. No remote probe.
+GUARD = '''import errno, os, socket, sys
+s = socket.socket()
+s.settimeout(2)
+if s.connect_ex(('127.0.0.1', int(sys.argv[1]))) not in (errno.EPERM, errno.EACCES):
+    sys.exit(70)
+s.close()
+with socket.socket() as s:
+    s.settimeout(2)
+    s.connect(('127.0.0.1', int(sys.argv[4])))
+print('guard-ready', file=sys.stderr, flush=True)
+os.execv(sys.argv[2], sys.argv[2:])
+'''
+
+
+class Listener(http.server.ThreadingHTTPServer):
+    daemon_threads = False
+
+    def server_bind(self):
+        socket.socket.bind(self.socket, self.server_address)
+        self.server_address = self.socket.getsockname()
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        sock.settimeout(6)
+        self.connections += 1
+        try:
+            return self.ctx.wrap_socket(sock, server_side=True), addr
+        except OSError:
+            sock.close()
+            raise
+
+    def handle_error(self, request, address):
+        self.failed = True
+
+
+class Capture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        server = self.server
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        request = (self.command, self.path)
+        if request == ('POST', '/token'):
+            require(parse_qs(body.decode()).get('refresh_token') == [server.canary], 'refresh identity')
+            require('Authorization' not in self.headers, 'bearer on refresh')
+        else:
+            require(self.headers.get('Authorization') == 'Bearer '+HTTPS['JWT'], 'unexpected bearer')
+            require(self.headers.get('chatgpt-account-id') == 'synthetic-account', 'unexpected account')
+        server.seen.append((request, body))
+        require(server.replies, 'extra request')
+        route, data = server.replies.pop(0)
+        require(request == route, 'route/order')
+        if data == 'stop':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(F['stream'](dict(type='response.output_text.delta', delta='streaming')).encode())
+            server.streaming.set()
+            if self.connection.recv(1) == b'':
+                server.stopped.set()
+            return
+        self.send_response(307 if data == 'redirect' else 200)
+        if data == 'redirect':
+            self.send_header('Location', server.redirect)
+        self.send_header('Content-Type', 'text/event-stream' if self.path == '/reply' else 'application/json')
+        self.send_header('Content-Length', str(len(data.encode())))
+        self.end_headers()
+        self.wfile.write(data.encode())
+
+    do_POST = do_GET
+
+
+def identify(root):
+    # No credentials exist yet. A shipping binary must never reach a journey.
+    check = subprocess.run(['/usr/bin/sandbox-exec', '-p',
+                            '(version 1)(allow default)(deny network*)'
+                            '(deny file-read* file-write* (subpath "/Users"))'
+                            '(deny process-exec (literal "/usr/bin/open"))',
+                            str(root/'interactive'), 'identity'], cwd=root/'work',
+                           env=dict(HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
+                                    PATH='/usr/bin:/bin', TMPDIR=str(root/'tmp')),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    require(check.returncode == 0 and check.stderr.strip() == b'interactive-local-v1'
+            and not check.stdout, 'wrong fixture executable')
+
+
+@contextlib.contextmanager
+def launch(root, server, trap, mode):
+    port = server.server_address[1]
+    require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
+    profile = ('(version 1)(allow default)(deny network*)'
+               '(deny file-read* file-write* (subpath "/Users"))'
+               '(deny process-exec (literal "/usr/bin/open"))'
+               f'(allow network-outbound (remote tcp "localhost:{port}"))')
+    env = dict(PATH='/usr/bin:/bin', HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
+               TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
+    cmd = ['/usr/bin/sandbox-exec', '-p', profile, '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
+           str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
+    master, slave = pty.openpty()
+    try:
+        saved = termios.tcgetattr(slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+        terminal = mode == 'terminal'
+        io = slave if terminal else subprocess.PIPE
+        proc = subprocess.Popen(cmd, cwd=root/'work', env=env, stdin=io, stdout=io,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            source = master if terminal else proc.stdout.fileno()
+            dest = master if terminal else proc.stdin.fileno()
+            buf = bytearray()
+
+            def wait(phase, test, send=b'', timeout=8):
+                buf.clear()
+                if send:
+                    require(os.write(dest, send) == len(send), 'input delivery')
+                end = time.monotonic()+timeout
+                while time.monotonic() < end:
+                    require(not server.failed, f'server failure: {phase}, requests={len(server.seen)}')
+                    if test():
+                        return
+                    if proc.poll() is not None:
+                        break
+                    if select.select([source], [], [], .02)[0]:
+                        buf.extend(os.read(source, 65536))
+                if test():  # Process may have exited between predicate and poll.
+                    return
+                markers = re.findall(rb'bytes:[0-9]+ open:(?:true|false) waiting:[0-9]+ running:(?:true|false) counted:(?:true|false)', buf)
+                print('last states', markers[-3:])
+                raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
+                                   f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
+
+            wait('start', lambda: b'guard-ready' in buf and (mode == 'window' or (
+                b'window-ready' in buf if not terminal else b'\x1b[' in buf)))
+            yield wait, buf, proc, slave
+            if mode == 'window':
+                require(proc.wait(5) == 0, 'window exit')
+                return
+            start = time.monotonic()
+            wait('shutdown', lambda: proc.poll() is not None, b'\x03\x03' if terminal else b'\x04')
+            require(proc.wait(2) == 0, 'exit status')
+            print(json.dumps(dict(mode=mode, scenario='shutdown',
+                                  exit_ms=round((time.monotonic()-start)*1000, 2))))
+            if terminal:
+                after = termios.tcgetattr(slave)
+                # macOS sets PENDIN on return to canonical mode until next read.
+                after[3] &= ~termios.PENDIN
+                saved[3] &= ~termios.PENDIN
+                require(after == saved, 'PTY restoration')
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(3)
+            if not terminal:
+                proc.stdin.close()
+                proc.stdout.close()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+MODELS = ('GET', '/models?client_version=0.177.3')
+TOKEN = ('POST', '/token')
+REPLY = ('POST', '/reply')
+
+
+def resources(pid):
+    raw = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'time=', '-o', 'rss='], timeout=2, text=True)
+    cpu, rss = raw.split()
+    minutes, seconds = cpu.split(':')
+    return int(minutes)*60+float(seconds), int(rss)
+
+
+def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
+    wait('close picker', lambda: True, b'\x1b')
+    time.sleep(.2)
+    def closed():
+        paths = set((root/'state/sessions').glob('*.jsonl')) - previous
+        return len(paths) == 1 and b'TurnEnded' in next(iter(paths)).read_bytes()
+    wait('establish watched session', closed, b'begin\r')
+    require(len(server.seen) == 3, 'establish count')
+    if mode == 'terminal':
+        for h, w in [(13, 67), (14, 68), (23, 69), (24, 80), (40, 120)]:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', h, w, 0, 0))
+            os.kill(proc.pid, signal.SIGWINCH)
+            wait('resize', lambda: len(buf) > 0)
+    keys = b'\x1b[200~watched draft\x1b[201~' if mode == 'terminal' else b'watched draft'
+    edited = time.monotonic()
+    until = edited+9
+    wait('estimate', lambda: re.search(rb'bytes:13 [^\n]*counted:true', buf), keys, 8)
+    print(json.dumps(dict(mode=mode, scenario='edit', estimate_ms=round((time.monotonic()-edited)*1000, 2))))
+    wait('settle', lambda: time.monotonic() >= until, timeout=12)
+    cpu, rss = resources(proc.pid)
+    start = time.monotonic()
+    wait('watched idle', lambda: time.monotonic() >= start+duration, timeout=duration+3)
+    after, end_rss = resources(proc.pid)
+    require(not buf, 'idle output')
+    print(json.dumps(dict(mode=mode, scenario='watched', seconds=duration, warmup=9,
+        cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss], emitted_bytes=len(buf))), flush=True)
+    settings = root/'state/settings.json'
+    original = settings.read_bytes()
+    settings.write_bytes(b'{')
+    wait('invalidated', lambda: b'counted:false' in buf)
+    settings.write_bytes(original)
+    wait('restored', lambda: b'counted:true' in buf)
+
+
+class Step(NamedTuple):
+    action: bytes
+    observation: bytes
+
+
+# Sent to the posted window event queue or to a real PTY, never to a reducer.
+STEPS = (
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'/mode\r', b'pick:none bytes:6'),
+    Step(b'\x03', b'pick:none bytes:0'),
+    Step(b'/settings \r', b'pick:settings'),
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'/execution \r', b'pick:settings'),
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'/skills \r', b'override:false'),
+    Step(b'\x0e', b'selected:1 override:false'),
+    Step(b'\r', b'selected:1 override:true'),
+    Step(b'\x1b', b'pick:none bytes:0'),
+    Step(b'draft', b'pick:none bytes:5'),
+    Step(b'\x0b', b'pick:context bytes:5'),
+    Step(b'\x1b', b'pick:none bytes:5'),
+    Step(b'\x0f', b'pick:none bytes:5 open:true'),
+    Step(b'\x0f', b'pick:none bytes:5 open:false'),
+    Step(b'\x03', b'pick:none bytes:0'),
+)
+
+
+def journey(root, server, trap, mode, case, duration=0):
+    server.connections = 0
+    server.failed = False
+    server.seen = []
+    server.streaming = threading.Event()
+    server.stopped = threading.Event()
+    server.canary = os.urandom(24).hex()
+    server.redirect = 'https://localhost:%d/reply' % trap.getsockname()[1]
+    replies = [(TOKEN, HTTPS['TOKEN']), (MODELS, HTTPS['MODELS'])]
+    if case == 'redirect':
+        replies[1] = (MODELS, 'redirect')
+    if case == 'run':
+        replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop')]
+    source = root/'work/src'
+    source.write_text('old')
+    rules = dict(permissions=[dict(key='Read', value='Ask')])
+    if case == 'isolated':
+        rules['execution'] = 'Isolated'
+    (root/'state/settings.json').write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
+    previous = set((root/'state/sessions').glob('*.jsonl'))
+    if case in ('stale', 'authority', 'stop-review'):
+        edit = F['call']('invalidate', "return edit('src','old','new')")
+        replies.append((REPLY, F['stream'](edit, F['completed']())))
+        if case == 'stale':
+            replies.append((REPLY, F['FINAL']))
+    if case in ('review', 'isolated'):
+        for key in (('blocked',) if case == 'isolated' else ('deny', 'allow')):
+            edit = F['call'](key, "return edit('src','old','new')")
+            replies += [(REPLY, F['stream'](edit, F['completed']())), (REPLY, F['FINAL'])]
+    if case == 'idle':
+        replies += [(REPLY, F['FINAL'])]*2
+    if case == 'switch':
+        replies += [(REPLY, F['FINAL'])]*2
+    if case == 'queue':
+        skill = root/'work/.agents/skills/example'
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill/'SKILL.md').write_text('---\nname: example\ndescription: SKILL_FIXTURE\n---\nNO_BODY')
+        replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
+    server.replies = replies.copy()
+    if case == 'manual':
+        replies += [(REPLY, F['stream'](F['call']('edit', "return edit('src','old','new')"),
+                                         F['completed']())), (REPLY, F['FINAL'])]
+        server.replies = replies.copy()
+    store = root/'state/auth.json'
+    store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
+                                     expires_at_ms=1, account_id='synthetic-account')))
+    with launch(root, server, trap, mode) as (wait, buf, proc, slave):
+        if case == 'wrong-ca':
+            wait('TLS refusal', lambda: server.connections >= 2, b'/model \r')
+            time.sleep(.2)
+            require(not server.seen, 'HTTP reached wrong CA')
+            wait('dismiss', lambda: True, b'\x1b')
+            time.sleep(.2)
+            return
+        if mode == 'window':
+            print('Fixture PID', proc.pid, 'Enter /model plus a space and Return.', flush=True)
+            wait('manual discovery', lambda: len(server.seen) == 2, timeout=90)
+            print('Captured refresh and discovery. Esc, type go and Return. Inspect and approve once.', flush=True)
+            wait('manual effect', lambda: len(server.seen) == 4, timeout=180)
+            require(source.read_text() == 'new', 'manual effect')
+            print('Edit confirmed. Close fixture window.', flush=True)
+            wait('manual close', lambda: proc.poll() is not None, timeout=60)
+            require(not server.replies and server.connections == 5 and not server.failed, 'manual captures')
+            require(not select.select([trap], [], [], 0)[0], 'manual trap')
+            return
+        wait('discovery', lambda: len(server.seen) >= 2, b'/model \r')
+        require([r for r, _ in server.seen] == [TOKEN, MODELS], 'first capture')
+        if case == 'run':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('retry', lambda: len(server.seen) == 4, b'hello\r')
+            require(server.seen[2][1] == server.seen[3][1], 'retry body')
+            wait('stream', server.streaming.is_set, b'stop now\r')
+            wait('stream edit', lambda: b'bytes:1 open:false waiting:0 running:true' in buf, b'x')
+            first = int(re.findall(rb'turn:(\d+)', buf)[-1])
+            cpu, rss = resources(proc.pid)
+            active = time.monotonic()
+            wait('active animation', lambda: time.monotonic()-active >= 1)
+            output = len(buf)
+            after, end_rss = resources(proc.pid)
+            wait('clear edit', lambda: b'bytes:0 open:false waiting:0 running:true' in buf, b'\x03')
+            last = int(re.findall(rb'turn:(\d+)', buf)[-1])
+            require(last > first+1 and not server.stopped.is_set(), 'stream not active')
+            print(json.dumps(dict(mode=mode, scenario='active', elapsed_ms=round((time.monotonic()-active)*1000, 2),
+                                  cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss],
+                                  callbacks=last-first, emitted_bytes=output)))
+            start = time.monotonic()
+            wait('stop', server.stopped.is_set, b'\x03')
+            cancel = time.monotonic()
+            def finished():
+                paths = set((root/'state/sessions').glob('*.jsonl')) - previous
+                return len(paths) == 1 and next(iter(paths)).read_bytes().count(b'TurnEnded') == 2
+            wait('ack', finished)
+            print(json.dumps(dict(mode=mode, scenario='stop', closed_ms=round((cancel-start)*1000, 2),
+                                  journal_ms=round((time.monotonic()-start)*1000, 2))))
+        elif case == 'queue':
+            for i, step in enumerate(STEPS):
+                keys = b'\x1b[B' if mode == 'terminal' and step.action == b'\x0e' else step.action
+                start = time.monotonic()
+                wait('step '+str(i), lambda: step.observation in buf, keys)
+                print(json.dumps(dict(mode=mode, scenario='action', step=i,
+                                      observed_ms=round((time.monotonic()-start)*1000, 2))))
+            wait('first stream', server.streaming.is_set, b'alpha\r')
+            wait('queued prompt', lambda: b'waiting:1 running:true' in buf, b'beta\r')
+            wait('cancel and resume', lambda: server.stopped.is_set() and len(server.seen) == 4, b'\x03')
+            require(b'alpha' in server.seen[2][1] and b'beta' not in server.seen[2][1]
+                    and b'beta' in server.seen[3][1] and b'streaming' not in server.seen[3][1], 'queue ownership')
+        elif case == 'switch':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('settings', lambda: b'pick:settings' in buf, b'/settings \r')
+            start = time.monotonic()
+            wait('save', lambda: b'pick:none bytes:0' in buf, b'~/extra\x13')
+            require(b'extra' in (root/'state/settings.json').read_bytes(), 'missing save')
+            print(json.dumps(dict(mode=mode, scenario='save', ack_ms=round((time.monotonic()-start)*1000, 2))))
+            wait('first saved turn', lambda: re.search(rb'running:false counted:true [^\n]*history:true saved:true', buf),
+                 b'from-A\r')
+            for i in range(5):
+                start = time.monotonic()
+                wait('new session', lambda: re.search(rb'bytes:0 [^\n]*counted:true [^\n]*history:false', buf), b'/new \r')
+                opened = time.monotonic()
+                wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
+                chosen = time.monotonic()
+                wait('draft restored', lambda: re.search(rb'bytes:6 [^\n]*counted:true [^\n]*history:true', buf), b'\rfrom-B')
+                print(json.dumps(dict(mode=mode, scenario='switch', iteration=i,
+                                      new_ms=round((opened-start)*1000, 2),
+                                      restored_ms=round((time.monotonic()-chosen)*1000, 2))))
+                require(len(server.seen) == 3, 'switch submitted draft')
+                if i != 4:
+                    wait('clear draft', lambda: b'pick:none bytes:0' in buf, b'\x03')
+            wait('submit restored', lambda: len(server.seen) == 4, b'\r')
+            require(all(server.seen[3][1].count(value) == 1 for value in (b'from-A', b'from-B')), 'wrong history')
+        elif case == 'idle':
+            rest(mode, wait, proc, buf, slave, duration, server, root, previous)
+            start = time.monotonic()
+            wait('wake', lambda: len(server.seen) == 4, b'\r')
+            require(b'watched draft' in server.seen[3][1], 'draft lost on wake')
+            print(json.dumps(dict(mode=mode, scenario='wake', capture_ms=round((time.monotonic()-start)*1000, 2))))
+        elif case == 'isolated':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('nested Seatbelt refusal', lambda: len(server.seen) == 4, b'first\r')
+            require(source.read_text() == 'old', 'nested worker mutated workspace')
+        elif case in ('stale', 'authority', 'stop-review'):
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('inspect', lambda: b'review:1 ' in buf, b'inspect\r')
+            keys = b'\x03'
+            expected = 'old'
+            if case != 'stop-review':
+                wait('mutation', lambda: b'review:2 ' in buf, b'\x12\x19')
+                require(source.read_text() == expected, 'inspection changed source')
+                if case == 'stale':
+                    expected = 'newer old'
+                    source.write_text(expected)
+                    keys = b'\x12\x19'
+                else:
+                    (root/'state/settings.json').write_bytes(b'{')
+                    keys = b''
+            wait('dismiss decision', lambda: b'review:0 ' in buf and b'running:false' in buf, keys)
+            require(source.read_text() == expected, 'invalidated write')
+        elif case == 'logout':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
+            wait('signed out', lambda: b'signed:false' in buf and not store.exists(), b'/logout \r')
+            wait('signed out draft', lambda: b'bytes:5' in buf and b'signed:false' in buf, b'draft')
+        elif case == 'review':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+
+            def decision(n, keys):
+                def displayed():
+                    if mode == 'desktop':
+                        return f'review:{n}'.encode() in buf
+                    return b'Keys:' in re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', buf)
+                wait('decision '+str(n), displayed, keys)
+                require(source.read_text() == 'old', 'premature mutation')
+
+            decision(1, b'first\r')
+            until = time.monotonic()+.2
+            wait('review settling', lambda: time.monotonic() >= until)
+            until = time.monotonic()+.5
+            wait('review paused', lambda: time.monotonic() >= until)
+            require(not buf, 'output while awaiting review')
+            decision(2, b'\x12\x19')
+            wait('denied', lambda: len(server.seen) == 4, b'\x19\x1b')
+            decision(3, b'second\r')
+            decision(4, b'\x12\x19')
+            wait('approved', lambda: len(server.seen) == 6, b'\x19\x12\x19')
+            require(source.read_text() == 'new', 'missing approved mutation')
+        else:
+            wait('dismiss', lambda: server.connections == 3, b'\x1b')
+        time.sleep(.2)
+    require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
+    require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    if case in ('review', 'isolated'):
+        route = b'Executor: Isolated' if case == 'isolated' else b'Executor: Direct'
+        require(all(body.count(route) == 1 for _, body in server.seen[2:]), 'execution guidance')
+        journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        statuses = [str(e['ToolOutcome']['status']) for e in events if 'ToolOutcome' in e]
+        if case == 'isolated':
+            require(statuses == ['StartupFailed'], 'expected nested Seatbelt refusal')
+            print(mode, 'Isolated positive path BLOCKED: nested Seatbelt, no fallback', flush=True)
+        else:
+            require(len(statuses) == 2 and 'Denied' in statuses[0] and 'Completed' in statuses[1], 'review outcomes')
+    if case in ('stale', 'authority', 'stop-review'):
+        journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        outcomes = [e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e]
+        require(outcomes == ['Cancelled' if case == 'stop-review' else 'Invalidated'], 'interrupted outcome')
+        require(all(b'newer old' not in body for _, body in server.seen), 'baseline leak')
+    print(mode, case, 'captures', len(replies), 'guard 1', flush=True)
+
+
+def main():
+    args = argparse.ArgumentParser()
+    args.add_argument('--idle', type=int, default=0, help='only run settled wake probe, in seconds')
+    args.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
+    options = args.parse_args()
+    duration = options.idle
+    require(not (options.window and duration), 'choose one mode')
+    require(duration >= 0, 'duration')
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='m7-ui-') as tmp, socket.socket() as trap:
+        root = Path(tmp)
+        for name in ('home/.agents/skills', 'state', 'work', 'tmp'):
+            (root/name).mkdir(parents=True)
+        (root/'guard.py').write_text(GUARD)
+        shutil.copy2(BINARY, root/'interactive')
+        identify(root)
+        HTTPS['certificates'](root)
+        trap.bind((HOST, 0))
+        trap.listen()
+        # Bad profiles must fail even if executable is harmless. A successful
+        # command means this host ignored the configuration error.
+        failed = subprocess.run(['/usr/bin/sandbox-exec', '-p', '(broken', '/usr/bin/true'],
+                                capture_output=True, timeout=3, env={'HOME': tmp})
+        require(failed.returncode != 0, 'restriction installation')
+        with socket.socket() as unbound:
+            unbound.bind((HOST, 0))
+            probe = subprocess.run(['/usr/bin/sandbox-exec', '-p',
+                '(version 1)(allow default)(deny network*)(allow network-outbound (remote tcp "localhost:%d"))'
+                % unbound.getsockname()[1], '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
+                str(trap.getsockname()[1]), '/usr/bin/true', 'unused', str(unbound.getsockname()[1])],
+                capture_output=True, timeout=5, env={'HOME': tmp})
+            refused = any(msg in probe.stderr for msg in (b'ConnectionRefusedError', b'socket.timeout', b'TimeoutError'))
+            require(probe.returncode != 0 and refused
+                    and b'guard-ready' not in probe.stderr, 'unbound preflight')
+        with Listener((HOST, 0), Capture) as server:
+            server.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                if options.window:
+                    journey(root, server, trap, 'window', 'manual')
+                    return
+                for mode in ('terminal', 'desktop'):
+                    if duration:
+                        journey(root, server, trap, mode, 'idle', duration)
+                        continue
+                    server.ctx.load_cert_chain(root/'unknown.pem', root/'server.key')
+                    journey(root, server, trap, mode, 'wrong-ca')
+                    require(not server.seen and server.connections == 2, 'wrong CA disclosure')
+                    server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
+                    print(mode, 'wrong CA, zero requests', flush=True)
+                    for case in ('isolated', 'queue', 'switch', 'review', 'stale', 'authority',
+                                 'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
+                        journey(root, server, trap, mode, case)
+            finally:
+                server.shutdown()
+                worker.join(3)
+                require(not worker.is_alive(), 'listener close')
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda *_: exit(1))
+    main()

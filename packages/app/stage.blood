@@ -253,8 +253,8 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         }
         return .Stay
     }
-    s.invalidate_context()
     if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
+        s.invalidate_context()
         s.scene.picking = .Context
         s.scene.compact = false
         s.scene.picked = 0
@@ -293,6 +293,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     if ctrl && code == 'c' {
         // The first press clears or stops. With nothing left to stop, it quits.
         if !s.input.is_empty() {
+            s.invalidate_context()
             s.input.clear()
             s.slash = SlashPicker {}
             return .Stay
@@ -310,7 +311,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     if s.scene.picking != .Nothing {
         if code == ui.tokens.KEY_UP { s.scene.move_pick(false) }
         if code == ui.tokens.KEY_DOWN { s.scene.move_pick(true) }
-        if code == ui.tokens.KEY_ENTER { s.scene.choose(engine) }
+        if code == ui.tokens.KEY_ENTER { s.invalidate_context(); s.scene.choose(engine) }
         if s.scene.picking == .Skills && code == ui.tokens.KEY_BACKSPACE && mods == 0 { s.scene.change_skill(engine, true) }
         if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
         return .Stay
@@ -333,6 +334,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
             }
             ui.tokens.KEY_ENTER | ui.tokens.KEY_TAB => {
                 let name = s.slash.matches[s.slash.picked].name.clone()
+                s.invalidate_context()
                 let _ = s.input.replace_range(s.slash.start, s.input.text().len(), name)
                 s.slash = SlashPicker {}
                 return .Stay
@@ -343,6 +345,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     }
     match s.input.handle_key(tui.KeyEvent { code, mods }) {
         .Submit => {
+            s.invalidate_context()
             let line = s.input.text()
             if line.trim_view() == "/restore" {
                 s.input.clear()
@@ -365,19 +368,18 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
             s.scene.escape(engine)
             .Stay
         }
-        .Changed => { s.refresh_slash(); .Stay }
+        .Changed => { s.invalidate_context(); s.refresh_slash(); .Stay }
         .None => .Stay
     }
 }
 
 /// Puts typed or pasted text at the caret. An open list takes no text.
 pub fn Stage.write(mut s: Stage, text: str) {
-    s.invalidate_context()
     if s.review.is_some() || s.scene.changes.open { return }
     if s.scene.picking == .Settings {
         if s.settings.section != .Skills { s.settings.type_number(text); return }
         if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.error = "" }
-    } else if s.scene.picking == .Nothing && s.input.paste(text) { s.refresh_slash() }
+    } else if s.scene.picking == .Nothing && s.input.paste(text) { s.invalidate_context(); s.refresh_slash() }
 }
 
 test "submitted refusal recovery stays FIFO by session across replay and switching" {

@@ -9,8 +9,8 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
 }
 
 /// Shows the screen until the user quits. Returns the process exit status.
-pub fn run(setup: magi.app.Setup) -> u8 needs {
-    std.sys.Env, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs,
+pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs {
+    std.sys.Env, magi.app.SessionTask, std.sys.Clock,
     std.tasks.Tasks, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
     let config = tui.RunConfig { title: "magi-code" }
@@ -30,11 +30,15 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
     let waker = wake.waker()
     let status: i32 = 0
     scope {
-        let worker = fork { engine.serve_live(setup, out) }
+        let worker = fork { magi.app.SessionTask.serve(engine, setup, out) }
         let pumper = fork { run_pump(signals, inbox, waker) }
         status = tui.run(
             mut rt, mut screen, config, wake, inbox,
-            { mut s, mut v => draw(mut s.stage, mut s.blood, mut v); s.displayed = s.stage.review_id() },
+            { mut s, mut v =>
+                draw(mut s.stage, mut s.blood, mut v)
+                s.displayed = s.stage.review_id()
+                presented(s.stage)
+            },
             { mut s, move beat =>
                 if beat is .Click { action, id } { s.stage.control(engine, action, id) }
                 else { s.stage.hear(beat) }
@@ -67,6 +71,6 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
             return 1
         }
-        run(setup)
+        provide { magi.app.LiveSession } { run(setup, { _ => () }) }
     }
 }

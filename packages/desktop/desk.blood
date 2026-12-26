@@ -19,7 +19,7 @@ const BOLD_FACE: u8 = ui.FACE_USER + 1
 @derive(Copy)
 priv struct Faces { priv plain: u8 = ui.FACE_MONO, priv bold: u8 = ui.FACE_MONO }
 
-priv enum Msg {
+pub enum Msg {
     Focus,
     Key { code: u32, mods: u8, repeat: bool },
     Text { text: str },

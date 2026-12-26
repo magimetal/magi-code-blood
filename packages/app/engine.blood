@@ -23,6 +23,8 @@ priv struct Gate {
     priv grants: Vec<str> = []
     priv preview: Option<Preview> = .None
     priv epoch: u64 = 1
+    priv notified: bool = false
+    priv stats: PreviewStats = PreviewStats {}
 }
 
 /// The connection between a front end and the engine task. Its fields make it linear, so it must be
@@ -71,7 +73,10 @@ pub fn Engine.send(e: Engine, command: Command) {
     }
     // Do not let a notification queued before a command consume its successor's draft.
     if !(command is .Preview { .. }) {
-        e.gate.with_mutex { mut g => g.epoch += 1; g.preview = .None }
+        e.gate.with_mutex { mut g =>
+            g.epoch += 1
+            if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
+        }
     }
     if command is .Compact { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
@@ -83,6 +88,7 @@ pub fn Engine.send(e: Engine, command: Command) {
 pub fn Engine.close(e: Engine) {
     e.gate.with_mutex { mut g =>
         g.closing = true
+        if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
         if !g.source.is_cancelled() { g.interrupted = .Disconnected }
         g.source.cancel()
         g.stop_next = false
@@ -218,6 +224,17 @@ priv fn report_account(client: codex.Client, out: std.sync.Sink<magi.core.Signal
     }
 }
 
+/// Composition boundary for the single scoped worker shared by both UI loops.
+pub shareable service SessionTask {
+    fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool;
+}
+
+pub layer LiveSession: SessionTask needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    pub fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+        engine.serve_live(setup, out)
+    }
+}
+
 /// Install the verified provider with fixed system roots on the engine task.
 pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let live = setup.clone()
@@ -283,15 +300,19 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         if !(command is .Preview { .. }) { warm = .None; watching = .None }
         match command {
             .Preview { epoch } => {
-                let incoming = e.gate.with_mutex { mut g =>
-                    if epoch != g.epoch { Option<Preview>.None } else { std.mem.take(mut g.preview) }
-                }
+                let incoming = if epoch == 0 { Option<Preview>.None } else { take_preview(e, epoch) }
                 if epoch != 0 && incoming.is_none() { continue }
                 if incoming.is_some() { watching = move incoming; previous = "" }
                 let .Some(work) = watching else { continue }
                 if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
-                show_context(setup, desk, controls, counter, work, mut previous, mut warm, out)
-                if !work.watch { watching = .None }
+                let sent = show_context(e, setup, desk, controls, counter, work, mut previous, mut warm, out)
+                if !current_preview(e, work) {
+                    e.gate.with_mutex { mut g => g.stats.superseded += 1 }
+                    watching = .None
+                } else if !sent {
+                    // Retry optional delivery on the next monitor wake without blocking FIFO work.
+                    previous.clear()
+                } else if !work.watch || work.oversized { watching = .None }
             }
             .Compact { ticket, restore } => {
                 let .Some(source) = e.begin() else { continue }

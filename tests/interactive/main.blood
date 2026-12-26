@@ -1,0 +1,125 @@
+namespace interactive
+
+// The test pipe carries only enum names, scalar counts and booleans.
+// Nothing from prompts, stored sessions or provider responses is printed.
+priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64) needs { std.sys.Stdio } {
+    turns += 1
+    let id = s.review_id()
+    let picked = match s.scene.picking {
+        .Nothing => "none"
+        .Model => "model"
+        .Effort => "effort"
+        .Skills => "skills"
+        .Context => "context"
+        .Settings => "settings"
+        .Session => "session"
+    }
+    let row = "review:$id pick:$picked bytes:${s.input.text().len()} open:${s.scene.opened} waiting:${s.scene.waiting} running:${s.scene.state.running}"
+    row.push(" counted:${s.scene.prompt_status().contains("~")} selected:${s.scene.picked}")
+    if s.scene.picking == .Skills {
+        let listing = s.scene.listing()
+        if listing.rows.len() == 2 {
+            row.push(" override:${listing.rows[1].contains("(override)")}")
+        }
+    }
+    row.push(" history:${!s.scene.state.blocks.is_empty()} saved:${!s.scene.state.sessions.is_empty()}")
+    row.push(" signed:${s.scene.state.signed_in}")
+    if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
+}
+
+priv fn valid(c: codex.Client, origin: str) -> bool {
+    c.allow_loopback && c.authorize_url == "" && c.models_url == "$origin/models" &&
+        c.token_url == "$origin/token" && c.responses_url == "$origin/reply"
+}
+
+priv layer Local(origin: str, ca: str): magi.app.SessionTask needs { std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    pub fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+        if setup.open_browser || !valid(setup.client, origin) { return false }
+        provide { codex.Verified(ca) } { engine.serve(setup, out) }
+    }
+}
+
+// Same post_event path as native input. ASCII control bytes use terminal notation.
+priv fn feed(handles: std.sync.Channel<u64>) needs { std.sys.Stdio, magi.desktop.WakeSys } {
+    let .Ok(host) = try handles.recv() else { return }
+    std.sys.Stdio.eprintln("window-ready")
+    loop {
+        let raw = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut raw) ?? 0
+        let text = raw.to_str() ?? ""
+        if n == 0 { let _ = magi.desktop.WakeSys.post_event(host, ui.engine.EV_QUIT.to_u64(), 0, 0, 0); return }
+        for b in text.chars() {
+            if b == 4 {
+                let _ = magi.desktop.WakeSys.post_event(host, ui.engine.EV_QUIT.to_u64(), 0, 0, 0)
+                return
+            }
+            let kind = if b >= 32 { ui.engine.EV_TEXT } else { ui.engine.EV_KEY }
+            let ctrl = b < 27 && b != 13 && b != 14
+            let key = if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
+            if magi.desktop.WakeSys.post_event(host, kind.to_u64(), if ctrl { 8 } else { 0 }, if b >= 32 { 0 } else { key }, if b >= 32 { b.to_i64() } else { 0 }) != 1 { return }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.os.ExitCleanup, magi.app.Browser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, magi.desktop.WakeSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
+        if magi.app.worker() is .Some(status) { return status }
+        std.sys.Process.ignore_sigpipe()
+        let mode = std.sys.Env.arg(0) ?? ""
+        if mode == "identity" {
+            std.sys.Stdio.eprintln("interactive-local-v1")
+            return 0
+        }
+        let port = std.sys.Env.arg(1) ?? ""
+        let n = std.num.parse_u64(port) ?? 0
+        let root = std.sys.Env.arg(2) ?? ""
+        if n < 1024 || n > 65535 || port != "$n" || !root.starts_with("/private/tmp/m7-ui-") || root.contains("..") { return 64 }
+        let origin = "https://localhost:$port"
+        let .Ok(setup) = try magi.app.Setup.from_env() else { return 64 }
+        if setup.cwd != "$root/work" || setup.home != "$root/state" || setup.user_home != "$root/home" { return 64 }
+        setup.open_browser = false
+        setup.client = codex.Client { store: "$root/state/auth.json", allow_loopback: true, retry_ns: 50_000_000,
+            authorize_url: "", token_url: "$origin/token", models_url: "$origin/models", responses_url: "$origin/reply" }
+        if !valid(setup.client, origin) { return 64 }
+        provide { Local(origin, "$root/fixture-ca.pem") } {
+            let last = ""
+            let turns: u64 = 0
+            if mode == "terminal" { return magi.tui.run(setup, { s => frame(s, mut last, mut turns) }) }
+            if mode == "window" {
+                let r = ui.app.Runner.open<ui.app.Main, magi.desktop.Msg>()
+                defer r.close()
+                return magi.desktop.run(setup, mut r, { _ => () }, { _ => () })
+            }
+            if mode != "desktop" { return 64 }
+            let r = ui.app.Runner.open_headless<ui.app.Main, magi.desktop.Msg>()
+            defer r.close()
+            let handles: std.sync.Channel<u64> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move handles)
+            scope {
+                let input = fork { feed(handles) }
+                let status = magi.desktop.run(setup, mut r, { h => let _ = handles.send(h) }, { s => frame(s, mut last, mut turns) })
+                handles.close()
+                std.tasks.Task.join_ok(move input)
+                return status
+            }
+        }
+    }
+}
+
+test "production factory or a single unbound route cannot start a fixture session" {
+    let origin = "https://localhost:5050"
+    let c = codex.Client { store: "unused" }
+    assert !valid(c, origin)
+    c.allow_loopback = true
+    c.authorize_url = ""
+    c.responses_url = "$origin/reply"
+    c.token_url = "$origin/token"
+    assert !valid(c, origin)
+    c.models_url = "$origin/models"
+    assert valid(c, origin)
+    for bad in ["", "https://localhost:5051/token", "https://invalid.invalid/token"] {
+        c.token_url = bad.clone()
+        assert !valid(c, origin)
+    }
+}

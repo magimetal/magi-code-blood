@@ -1,0 +1,95 @@
+namespace magi.app
+
+test "motion settles exactly at eight seconds and never catches up after review" {
+    provide { std.sys.Clock.Test } {
+        let m = Motion { rest_at: AFTERGLOW_NS }
+        assert motion_step(mut m, 0) == (true, 33_000_000u64)
+        assert motion_step(mut m, 32_999_999) == (false, 1u64)
+        std.sys.Clock.Test.advance(std.time.millis(33))
+        assert motion_step(mut m, std.sys.Clock.Test.reading()) == (true, 33_000_000u64)
+        assert motion_step(mut m, 7_999_999_999).0
+        assert motion_step(mut m, AFTERGLOW_NS) == (false, REST_NS)
+        assert motion_step(mut m, AFTERGLOW_NS+1) == (false, REST_NS)
+        motion_event(mut m, .Fact { event: .TurnStarted }, AFTERGLOW_NS)
+        let now = REST_NS*3
+        assert motion_step(mut m, now) == (true, 33_000_000u64)
+        assert !motion_step(mut m, now).0
+        motion_event(mut m, .Review { proposal: magi.core.Proposal { id: 3, cwd: "/a", operation: "inspect", target: "a", summary: "", remember: false } }, now)
+        assert motion_step(mut m, now*2) == (false, REST_NS)
+        motion_event(mut m, .Dismiss { id: 3 }, now*2)
+        assert motion_step(mut m, now*2).0
+        for signal in [magi.core.Signal.Unsaved { text: "failure" }, .Switched { events: [] }, .Destination { serial: 1, events: [], error: "error", storage_only: false }, .Fact { event: .TurnEnded { end: .Done } }] {
+            motion_event(mut m, signal, now*3)
+            assert motion_step(mut m, now*3+AFTERGLOW_NS-1).1 != REST_NS
+            assert motion_step(mut m, now*3+AFTERGLOW_NS) == (false, REST_NS)
+        }
+        motion_event(mut m, .Problem { text: "failure" }, now*4)
+        assert !motion_step(mut m, now*4).0
+    }
+}
+
+priv fn compare_rows(mut s: Scene, width: u64, header: u64) {
+    let cold = Book {}
+    cold.lay_widths(s.state, width, header, s.opened)
+    s.lay_book(width, header)
+    assert s.book.rows == cold.rows
+    let before = s.book.wrapped
+    let pending = s.state.blocks.len() - s.book.done_blocks
+    s.lay_book(width, header)
+    assert s.book.wrapped - before == pending
+    assert s.book.rows == cold.rows
+}
+
+test "two hundred turns agree with fresh layout during late results and independent reflow" {
+    let s = Scene.new(73, 2)
+    let events: Vec<magi.core.Event> = [.Opened { id: "A", cwd: "/A", at_ms: 1 }]
+    for i in 0..200 {
+        events.push(.TurnStarted)
+        events.push(.Said { role: .User, text: "question $i 界" })
+        events.push(.Called { id: "reused", name: "code_mode", args: "{}" })
+        events.push(.ToolStep { call_id: "reused", tool: "read", detail: "src" })
+        events.push(.Returned { id: "reused", output: "ok $i", ok: true })
+        events.push(.Said { role: .Assistant, text: "# Heading $i" })
+        events.push(.TurnEnded { end: .Done })
+    }
+    s.hear(.Signal { signal: .Switched { events: events.clone() } })
+    compare_rows(mut s, 68, 68)
+    assert s.book.done_blocks == s.state.blocks.len()
+    s.scroll(true, 25)
+    let anchor = s.window(68, 20)
+    s.state.apply(.TurnStarted)
+    for id in ["left", "right"] {
+        s.state.apply(.Called { id: id.clone(), name: "code_mode", args: "{}" })
+    }
+    s.state.live_text = "long 🩸 line ".repeat(70)
+    assert s.window(68, 20) == anchor
+    compare_rows(mut s, 68, 68)
+    s.state.apply(.Returned { id: "right", output: "late", ok: false })
+    compare_rows(mut s, 68, 42)
+    s.state.live_text = "small"
+    compare_rows(mut s, 67, 42)
+    s.opened = true
+    compare_rows(mut s, 67, 42)
+    s.state.apply(.Returned { id: "left", output: "ok", ok: true })
+    s.state.apply(.Said { role: .Assistant, text: "done" })
+    s.state.apply(.TurnEnded { end: .Done })
+    compare_rows(mut s, 67, 42)
+    events[0] = .Opened { id: "B", cwd: "/B", at_ms: 1 }
+    events[2] = .Said { role: .User, text: "replacement" }
+    s.hear(.Signal { signal: .Switched { events: move events } })
+    compare_rows(mut s, 67, 42)
+    assert s.back == 0 && s.state.id == "B"
+}
+
+test "multibyte model uses cells not bytes at status threshold" {
+    let s = Scene.new(73, 1)
+    s.state.model = "界🩸"
+    s.status = "~10 next | "
+    let full = s.prompt_status()
+    let width = std.text.str_width(full) + 48
+    assert s.status_for(67) == ""
+    assert s.status_for(68) == "~10 next |"
+    assert s.status_for(width-1) == "~10 next |"
+    assert s.status_for(width) == full
+    assert s.status_for(full.len()+48) == full
+}
