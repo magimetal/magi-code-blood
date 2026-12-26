@@ -356,6 +356,9 @@ class HTTPS(unittest.TestCase):
         self.web('models', 'account changed')
         self.assertEqual(self.traffic(), ['/models-original', 'refresh-original'])
         self.assertTrue(self.next_access not in self.store.read_text())
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['/models-original', 'refresh-original'])
 
     def test_recovery_restart(self):
         self.expire()
@@ -367,6 +370,120 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.traffic(), ['refresh-original'])
         self.assertTrue('sign in again' in again and 'sign in again' in restart)
 
+    def assert_fenced(self):
+        self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(set(json.loads(self.store.read_text())) == {'account', 'login'})
+
+    def test_recovery_waiter(self):
+        self.expire()
+        self.serve([(200, ('pause', 'abort'))])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.assert_fenced()
+            with self.child('web-models') as waiting:
+                self.waiting(waiting)
+                self.release.set()
+                for p in (first, waiting):
+                    self.assertTrue('sign in again' in self.finish(p))
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    @contextlib.contextmanager
+    def deny_replacement(self):
+        mode = self.root.stat().st_mode & 0o777
+        self.root.chmod(0o500)
+        try:
+            yield
+        finally:
+            self.root.chmod(mode)
+
+    def test_recovery_final_save(self):
+        self.expire()
+        self.serve([(200, ('pause', TOKEN))])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            self.assertEqual(self.traffic(), ['refresh-original'])
+            self.assert_fenced()
+            with self.deny_replacement():
+                self.release.set()
+                self.assertTrue('storage' in self.finish(first))
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_protective_write(self):
+        self.expire()
+        self.serve([(200, TOKEN), (200, MODELS)])
+        Path(str(self.store)+'.lock').touch(mode=0o600)
+        with self.deny_replacement():
+            self.web('models', 'storage')
+        self.assertEqual(self.traffic(), [])
+        self.web('models')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def test_recovery_kill(self):
+        self.expire()
+        self.serve([(200, ('pause', TOKEN))])
+        with self.child('web-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            first.kill()
+            first.wait(timeout=3)
+            self.release.set()
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.web('out')
+        self.assertFalse(self.store.exists())
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_cancel(self):
+        self.expire()
+        self.serve([(200, 'stall')])
+        with self.child('web-stop-models') as first:
+            self.assertTrue(self.ready.wait(3))
+            out, err = first.communicate(b'stop\n', timeout=3)
+            self.clean((out+err).decode())
+            self.assertTrue(err.strip() == b'Stopped.')
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_relogin(self):
+        # A stale 401 arrives after ambiguous refresh and explicit login to SAME account.
+        self.serve([(401, 'pause'), (401, ECHO), (200, 'abort'), (200, TOKEN),
+                    (200, TOKEN), (200, MODELS)])
+        with self.child('web-delta') as stale:
+            self.assertTrue(self.ready.wait(3))
+            self.web('models', 'sign in again')
+            self.assert_fenced()
+            self.web('models', 'sign in again')
+            self.web('paste')
+            self.expire()
+            self.release.set()
+            self.assertTrue('account changed' in self.finish(stale))
+        self.assertEqual(self.traffic(), ['/reply-original', '/models-original', 'refresh-original', 'login'])
+        self.web('models')
+        self.assertEqual(self.traffic()[4:], ['refresh-rotated', '/models-rotated'])
+
+    def test_recovery_omitted_refresh(self):
+        self.expire()
+        body = json.loads(TOKEN)
+        del body['refresh_token']
+        self.serve([(200, json.dumps(body)), (200, MODELS), (200, TOKEN), (200, MODELS)])
+        self.web('models')
+        self.expire()
+        self.web('models')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated']*2)
+
+    def test_recovery_invalid_refresh(self):
+        self.expire()
+        body = json.loads(TOKEN)
+        body['refresh_token'] = None
+        self.serve([(200, json.dumps(body))])
+        self.web('models', 'sign in again')
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
     def test_concurrent_rotation(self):
         stored = json.loads(self.store.read_text())
         stored['expires_at_ms'] = 1
@@ -375,6 +492,7 @@ class HTTPS(unittest.TestCase):
         with self.child('web-models') as first:
             self.assertTrue(self.ready.wait(2))
             with self.child('web-models') as second:
+                self.waiting(second)
                 self.web('out','storage')
                 self.release.set()
                 for p in (first, second):
@@ -383,6 +501,8 @@ class HTTPS(unittest.TestCase):
                     self.assertTrue(err.strip() == b'success')
         self.assertEqual(self.paths(), ['/token','/models','/models'])
         self.assertTrue(json.loads(self.store.read_text())['refresh'] == 'rotated-synthetic')
+        self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated', '/models-rotated'])
         self.web('out')
         self.assertFalse(self.store.exists())
 
@@ -554,6 +674,9 @@ class HTTPS(unittest.TestCase):
         self.serve([(401, ECHO), (200, 'abort')])
         self.case.run_fixture('reply')
         self.assertEqual(self.paths(), ['/reply', '/token'])
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['/reply-original', 'refresh-original'])
 
     def test_mixed_retries(self):
         self.serve([(503, ECHO), (401, ECHO), (200, TOKEN), (429, 'rate'), (500, ECHO), (503, ECHO)])

@@ -39,6 +39,9 @@ priv fn parse_tokens(body: str, old_refresh: str, now: u64) -> Tokens fails { Fa
     let .Some(account_id) = account else { fail Failure.Reply { message: "the sign-in has no ChatGPT account" } }
     if account_id.is_empty() || access.is_empty() { fail Failure.Reply { message: "empty token fields" } }
     let lifetime = number_at(root, "expires_in")
+    if root.get_view("refresh_token").is_some() && (text_at(root, "refresh_token") ?? "").is_empty() {
+        fail Failure.Reply { message: "invalid refresh token" }
+    }
     Tokens {
         access,
         refresh: text_at(root, "refresh_token") ?? old_refresh.clone(),
@@ -63,19 +66,66 @@ priv fn post_form(c: Client, form: str, old_refresh: str, cancel: std.tasks.Canc
     parse_tokens(body, old_refresh, now_ms())?
 }
 
-pub fn Client.is_signed_in(c: Client) -> bool needs { std.sys.Fs } { (try load_tokens(c)).is_ok() }
+/// An identity alone is a fence, never an authorization. A reader may have
+/// observed a rotation in progress, so wait for its writer before deciding.
+priv enum Stored { Ready { tokens: Tokens }, Pending { original: Identity } }
 
-priv fn load_tokens(c: Client) -> Tokens needs { std.sys.Fs } fails { Failure } {
-    let stored: Option<str> = try std.sys.Fs.read_text(c.store)
-    let .Some(text) = stored else { fail Failure.SignedOut }
+priv fn read_store(c: Client) -> Stored needs { std.sys.Fs } fails { Failure } {
+    let text = std.sys.Fs.read_text(c.store) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Failure.SignedOut
+        _ => fail Failure.Store { message: "cannot read sign-in" }
+    }
+    if (try std.json.decode<Identity>(text)) is .Ok(original) { return .Pending { original } }
     let .Ok(tokens) = try std.json.decode<Tokens>(text) else { fail Failure.SignedOut }
     if tokens.account_id.is_empty() || tokens.access.is_empty() { fail Failure.SignedOut }
-    tokens
+    .Ready { tokens }
+}
+
+priv fn load_tokens(c: Client) -> Tokens needs { std.sys.Fs } fails { Failure } {
+    match read_store(c)? {
+        .Ready { tokens } => tokens
+        .Pending { .. } => fail Failure.Reauthenticate
+    }
+}
+
+/// Snapshot only. A refresh in progress and an interrupted refresh both
+/// have no usable credentials until a writer publishes a replacement.
+@derive(Copy)
+pub enum SignIn { Ready, Pending, Missing }
+
+pub fn Client.sign_in_state(c: Client) -> SignIn needs { std.sys.Fs } {
+    match (try read_store(c)) {
+        .Ok(.Ready { .. }) => .Ready
+        .Ok(.Pending { .. }) => .Pending
+        .Err(_) => .Missing
+    }
+}
+
+pub fn Client.is_signed_in(c: Client) -> bool needs { std.sys.Fs } { c.sign_in_state() is .Ready }
+
+/// Fs.write preserves old mode bits. Use a private exclusive sibling even
+/// when upgrading a legacy file, and never truncate the published store.
+priv fn publish(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.$nonce.tmp"
+    let parent = std.path.parent(path) ?? ""
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(temp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
 }
 
 priv fn save_tokens(c: Client, tokens: Tokens) needs { std.sys.Fs } fails { Failure } {
-    // `Fs.write` replaces the file in one step and makes it private to the user.
-    if (try std.sys.write_text(c.store, std.json.encode(tokens))) is .Err(_) { fail Failure.Store { message: "cannot save sign-in" } }
+    if (try publish(c.store, std.json.encode(tokens))).is_err() { fail Failure.Store { message: "cannot save sign-in" } }
+}
+
+priv fn fence(c: Client, original: Identity) needs { std.sys.Fs } fails { Failure } {
+    if (try publish(c.store, std.json.encode(original))).is_err() { fail Failure.Store { message: "cannot secure refresh" } }
 }
 
 pub fn Client.sign_out(c: Client) needs { std.sys.Fs } fails { Failure } {
@@ -111,9 +161,13 @@ priv fn acquire(c: Client, cancel: std.tasks.CancelToken) -> std.os.Fd needs { s
 
 /// Pin before any wait. Even signing back in to the same account starts a new login.
 priv fn select_tokens(c: Client, cancel: std.tasks.CancelToken) -> Tokens needs { Web, std.sys.Fs } fails { Failure } {
-    let initial = load_tokens(c)?
-    if usable(initial, "", now_ms()) { return initial }
-    locked_tokens(c, identity_of(initial), "", cancel)?
+    match read_store(c)? {
+        .Ready { tokens } => {
+            if usable(tokens, "", now_ms()) { return tokens }
+            locked_tokens(c, identity_of(tokens), "", cancel)?
+        }
+        .Pending { original } => locked_tokens(c, original, "", cancel)?
+    }
 }
 
 priv fn checked_tokens(c: Client, original: Identity) -> Tokens needs { std.sys.Fs } fails { Failure } {
@@ -123,8 +177,13 @@ priv fn checked_tokens(c: Client, original: Identity) -> Tokens needs { std.sys.
 }
 
 priv fn retry_tokens(c: Client, original: Identity, rejected: str, cancel: std.tasks.CancelToken) -> Tokens needs { Web, std.sys.Fs } fails { Failure } {
-    let current = checked_tokens(c, original)?
-    if usable(current, rejected, now_ms()) { return current }
+    match read_store(c)? {
+        .Ready { tokens } => {
+            if identity_of(tokens) != original { fail Failure.AccountChanged }
+            if usable(tokens, rejected, now_ms()) { return tokens }
+        }
+        .Pending { original: pending } => if pending != original { fail Failure.AccountChanged }
+    }
     locked_tokens(c, original, rejected, cancel)?
 }
 
@@ -135,16 +194,19 @@ priv fn locked_tokens(c: Client, original: Identity, rejected: str, cancel: std.
     if usable(latest, rejected, now_ms()) { return latest }
     if latest.refresh.is_empty() { fail Failure.SignedOut }
     let form = "grant_type=refresh_token&client_id=${encoded(c.client_id)}&refresh_token=${encoded(latest.refresh)}"
-    match (try post_form(c, form, latest.refresh, cancel)) {
-        .Ok(tokens) => {
-            if tokens.account_id != original.account { fail Failure.AccountChanged }
-            tokens.login_id = original.login.clone()
-            save_tokens(c, tokens)?
-            tokens
-        }
-        .Err(.Refused { status, message }) => if status == 400 || status == 401 { fail Failure.SignedOut } else { fail Failure.Refused { status, message: message.clone() } }
-        .Err(e) => fail e.clone()
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+    fence(c, original)?
+    let tokens = post_form(c, form, latest.refresh, cancel) catch {
+        Failure.Cancelled => fail Failure.Cancelled
+        Failure.Trust { kind } => fail Failure.Trust { kind }
+        Failure.Unavailable => fail Failure.Unavailable
+        Failure.Destination => fail Failure.Destination
+        _ => fail Failure.Reauthenticate
     }
+    if tokens.account_id != original.account { fail Failure.AccountChanged }
+    tokens.login_id = original.login.clone()
+    save_tokens(c, tokens)?
+    tokens
 }
 
 priv fn usable(t: Tokens, rejected: str, now: u64) -> bool { t.access != rejected && now + LEEWAY_MS < t.expires_at_ms }

@@ -12,6 +12,7 @@ pub enum Failure {
     /// There is no usable sign-in. The user must sign in again.
     SignedOut,
     AccountChanged,
+    Reauthenticate,
     Refused { status: u16, message: str },
     Network { message: str },
     /// The model reported an error inside a reply.
@@ -25,6 +26,7 @@ pub fn Failure.text(f: Failure) -> str {
         .Cancelled => "Stopped."
         .SignedOut => "Not signed in to ChatGPT."
         .AccountChanged => "Signed-in account changed. Review active account before sending again."
+        .Reauthenticate => "Refresh incomplete. Please sign in again before sending."
         .Unavailable => "Secure transport unavailable. Check OpenSSL and system roots. Local history remains available."
         .Destination => "Blocked provider destination or redirect. Check installation."
         .Trust { kind } => match kind {

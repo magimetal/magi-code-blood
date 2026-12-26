@@ -163,3 +163,27 @@ test "legacy credentials keep an empty login stamp until explicit sign-in" {
         assert (try checked_tokens(c, original)) is .Err(.AccountChanged)
     }
 }
+
+test "failed private writes preserve the last published refresh state" {
+    provide { std.sys.MemFs } {
+        let c = Client { store: "/auth" }
+        let t = Tokens { access: "a", refresh: "b", account_id: "c", expires_at_ms: 1 }
+        let original = identity_of(t)
+        save_tokens(c, t)?
+        // MemFs always selects this exclusive sibling. Occupy it to fail staging.
+        let collision = "/auth.0.0.tmp"
+        std.sys.write_text(collision, "busy")?
+        assert (try fence(c, original)) is .Err(.Store { .. })
+        assert c.is_signed_in()
+        std.sys.Fs.remove(collision)?
+        fence(c, original)?
+        assert !c.is_signed_in() && c.sign_in_state() is .Pending
+        std.sys.write_text(collision, "busy")?
+        assert (try save_tokens(c, t)) is .Err(.Store { .. })
+        assert (try checked_tokens(c, original)) is .Err(.Reauthenticate)
+        assert !is_passing(.Reauthenticate) && !is_passing(.AccountChanged)
+        std.sys.Fs.remove(collision)?
+        save_tokens(c, t)?
+        assert c.is_signed_in()
+    }
+}
