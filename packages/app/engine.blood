@@ -622,7 +622,14 @@ test "compact stop and workspace switch invalidate pending publication" {
     assert engine.gate.with_mutex({ mut g => g.switching })
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let setup = Setup { home: "/state", cwd: "/repo", client: codex.Client { store: "/state/auth.json" } }
-        let desk = Desk { history: long_turns(6), id: "test", cwd: "/repo", saved: true }
+        let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+        for i in 0..4 {
+            history.push(.TurnStarted)
+            history.push(.Called { id: "call$i", name: "code_mode", args: "{}" })
+            history.push(.Returned { id: "call$i", output: "bulk".repeat(900), ok: true })
+            history.push(.TurnEnded { end: .Done })
+        }
+        let desk = Desk { history, id: "test", cwd: "/repo", saved: true }
         let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}))
         let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move ch)
@@ -635,7 +642,7 @@ test "compact stop and workspace switch invalidate pending publication" {
             assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
         }
         assert compact(engine, setup, mut desk, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."
-        assert desk.history.len() == 37 && desk.pending.is_empty() && ch.try_recv().is_err()
+        assert desk.history.len() == 17 && desk.pending.is_empty() && ch.try_recv().is_err()
     }
     engine.send(.Stop)
     assert source.is_cancelled()
