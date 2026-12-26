@@ -1,0 +1,30 @@
+namespace magi.tui
+
+test "decoded Unicode paste and slash completion survive repeated status and height boundaries" {
+    let stage = magi.app.Stage.new(73, 26)
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let canvas = gore.Canvas.new()
+    let h = tui.TestApp.new<magi.app.Beat>(80, 24)
+    let paste = "\x1b[200~draft界🩸é\x1b[201~"
+    let events = h.feed_bytes(paste)
+    assert events.len() > 0
+    for event in events { let _ = on_event(mut stage, engine, event, paste) }
+    assert stage.input.text() == "draft界🩸é"
+    for cols in [67u16, 68u16, 69u16, 119u16] {
+        for rows in [13u16, 14u16, 23u16, 24u16] {
+            h.resize(cols, rows)
+            let _ = h.draw({ mut v => draw(mut stage, mut canvas, mut v) })
+            assert h.text().contains("draft")
+        }
+    }
+    for raw in ["\x03", "/mode", "\r"] {
+        let keys = h.feed_bytes(raw)
+        assert !keys.is_empty()
+        for event in keys { let _ = on_event(mut stage, engine, event, raw) }
+    }
+    assert stage.input.text() == "/model"
+    assert stage.scene.picking == .Nothing
+    for event in h.feed_bytes("\r") { let _ = on_event(mut stage, engine, event, "\r") }
+    assert stage.scene.picking == .Model
+}
