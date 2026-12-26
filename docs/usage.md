@@ -43,6 +43,8 @@ Both apps use the same keys. Open `/diff` for the latest completed turn, even wh
 
 Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without submitting it. Use Up/Down to scroll, Esc to close. If a completion list is open, Enter first completes the command. Queued or running requests must settle before a new estimate appears.
 
+Moving the cursor does not start another estimate. Typing replaces any waiting estimate. Drafts larger than 1 MiB show an unavailable preview. This does not truncate the draft or bypass checks on submission. Wait for the current estimate before relying on the panel. An estimate grants no permission.
+
 - `~… next` estimates input, not cost. The panel separates wire bytes and ordinary tokens from provider usage. Component counts use separate boundaries; do not add them. Cached tokens still occupy space. Last-turn totals count all accepted steps against turn budgets, not the context limit.
 - `context ?` on default `gpt-6.2-sol` means no verified encoding. Unknown encoding or capacity → no automatic reduction under Verified only. Manual preview still works. Opaque records add uncertainty. Tokenizer unavailable → no reduction; dispatch stops if an input limit needs checking. [Model evidence and limits](context.md).
 - Verified only reserves 16,384 reply tokens and 8,192 safety tokens from known effective capacity. At 90% of remaining input, try to reach 75%. The app checks each model step. Off stops automatic reduction, not verified size checks. Execution budgets do not increase capacity.

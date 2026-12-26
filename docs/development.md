@@ -72,6 +72,23 @@ Blood 0.0.22 resolves one `magi_tokenizer` dependency from `packages/app`. Use `
 
 Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY for scoped Local confirmation, reset, Ctrl-K, paste, deletion and external settings. Check desktop separately with disposable HOME, project and MAGI_CODE_BLOOD_HOME: save a Session Local ceiling, reopen, check the source, reset and confirm. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.
 
+## Interactive frontend verification
+
+Use macOS with sandbox-exec. Fetch packages first. From a checked workspace with frozen release binaries and dist/integrity, run:
+
+```sh
+blood test tests/interactive
+blood lint tests/interactive
+blood build interactive.main --release -o dist/interactive --frozen
+python3 -B scripts/check-interactive.py
+python3 -B scripts/check-interactive.py --idle 60
+python3 -B scripts/probe-frontend.py /absolute/path/to/built-parent .
+```
+
+Never run dist/interactive directly or give a shipping app fixture state. The harness checks binary identity before writing synthetic credentials. Each UI process inherits a restricted network profile and must pass both connection probes before startup. Missing restrictions, wrong routes, failed assertions and timeouts are failures. Do not relax containment to make a worker start. See [scope and limits](frontend-measurements.md).
+
+For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
+
 ## File review verification
 
 Blood 0.0.22 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
