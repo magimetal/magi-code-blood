@@ -123,10 +123,16 @@ priv enum Reason { Original, Results, Oversized, Invalid, Unavailable }
 priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
 
 priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window) -> Plan {
+    search_plan(counter, choice, rules, session, history, draft, manual, w, true, { _ => true })
+}
+
+// Only previews can yield at phase boundaries. Never abandon a paired receive.
+priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window, fast: bool, proceed: |u64| -> bool) -> Plan {
     let current = retained(history, session, choice.model, w)
     let request = projection(choice, rules, session, history, draft, current)
     let before = estimate(counter, move request, draft, w)
     let answer = Plan { selected: current, before: before.clone(), cost: before.clone(), reason: .Original }
+    if !proceed(current.cut) { answer.reason = .Unavailable; return answer }
     if !coherent(history) { answer.reason = .Invalid; return answer }
     if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
     let room = usable_input(w)
@@ -139,7 +145,8 @@ priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history
     if cut > current.cut {
         let selected = View { cut, minimum: w.minimum }
         let smaller = projection(choice, rules, session, history, draft, selected)
-        let cost = estimate(counter, move smaller, draft, w)
+        let cost = estimate(counter, move smaller, draft, w, fast && !manual)
+        if !proceed(cut) { answer.reason = .Unavailable; return answer }
         if cost.quality != .Unavailable && cost.bytes < before.bytes && cost.next.saturating_add(32) < before.next {
             answer.cost = cost.clone()
             answer.selected = selected
@@ -155,7 +162,8 @@ priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history
                     if mid <= low { break }
                     let option = View { cut: mid, minimum: w.minimum }
                     let body = projection(choice, rules, session, history, draft, option)
-                    let sample = estimate(counter, move body, draft, w)
+                    let sample = estimate(counter, move body, draft, w, fast)
+                    if !proceed(mid) { answer.reason = .Unavailable; return answer }
                     if sample.quality != .Unavailable && sample.bytes < before.bytes && sample.next.saturating_add(32) < before.next && sample.next <= room * w.target / 100 {
                         answer.cost = sample
                         answer.selected = option
@@ -164,6 +172,15 @@ priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history
                 }
             }
         }
+    }
+    if fast && !manual && answer.reason == .Results {
+        let final = projection(choice, rules, session, history, draft, answer.selected)
+        let full = estimate(counter, move final, draft, w)
+        if full.quality == .Unavailable || full.bytes != answer.cost.bytes || full.next != answer.cost.next {
+            answer.reason = .Unavailable
+            return answer
+        }
+        answer.cost = full
     }
     if !manual && !fits(w, answer.cost.next) { answer.reason = .Oversized }
     answer

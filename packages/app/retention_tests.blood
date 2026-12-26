@@ -107,6 +107,7 @@ test "queued settings isolate preview revisions even on the same desk" {
     stage.update_context(engine)
     let .Ok(.Preview { epoch }) = engine.commands.try_recv() else { assert false; return }
     assert engine.commands.try_recv().is_err()
+    assert take_preview(engine, epoch).is_some()
     engine.send(.SetEffort { effort: "high" })
     stage.write(" pasted")
     stage.update_context(engine)

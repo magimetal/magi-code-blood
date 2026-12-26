@@ -82,6 +82,8 @@ priv fn current_controls(settings: Settings, c: magi.core.Controls) -> magi.core
 priv fn fingerprint(text: str) -> str { std.enc.hex_str(std.hash.blake3(text)) }
 
 priv struct Counts {
+    // Fixed 64-byte hex digests plus u64 values. No raw text retained.
+    high_bytes: u64 = 0
     values: Map<str, u64> = Map.new()
     hits: u64 = 0
     misses: u64 = 0
@@ -92,9 +94,10 @@ priv fn cached(mut counts: Counts, t: magi_tokenizer.Tokenizer, text: str) -> u6
     let key = fingerprint(text)
     if counts.values.get_cloned(key) is .Some(found) { counts.hits += 1; return found }
     let n = t.count_ordinary(text)
-    if counts.values.len() >= 2048 { counts.values.clear(); counts.evictions += 1 }
+    if counts.values.len() >= 2048 || (counts.values.len()+1)*72 > 147_456 { counts.values.clear(); counts.evictions += 1 }
     counts.misses += 1
     counts.values.insert(key, n)
+    counts.high_bytes = std.num.max<u64>(counts.high_bytes, counts.values.len()*72)
     n
 }
 
@@ -117,6 +120,7 @@ priv fn ordinary(mut counts: Counts, t: magi_tokenizer.Tokenizer, text: str) -> 
     total
 }
 
+@derive(Eq)
 priv struct Cost {
     quality: Quality = .Unavailable
     opaque: u64 = 0
@@ -128,6 +132,19 @@ priv struct Cost {
     conversation: u64 = 0
     outputs: u64 = 0
     draft: u64 = 0
+}
+
+// Search compares only bytes and the whole wire count with allowances.
+// Always run full diagnostics on the chosen cut before returning it.
+priv fn candidate(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.Request, w: Window) -> Cost {
+    let body = request.body()
+    let cost = Cost { bytes: body.len(), quality: if w.mapped { .Estimate } else { .UnknownEncoding } }
+    cost.ordinary = ordinary(mut counts, t, body)
+    for item in request.items {
+        if item is .Raw { .. } { cost.opaque += 1; if w.mapped { cost.quality = .Opaque } }
+    }
+    cost.next = cost.ordinary.saturating_add(256).saturating_add(request.items.len()*16).saturating_add(cost.opaque*512)
+    cost
 }
 
 priv fn measure(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.Request, draft: str, w: Window) -> Cost {
@@ -153,6 +170,7 @@ priv fn measure(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.
 /// borrowed views and must never cross a fork or be cloned into model layers.
 priv enum CountJob {
     Whole { request: codex.Request, draft: str, window: Window },
+    Candidate { request: codex.Request, window: Window },
     Tail { draft: str, trailer: str },
 }
 
@@ -174,6 +192,10 @@ pub fn Counter.run(c: Counter) {
                 .Some(t) => measure(mut counts, t, request, draft, window)
                 .None => Cost { bytes: request.body().len() }
             }
+            .Candidate { request, window } => match vocab {
+                .Some(t) => candidate(mut counts, t, request, window)
+                .None => Cost { bytes: request.body().len() }
+            }
             .Tail { draft, trailer } => match vocab {
                 .Some(t) => tail_count(mut counts, t, draft, trailer)
                 .None => Cost { bytes: 0 }
@@ -192,10 +214,11 @@ pub fn Counter.release(move counter: Counter) {
     std.sync.Channel.release(move results)
 }
 
-priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: Window) -> Cost {
+priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: Window, search: bool = false) -> Cost {
     // Channel closure is not a usable estimate, even when a snapshot existed.
     let bytes: u64 = 0
-    let job = CountJob.Whole { request: move request, draft: draft.clone(), window: w.clone() }
+    let job = if search { CountJob.Candidate { request: move request, window: w.clone() } }
+        else { CountJob.Whole { request: move request, draft: draft.clone(), window: w.clone() } }
     if counter.jobs.send(move job).is_err() { return Cost { bytes } }
     counter.results.recv() ?? Cost { bytes }
 }

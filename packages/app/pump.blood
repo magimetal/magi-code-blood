@@ -18,6 +18,7 @@ pub enum Beat {
     Click { action: Control, id: u64 },
 }
 
+@derive(Copy)
 priv struct Motion {
     running: bool = false
     reviewing: bool = false

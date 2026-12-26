@@ -1,0 +1,121 @@
+namespace magi.app
+
+priv fn next_preview(e: Engine) -> Preview {
+    let empty = Preview { revision: 0, session: "", draft: "", manual: false, watch: false }
+    let .Ok(.Preview { epoch }) = e.commands.try_recv() else { assert false; return empty }
+    let .Some(work) = take_preview(e, epoch) else { assert false; return empty }
+    move work
+}
+
+test "held preview drains before mandatory count and saturated publication never blocks" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let s = Stage.new(42, 0)
+    s.hear(.Signal { signal: .Switched { events: [.Opened { id: "test", cwd: "/repo", at_ms: 1 }] } })
+    s.write("A")
+    s.update_context(e)
+    let first = next_preview(e)
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    let events = long_turns(9)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { search_plan(c, choice, "rules", "test", events, first.draft, true, w, true, { _ => current_preview(e, first) }) }
+            assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { draft: "A", .. })
+            for ch in ["B", "C"] { s.write(ch); s.update_context(e) }
+            assert !current_preview(e, first)
+            assert c.results.send(Cost { bytes: 20, next: 999, quality: .Estimate }).is_ok()
+            let result = std.tasks.Task.join_ok(move task)
+            assert result.reason == .Unavailable
+            assert c.jobs.try_recv().is_err() && c.results.try_recv().is_err()
+            let latest = next_preview(e)
+            assert latest.draft == "ABC" && current_preview(e, latest)
+            let display: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move display)
+            let out = display.sink()
+            defer std.sync.Sink.release(move out)
+            assert display.send(.Problem { text: "full" }).is_ok()
+            assert !publish_context(e, latest, out, .Problem { text: "not delivered" })
+            assert display.try_recv() is .Ok(.Problem { text: "full" })
+            assert publish_context(e, latest, out, .Problem { text: "C" })
+            assert display.try_recv() is .Ok(.Problem { text: "C" })
+            e.send(.Send { text: "mandatory" })
+            assert !current_preview(e, latest)
+            assert e.commands.try_recv() is .Ok(.Send { text: "mandatory" })
+            let mandatory = fork { plan(c, choice, "rules", "test", events, "dispatch", false, w) }
+            assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { draft: "dispatch", .. })
+            s.write("D"); s.update_context(e)
+            assert c.results.send(Cost { bytes: 10, next: 111, quality: .Estimate }).is_ok()
+            let done = std.tasks.Task.join_ok(move mandatory)
+            assert done.cost.next == 111 && done.reason == .Original
+            e.send(.Revoke)
+            s.write("E"); s.update_context(e)
+            let .Ok(.Preview { epoch }) = e.commands.try_recv() else { assert false; return }
+            assert take_preview(e, epoch).is_none()
+            assert e.commands.try_recv() is .Ok(.Revoke)
+            assert next_preview(e).draft == "ABCDE"
+            let stats = e.gate.with_mutex { mut g => g.stats.clone() }
+            assert stats.submitted == 5 && stats.replaced == 1 && stats.high_bytes == 5 && stats.published == 1
+            assert e.commands.try_recv().is_err()
+            e.close()
+            c.close()
+        }
+    }
+}
+
+test "navigation cursor and ignored input preserve exact draft revision with no work" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(42, 0)
+    s.hear(.Signal { signal: .Switched { events: [.Opened { id: "test", cwd: "/repo", at_ms: 1 }] } })
+    s.write("draft 界")
+    s.update_context(e)
+    let current = next_preview(e)
+    for _ in 0..100 {
+        for key in [ui.tokens.KEY_LEFT, ui.tokens.KEY_RIGHT, ui.tokens.KEY_PAGE_UP, ui.tokens.KEY_PAGE_DOWN] {
+            let _ = s.press(e, key, 0)
+            s.update_context(e)
+        }
+    }
+    assert s.scene.revision == current.revision && e.commands.try_recv().is_err()
+    s.write("changed")
+    s.update_context(e)
+    assert next_preview(e).revision > current.revision
+}
+
+test "candidate parity at trigger target and usable boundaries includes diagnostics and exact body" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let events = long_turns(11)
+    let choice = Choice { model: "gpt-5.5" }
+    let w = Window { mapped: true, capacity: 100_000, reserve: 0, safety: 0 }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { c.run() }
+            for n in [2047u64, 2048u64, 2049u64] {
+                events[4] = .Returned { id: "call0", output: "Z".repeat(n), ok: true }
+                let draft = "界🩸\n\""
+                draft.push("a".repeat(8193))
+                let full = estimate(c, project(choice, "rules", "test", events, draft), draft, w)
+                let cut = protected_cut(events, w.recent)
+                let smaller = estimate(c, projection(choice, "rules", "test", events, draft, View { cut }), draft, w)
+                for bound in [full.next, (full.next*100+89)/90, (smaller.next*100+74)/75] {
+                    for delta in 0..3 {
+                        w.capacity = bound + delta - 1
+                        let slow = search_plan(c, choice, "rules", "test", events, draft, false, w, false, { _ => true })
+                        let fast = plan(c, choice, "rules", "test", events, draft, false, w)
+                        assert slow.reason == fast.reason && slow.selected.cut == fast.selected.cut
+                        assert fast.cost == slow.cost && fast.before == slow.before
+                        let body = projection(choice, "rules", "test", events, draft, fast.selected).body()
+                        assert body == projection(choice, "rules", "test", events, draft, slow.selected).body()
+                        assert fast.cost.bytes == body.len() && fast.cost.quality != .Unavailable
+                    }
+                }
+            }
+            c.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
