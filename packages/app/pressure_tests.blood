@@ -160,3 +160,57 @@ test "one thousand drafts across mandatory work retain one bounded notice and no
     e.close()
     assert !current_preview(e, large)
 }
+
+test "counter handles initialization failure and a closed receiver with buffered work" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    let events = long_turns(4)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { count_loop(c, .None) }
+            assert plan(c, choice, "rules", "test", events, "draft", false, w).reason == .Unavailable
+            assert estimate(c, project(choice, "rules", "test", events, ""), "", w, true).quality == .Unavailable
+            assert draft_tail(c, choice, "test", "text").quality == .Unavailable
+            c.close()
+            std.tasks.Task.join_ok(move task)
+            assert c.results.try_recv().is_err()
+        }
+    }
+    let full = Counter.new()
+    defer Counter.release(move full)
+    assert full.results.send(Cost { bytes: 42 }).is_ok()
+    assert full.jobs.send(.Tail { draft: "x", trailer: "" }).is_ok()
+    full.close()
+    full.results.close()
+    count_loop(full, .None)
+    assert full.jobs.try_recv().is_err()
+    assert full.results.try_recv() is .Ok(Cost { bytes: 42, .. })
+    assert full.results.try_recv().is_err()
+}
+
+test "every legal candidate matches unsegmented wire bytes and independent raw allowances" {
+    let t = magi_tokenizer.Tokenizer.new()?
+    let counts = Counts {}
+    let events = long_turns(11)
+    events.push(.TurnStarted)
+    events.push(.Said { role: .User, text: "active" })
+    events.push(.Kept { json: "{\"type\":\"reasoning\",\"id\":\"opaque\"}" })
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    for cut in 0..9 {
+        let view = View { cut: if cut == 0 { 0 } else { 1 + cut*6 }, minimum: w.minimum }
+        for draft in ["", "界\t\n\"", "z".repeat(8193)] {
+            let request = projection(choice, "rules", "test", events, draft, view)
+            let body = request.body()
+            let wire = t.count_ordinary(body)
+            let cost = candidate(mut counts, t, request, w)
+            assert cost.ordinary == wire && cost.bytes == body.len()
+            assert cost.opaque == 1 && cost.quality == .Opaque
+            assert cost.next == wire + 256 + 16*request.items.len() + 512
+            let full = measure(mut counts, t, request, draft, w)
+            assert full.ordinary == wire && full.next == cost.next && full.quality == cost.quality
+        }
+    }
+}

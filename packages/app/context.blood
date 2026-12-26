@@ -185,6 +185,10 @@ pub fn Counter.new() -> Counter {
 
 pub fn Counter.run(c: Counter) {
     let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
+    count_loop(c, vocab)
+}
+
+priv fn count_loop(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>) {
     let counts = Counts {}
     while (try c.jobs.recv()) is .Ok(job) {
         let cost = match job {

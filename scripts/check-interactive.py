@@ -162,6 +162,8 @@ def launch(root, server, trap, mode):
                         buf.extend(os.read(source, 65536))
                 if test():  # Process may have exited between predicate and poll.
                     return
+                markers = re.findall(rb'bytes:[0-9]+ open:(?:true|false) waiting:[0-9]+ running:(?:true|false) counted:(?:true|false)', buf)
+                print('last states', markers[-3:])
                 raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
                                    f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
 
@@ -220,9 +222,10 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
             os.kill(proc.pid, signal.SIGWINCH)
             wait('resize', lambda: len(buf) > 0)
     keys = b'\x1b[200~watched draft\x1b[201~' if mode == 'terminal' else b'watched draft'
-    until = time.monotonic()+9
+    edited = time.monotonic()
+    until = edited+9
     wait('estimate', lambda: re.search(rb'bytes:13 [^\n]*counted:true', buf), keys, 8)
-    print(json.dumps(dict(mode=mode, scenario='edit', estimate_ms=round((time.monotonic()-until+9)*1000, 2))))
+    print(json.dumps(dict(mode=mode, scenario='edit', estimate_ms=round((time.monotonic()-edited)*1000, 2))))
     wait('settle', lambda: time.monotonic() >= until, timeout=12)
     cpu, rss = resources(proc.pid)
     start = time.monotonic()
@@ -284,7 +287,7 @@ def journey(root, server, trap, mode, case, duration=0):
     rules = dict(permissions=[dict(key='Read', value='Ask')])
     if case == 'isolated':
         rules['execution'] = 'Isolated'
-    (root/'state/settings.json').write_text(json.dumps({'global': rules}))
+    (root/'state/settings.json').write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
     previous = set((root/'state/sessions').glob('*.jsonl'))
     if case in ('review', 'isolated'):
         for key in (('blocked',) if case == 'isolated' else ('deny', 'allow')):
