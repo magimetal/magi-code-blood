@@ -79,9 +79,9 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
     std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio,
     std.tasks.Tasks, ui.WindowHost, WakeSys
 } {
-    let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move inbox)
-    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move signals)
     let out = signals.sink()
     defer std.sync.Sink.release(move out)
@@ -115,6 +115,7 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
             desk.stage.update_context(engine)
         }
         engine.close()
+        inbox.close()
         let saved = std.tasks.Task.join_ok(move worker)
         signals.close()
         std.tasks.Task.join_ok(move pumper)

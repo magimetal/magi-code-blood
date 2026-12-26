@@ -8,7 +8,7 @@ priv struct Offer { priv access: magi.core.Access, priv path: str, priv summary:
 priv struct Answer { priv reply: codemode.Reply, priv status: magi.core.Status, priv restored: bool }
 
 // Only this private protocol can carry review bytes. Never a script reply.
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv enum Phase { Inspect, Dispatch, CommitReviewed }
 @derive(std.Json)
 priv struct PreviewFrame {
@@ -23,16 +23,16 @@ priv struct PreviewFrame {
 priv const PREVIEW_FRAME: u64 = 400000
 
 priv fn read_phase() -> Phase needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let line = receive()?
+    let line = receive(32)?
     if line.len() > 32 { fail std.sys.io(.Invalid, "phase") }
     std.json.decode<Phase>(line)?
 }
 
 priv const MAX_FRAME: u64 = 40_000_000
-priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn receive(limit: u64 = MAX_FRAME) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.bytes.Bytes.new()
     loop {
-        if std.sys.Stdio.read_in(mut bytes)? == 0 || bytes.len() > MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
+        if std.sys.Stdio.read_in(mut bytes)? == 0 || bytes.len() > limit { fail std.sys.io(.Invalid, "worker") }
         if bytes.view_of()[bytes.len() - 1] == '\n' { return bytes.to_str()? }
     }
 }

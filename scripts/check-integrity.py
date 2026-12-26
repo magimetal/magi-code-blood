@@ -312,6 +312,16 @@ class Integrity(unittest.TestCase):
         self.check_actor(actor, 'allow', 'done')
         self.assertEqual(src.read_text(), 'LOCAL_ONLY\nnew\n')
         self.assertNotIn('LOCAL_ONLY', journal.read_text())
+        self.assertNotIn('LOCAL_ONLY', str(self.requests))
+        self.assertIn('Completed', self.check_actor(actor, 'diff', 'local'))
+        self.assertIn('LOCAL_ONLY', self.check_actor(actor, 'hunks', 'local'))
+        self.check_actor(actor, 'closediff', 'local')
+        for _ in range(2):
+            self.check_actor(actor, 'open A', 'ok')
+            self.assertIn('unavailable', self.check_actor(actor, 'diff', 'local'))
+            self.assertNotIn('LOCAL_ONLY', self.check_actor(actor, 'hunks', 'local'))
+            self.check_actor(actor, 'closediff', 'local')
+        self.counts(2)
 
     def test_review_stale(self):
         actor, src, journal, _ = self.reviewed_edit()
@@ -319,6 +329,83 @@ class Integrity(unittest.TestCase):
         self.check_actor(actor, 'allow', 'done')
         self.assertEqual(src.read_text(), 'NEWER_WORK\nold\n')
         self.assertIn('Invalidated', journal.read_text())
+        self.assertIn('STALE', self.check_actor(actor, 'diff', 'local'))
+
+    def test_review_isolated_races(self):
+        code = "return edit('src','old','new')"
+        responses = [self.operation(code), (200, FINAL)] * 4
+        actor, project, journal = self.isolated(responses)
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\nold\n')
+        check = self.check_actor
+        for n in range(4):
+            choice = check(actor, 'send', 'review edit')
+            if not n:
+                self.assertIn('LOCAL_ONLY', choice)
+                src.write_text('NEWER_WORK\nold\n')
+            elif n == 1:
+                src.rename(project/'original')
+                src.write_text('NEWER_WORK\nold\n')
+            elif n == 2:
+                src.unlink()
+            else:
+                check(actor, 'stale', 'sent')
+                self.assertIn('old', src.read_text())
+            check(actor, 'allow', 'done')
+            if n == 2:
+                self.assertFalse(src.exists())
+                src.write_text('NEWER_WORK\nold\n')
+            self.assertEqual(src.read_text(), 'NEWER_WORK\n' + ('new' if n == 3 else 'old') + '\n')
+        self.assertEqual([e['ToolOutcome']['status'] for e in self.events(journal) if 'ToolOutcome' in e],
+                         ['Invalidated']*3 + ['Completed'])
+        self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
+
+    def test_review_inspection(self):
+        actor, project, journal = self.isolated([self.operation("return edit('src','old','new')"), (200, FINAL)]*4)
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\nold\n')
+        check = self.check_actor
+        check(actor, 'set session askread', 'ok')
+        check(actor, 'send', 'review inspect')
+        check(actor, 'deny', 'done')
+        inspect = check(actor, 'send', 'review inspect')
+        change = check(actor, 'remember', 'review edit')
+        self.assertNotEqual(inspect.split()[2], change.split()[2])
+        self.assertIn('LOCAL_ONLY', change)
+        check(actor, 'deny', 'done')
+        self.assertIn('LOCAL_ONLY', check(actor, 'send', 'review edit'))
+        check(actor, 'deny', 'done')
+        check(actor, 'set session denyread', 'ok')
+        self.assertNotIn('LOCAL_ONLY', check(actor, 'send', 'review edit'))
+        check(actor, 'deny', 'done')
+        self.assertIn('metadata only', check(actor, 'diff', 'local'))
+        self.assertEqual(src.read_text(), 'LOCAL_ONLY\nold\n')
+        self.assertEqual(journal.read_text().count('ToolStep'), 4)
+        self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
+
+    def test_review_empty_create(self):
+        actor, project, journal = self.isolated([self.operation("write('new','')"), (200, FINAL)]*2)
+        dest = project/'new'
+        check = self.check_actor
+        check(actor, 'send', 'review write')
+        self.assertFalse(dest.exists())
+        dest.write_text('external')
+        check(actor, 'allow', 'done')
+        self.assertEqual(dest.read_text(), 'external')
+        dest.unlink()
+        check(actor, 'send', 'review write')
+        check(actor, 'allow', 'done')
+        self.assertEqual(dest.read_bytes(), b'')
+        self.assertIn('Create', check(actor, 'diff', 'local'))
+
+    def test_review_continuity(self):
+        actor, project, journal = self.isolated([self.operation("edit('src','a','b');edit('src','b','a')"), (200, FINAL)])
+        (project/'src').write_text('a')
+        self.check_actor(actor, 'set session full', 'ok')
+        self.check_actor(actor, 'send', 'done')
+        self.assertIn('Zero net', self.check_actor(actor, 'diff', 'local'))
+        self.assertIn('Modify', self.check_actor(actor, 'nextfile', 'local'))
+        self.assertEqual((project/'src').read_text(), 'a')
 
     def test_isolation_coding(self):
         project, file = self.project()
@@ -338,6 +425,7 @@ class Integrity(unittest.TestCase):
         self.assertEqual([e['ToolStep']['tool'] for e in events if 'ToolStep' in e], ['read','edit','bash'])
         self.assertEqual(str(events).count('Completed'), 3)
         self.assertIn('new', next(e['Returned']['output'] for e in events if 'Returned' in e))
+        self.assertIn('exec one compatible program', self.requests[0][1]['instructions'])
         self.counts(2)
 
     def test_isolation_linked_context(self):
@@ -395,6 +483,8 @@ class Integrity(unittest.TestCase):
         self.check_actor(a, 'set session full', 'ok full 100 Isolated')
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'allowed').read_text(), 'aBc')
+        self.assertIn('No fork', self.requests[0][1]['instructions'])
+        self.assertIn('Shell: allow', self.requests[0][1]['instructions'])
         for path in ('outside','state/test'):
             self.assertEqual((self.root/path).read_text(), 'sentinel-data')
         events = self.events(file)
@@ -417,6 +507,7 @@ class Integrity(unittest.TestCase):
         b = self.actor('ok supervised 100 Isolated unavailable')
         check(b, 'send', 'done')
         self.assertFalse((self.root/'target').exists())
+        self.assertIn('Executor: Isolated unavailable', self.requests[0][1]['instructions'])
         self.assertIn('Isolation unavailable', str(self.requests[1][1]))
         check(b, 'set session direct', 'ok supervised 100 Direct!')
         check(b, 'send', 'review write')

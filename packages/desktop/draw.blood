@@ -190,7 +190,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
             let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
             let label = text_style(mut v, d.faces, magi.app.BONE, true)
             let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
-            if d.stage.review_id() != 0 || panel.section != .Skills {
+            if d.stage.reviewing() || panel.section != .Skills {
                 let cells = cells_in(inner, d.cell)
                 let lines = d.stage.lines(cells)
                 for i in 0..lines.len() {
@@ -294,7 +294,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
             if rows > 0 { draw_slash(mut v, d, rows) }
             draw_prompt(mut v, d)
         }
-        if scene.picking == .Settings || d.stage.review_id() != 0 { draw_settings(mut v, d) }
+        if scene.picking == .Settings || d.stage.reviewing() { draw_settings(mut v, d) }
         else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
     v.on_input({ move e => on_input(move e) })

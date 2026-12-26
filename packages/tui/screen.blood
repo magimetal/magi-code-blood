@@ -185,7 +185,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
             border: .Rounded, border_color: tui.Color.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
             padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
         })
-        if s.review_id() != 0 || (s.scene.picking == .Settings && s.settings.section != .Skills) {
+        if s.reviewing() || (s.scene.picking == .Settings && s.settings.section != .Skills) {
             v.overlay("controls", tui.Overlay {
                 background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
                 padding: .x(1), width: .Percent { percent: 96 }, backdrop_alpha: 160,

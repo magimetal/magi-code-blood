@@ -49,6 +49,21 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = ""
                 continue
             }
+            else if msg == "diff" || msg == "hunks" || msg == "nextfile" || msg == "closediff" {
+                let key = match msg { "hunks" => ui.tokens.KEY_RIGHT, "nextfile" => ui.tokens.KEY_TAB, "closediff" => ui.tokens.KEY_ESCAPE, _ => 'd' }
+                let _ = stage.press(engine, key, if msg == "diff" { ui.tokens.MOD_CTRL } else { 0 })
+                let answer = "local"
+                if stage.reviewing() {
+                    for row in stage.lines(120) {
+                        for word in ["Completed", "Denied", "Created", "Modify", "Create", "No content change", "LOCAL_ONLY", "STALE", "unavailable", "Zero net", "Shell activity", "metadata only", "evicted", "omitted", "Unknown", "restored"] {
+                            if row.contains(word) { answer.push(" $word") }
+                        }
+                    }
+                }
+                report(answer)?
+                pending = ""
+                continue
+            }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
             else if msg == "allow" { stage.control(engine, .Once, last) }
