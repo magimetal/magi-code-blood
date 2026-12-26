@@ -25,7 +25,7 @@ def call(key, code="bash('printf x >> effects'); bash('printf x >> effects')"):
 
 
 def completed(n=3):
-    return dict(type='response.completed', response=dict(usage=dict(input_tokens=20,
+    return dict(type='response.completed', response=dict(id='resp', status='completed', usage=dict(input_tokens=20,
                 input_tokens_details=dict(cached_tokens=15), output_tokens=n)))
 
 
@@ -253,6 +253,12 @@ class Integrity(unittest.TestCase):
 
     def test_result(self):
         self.retry('result', ['one'])
+        self.run_fixture('resume', 'UNRELATED')
+        self.counts(3)
+        items = self.requests[-1][1]['input']
+        self.assertEqual([i['type'] for i in items],
+                         ['message', 'function_call', 'function_call_output', 'message'])
+        self.assertEqual((self.root/'effects').read_text(), 'xx')
 
     def test_exhaust(self):
         self.serve([(200, PARTIAL)] * 4)
@@ -405,6 +411,100 @@ class Integrity(unittest.TestCase):
 
     def test_route_fail(self):
         self.routing(fail=True)
+
+
+    def prompt_recovery(self, mode):
+        self.serve([(200, FINAL), (200, FINAL)])
+        self.run_fixture(mode)
+        self.counts(0)
+        self.assertEqual(str(self.events()).count('LOCAL-ONLY'), 1)
+        self.run_fixture('resume', 'UNRELATED')
+        self.run_fixture('resume', 'LOCAL-ONLY')
+        self.counts(2)
+        for i, (_, request) in enumerate(self.requests):
+            users = [item['content'][0]['text'] for item in request['input'] if item.get('role') == 'user']
+            self.assertEqual(users, ['UNRELATED', 'LOCAL-ONLY'][:i + 1])
+            self.assertEqual(json.dumps(request).count('LOCAL-ONLY'), i)
+        self.assertEqual(str(self.events()).count('LOCAL-ONLY'), 2)
+
+    def test_prompt_before(self):
+        self.prompt_recovery('prompt-before')
+
+    def test_prompt_short(self):
+        self.prompt_recovery('prompt-short')
+
+    def test_prompt_full(self):
+        self.prompt_recovery('prompt-full')
+
+    def test_prompt_cancel(self):
+        self.prompt_recovery('prompt-cancel')
+
+    def test_step_cancel(self):
+        self.run_fixture('pause', """try { write('first','x') } catch(e) {}
+            try { write('later','x') } catch(e) {} return 'caught'""",
+            ready=lambda: (self.root/'appending').exists(), timeout=3)
+        self.assertFalse((self.root/'first').exists() or (self.root/'later').exists())
+        self.assertEqual(self.steps(), ['write'])
+        self.assertIn('Cancelled', str(self.events()))
+
+    def test_invalid_completion(self):
+        invalid = [{}, {'response': False}, {'response': {}}, {'response': {'id': 'r', 'status': 'failed'}},
+                   {'response': {'id': 'r', 'status': 'incomplete'}}, {'response': {'id': 'r', 'status': 1}},
+                   {'response': {'id': 'r', 'error': {'message': 'bad'}}}]
+        self.invalid_streams([stream(call('early'), dict(type='response.completed', **fields)) for fields in invalid])
+
+    def test_early_call(self):
+        self.serve([(200, stream(call('early'), dict(type='response.completed'))), (200, FINAL)])
+        self.run_fixture('invalid')
+        self.assertFalse((self.root/'effects').exists())
+        self.counts(1)
+
+    def test_optional_metadata(self):
+        event = call('accepted')
+        event['item']['extra'] = 'future'
+        self.serve([(200, stream(event, dict(type='response.completed', response=dict(id='r', extra=3)))),
+                    (200, FINAL)])
+        self.run_fixture('minimal')
+        self.counts(2)
+        self.assertEqual((self.root/'effects').read_text(), 'xx')
+
+    def test_invalid_items(self):
+        bad = [dict(type='response.output_item.done'), dict(type='response.output_item.done', item={}), call('early')]
+        for field in ['call_id', 'name', 'arguments']:
+            for value in [None, 1, '  ']:
+                event = call('other')
+                if value is None:
+                    del event['item'][field]
+                else:
+                    event['item'][field] = value
+                bad.append(event)
+        for key, value in [('arguments', 'not-json'), ('arguments', '[]'), ('status', 'incomplete')]:
+            event = call('other')
+            event['item'][key] = value
+            bad.append(event)
+        self.invalid_streams([stream(call('early'), event, completed()) for event in bad])
+
+    def invalid_streams(self, payloads):
+        self.serve([(200, body) for body in payloads])
+        for n in range(1, len(payloads) + 1):
+            self.run_fixture('invalid')
+            self.assertFalse((self.root/'effects').exists())
+            self.assertNotIn('Called', str(self.events()))
+            self.assertIn('Failed', str(self.events()))
+            self.assertEqual(len([e for e in self.events() if 'Used' in e]), 1)
+            self.counts(n)
+            (self.root/'session.jsonl').unlink()
+
+    def test_structured_quota(self):
+        self.serve([(429, json.dumps(dict(error=dict(type='usage_limit_reached', message='try later'))))])
+        self.run_fixture('reply')
+        self.counts(1)
+
+    def test_structured_rate(self):
+        self.serve([(429, json.dumps(dict(error=dict(code='rate_limit_exceeded', message='quota per minute')))),
+                    (200, FINAL)])
+        self.run_fixture('reply')
+        self.counts(2)
 
 
 if __name__ == '__main__':

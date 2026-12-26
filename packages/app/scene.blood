@@ -72,10 +72,11 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 }
                 .Rejected { .. } => s.waiting = s.waiting.saturating_sub(1)
                 .Unsaved { .. } => s.unsaved = true
-                .Destination { serial, error, .. } => {
+                .Destination { serial, error, storage_only, .. } => {
                     if serial <= s.acknowledged || serial > s.requested { return }
                     s.acknowledged = serial
-                    s.confirm = !error.is_empty()
+                    // Saving the old desk cannot confirm a failed switch.
+                    if !storage_only { s.confirm = !error.is_empty() }
                     if error.is_empty() {
                         s.unsaved = false
                         s.warmth = 1.0

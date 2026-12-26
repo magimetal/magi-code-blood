@@ -52,7 +52,7 @@ test "a stream becomes ordered items" {
         "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"x\",\"summary\":[{\"text\":\"why\"}],\"encrypted_content\":\"e\"}}",
         "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}",
         "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"n\",\"arguments\":\"{}\"}}",
-        "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":2}}}",
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp\",\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":2}}}",
     ] {
         done = take_event(mut a, data, { (u: Update) -> () => if u is .Text { delta } { seen.push(delta) } })?
     }
@@ -81,7 +81,7 @@ test "the model list keeps visible models and their efforts" {
 }
 
 test "every UTF-8 and frame split yields the same SSE events" {
-    let raw = std.bytes.of_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"🩸\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\n\n")
+    let raw = std.bytes.of_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"🩸\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\n\n")
     for split in 0..raw.len() {
         let parser = http.SseParser.new()
         let answer = Answer {}
@@ -96,4 +96,14 @@ test "every UTF-8 and frame split yields the same SSE events" {
         }
         assert complete && seen == [Update.Text { delta: "🩸" }]
     }
+}
+
+test "structured quota errors override misleading retry text" {
+    for code in ["insufficient_quota", "credit_balance_exhausted", "organization_usage_limit_exceeded"] {
+        let message = "{\"error\":{\"code\":\"$code\",\"message\":\"try again\"}}"
+        assert !is_passing(.Refused { status: 429, message })
+    }
+    assert !is_passing(.Refused { status: 429, message: "{\"error\":{\"type\":\"usage_not_included\"}}" })
+    assert !is_passing(.Refused { status: 429, message: "Quota exhausted" })
+    assert is_passing(.Refused { status: 429, message: "rate limit" })
 }

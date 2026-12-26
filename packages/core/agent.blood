@@ -113,7 +113,8 @@ priv fn steps(
                     lost = .Some(error.clone())
                     return .Refuse
                 }
-                .Run
+                // Stop can arrive during the append. The step records intent, not permission.
+                if cancel.is_cancelled() { .Refuse } else { .Run }
             })
             if lost is .Some(error) {
                 let output = "Step not saved; this and later actions refused. Script output: ${result.output}"

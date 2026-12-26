@@ -59,6 +59,10 @@ The turn stops. Check the transcript for unsaved results and rejected prompts. N
 
 After interruption, check files and commands before repeating work. A step records a request, not its outcome. A missing result can mean a change already happened.
 
+Saving does not confirm a failed switch. If both actions are necessary, press Ctrl-S to save, check the directory after saving, then press Ctrl-S to confirm. Enter sends the draft.
+
+When a cancelled or failed turn ends with only your prompt, the text stays in the local transcript. It does not go into later requests. Submit it again if you still want it to run. Completed tool results remain in context.
+
 ## Project rules
 
 Put an `AGENTS.md` in the directory where you start magi-code. Its text goes to the model with every request. If it is longer than 64 KiB, the middle is cut out.

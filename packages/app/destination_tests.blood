@@ -33,7 +33,7 @@ test "session selection holds editable draft until acknowledgement" {
         assert stage.input.text() == "for B"
         assert stage.scene.waiting == 0
         assert !(engine.commands.try_recv() is .Ok(_))
-        stage.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "Still in /A" } })
+        stage.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "Still in /A", storage_only: false } })
         let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
         assert stage.input.text() == "for B" && stage.scene.waiting == 0
         let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
@@ -55,12 +55,12 @@ test "rapid session, new and stale acknowledgements do not release a draft" {
     let _ = stage.scene.submit("/new", engine)
     stage.write("draft")
     for serial in [1u64, 2u64, 1u64] {
-        stage.hear(.Signal { signal: .Destination { serial, events: [], error: "failed" } })
+        stage.hear(.Signal { signal: .Destination { serial, events: [], error: "failed", storage_only: false } })
         let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
         assert stage.input.text() == "draft" && stage.scene.waiting == 0
     }
-    stage.hear(.Signal { signal: .Destination { serial: 3, events: [.Opened { id: "D", cwd: "/D", at_ms: 4 }], error: "" } })
-    stage.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "" } })
+    stage.hear(.Signal { signal: .Destination { serial: 3, events: [.Opened { id: "D", cwd: "/D", at_ms: 4 }], error: "", storage_only: false } })
+    stage.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "", storage_only: false } })
     assert stage.scene.state.id == "D"
     let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
     assert stage.input.is_empty() && stage.scene.waiting == 1
@@ -119,18 +119,70 @@ test "header and turn start failures reject both sends, not newer typing or next
             assert stage.scene.submit("/quit", engine) == .Stay
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             assert stage.input.text() == "newer"
-            let _ = stage.scene.submit("/save", engine)
+            let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
             Desk.change(mut desk, setup, .Save, 2, out)
             while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
             assert !stage.scene.whisper().contains("Unsaved")
             assert stage.scene.state.cwd == "/A"
+            // Saving A did not confirm the failed switch. Keep the newer draft.
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
             let _ = stage.press(engine, 'c', ui.tokens.MOD_CTRL)
             stage.write("/restore")
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             assert stage.input.text() == "first"
+            let _ = stage.press(engine, 'c', ui.tokens.MOD_CTRL)
+            stage.write("/restore")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "second"
             for _ in 0..2 { assert Desk.load(setup, desk.id).is_some() }
             std.sys.Fs.remove_tree(path)?
+        }
+    }
+}
+
+test "recovery commands preserve typing while acknowledgement waits" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        for command in ["/save", "/abandon"] {
+            let stage = Stage.new(1, 0)
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let desk = Desk.fresh("/old")
+            let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move ch)
+            let out = ch.sink()
+            defer std.sync.Sink.release(move out)
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let path = magi.core.session_path(setup.sessions(), desk.id)
+            stage.write("rejected")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
+            provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(true) } {
+                Desk.execute(mut desk, text, source.token(), out)
+            }
+            while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
+            stage.write(command)
+            for _ in 0..2 { let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0) }
+            let .Ok(change) = engine.commands.try_recv() else { assert false; return }
+            stage.write("newer")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            Desk.change(mut desk, setup, change, 1, out)
+            while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
+            assert stage.input.text() == "newer" && stage.scene.waiting == 0
+            assert stage.scene.state.cwd == if command == "/save" { "/old" } else { "/A" }
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert engine.commands.try_recv() is .Ok(.Send { text: "newer" })
+            assert stage.scene.waiting == 1
+            if command == "/save" { std.sys.Fs.remove_tree(path)? }
+            else { assert !std.sys.Fs.exists(path)? }
         }
     }
 }

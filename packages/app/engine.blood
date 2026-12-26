@@ -292,7 +292,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     }
     let events: Vec<magi.core.Event> = if error.is_empty() { d.history.clone() } else { [] }
     if !error.is_empty() { error.push(" Still in ${d.cwd}. Check before sending.") }
-    let _ = out.send(.Destination { serial, events, error })
+    let _ = out.send(.Destination { serial, events, error, storage_only: command is .Save })
 }
 
 fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks } {
