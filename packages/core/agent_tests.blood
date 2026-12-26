@@ -70,6 +70,31 @@ test "a cancelled turn asks the model nothing" {
     }
 }
 
+test "simultaneous Stop and deadline report the exhausted budget without dispatch" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Test } {
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>> = std.sync.Shared.new_mutex([[say("never")]])
+        defer std.sync.Shared.release_mutex(move shared)
+        let ch: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let history: Vec<Event> = []
+        let pending: Vec<Event> = []
+        let controls = Controls {}
+        controls.session.set_limit(.Duration, 1)
+        let meter = Meter.start(controls, std.sys.Clock.now())
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        source.cancel()
+        let end = provide { Scripted(shared), Echo, Journal.File("/tie") } {
+            run_metered(mut history, mut pending, "go", source.token(), out, mut meter)?
+        }
+        assert end == TurnEnd.Failed { message: "Budget: Turn ms limit 1, observed 1." }
+        assert !history.contains(say("never")) && history == load_session("/tie")?.events
+    }
+}
+
 test "only calls without a result are answered" {
     let history = [call("a"), call("b"), Event.Returned { id: "a", output: "x", ok: true }]
     assert unanswered(history) == [Event.Returned { id: "b", output: INTERRUPTED, ok: false }]

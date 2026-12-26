@@ -1,5 +1,21 @@
 namespace magi.app
 
+test "profile argument completion previews only and cannot authorize a change" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 0)
+    for profile in ["readonly", "supervised", "workspace", "full", "custom", "reset"] {
+        stage.write("/permissions ${profile[..3]}")
+        assert stage.slash.matches.len() == 1
+        let _ = stage.press(engine, ui.tokens.KEY_TAB, 0)
+        assert stage.input.text() == "/permissions $profile"
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert stage.settings.section == .Permissions && stage.settings.selection == profile
+        assert !stage.settings.confirm && !(engine.commands.try_recv() is .Ok(_))
+        let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    }
+}
+
 test "permission shortcuts preview only, Backspace cannot break rules, confirmed scope cycles independently" {
     let e = Engine.new()
     defer Engine.release(move e)

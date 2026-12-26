@@ -162,7 +162,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
     if s.settings.input.handle_key(tui.KeyEvent { code, mods: input_mods }) == .Changed { s.settings.error = "" }
 }
 
-/// Only offer commands while the prompt contains a command prefix, not its arguments.
+/// Complete commands and the closed set of profile names, never arbitrary arguments.
 priv fn Stage.refresh_slash(mut s: Stage) {
     s.slash = SlashPicker {}
     let text = s.input.text()
@@ -170,6 +170,13 @@ priv fn Stage.refresh_slash(mut s: Stage) {
     // Leading whitespace is fine, as in read_entry, but trailing whitespace starts arguments.
     if !prefix.starts_with("/") || !text.ends_with(prefix) { return }
     s.slash.start = text.len() - prefix.len()
+    if prefix.starts_with("/permissions ") {
+        for profile in ["readonly", "supervised", "workspace", "full", "custom", "reset"] {
+            let name = "/permissions $profile"
+            if name != prefix && name.starts_with(prefix) { s.slash.matches.push(Help { name, about: "preview" }) }
+        }
+        return
+    }
     for help in slash_commands() {
         if help.name.starts_with(prefix) { s.slash.matches.push(help.clone()) }
     }
