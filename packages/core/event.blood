@@ -91,6 +91,7 @@ pub struct SkillCatalog { pub enabled_by_default: bool, pub list: Vec<SkillStatu
 /// What the agent sends to a front end.
 @derive(Eq, Show)
 pub enum Signal {
+    Context { revision: u64, session: str, status: str, rows: Vec<str> },
     Fact { event: Event },
     Review { proposal: Proposal },
     Dismiss { id: u64 },

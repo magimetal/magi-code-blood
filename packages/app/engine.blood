@@ -21,6 +21,7 @@ priv struct Gate {
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
     priv grants: Vec<str> = []
+    priv preview: Option<Preview> = .None
 }
 
 /// The connection between a front end and the engine task. Its fields make it linear, so it must be
@@ -241,13 +242,29 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     if !setup.client.allow_loopback && !codex.live_ready() { tell(out, .Problem { text: codex.Failure.Unavailable.text() }) }
     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    let watching: Option<Preview> = .None
+    let previous = ""
     loop {
-        let .Ok(command) = try e.commands.recv() else { break }
+        let command = match e.commands.recv_timeout(if watching.is_some() { 2_000_000_000 } else { 3_600_000_000_000 }) {
+            .Ok(cmd) => cmd
+            .Err(.Closed) => break
+            .Err(.Timeout) => Command.Preview
+        }
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
         }
         match command {
+            .Preview => {
+                let incoming = e.gate.with_mutex { mut g => std.mem.take(mut g.preview) }
+                if incoming.is_some() { watching = move incoming; previous = "" }
+                let .Some(work) = watching else { continue }
+                if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
+                show_context(setup, desk, controls, counter, work, mut previous, out)
+                if !work.watch { watching = .None }
+            }
             .Send { text } => {
                 let .Some(source) = e.begin() else { tell(out, .Rejected { prompt: text.clone() }); continue }
                 defer std.tasks.CancelSource.close(move source)

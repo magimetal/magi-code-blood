@@ -1,0 +1,78 @@
+namespace magi.app
+
+priv struct Preview { revision: u64, session: str, draft: str, watch: bool }
+
+fn Stage.invalidate_context(mut s: Stage) {
+    s.dirty = true
+    s.scene.revision += 1
+    s.scene.status = ""
+    s.scene.context.clear()
+}
+
+/// Both adapters call after event delivery. No transcript or timer on UI thread.
+pub fn Stage.update_context(mut s: Stage, e: Engine) {
+    if !s.dirty || s.scene.state.id.is_empty() || s.scene.waiting != 0 || s.scene.state.running || s.scene.unsaved || s.scene.requested != s.scene.acknowledged { return }
+    s.dirty = false
+    let draft = match read_entry(s.input.text()) { .Run { command: .Send { text } } => text, _ => "" }
+    let watch = !draft.is_empty() || s.scene.picking == .Context
+    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch }
+    let notify = e.gate.with_mutex { mut g => std.mem.replace(mut g.preview, .Some(move update)).is_none() }
+    if notify { e.send(.Preview) }
+}
+
+priv fn usage_rows(history: [magi.core.Event], controls: magi.core.Controls, mut rows: Vec<str>) {
+    let input: u64 = 0
+    let output: u64 = 0
+    let last = "No measured usage"
+    for event in history {
+        if event is .TurnStarted { input = 0; output = 0 }
+        if event is .Used { input: n, cached, output: m } {
+            input = input.saturating_add(n)
+            output = output.saturating_add(m)
+            let ratio = if n == 0 { "n/a" } else { "${cached.saturating_mul(100) / n}%" }
+            last = "Actual: $n in, $cached cached ($ratio), $m out"
+        }
+    }
+    rows.push(last)
+    rows.push("Last turn: $input/${controls.limit(.Input).0} in, $output/${controls.limit(.Output).0} out")
+}
+
+priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
+    if c.quality == .Unavailable { rows.push("Tokenizer unavailable"); return "estimate unavailable | " }
+    let label = "~${c.next} next"
+    if c.quality == .UnknownEncoding { label = "Unknown encoding: estimate unavailable" }
+    if c.quality == .Opaque { label.push(" (opaque items, uncertain)") }
+    rows.push(label)
+    rows.push("${c.bytes} bytes; ${c.ordinary} ordinary o200k_base (wire)")
+    rows.push("Rules + skills ${c.rules} | tools ${c.tools} | draft ${c.draft}")
+    rows.push("Conversation ${c.conversation} | results ${c.outputs} (separate counts)")
+    if w.capacity == 0 { rows.push("Unknown capacity; no automatic reduction") }
+    else {
+        rows.push("Window ${w.capacity} | reply ${w.reserve} | safety ${w.safety}")
+        if w.mapped {
+            let room = usable_input(w)
+            rows.push("~${c.next.saturating_mul(100) / room}% usable input; ${room.saturating_sub(c.next)} left")
+        }
+    }
+    if !w.mapped { "context ? | " } else { "~${c.next} next | " }
+}
+
+priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+    let .Ok(settings) = try checked_settings(setup) else {
+        previous = ""
+        tell(out, .Context { revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"] })
+        return
+    }
+    let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+    let rules = instructions(desk.cwd, setup.user_home, settings)
+    let key = fingerprint("${std.json.encode(settings)}:${desk.history.len()}:$rules")
+    if previous == key { return }
+    previous = key
+    let w = window_for(choice.model)
+    let request = project(choice, rules, desk.id, desk.history, work.draft)
+    let cost = estimate(counter, request, work.draft, w)
+    let rows: Vec<str> = ["${choice.model} ${choice.effort}"]
+    let status = context_rows(cost, w, mut rows)
+    usage_rows(desk.history, controls, mut rows)
+    tell(out, .Context { revision: work.revision, session: desk.id.clone(), status, rows })
+}

@@ -112,6 +112,7 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
                 use_clipboard(mut desk, host)
                 r.invalidate(ui.app.MAIN)
             }
+            desk.stage.update_context(engine)
         }
         engine.close()
         let saved = std.tasks.Task.join_ok(move worker)

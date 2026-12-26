@@ -11,11 +11,14 @@ pub const ASH: u32 = 0x947a74
 pub const GOLD: u32 = 0xc9a24b
 
 @derive(Copy, Eq, Show)
-pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills }
+pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills, Context }
 
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
     pub state: magi.core.State
+    priv revision: u64 = 0
+    priv status: str = ""
+    priv context: Vec<str> = []
     pub pool: gore.Pool
     /// The list that is open.
     pub picking: Pick = .Nothing
@@ -60,6 +63,13 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
+                .Context { revision, session, status, rows } => {
+                    if revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
+                        s.context = rows.clone()
+                        s.status = status.clone()
+                    }
+                    return
+                }
                 .Skills { catalog } => {
                     s.skills_pending = s.skills_pending.saturating_sub(1)
                     if s.picking == .Skills && s.skills_pending == 0 {
@@ -161,6 +171,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             if command is .New || command is .Save || command is .Abandon { s.requested += 1 }
             engine.send(command)
         }
+        .Context => { s.picking = .Context; s.picked = 0 }
         .ShowSessions => {
             s.picking = .Session
             s.picked = 0
@@ -209,6 +220,7 @@ pub fn Scene.escape(mut s: Scene, engine: Engine) {
 priv fn Scene.pick_count(s: Scene) -> u64 {
     match s.picking {
         .Nothing | .Settings => 0
+        .Context => s.context.len()
         .Skills => if s.skills is .Some(catalog) { catalog.list.len() + 1 } else { 0 }
         .Session => s.state.sessions.len()
         .Model => s.state.models.len()
@@ -274,6 +286,7 @@ pub fn Scene.choose(mut s: Scene, engine: Engine) {
     s.picking = .Nothing
     if !exists { return }
     match kind {
+        .Context => {}
         .Nothing | .Settings | .Skills => {}
         .Session => {
             s.requested += 1
@@ -314,6 +327,9 @@ priv fn Scene.skill_listing(s: Scene) -> Listing {
 }
 
 pub fn Scene.listing(s: Scene) -> Listing {
+    if s.picking == .Context {
+        return Listing { title: "NEXT REQUEST", hint: "up/down scroll, esc closes", empty: "Waiting for idle engine...", rows: s.context.clone() }
+    }
     if s.picking == .Skills { return s.skill_listing() }
     let rows: Vec<str> = []
     if s.picking == .Model {
@@ -380,5 +396,5 @@ pub fn Scene.prompt_status(s: Scene) -> str {
         let cached = std.num.min<u64>(t.cached_tokens, t.input_tokens)
         (100.0 * cached.to_f64() / t.input_tokens.to_f64() + 0.5).to_u64()
     }
-    "${model}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
+    "${model}${s.status}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
 }

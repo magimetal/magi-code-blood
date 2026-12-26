@@ -66,6 +66,7 @@ pub struct Stage {
     pub settings: SettingsPanel
     priv rejected: Vec<str> = []
     priv review: Option<magi.core.Proposal> = .None
+    priv dirty: bool = true
     priv page: u64 = 0
 }
 
@@ -75,6 +76,12 @@ pub fn Stage.new(seed: u64, drips: u64) -> Stage {
 
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
+    if beat is .Signal { signal } {
+        match signal {
+            .Fact { .. } | .Destination { .. } | .Switched { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
+            _ => {}
+        }
+    }
     match beat {
         .Signal { signal: .Review { proposal } } => { s.review = .Some(proposal.clone()); s.page = 0 }
         .Signal { signal: .Dismiss { id } } => if id == s.review_id() { s.review = .None }
@@ -191,6 +198,12 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+    s.invalidate_context()
+    if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
+        s.scene.picking = .Context
+        s.scene.picked = 0
+        return .Stay
+    }
     if s.review.is_some() {
         let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
         let action: Control = match code {
@@ -293,6 +306,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
 
 /// Puts typed or pasted text at the caret. An open list takes no text.
 pub fn Stage.write(mut s: Stage, text: str) {
+    s.invalidate_context()
     if s.review.is_some() { return }
     if s.scene.picking == .Settings {
         if s.settings.section != .Skills { s.settings.type_number(text); return }
