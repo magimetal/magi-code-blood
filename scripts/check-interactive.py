@@ -108,6 +108,20 @@ class Capture(http.server.BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
+def identify(root):
+    # No credentials exist yet. A shipping binary must never reach a journey.
+    check = subprocess.run(['/usr/bin/sandbox-exec', '-p',
+                            '(version 1)(allow default)(deny network*)'
+                            '(deny file-read* file-write* (subpath "/Users"))'
+                            '(deny process-exec (literal "/usr/bin/open"))',
+                            str(root/'interactive'), 'identity'], cwd=root/'work',
+                           env=dict(HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
+                                    PATH='/usr/bin:/bin', TMPDIR=str(root/'tmp')),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    require(check.returncode == 0 and check.stderr.strip() == b'interactive-local-v1'
+            and not check.stdout, 'wrong fixture executable')
+
+
 @contextlib.contextmanager
 def launch(root, server, trap, mode):
     port = server.server_address[1]
@@ -157,8 +171,11 @@ def launch(root, server, trap, mode):
             if mode == 'window':
                 require(proc.wait(5) == 0, 'window exit')
                 return
+            start = time.monotonic()
             wait('shutdown', lambda: proc.poll() is not None, b'\x03\x03' if terminal else b'\x04')
             require(proc.wait(2) == 0, 'exit status')
+            print(json.dumps(dict(mode=mode, scenario='shutdown',
+                                  exit_ms=round((time.monotonic()-start)*1000, 2))))
             if terminal:
                 after = termios.tcgetattr(slave)
                 # macOS sets PENDIN on return to canonical mode until next read.
@@ -204,7 +221,9 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
             wait('resize', lambda: len(buf) > 0)
     keys = b'\x1b[200~watched draft\x1b[201~' if mode == 'terminal' else b'watched draft'
     until = time.monotonic()+9
-    wait('settle', lambda: time.monotonic() >= until, keys, 12)
+    wait('estimate', lambda: re.search(rb'bytes:13 [^\n]*counted:true', buf), keys, 8)
+    print(json.dumps(dict(mode=mode, scenario='edit', estimate_ms=round((time.monotonic()-until+9)*1000, 2))))
+    wait('settle', lambda: time.monotonic() >= until, timeout=12)
     cpu, rss = resources(proc.pid)
     start = time.monotonic()
     wait('watched idle', lambda: time.monotonic() >= start+duration, timeout=duration+3)
@@ -212,6 +231,12 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     require(not buf, 'idle output')
     print(json.dumps(dict(mode=mode, scenario='watched', seconds=duration, warmup=9,
         cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss], emitted_bytes=len(buf))), flush=True)
+    settings = root/'state/settings.json'
+    original = settings.read_bytes()
+    settings.write_bytes(b'{')
+    wait('invalidated', lambda: b'counted:false' in buf)
+    settings.write_bytes(original)
+    wait('restored', lambda: b'counted:true' in buf)
 
 
 class Step(NamedTuple):
@@ -228,7 +253,9 @@ STEPS = (
     Step(b'\x1b', b'pick:none bytes:0'),
     Step(b'/execution \r', b'pick:settings'),
     Step(b'\x1b', b'pick:none bytes:0'),
-    Step(b'/skills \r', b'pick:skills'),
+    Step(b'/skills \r', b'override:false'),
+    Step(b'\x0e', b'selected:1 override:false'),
+    Step(b'\r', b'selected:1 override:true'),
     Step(b'\x1b', b'pick:none bytes:0'),
     Step(b'draft', b'pick:none bytes:5'),
     Step(b'\x0b', b'pick:context bytes:5'),
@@ -266,6 +293,9 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'idle':
         replies += [(REPLY, F['FINAL'])]*2
     if case == 'queue':
+        skill = root/'work/.agents/skills/example'
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill/'SKILL.md').write_text('---\nname: example\ndescription: SKILL_FIXTURE\n---\nNO_BODY')
         replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
     if case == 'manual':
@@ -301,10 +331,22 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('retry', lambda: len(server.seen) == 4, b'hello\r')
             require(server.seen[2][1] == server.seen[3][1], 'retry body')
             wait('stream', server.streaming.is_set, b'stop now\r')
+            start = time.monotonic()
             wait('stop', server.stopped.is_set, b'\x03')
+            cancel = time.monotonic()
+            def finished():
+                paths = set((root/'state/sessions').glob('*.jsonl')) - previous
+                return len(paths) == 1 and next(iter(paths)).read_bytes().count(b'TurnEnded') == 2
+            wait('ack', finished)
+            print(json.dumps(dict(mode=mode, scenario='stop', closed_ms=round((cancel-start)*1000, 2),
+                                  journal_ms=round((time.monotonic()-start)*1000, 2))))
         elif case == 'queue':
             for i, step in enumerate(STEPS):
-                wait('step '+str(i), lambda: step.observation in buf, step.action)
+                keys = b'\x1b[B' if mode == 'terminal' and step.action == b'\x0e' else step.action
+                start = time.monotonic()
+                wait('step '+str(i), lambda: step.observation in buf, keys)
+                print(json.dumps(dict(mode=mode, scenario='action', step=i,
+                                      observed_ms=round((time.monotonic()-start)*1000, 2))))
             wait('first stream', server.streaming.is_set, b'alpha\r')
             wait('queued prompt', lambda: b'waiting:1 running:true' in buf, b'beta\r')
             wait('cancel and resume', lambda: server.stopped.is_set() and len(server.seen) == 4, b'\x03')
@@ -372,6 +414,7 @@ def main():
             (root/name).mkdir(parents=True)
         (root/'guard.py').write_text(GUARD)
         shutil.copy2(BINARY, root/'interactive')
+        identify(root)
         HTTPS['certificates'](root)
         trap.bind((HOST, 0))
         trap.listen()
