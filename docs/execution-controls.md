@@ -65,6 +65,10 @@ otherwise the first budget reason wins over cancellation at the terminal check.
 
 ## Local file review
 
+The Isolated parent derives target and summary from the request. A creation has no identity markers. It must match the comparison against absent content, including empty creation. Existing files require canonical device, inode and digest markers. Same content has no patch. Complete changes require bounded unified hunks with matching counts. Metadata-only coverage has neither rows nor counts. An invalid inspection cannot authorize a write. The parent cannot verify undisclosed original bytes. The worker retains those bytes and compares them on the final descriptor.
+
+One answer, EOF and normal worker exit are required after dispatch. A contradictory reply, trailing frame, loss or teardown timeout leaves Unknown. Only failed replacement of an existing file can report restoration. Do not replay an uncertain operation. Check the workspace and journal before issuing a new request. This does not make publication atomic or crash-safe.
+
 First validate the target and mutation policy. For an eligible write or edit, acknowledge one host intent **before** optional content access. This records a request, not authorization. Inspection uses a verified read-only descriptor. For an existing file it requires Read or ExternalRead. With both decisions set to Ask, inspection precedes a separate mutation prompt. Denial ends that attempt. Automatic mutation never prompts just to collect history. No authorized read → metadata only, no baseline, hash or counts. Execution still uses its private rollback snapshot. A new file has no original to disclose.
 
 An Ask inspection is always one-shot. It neither creates nor uses a session script-read grant. Denying a later mutation does not grant script access. Only a regular workspace read can be remembered. That decision lets future scripts read and return future contents at the same path until revoked or expired. External reads cannot be remembered.

@@ -146,6 +146,8 @@ Each row shows selected override → effective value and source. Session overrid
 
 Both apps show current authority before submission. `Direct!` (legacy default) uses host privileges. Open `/execution` or `/execution status` to check workspace, source and effective mode. `/execution isolated` previews the macOS restriction. Right toggles; Left or `/execution reset` inherits. Confirm twice with Save. Check the selected scope even if a higher override masks it. Reset can restore host access. To leave isolation explicitly, preview `/execution direct` and confirm.
 
+**Isolated is a preview, not a build environment.** There is no guest or import step. An approved preview shell can change the checkout immediately, including files that influence the next prompt. Do not switch to Direct to work around missing isolation. Check the effective mode after installation or rollback. The current default still gives host access.
+
 Isolated requires a dedicated local project separate from the installed binary and application data. Full Access removes prompts, not OS restrictions. File tools stay in the project. Shell can write across it, read runtime files and inspect metadata. No network or fork: use builtins or `exec /bin/cat src`, not pipelines. HOME and TMPDIR point into the project. Unavailable means no operations, not Direct. See [limits and troubleshooting](isolation.md).
 
 ### Permissions

@@ -72,6 +72,34 @@ Blood 0.0.22 resolves one `magi_tokenizer` dependency from `packages/app`. Use `
 
 Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY for scoped Local confirmation, reset, Ctrl-K, paste, deletion and external settings. Check desktop separately with disposable HOME, project and MAGI_CODE_BLOOD_HOME: save a Session Local ceiling, reopen, check the source, reset and confirm. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.
 
+## Sandbox checks
+
+Run from the repository root. Keep installation media, signing identities and real credentials out of CI. These probes are not shipping launchers. The minimum build target for the native probes is macOS 15 on Apple silicon. Local observations: macOS 27.0.1, SDK 27.0. A successful compile does not verify an older OS.
+
+After building the private interactive actor as below:
+
+~~~sh
+python3 -B scripts/check-interactive.py --isolated refusal
+python3 -B scripts/check-interactive.py --isolated positive
+python3 -B scripts/probe-xpc.py
+~~~
+
+The first two commands require different outcomes, not interchangeable passes. The positive job must fail on nested refusal. Run both adapters. Never launch the private actor directly. The driver now requires same-port IPv6 and wrong-port IPv4 denial in the guard and a descendant. It verifies one allowed guard connection and counts HTTP separately. ToolStep has no durable ordinal, so the review check derives ordinal 1 for the single operation in each call. Compare exact call, turn and status. A local context sentinel must not appear in captured requests or journal.
+
+The XPC probe signs an ad hoc client and private helper outside the repository, verifies both and tests missing, corrupt and wrong signed helpers. Only the helper gets com.apple.security.app-sandbox. No network or file entitlements. Objective-C exposes the native bundle, Security and XPC peer APIs without adding app grants. It accepts only a fixed probe, not project data or paths. On a disposable Mac account only, add --disposable-account to launch the helper and observe container and system access, unrelated file denial, loopback denial and exit. HOME alone does not redirect OS-managed app containers. Do not reuse the account. This is not a file operation or a workspace grant.
+
+Build the standalone Swift probe in a disposable directory. Swift calls the Apple Virtualization framework directly. It has no command channel or download code. Check the source and independent digest of a local Apple restore image first. Use a fresh path, not an existing VM.
+
+~~~sh
+out=$(mktemp -d)
+xcrun swiftc -parse-as-library -target arm64-apple-macos15 -module-cache-path "$out/swift" scripts/probe-virtualization.swift -o "$out/vz"
+codesign -s - -f --entitlements scripts/virtualization.entitlements "$out/vz"
+codesign --verify --strict "$out/vz"
+TMPDIR="$out" "$out/vz" "$IPSW"
+~~~
+
+The only entitlement is com.apple.security.virtualization. No argument → exit 2 on a capable host. Invalid media → exit 1. Compatible media enables a configuration check with temporary auxiliary storage and an empty 64 GiB sparse disk. Delete the disposable output directory after use. No guest installation, tool provisioning, approved snapshot or import path exists. Never grant real host access to compensate for missing features. See [capability matrix](isolation.md#production-gate).
+
 ## Interactive frontend verification
 
 Use macOS with sandbox-exec. Fetch packages first. From a checked workspace with frozen release binaries and dist/integrity, run:

@@ -1,5 +1,35 @@
 # Frontend measurements and limits
 
+## Sandbox review: dc74ca9 against c1be328
+
+Apple M5 Pro, macOS 27.0.1 (26A434), SDK 27.0, Blood 0.0.22. Frozen release binaries from detached checkouts. Ten alternating pairs using the same probe sample and aggregation functions with external terminal paths, seven iterations per size, 42 series per side. Other native checks overlapped measurement. No speedup claim.
+
+| Metric | n per side | Reviewed median / max | Updated median / max |
+|---|---:|---:|---:|
+| Warm plan, 2 turns (ms) | 60 | 0.4652 / 0.7589 | 0.4579 / 0.7436 |
+| Warm plan, 40 turns (ms) | 60 | 1.0152 / 1.5021 | 1.0000 / 1.4271 |
+| Warm plan, 200 turns (ms) | 60 | 14.2734 / 15.0831 | 14.0464 / 14.8362 |
+| First PTY count (ms) | 10 | 68.800 / 90.28 | 67.705 / 76.72 |
+| Peak PTY child RSS (bytes) | 10 | 44556288 / 44728320 | 44630016 / 44711936 |
+
+The old outer policy allowed both 127.0.0.1 and ::1 on the fixture port. A local two-listener probe returned success on both. The new tcp4 rule returned success and EPERM respectively. Baseline stopped before interactive setup and resumed with the hardened driver. Do not infer historical IPv4-only enforcement from earlier successes. The application route remains numeric IPv4. See [verification](development.md#sandbox-checks).
+
+### Local decision and verification map
+
+Do not merge. Base 1fb9d0c69e662caa0d7ba64501e20344a2f907fa. Reviewed c1be3282eb04b9125c5df8e46793a8607554c7ea, tree 392c7ae89439e66d9534d6be575b20274ed9ad24. Tested code dc74ca93721fd9723d8693e82ed8c08b3230dda6, tree c04404da126dec3793c96bcf655c60b0fb9b91d4. No new synthetic merge or hosted run. Subsequent changes: standalone XPC probe, workflow, native phase test and documentation, not shipping sources.
+
+| Ticket | Local evidence | Missing |
+|---|---|---|
+| #5, #21 | Separate file launch policy, interpreter descriptor check, native file review. Package checks for XPC probe outside checkout. Virtualization host probe rejected invalid media (10005). | No distribution identity, disposable account launch, OS directory grant, script sandbox, guest, copy, import or default change. No production isolation. |
+| #49, #16 | Both adapters: seven Direct captures, correlated denial then approval, no sentinel in journal or requests, healthy turn. Five refusal captures each, unchanged file and recovery. Settled 60-second and normal suites passed. | Positive-only gate returned 1 before authentication. Worker profile refused with exit 71. Neither positive UI proof nor hosted CI. No physical or live-account checks (#52, #32). |
+| #51 | Empty Complete creation for nonempty content reproduced a real erroneous dispatch in the fault actor. Now refused. Valid creation followed by missing, restored-success or duplicate reply left exactly the expected bytes and Unknown. Exact 32-byte fragmented phase accepted, 33-byte and coalesced phases refused. | Consistency checks cannot authenticate undisclosed bytes or prove arbitrary fragmentation schedules. |
+| #34, #36, #41 | Existing stale target, same-inode, budget, Stop and recovery tests retained. Parent waits for EOF and clean exit after a terminal answer. | No atomic publication, power-loss guarantee, supervised guest termination, full saturation or revocation-latency series. |
+| #25, #46 | Existing denied-shell guidance, wire, Stop and planning tests. Matched measurements above. | No VM guidance or new build capability. Count remains indivisible. |
+
+Baseline: 158 package tests. Updated: 160. Guarded release repeated those counts without refusals. Both: two interactive package tests, check, three lints, four frozen release builds, 75 HTTPS, three Seatbelt runs, 107 integrity, context UI, frontend probe, Markdown, distribution, lock and diff checks. The added native phase test brought the repeated integrity run to 108. These results do not include an Isolated UI success. The new named positive job must fail if setup is unavailable.
+
+Corrections during verification: the first fault assertion assumed a stored ToolStep ordinal. It now derives the ordinal. The first package-only XPC experiment released an inactive connection and terminated with signal 5. The corrected seal check does not create a connection. A substitution test initially checked the wrong bundle. It now builds and verifies a second valid signed helper before substitution. A temporary formatting error in the architecture document was corrected. Earlier launcher edits and reversions and the possible production traffic described below remain historical incidents. Clean Git status cannot establish absence of earlier edits or external effects.
+
 ## Review rerun: 96f8970 against 1fb9d0c
 
 **Draft: G3 blocked on both adapters.** macOS refused installation of the worker profile under the independent destination restriction. No supported disposable guest with externally enforced, independently verified exact-destination filtering was available. Disconnecting a guest would not prove that the second loopback port was denied. Neither policy was relaxed. Direct success and native Isolated worker success do not establish Isolated UI success.
