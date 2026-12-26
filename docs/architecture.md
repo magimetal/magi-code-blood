@@ -51,6 +51,14 @@ Every program that uses `codemode` must first test whether argument 0 is `codemo
 
 Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_live resets endpoint options and installs codex.Verified(codex.SYSTEM_CA) over Blood HTTP. Only the trusted parent handles credentials. Launch Services opens the authorization page. TLS stays inside the process, with no experimental fallback. See [decision and route table](secure-transport.md).
 
+### Next request and retained history
+
+`magi.app` uses the same event selection and Codex request serializer for preview, planning and dispatch. Only the app imports the [published tokenizer](context.md#ownership-and-invalidation). The engine owns an independent scoped counting task, never a vocabulary per edit. Both adapters invalidate through Stage. Rendering does not scan history. See [policy, identity and measurements](context.md).
+
+Before a provider call, the model layer can return `Prepare`. Core records the checkpoint through the existing journal and invokes preparation once more on acknowledged events, without charging a model step. The manual path uses the same publication function. Original events still drive the transcript, tool recovery and metering. A checkpoint is neither a user instruction nor proof that an effect occurred.
+
+Core resolves each context override separately. App combines effective controls with pinned model evidence. Disk settings and session overrides participate in preview identity, not permission epochs. A typed provider context refusal ends the turn. Only first-step refusal offers editable recovery. Stage keeps refused prompts by session in submission order and ignores duplicate recovery signals.
+
 ### Sessions are append-only JSON Lines
 
 One event per line. State is rebuilt by replaying events through the same reducer that the live app uses, so a resumed session and a live one cannot differ in logic.

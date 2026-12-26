@@ -1,0 +1,67 @@
+namespace magi.app
+
+test "warm edits match full ordinary encoding and evict without stale counts" {
+    let t = magi_tokenizer.Tokenizer.new()?
+    let counts = Counts {}
+    let base = "code(24); 🇯🇵 Привет \n🩸".repeat(1200)
+    for tail in ["a", "b", "", "   !🫶", "12345"] {
+        let text = "$base$tail"
+        assert ordinary(mut counts, t, text) == t.count_ordinary(text)
+    }
+    assert counts.hits > 0
+    for i in 0..2050 { let _ = ordinary(mut counts, t, "item$i") }
+    assert counts.evictions > 0 && counts.values.len() <= 2048
+    assert ordinary(mut counts, t, base) == t.count_ordinary(base)
+}
+
+test "encoding evidence and capacity evidence are independent" {
+    let t = magi_tokenizer.Tokenizer.new()?
+    let cache = Counts {}
+    for model in ["unknown", DEFAULT_MODEL, "gpt-4o", "gpt-5.5"] {
+        let w = window_for(model)
+        let request = project(Choice { model: model.clone() }, "rules", "t", [], "draft")
+        let c = measure(mut cache, t, request, "draft", w)
+        assert c.bytes == request.body().len() && c.ordinary > 0 && c.next > c.ordinary
+        assert (c.quality == .Estimate) == w.mapped
+        assert (w.capacity == 0) == (model == "unknown" || model == "gpt-4o")
+    }
+}
+
+test "draft tail deltas exactly match unsegmented wire recounts across edits" {
+    let t = magi_tokenizer.Tokenizer.new()?
+    let counts = Counts {}
+    let choice = Choice { model: "gpt-5.5", effort: "high" }
+    let history = long_turns(8)
+    let first = project(choice, "initial", "test", history, "tiny")
+    let base = measure(mut counts, t, first, "tiny", window_for(choice.model))
+    let initial = tail_count(mut counts, t, "tiny", first.trailer())
+    base.ordinary -= initial.ordinary
+    base.next -= initial.ordinary
+    base.bytes -= initial.bytes
+    for draft in ["a", "😀\n🐟", "\"+\t1", "δοκιμή".repeat(3000), "    !".repeat(2000)] {
+        let r = project(choice, "initial", "test", history, draft)
+        let cost = draft_cost(base, tail_count(mut counts, t, draft, r.trailer()))
+        assert cost.ordinary == t.count_ordinary(r.body()) && cost.bytes == r.body().len()
+        assert cost.draft == t.count_ordinary(draft)
+    }
+}
+
+test "explicit local ceilings never enlarge effective Codex constraints" {
+    let c = magi.core.Controls {}
+    assert !automatic(policy(DEFAULT_MODEL, c))
+    assert !automatic(policy("gpt-5.5-fake", c))
+    c.session.set_context(.Mode, 2)
+    assert !valid_policy(policy(DEFAULT_MODEL, c))
+    c.session.set_context(.Ceiling, 1000000)
+    let local = policy(DEFAULT_MODEL, c)
+    assert automatic(local) && !local.mapped && local.capacity == 475000
+    assert usable_input(local) == 1000000
+    let verified = policy("gpt-5.5", c)
+    assert verified.capacity == 258400 && usable_input(verified) == 233824
+    assert fits(verified, 233824) && !fits(verified, 233825)
+    c.session.set_context(.Mode, 1)
+    assert !automatic(policy("gpt-5.5", c)) && !fits(policy("gpt-5.5", c), 233825)
+    c.session.set_context(.Reserve, 250000)
+    c.session.set_context(.Safety, 20000)
+    assert !valid_policy(policy("gpt-5.5", c))
+}

@@ -1,0 +1,56 @@
+namespace magi.app
+
+/// Offline release probe. No filesystem, login, or network input.
+pub fn context_probe() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    scope {
+        let worker = fork { counter.run() }
+        for n in [2u64, 40u64, 200u64] { sample_context(counter, n) }
+        counter.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    0
+}
+
+priv fn sample_context(counter: Counter, turns: u64) needs { std.sys.Stdio } {
+    let events: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+    for i in 0..turns {
+        events.push(.TurnStarted)
+        events.push(.Said { role: .User, text: "retain constraint $i" })
+        events.push(.Called { id: "item$i", name: "code_mode", args: "{}" })
+        events.push(.Returned { id: "item$i", output: "bulk 🩸 ".repeat(450), ok: true })
+        events.push(.Said { role: .Assistant, text: "decision $i" })
+        events.push(.Used { input: 10, cached: 6, output: 2 })
+        events.push(.TurnEnded { end: .Done })
+    }
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    let draft = "edit 🩸 ".repeat(4000)
+    let start = std.perf.now_ns()
+    let .Ok(t) = try magi_tokenizer.Tokenizer.new() else { return }
+    let init = std.perf.now_ns() - start
+    let cache = Counts {}
+    for i in 0..7 {
+        let text = "$draft$i"
+        let a = std.perf.now_ns()
+        let request = project(choice, "rules", "test", events, text)
+        let wire = request.body()
+        let b = std.perf.now_ns()
+        let full = t.count_ordinary(wire)
+        let c = std.perf.now_ns()
+        let cost = measure(mut cache, t, request, text, w)
+        let d = std.perf.now_ns()
+        let tail = tail_count(mut cache, t, text, request.trailer())
+        let e = std.perf.now_ns()
+        let decision = plan(counter, choice, "rules", "test", events, text, false, w)
+        let f = std.perf.now_ns()
+        let j = events.len()-4
+        let bulk = "bulk 🩸 ".repeat(450)
+        events[j] = .Returned { id: "item${turns-1}", output: "$bulk$i", ok: true }
+        let changed = measure(mut cache, t, project(choice, "rules", "test", events, text), text, w)
+        let g = std.perf.now_ns()
+        assert cost.ordinary == full && tail.ordinary > 0 && changed.ordinary > 0
+        std.sys.Stdio.eprintln("$turns $i $init ${b-a} ${c-b} ${d-c} ${e-d} ${f-e} ${g-f} $full ${decision.cost.next} ${cache.values.len()}")
+    }
+}

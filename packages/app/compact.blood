@@ -1,0 +1,49 @@
+namespace magi.app
+
+priv fn explain(decision: Plan) -> str {
+    match decision.reason {
+        .Original => "No useful safe reduction."
+        .Invalid => "Unmatched call or result. Check original history."
+        .Unavailable => "Tokenizer unavailable."
+        .Oversized => "Too large. Shorten input or rules, or use /new."
+        .Results => "Replace bulky successes in [0, ${decision.selected.cut}) with references."
+    }
+}
+
+priv fn view_ticket(desk: Desk, settings: Settings, rules: str, controls: magi.core.Controls) -> str {
+    fingerprint("${prefix_digest(desk.history)}:${controls.revision}:${std.json.encode(controls.session.context)}:${std.json.encode(settings)}:$rules")
+}
+
+priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.core.Controls, counter: Counter, ticket: str, restore: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let stale = "Context changed. Review /compact again."
+    let .Ok(settings) = try checked_settings(setup) else { return stale }
+    let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+    let rules = instructions(desk.cwd, setup.user_home, settings)
+    if ticket != view_ticket(desk, settings, rules, controls) { return stale }
+    let w = policy(choice.model, current_controls(settings, controls))
+    if !valid_policy(w) { return "Invalid policy. Review /context settings." }
+    let selected = View {}
+    if restore {
+        if retained(desk.history, desk.id, choice.model, w).cut == 0 { return "Already using original history." }
+    } else {
+        let result = plan(counter, choice, rules, desk.id, desk.history, "", true, w)
+        if result.reason != .Results { return explain(result) }
+        selected = result.selected
+    }
+    let point = saved_view(desk.history, desk.id, choice.model, selected.cut, w)
+    let .Ok(current) = try checked_settings(setup) else { return stale }
+    if settings != current || instructions(desk.cwd, setup.user_home, current) != rules { return stale }
+    if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.switching || g.closing }) { return "Stopped. View unchanged." }
+    provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), desk.id)) } {
+        if (try magi.core.publish_view(mut desk.history, mut desk.pending, point, out)).is_err() {
+            tell(out, .Unsaved { text: "Unsaved context. /save retries storage only." })
+            return "View not confirmed."
+        }
+    }
+    if restore { "Original context restored. Capacity checked before sending." }
+    else { "Context reduced. Original history retained. /compact then R restores it." }
+}
+
+priv fn same_rules(setup: Setup, settings: Settings, rules: str) -> bool needs { std.sys.Fs } {
+    instructions(setup.cwd, setup.user_home, settings) == rules
+}

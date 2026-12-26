@@ -1,0 +1,18 @@
+namespace magi.app
+
+test "draft projection matches durable request including raw groups and rejected prompts" {
+    let events: Vec<magi.core.Event> = [
+        .TurnStarted, .Said { role: .User, text: "excluded" }, .TurnEnded { end: .Cancelled },
+        .TurnStarted, .Said { role: .User, text: "keep" }, .Kept { json: "{  }" },
+        .Called { id: "one", name: "code_mode", args: "{}" }, .Called { id: "two", name: "code_mode", args: "{}" },
+        .Returned { id: "one", output: "denied", ok: false }, .Returned { id: "two", output: "ok", ok: true },
+        .TurnEnded { end: .Done }
+    ]
+    let c = Choice { effort: "high" }
+    let preview = project(c, "rules", "test", events, "🩸")
+    events.push(.TurnStarted)
+    events.push(.Said { role: .User, text: "🩸" })
+    let sent = project(c, "rules", "test", events, "")
+    assert preview.body() == sent.body() && preview.items.len() == 7
+    assert !preview.body().contains("excluded") && preview.body().contains("{  }")
+}

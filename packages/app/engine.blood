@@ -21,6 +21,8 @@ priv struct Gate {
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
     priv grants: Vec<str> = []
+    priv preview: Option<Preview> = .None
+    priv epoch: u64 = 1
 }
 
 /// The connection between a front end and the engine task. Its fields make it linear, so it must be
@@ -67,6 +69,11 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
+    // Do not let a notification queued before a command consume its successor's draft.
+    if !(command is .Preview { .. }) {
+        e.gate.with_mutex { mut g => g.epoch += 1; g.preview = .None }
+    }
+    if command is .Compact { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let _ = e.commands.send(command.clone())
@@ -220,6 +227,18 @@ pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.S
 
 /// Runs commands until `close`. It holds the task that calls it.
 pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    scope {
+        let actor = fork { counter.run() }
+        let saved = e.work(setup, out, counter)
+        counter.close()
+        std.tasks.Task.join_ok(move actor)
+        saved
+    }
+}
+
+priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, counter: Counter) -> bool needs { Machine } {
     if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
@@ -241,13 +260,41 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     if !setup.client.allow_loopback && !codex.live_ready() { tell(out, .Problem { text: codex.Failure.Unavailable.text() }) }
     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
+    let watching: Option<Preview> = .None
+    let previous = ""
+    let warm: Option<Warm> = .None
     loop {
-        let .Ok(command) = try e.commands.recv() else { break }
+        let command = match e.commands.recv_timeout(if watching.is_some() { 2_000_000_000 } else { 3_600_000_000_000 }) {
+            .Ok(cmd) => cmd
+            .Err(.Closed) => break
+            .Err(.Timeout) => Command.Preview { epoch: 0 }
+        }
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
         }
+        if !(command is .Preview { .. }) { warm = .None; watching = .None }
         match command {
+            .Preview { epoch } => {
+                let incoming = e.gate.with_mutex { mut g =>
+                    if epoch != g.epoch { Option<Preview>.None } else { std.mem.take(mut g.preview) }
+                }
+                if epoch != 0 && incoming.is_none() { continue }
+                if incoming.is_some() { watching = move incoming; previous = "" }
+                let .Some(work) = watching else { continue }
+                if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
+                show_context(setup, desk, controls, counter, work, mut previous, mut warm, out)
+                if !work.watch { watching = .None }
+            }
+            .Compact { ticket, restore } => {
+                let .Some(source) = e.begin() else { continue }
+                defer std.tasks.CancelSource.close(move source)
+                let message = if lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
+                    else { compact(e, setup, mut desk, controls, counter, ticket, restore, source.token(), out) }
+                e.rest()
+                tell(out, .Problem { text: message })
+                watching = .None
+            }
             .Send { text } => {
                 let .Some(source) = e.begin() else { tell(out, .Rejected { prompt: text.clone() }); continue }
                 defer std.tasks.CancelSource.close(move source)
@@ -296,7 +343,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: message })
                     continue
                 }
-                e.turn(setup, choice, settings, controls, mut desk, text, source.token(), out)
+                e.turn(setup, choice, settings, controls, counter, mut desk, text, source.token(), out)
                 e.rest()
                 report_account(setup.client, out)
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
@@ -305,7 +352,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command)
-                if section != .Budgets { tell(out, .Grants { list: [] }) }
+                if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
             .New | .Open { .. } | .Save | .Abandon => {
@@ -401,6 +448,10 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let next = settings.clone()
                 next.model = wanted.model.clone()
                 next.effort = wanted.effort.clone()
+                if !valid_scopes(wanted.model, settings, controls) {
+                    tell(out, .Problem { text: "Invalid context limits for that model. Review /context settings." })
+                    continue
+                }
                 if (try save_settings(setup, settings, mut next)) is .Err(_) {
                     tell(out, .Problem { text: CONFLICT.clone() })
                     continue
@@ -474,7 +525,7 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
     }
 }
 
-priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     e.gate.with_mutex { mut g =>
         g.isolated = controls.execution().0 == .Isolated
         if g.isolated && g.switching { g.source.cancel() }
@@ -498,12 +549,14 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 }
             }
         }
+        let snapshot = setup.clone()
+        snapshot.cwd = desk.cwd.clone()
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter, e, .Some(snapshot), controls.clone())
         } {
             desk.execute(text, mut meter, cancel, out)
         }
@@ -561,4 +614,41 @@ priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<
 /// Only for the browser handoff, never for a service request or redirect.
 pub shareable extern service Browser {
     fn authorize(url: [u8]) = "magi_open_authorization"
+}
+
+test "compact stop and workspace switch invalidate pending publication" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    engine.send(.Compact { ticket: "test", restore: false })
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    engine.send(.New)
+    assert engine.gate.with_mutex({ mut g => g.switching })
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let setup = Setup { home: "/state", cwd: "/repo", client: codex.Client { store: "/state/auth.json" } }
+        let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+        for i in 0..4 {
+            history.push(.TurnStarted)
+            history.push(.Called { id: "call$i", name: "code_mode", args: "{}" })
+            history.push(.Returned { id: "call$i", output: "bulk".repeat(900), ok: true })
+            history.push(.TurnEnded { end: .Done })
+        }
+        let desk = Desk { history, id: "test", cwd: "/repo", saved: true }
+        let controls = magi.core.Controls {}
+        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        // A late, otherwise useful result must not reach Journal.
+        let counter = Counter { jobs: std.sync.Channel.new(3), results: std.sync.Channel.new(3) }
+        defer Counter.release(move counter)
+        for n in [8000u64, 4000u64] {
+            assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
+        }
+        assert compact(engine, setup, mut desk, controls, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."
+        assert desk.history.len() == 17 && desk.pending.is_empty() && ch.try_recv().is_err()
+    }
+    engine.send(.Stop)
+    assert source.is_cancelled()
 }

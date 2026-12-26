@@ -1,0 +1,170 @@
+namespace magi.app
+
+@derive(Copy, Eq)
+priv struct View { cut: u64 = 0, minimum: u64 = 2048 }
+
+/// Prefix ends after a closed turn; keep the configured recent turns and
+/// everything newer. Refuse cuts across incomplete or misordered groups.
+priv fn coherent(history: [magi.core.Event]) -> bool {
+    let calls: Vec<str> = []
+    let next: u64 = 0
+    let seen: Map<str, bool> = Map.new()
+    for event in history {
+        match event {
+            .Called { id, .. } => {
+                if id.is_empty() || seen.get_cloned(id).is_some() { return false }
+                seen.insert(id.clone(), true)
+                calls.push(id.clone())
+            }
+            .Returned { id, .. } => {
+                if next >= calls.len() || calls[next] != id { return false }
+                next += 1
+            }
+            // IDs may be reused by independent responses, never while pending.
+            .TurnStarted | .TurnEnded { .. } => {
+                if next != calls.len() { return false }
+                seen.clear()
+            }
+            _ => {}
+        }
+    }
+    next == calls.len()
+}
+
+priv fn eligible(history: [magi.core.Event]) -> u64 { protected_cut(history, 3) }
+
+priv fn protected_cut(history: [magi.core.Event], recent: u64) -> u64 {
+    let closed: Vec<u64> = []
+    let running = false
+    for i in 0..history.len() {
+        match history[i] {
+            .TurnStarted => { if running { return 0 }; running = true }
+            .TurnEnded { .. } => { if !running { return 0 }; running = false; closed.push(i + 1) }
+            _ => {}
+        }
+    }
+    if closed.len() <= recent || !coherent(history) { return 0 }
+    closed[closed.len() - recent - 1]
+}
+
+/// Do not abstract an interrupted, unsuccessful or unresolved effect.
+priv fn reducible(history: [magi.core.Event], index: u64) -> bool {
+    let i = index
+    while i < history.len() {
+        match history[i] {
+            .ToolOutcome { status, .. } => if status != .Completed { return false }
+            .Returned { ok: false, .. } => return false
+            .TurnEnded { end } => return end == .Done
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn omitted(index: u64, text: str) -> str {
+    // Never splice a partial JSON value. Preserve provenance, not authority.
+    "{\"context_omission\":\"Historical successful tool result. Original retained locally. Inspect before relying on it.\",\"source_event\":$index,\"original_bytes\":${text.len()}}"
+}
+
+priv fn prefix_digest(history: [magi.core.Event]) -> str {
+    let hash = std.hash.Blake3.new()
+    for event in history { hash.update(std.json.encode(event)); hash.update("\n") }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn checkpoint(history: [magi.core.Event], session: str, model: str, cut: u64, summarize: bool) -> magi.core.Checkpoint {
+    magi.core.Checkpoint { version: 1, session: session.clone(), model: model.clone(), prefix: history.len(), digest: prefix_digest(history), cut, summarize }
+}
+
+priv fn active_view(history: [magi.core.Event], session: str, model: str) -> View {
+    retained(history, session, model, window_for(model))
+}
+
+priv fn retention_digest(prefix: str, cut: u64, w: Window) -> str {
+    fingerprint("v2:$prefix:$cut:${w.recent}:${w.minimum}")
+}
+
+priv fn saved_view(history: [magi.core.Event], session: str, model: str, cut: u64, w: Window) -> magi.core.Checkpoint {
+    let point = checkpoint(history, session, model, cut, false)
+    if cut > 0 {
+        point.version = 2
+        point.digest = retention_digest(point.digest, cut, w)
+    }
+    point
+}
+
+priv fn retained(history: [magi.core.Event], session: str, model: str, w: Window) -> View {
+    if w.preserve { return View {} }
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        let .Checkpoint { point } = history[i] else { continue }
+        if point.summarize || point.prefix != i || point.session != session || i == 0 { continue }
+        if !(history[0] is .Opened { id, .. } && id == session) { continue }
+        if point.cut != 0 && point.model != model { continue }
+        if point.version == 1 {
+            if point.digest != prefix_digest(history[..i]) { continue }
+            if point.cut == 0 { return View {} }
+            if w.recent == 3 && w.minimum == 2048 && point.cut == eligible(history[..i]) { return View { cut: point.cut } }
+        } else if point.version == 2 && point.cut > 0 && point.cut <= i && history[point.cut-1] is .TurnEnded { .. } {
+            if point.digest != retention_digest(prefix_digest(history[..i]), point.cut, w) { continue }
+            if point.cut <= protected_cut(history[..i], w.recent) { return View { cut: point.cut, minimum: w.minimum } }
+        }
+    }
+    View {}
+}
+
+priv fn fits(w: Window, n: u64) -> bool { usable_input(w) == 0 || n <= usable_input(w) }
+
+@derive(Copy, Eq)
+priv enum Reason { Original, Results, Oversized, Invalid, Unavailable }
+
+priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
+
+priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window) -> Plan {
+    let current = retained(history, session, choice.model, w)
+    let request = projection(choice, rules, session, history, draft, current)
+    let before = estimate(counter, move request, draft, w)
+    let answer = Plan { selected: current, before: before.clone(), cost: before.clone(), reason: .Original }
+    if !coherent(history) { answer.reason = .Invalid; return answer }
+    if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
+    let room = usable_input(w)
+    if !manual && (!automatic(w) || before.next < room * w.trigger / 100) {
+        if !fits(w, before.next) { answer.reason = .Oversized }
+        return answer
+    }
+    if w.preserve { return answer }
+    let cut = protected_cut(history, w.recent)
+    if cut > current.cut {
+        let selected = View { cut, minimum: w.minimum }
+        let smaller = projection(choice, rules, session, history, draft, selected)
+        let cost = estimate(counter, move smaller, draft, w)
+        if cost.quality != .Unavailable && cost.bytes < before.bytes && cost.next.saturating_add(32) < before.next {
+            answer.cost = cost.clone()
+            answer.selected = selected
+            answer.reason = .Results
+            // When the maximum cut beats target, keep as many complete turns
+            // as bounded search permits. Every accepted candidate is recounted.
+            if !manual && cost.next <= room * w.target / 100 {
+                let low = current.cut
+                let high = cut
+                for _ in 0..8 {
+                    let mid = low + (high - low) / 2
+                    while mid > low && !(history[mid-1] is .TurnEnded { .. }) { mid -= 1 }
+                    if mid <= low { break }
+                    let option = View { cut: mid, minimum: w.minimum }
+                    let body = projection(choice, rules, session, history, draft, option)
+                    let sample = estimate(counter, move body, draft, w)
+                    if sample.quality != .Unavailable && sample.bytes < before.bytes && sample.next.saturating_add(32) < before.next && sample.next <= room * w.target / 100 {
+                        answer.cost = sample
+                        answer.selected = option
+                        high = mid
+                    } else { low = mid }
+                }
+            }
+        }
+    }
+    if !manual && !fits(w, answer.cost.next) { answer.reason = .Oversized }
+    answer
+}

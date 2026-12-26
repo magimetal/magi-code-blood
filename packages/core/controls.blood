@@ -55,6 +55,7 @@ pub struct Overrides {
     pub execution: Option<Execution> = .None
     pub permissions: Vec<Permission> = []
     pub budgets: Vec<Budget> = []
+    pub context: Vec<ContextValue> = []
 }
 
 pub fn Overrides.valid(o: Overrides) -> bool {
@@ -67,6 +68,11 @@ pub fn Overrides.valid(o: Overrides) -> bool {
     for b in o.budgets {
         if seen.contains(b.key) || b.value == 0 || b.value > b.key.maximum() { return false }
         seen.push(b.key)
+    }
+    let fields: Vec<ContextKey> = []
+    for entry in o.context {
+        if fields.contains(entry.key) || !entry.key.accepts(entry.value) { return false }
+        fields.push(entry.key)
     }
     true
 }

@@ -9,6 +9,7 @@ pub enum Failure {
     Timeout,
     Limit,
     Quota,
+    ContextFull,
     /// There is no usable sign-in. The user must sign in again.
     SignedOut,
     AccountChanged,
@@ -37,6 +38,7 @@ pub fn Failure.text(f: Failure) -> str {
         .Timeout => "Provider timeout. Check network and retry."
         .Limit => "Provider response exceeds size limit."
         .Quota => "Account usage limit reached. Check subscription."
+        .ContextFull => "Provider context full. Review /compact, shorten input or start /new."
         .Refused { status: 401, .. } => "Authentication refused. Use /login."
         .Refused { status, .. } => "Codex refused request ($status)."
         .Network { .. } => "Connection failed. Check network."

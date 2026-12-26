@@ -20,6 +20,7 @@ pub struct SettingsPanel {
     priv dirs: Option<Vec<str>> = .None
     priv saving: bool = false
     pub section: Section = .Skills
+    priv model: str = DEFAULT_MODEL
     priv active: magi.core.Controls = magi.core.Controls {}
     priv preview: magi.core.Controls = magi.core.Controls {}
     priv index: u64 = 0
@@ -64,8 +65,10 @@ pub struct Stage {
     pub input: tui.TextInputState
     pub slash: SlashPicker = SlashPicker {}
     pub settings: SettingsPanel
-    priv rejected: Vec<str> = []
+    priv rejected: Vec<(str, str)> = []
+    priv recovered: Map<str, u64> = Map.new()
     priv review: Option<magi.core.Proposal> = .None
+    priv dirty: bool = true
     priv page: u64 = 0
 }
 
@@ -75,7 +78,14 @@ pub fn Stage.new(seed: u64, drips: u64) -> Stage {
 
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
+    if beat is .Signal { signal } {
+        match signal {
+            .Fact { .. } | .Destination { .. } | .Switched { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
+            _ => {}
+        }
+    }
     match beat {
+        .Signal { signal: .Using { model, .. } } => { s.settings.model = model.clone(); s.scene.hear(beat) }
         .Signal { signal: .Review { proposal } } => { s.review = .Some(proposal.clone()); s.page = 0 }
         .Signal { signal: .Dismiss { id } } => if id == s.review_id() { s.review = .None }
         .Signal { signal: .Grants { list } } => s.settings.grants = list.clone()
@@ -91,8 +101,14 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
                 s.settings.open(s.scene.section, s.scene.profile)
             }
         }
+        .Signal { signal: .Recover { session, turn, prompt } } => {
+            if session != s.scene.state.id { return }
+            if s.recovered.get_cloned(session) is .Some(last) && last >= turn { return }
+            s.recovered.insert(session.clone(), turn)
+            s.rejected.push((session.clone(), prompt.clone()))
+        }
         .Signal { signal: .Rejected { prompt } } => {
-            s.rejected.push(prompt.clone())
+            s.rejected.push((s.scene.state.id.clone(), prompt.clone()))
             s.scene.hear(beat)
         }
         .Signal { signal: .SkillDirs { dirs, saved } } => {
@@ -133,7 +149,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             'p' if ctrl => .Preset
             'x' if ctrl => .Revoke
             'n' if ctrl => .Grant
-            ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets => {
+            ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets || (s.settings.section == .Context && s.settings.index != 0 && s.settings.index != 7) => {
                 let text = s.settings.number ?? ""
                 s.settings.number = .Some(text[..text.len().saturating_sub(1)].clone())
                 s.settings.confirm = false
@@ -170,6 +186,12 @@ priv fn Stage.refresh_slash(mut s: Stage) {
     // Leading whitespace is fine, as in read_entry, but trailing whitespace starts arguments.
     if !prefix.starts_with("/") || !text.ends_with(prefix) { return }
     s.slash.start = text.len() - prefix.len()
+    if prefix.starts_with("/context ") {
+        if prefix != "/context settings" && "/context settings".starts_with(prefix) {
+            s.slash.matches.push(Help { name: "/context settings", about: "edit policy" })
+        }
+        return
+    }
     if prefix.starts_with("/execution ") {
         for option in ["direct", "isolated", "status", "reset"] {
             let name = "/execution $option"
@@ -191,6 +213,23 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+    if s.scene.picking == .Context && s.review.is_none() {
+        if code == ui.tokens.KEY_ESCAPE { s.scene.picking = .Nothing; s.invalidate_context(); return .Stay }
+        if code == ui.tokens.KEY_UP || code == ui.tokens.KEY_DOWN { s.scene.move_pick(code == ui.tokens.KEY_DOWN); return .Stay }
+        if s.scene.compact && !s.scene.ticket.is_empty() && (code == ui.tokens.KEY_ENTER || code == 'r' || code == 'R') {
+            engine.send(.Compact { ticket: s.scene.ticket.clone(), restore: code != ui.tokens.KEY_ENTER })
+            s.scene.picking = .Nothing
+            s.invalidate_context()
+        }
+        return .Stay
+    }
+    s.invalidate_context()
+    if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
+        s.scene.picking = .Context
+        s.scene.compact = false
+        s.scene.picked = 0
+        return .Stay
+    }
     if s.review.is_some() {
         let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
         let action: Control = match code {
@@ -272,8 +311,13 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
             let line = s.input.text()
             if line.trim_view() == "/restore" {
                 s.input.clear()
-                if s.rejected.try_remove(0) is .Some(prompt) { s.write(prompt) }
-                else { s.scene.state.receive(.Problem { text: "No unsent prompts." }) }
+                for i in 0..s.rejected.len() {
+                    // An unsaved opening has no ID until its first successful repair.
+                    if !s.rejected[i].0.is_empty() && s.rejected[i].0 != s.scene.state.id { continue }
+                    if s.rejected.try_remove(i) is .Some(pair) { s.write(pair.1) }
+                    return .Stay
+                }
+                s.scene.state.receive(.Problem { text: "No unsent or refused prompts in this session." })
                 return .Stay
             }
             let next = s.scene.submit(line, engine)
@@ -293,9 +337,36 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
 
 /// Puts typed or pasted text at the caret. An open list takes no text.
 pub fn Stage.write(mut s: Stage, text: str) {
+    s.invalidate_context()
     if s.review.is_some() { return }
     if s.scene.picking == .Settings {
         if s.settings.section != .Skills { s.settings.type_number(text); return }
         if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.error = "" }
     } else if s.scene.picking == .Nothing && s.input.paste(text) { s.refresh_slash() }
+}
+
+test "submitted refusal recovery stays FIFO by session across replay and switching" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("new draft")
+    for turn in [1u64, 1u64, 5u64] {
+        s.hear(.Signal { signal: .Recover { session: "A", turn, prompt: "edit $turn" } })
+    }
+    assert s.input.text() == "new draft" && s.rejected.len() == 2
+    s.input.clear()
+    s.scene.state.id = "B"
+    s.write("/restore ")
+    let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert s.input.is_empty()
+    s.scene.state.id = "A"
+    for n in [1u64, 5u64] {
+        s.write("/restore ")
+        let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert s.input.text() == "edit $n"
+        s.input.clear()
+        s.hear(.Signal { signal: .Recover { session: "A", turn: n, prompt: "duplicate" } })
+    }
+    assert s.rejected.is_empty() && engine.commands.try_recv().is_err()
 }

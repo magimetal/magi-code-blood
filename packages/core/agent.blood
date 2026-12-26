@@ -4,7 +4,11 @@ namespace magi.core
 @derive(Eq, Show)
 pub enum ModelError {
     Cancelled,
+    Oversized,
+    ContextFull,
     Failed { message: str },
+    /// No provider request yet. Acknowledge the new view first.
+    Prepare { point: Checkpoint },
 }
 
 @derive(Eq, Show)
@@ -40,6 +44,10 @@ priv fn record(mut history: Vec<Event>, mut pending: Vec<Event>, move event: Eve
     // A closed front end does not stop the turn from being saved.
     let _ = out.send(.Fact { event: event.clone() })
     history.push(move event)
+}
+
+pub fn publish_view(mut history: Vec<Event>, mut pending: Vec<Event>, point: Checkpoint, out: std.sync.Sink<Signal>) needs { Journal } fails { SaveError } {
+    record(mut history, mut pending, .Checkpoint { point: point.clone() }, out)?
 }
 
 /// Results for calls that have none. Providers refuse a history with an unanswered call.
@@ -97,13 +105,34 @@ priv fn steps(
     out: std.sync.Sink<Signal>,
     mut meter: Meter,
 ) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
+    let turn = history.len()
     record(mut history, mut pending, .TurnStarted, out)?
     record(mut history, mut pending, .Said { role: .User, text: prompt.clone() }, out)?
     let maximum = meter.controls.limit(.Steps).0
-    for _ in 0..maximum {
+    for step in 0..maximum {
         if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         if cancel.is_cancelled() { return .Cancelled }
-        let reply = match (try Model.reply(history, cancel, out)) {
+        let answer = try Model.reply(history, cancel, out)
+        if answer is .Err(.Prepare { point }) {
+            if cancel.is_cancelled() { return .Cancelled }
+            publish_view(mut history, mut pending, point, out)?
+            if cancel.is_cancelled() { return .Cancelled }
+            answer = try Model.reply(history, cancel, out)
+        }
+        let refused = answer is .Err(.ContextFull)
+        let reply = match move answer {
+            .Err(.Oversized) | .Err(.ContextFull) => {
+                if step == 0 {
+                    if history[0] is .Opened { id, .. } {
+                        let _ = out.send(.Recover { session: id.clone(), turn, prompt: prompt.clone() })
+                    }
+                    if refused { return .Failed { message: "Provider context full. Submitted but refused. Use /restore to edit or /compact to review." } }
+                    return .Failed { message: "Input too large. Use /restore to shorten it, reduce rules or use /new." }
+                }
+                if refused { return .Failed { message: "Provider context full after tool work. Check effects before continuing. Do not repeat completed actions." } }
+                return .Failed { message: "Input too large after tool work. Check completed effects before continuing with /new." }
+            }
+            .Err(.Prepare { .. }) => return .Failed { message: "Context changed. Review /context before retrying." }
             .Ok(events) => events
             .Err(.Cancelled) => return .Cancelled
             .Err(.Failed { message }) => return .Failed { message }

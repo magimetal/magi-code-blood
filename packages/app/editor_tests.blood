@@ -98,3 +98,23 @@ test "approval is modal, escaped, paged and never consumes the prompt" {
     s.hear(.Signal { signal: .Dismiss { id: 5 } })
     assert s.review_id() == 0 && s.input.text() == "draft"
 }
+
+test "context shortcut opens scoped edits without applying pasted settings" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.write("/context settings ")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    assert s.scene.picking == .Settings && s.settings.scope == .Session
+    assert e.commands.try_recv().is_err()
+    s.control(e, .Change, 0)
+    s.control(e, .Change, 0)
+    s.control(e, .Apply, 0)
+    assert !s.settings.confirm && !s.settings.saving
+    s.control(e, .Next, 0)
+    s.write("30000")
+    s.control(e, .Apply, 0)
+    assert s.settings.confirm && e.commands.try_recv().is_err()
+    s.control(e, .Apply, 0)
+    assert s.settings.saving && e.commands.try_recv() is .Ok(.Configure { scope: .Session, .. })
+}

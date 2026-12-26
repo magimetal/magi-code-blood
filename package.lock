@@ -36,6 +36,15 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "magi_tokenizer"
+      url: "https://github.com/magimetal/magi-tokenizer.git"
+      version: "0.2.0"
+      ref: "refs/tags/blood-v0.2.0"
+      commit: "bab9fafb1ffb8ec37def9616e9f391f4937727d3"
+      hash: "blake3:5dff2fe273066d3d9fbb01a1e4dcc80877a60828e9a5a853d6275b31e1698d66"
+      path: "blood"
+    }
+    LockedDep {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

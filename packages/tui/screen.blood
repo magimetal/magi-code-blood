@@ -82,8 +82,9 @@ priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width
         v.text_untrusted("[${scene.mode}] ${scene.whisper()}", .{ foreground: ink(magi.app.BONE), width: .Fill })
         if scene.waiting > 0 && t.running { v.text("${scene.waiting} waiting", .{ foreground: ink(magi.app.GOLD) }) }
         // A narrow terminal keeps the words and drops the numbers.
-        if width >= 72 {
-            v.text_untrusted(scene.prompt_status(), .{ foreground: ink(magi.app.ASH) })
+        let status = scene.status_for(width)
+        if !status.is_empty() {
+            v.text_untrusted(status, .{ foreground: ink(magi.app.ASH) })
         }
     }
 }
@@ -227,4 +228,15 @@ priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal
         }
         _ => .None
     }
+}
+
+test "terminal Enter restores a refused prompt for editing only" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    stage.scene.state.id = "fixture"
+    stage.hear(.Signal { signal: .Recover { session: "fixture", turn: 1, prompt: "revise 🩸" } })
+    stage.write("/restore ")
+    let _ = on_event(mut stage, engine, .Key { code: ui.tokens.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, [])
+    assert stage.input.text() == "revise 🩸"
 }

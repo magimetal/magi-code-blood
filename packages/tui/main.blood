@@ -38,9 +38,10 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
             { mut s, move beat =>
                 if beat is .Click { action, id } { s.stage.control(engine, action, id) }
                 else { s.stage.hear(beat) }
+                s.stage.update_context(engine)
                 .Redraw
             },
-            { mut s, event, raw => on_event(mut s.stage, engine, event, raw) },
+            { mut s, event, raw => let result = on_event(mut s.stage, engine, event, raw); s.stage.update_context(engine); result },
         )
         engine.close()
         let saved = std.tasks.Task.join_ok(move worker)

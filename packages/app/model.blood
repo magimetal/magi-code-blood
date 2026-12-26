@@ -18,21 +18,36 @@ priv fn refusal(offers: [magi.core.Offer], wanted: Choice) -> Option<str> {
 
 /// Turns the history into what the provider reads.
 priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
+    selected_items(history, View {})
+}
+
+priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex.Item> {
     let items: Vec<codex.Item> = []
+    let reduce = false
     for i in 0..history.len() {
         let event = history[i]
         match event {
+            .TurnStarted => reduce = i < view_plan.cut && reducible(history, i)
+            .TurnEnded { .. } => reduce = false
             .Said { role: .User, text } => {
                 // A closed prompt-only turn has no accepted reply. Keep it on disk,
                 // never as an instruction for the next request. The live prompt has no end.
-                if i + 1 < history.len() && history[i + 1] is .TurnEnded { end } && end != .Done { continue }
+                let after = i + 1
+                while after < history.len() && history[after] is .Checkpoint { .. } { after += 1 }
+                if after < history.len() && history[after] is .TurnEnded { end } && end != .Done { continue }
                 items.push(.User { text: text.clone() })
             }
             .Said { role: .Assistant, text } => items.push(.Assistant { text: text.clone() })
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
-            .Returned { id, output, .. } => items.push(.Output { id: id.clone(), text: output.clone() })
-            .Opened { .. } | .TurnStarted | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } | .TurnEnded { .. } => {}
+            .Returned { id, output, ok } => {
+                let text = if reduce && ok && output.len() > view_plan.minimum {
+                    omitted(i, output)
+                } else { output.clone() }
+                items.push(.Output { id: id.clone(), text })
+            }
+            .Checkpoint { .. } => {}
+            .Opened { .. } | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } => {}
         }
     }
     items
@@ -60,16 +75,43 @@ priv fn tool_list() -> str {
 }
 
 /// Answers with a ChatGPT subscription.
-pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+/// Both previews and persisted turns enter here. A draft has no journal record.
+priv fn project(choice: Choice, rules: str, thread: str, history: [magi.core.Event], draft: str) -> codex.Request {
+    projection(choice, rules, thread, history, draft, active_view(history, thread, choice.model))
+}
+
+priv fn projection(choice: Choice, rules: str, thread: str, history: [magi.core.Event], draft: str, selected: View) -> codex.Request {
+    let items = selected_items(history, selected)
+    if !draft.is_empty() { items.push(.User { text: draft.clone() }) }
+    codex.Request { model: choice.model.clone(), effort: choice.effort.clone(), instructions: rules.clone(),
+        thread: thread.clone(), items, tools: tool_list() }
+}
+
+pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<Setup>, controls: magi.core.Controls): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
-        let request = codex.Request {
-            model: choice.model.clone(),
-            effort: choice.effort.clone(),
-            instructions: instructions.clone(),
-            thread: thread.clone(),
-            items: to_items(history),
-            tools: tool_list(),
+        let w = policy(choice.model, controls)
+        if !valid_policy(w) { fail magi.core.ModelError.Failed { message: "Invalid context policy. Review /context settings." } }
+        let decision = plan(counter, choice, instructions, thread, history, "", false, w)
+        if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+        match decision.reason {
+            .Invalid => fail magi.core.ModelError.Failed { message: "Incomplete or mismatched tool history. Check session before sending." }
+            .Oversized => fail magi.core.ModelError.Oversized
+            .Unavailable => if usable_input(w) > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
+            .Results => {
+                let point = saved_view(history, thread, choice.model, decision.selected.cut, w)
+                if source is .Some(setup) {
+                    let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
+                    if current.model != choice.model || current.effort != choice.effort ||
+                        policy(current.model, current_controls(current, controls)) != w ||
+                        !same_rules(setup, current, instructions) || engine.gate.with_mutex({ mut g => g.switching || g.closing }) {
+                        fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
+                    }
+                }
+                fail magi.core.ModelError.Prepare { point }
+            }
+            .Original => {}
         }
+        let request = projection(choice, instructions, thread, history, "", decision.selected)
         let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
             let flow: magi.core.Flow = match update {
                 .Text { delta } => .Text { delta: delta.clone() }
@@ -81,6 +123,7 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
         match got {
             .Ok(answer) => to_events(answer)
             .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
+            .Err(.ContextFull) => fail magi.core.ModelError.ContextFull
             .Err(.SignedOut) => fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." }
             .Err(e) => fail magi.core.ModelError.Failed { message: e.text() }
         }

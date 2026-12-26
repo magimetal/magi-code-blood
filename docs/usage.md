@@ -25,9 +25,41 @@ You can send more prompts while a turn runs. They wait in order. Esc stops the r
 
 Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
 
-When there’s room, the prompt status shows the model, reasoning effort, cache percentage, and token counts: `gpt-6.2-sol (high) 75% cache, 4906 in, 20 out`. The cache percentage and `in` count are for the latest completed model request; `out` is the total for the session. A new session shows `0% cache, 0 in, 0 out`.
+When space permits, status shows model, effort, next input and measured usage. `75% cache, 4906 in, 20 out` means 75% of the last completed request's input was cached, not 75% of the context window. Output here is cumulative for the session. Before the first reply these counters start at zero.
 
 In the desktop app, Command-V pastes. Command-C copies the last answer, or the sign-in address during a sign-in.
+
+## Inspect and reduce context
+
+Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without submitting it. Use Up/Down to scroll, Esc to close. If a completion list is open, Enter first completes the command. Queued or running requests must settle before a new estimate appears.
+
+- `~… next` estimates input, not cost. The panel separates wire bytes and ordinary tokens from provider usage. Component counts use separate boundaries; do not add them. Cached tokens still occupy space. Last-turn totals count all accepted steps against turn budgets, not the context limit.
+- `context ?` on default `gpt-6.2-sol` means no verified encoding. Unknown encoding or capacity → no automatic reduction under Verified only. Manual preview still works. Opaque records add uncertainty. Tokenizer unavailable → no reduction; dispatch stops if an input limit needs checking. [Model evidence and limits](context.md).
+- Verified only reserves 16,384 reply tokens and 8,192 safety tokens from known effective capacity. At 90% of remaining input, try to reach 75%. The app checks each model step. Off stops automatic reduction, not verified size checks. Execution budgets do not increase capacity.
+
+### Change context settings
+
+Use `/context settings` or Tab to Context in `/settings`. Start at Session. Ctrl-L changes scope. Each field inherits independently: Session → Workspace → Global → Default. Rows show pending override → effective value and source. Global and trusted Workspace overrides persist in private app settings. Session overrides expire on departure or restart. Failed switches keep them.
+
+Up/Down selects a field. Right cycles a choice or edits a number. Type digits; Backspace corrects them. Left inherits one field. Ctrl-R resets this section at this scope. Check limits and inherited values before pressing Ctrl-S twice. Esc cancels. If a save conflicts, refresh saved preferences before trying again. Context edits do not change execution permissions or usage. A turn uses its starting policy.
+
+To opt in on the default model, select Local and enter a local input ceiling (for example, 30,000). `local ~` uses ordinary o200k_base tokens for request JSON plus framing allowances. The ceiling is the final input budget. Reply and safety reserves are not subtracted again. A known comparable provider budget still caps it. Local percentages are **not** provider occupancy or a fit guarantee.
+
+| Field | Allowed values |
+| --- | --- |
+| Auto / Local input tokens | Verified only, Off, Local / unset or 1–1,000,000; required for Local |
+| Trigger / target | 1–100% each; target below trigger |
+| Reply / safety | 1–250,000 tokens each; combined below known effective capacity |
+| Recent turns | 1–1,000 closed turns (default 3), plus active work |
+| Old results / Above bytes | References (default) or Preserve all / 1–16,777,216 bytes; strictly above 2,048 by default |
+
+**Before using an existing session:** older binaries cannot read a session after its first checkpoint, including an automatic one. Keep a protected backup if you need to go back. Compaction does not delete local data. Tool results, user input and usage remain in the session file.
+
+Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels. Enter applies the proposed view; R restores the original view. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
+
+To keep originals on the next request, set Off **before** restoring. Off alone keeps a compatible saved view. R on a reduced view appends a restore for all models in this session. R on an original view does nothing. Preserve all bypasses reductions. Changing protected turns or minimum bytes excludes incompatible checkpoints. Returning to old settings can reactivate a matching view. If originals exceed a limit, shorten input, review compaction or use `/new`.
+
+Local size rejection before dispatch → prompt not sent. Provider context refusal → prompt already submitted. In either case, if no model step succeeded, use `/restore` to edit the oldest available prompt for this session. Existing typing stays intact. Recovery is in memory. Check the text and press Enter to submit it yourself. Failed prompt-only turns stay in local history, not future requests. After tool work, inspect effects before continuing. No automatic retry or whole-task recovery then. On a storage failure, `/save` retries storage only. Review a changed preview before applying again.
 
 ## Choose the model
 
@@ -94,7 +126,7 @@ Open `/settings` to edit **Additional skill directories**. Enter adds a line. En
 
 ## Execution controls
 
-Use Tab in `/settings` to go from skill directories to Permissions, Budgets, Execution and back. Ctrl-, opens settings without replacing a draft. Use `/permissions`, `/budgets` or `/execution` to go directly there. Esc discards changes. Select scope before editing: Ctrl-L cycles Session (initial), Workspace and Global. Changing sections or scope discards unconfirmed field edits. Ctrl-S previews confirmation. Check scope, workspace and effective values, then press Ctrl-S again to apply. Desktop also accepts Command-S and clicks. Outside settings Ctrl-S still handles journal recovery or destination confirmation.
+Use Tab in `/settings` to go from skill directories to Permissions, Budgets, Execution, Context and back. Ctrl-, opens settings without replacing a draft. Use `/permissions`, `/budgets`, `/execution` or `/context settings` to go directly there. Esc discards changes. Select scope before editing: Ctrl-L cycles Session (initial), Workspace and Global. Changing sections or scope discards unconfirmed field edits. Ctrl-S previews confirmation. Check scope, workspace and effective values, then press Ctrl-S again to apply. Desktop also accepts Command-S and clicks. Outside settings Ctrl-S still handles journal recovery or destination confirmation.
 
 Each row shows selected override → effective value and source. Session overrides Workspace, then Global, then built-in defaults. Controls are independent. Left removes one override. Ctrl-R clears this section at this scope only. Review inherited access before confirming a reset. Session changes and grants expire on departure or restart; reopening the current ID keeps them. Global and explicitly trusted Workspace changes go only to application settings. Workspace keys include resolved path, device and file identity. Project files cannot grant permissions. A stale save fails. Reopen settings after restarting to retry. New turns and destination changes refresh saved preferences. A changed permission or execution policy rejects the first stale prompt: check /permissions and /execution, then /restore. Other windows’ budget edits apply next turn. Invalid or unreadable files block turns and saves: correct or restore settings first. Missing fields in legacy settings inherit defaults. Back up settings and journals before upgrading; older binaries do not understand new outcomes or coordinate writers.
 

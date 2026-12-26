@@ -156,6 +156,7 @@ pub fn main() -> u8 {
         let program = std.sys.Env.arg(1) ?? ""
         let code = std.sys.Env.arg(2) ?? ""
         if std.sys.Env.var("INTEGRITY_FIXTURE") != .Some("isolated") { return 2 }
+        if mode == "context-probe" { return magi.app.context_probe() }
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
         if mode == "protocol" || mode == "before" {
@@ -209,13 +210,18 @@ pub fn main() -> u8 {
                 return if passed && saved { 0 } else { 5 }
             }
         }
+        let direct = magi.app.Engine.new()
+        defer magi.app.Engine.release(move direct)
+        let counter = magi.app.Counter.new()
+        defer magi.app.Counter.release(move counter)
         scope {
+            let actor = fork { if !url.is_empty() { counter.run() } }
             let worker = fork {
                 provide { AllowFixture, magi.tools.CodeMode(std.sys.Fs.resolve(if mode == "outcome-isolated" { "project" } else { "." }) ?? "", program.clone(), "state") } {
                     if url.is_empty() {
                         provide { Script(code) } { exercise(mode, source, out) ?? false }
                     } else {
-                        provide { magi.app.Codex(client, magi.app.Choice {}, "test", "session") } {
+                        provide { magi.app.Codex(client, magi.app.Choice {}, "test", "session", counter, direct, .None, magi.core.Controls {}) } {
                             if mode == "resume" { resume(code, source.token(), out) ?? false }
                             else { exercise(mode, source, out) ?? false }
                         }
@@ -224,6 +230,8 @@ pub fn main() -> u8 {
             }
             if mode == "cancel" || mode == "pause" { let _ = try wait_key(); source.cancel() }
             ok = std.tasks.Task.join_ok(move worker)
+            counter.close()
+            std.tasks.Task.join_ok(move actor)
         }
         let scene = magi.app.Scene.new(1, 0)
         scene.state.apply(.Used { input: 10, cached: 2, output: 7 })

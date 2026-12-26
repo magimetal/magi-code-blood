@@ -1,7 +1,7 @@
 namespace magi.app
 
 @derive(Copy, Eq, Show)
-pub enum Section { Skills, Permissions, Budgets, Execution }
+pub enum Section { Skills, Permissions, Budgets, Execution, Context }
 
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
@@ -46,7 +46,8 @@ priv fn SettingsPanel.set_profile(mut p: SettingsPanel, name: str) {
             _ => {}
         }
     } else if p.resetting {
-        if p.section == .Permissions { values.permissions.clear() } else { values.budgets.clear() }
+        if p.section == .Context { values.context.clear() }
+        else if p.section == .Permissions { values.permissions.clear() } else { values.budgets.clear() }
     } else if name != "custom" && !name.is_empty() {
         for key in magi.core.accesses() { values.set_rule(key, magi.core.preset(name, key)) }
     }
@@ -65,6 +66,19 @@ fn SettingsPanel.open(mut p: SettingsPanel, section: Section, profile: str) {
 
 priv fn SettingsPanel.commit_number(mut p: SettingsPanel) -> bool {
     let .Some(raw) = p.number else { return true }
+    if p.section == .Context {
+        let key = magi.core.context_keys()[p.index]
+        let n = std.num.parse_u64(raw) ?? 0
+        if raw != "$n" || !key.accepts(n) {
+            p.error = "Enter 1–${key.maximum()} without leading zeros."
+            return false
+        }
+        let values = p.preview.at(p.scope).to_owned()
+        values.set_context(key, n)
+        p.preview.put(p.scope, move values)
+        p.number = .None
+        return true
+    }
     let key = magi.core.limits()[p.index]
     let n = std.num.parse_u64(raw) ?? 0
     if raw.is_empty() || n == 0 || n > key.maximum() || raw != "$n" {
@@ -79,7 +93,8 @@ priv fn SettingsPanel.commit_number(mut p: SettingsPanel) -> bool {
 }
 
 fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
-    if p.section != .Budgets || p.saving { return }
+    if (p.section != .Budgets && p.section != .Context) || p.saving { return }
+    if p.section == .Context && (p.index == 0 || p.index == 7) { return }
     let raw = p.number ?? ""
     p.error = ""
     p.confirm = false
@@ -94,7 +109,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     p.error = ""
     if action != .Apply { p.confirm = false }
     if action == .Tab {
-        p.open(match p.section { .Skills => .Permissions, .Permissions => .Budgets, .Budgets => .Execution, .Execution => .Skills }, "")
+        p.open(match p.section { .Skills => .Permissions, .Permissions => .Budgets, .Budgets => .Execution, .Execution => .Context, .Context => .Skills }, "")
         return
     }
     if action == .Scope {
@@ -124,11 +139,15 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     }
     if action == .Inherit { p.number = .None }
     if !p.commit_number() { return }
-    let count = if permissions { magi.core.accesses().len() } else { magi.core.limits().len() }
+    let count = if permissions { magi.core.accesses().len() } else if p.section == .Context { magi.core.context_keys().len() } else { magi.core.limits().len() }
     if action == .Next { p.index = (p.index + 1) % count; return }
     if action == .Previous { p.index = (p.index + count - 1) % count; return }
     let values = p.preview.at(p.scope).to_owned()
     if action == .Apply {
+        if p.section == .Context && !valid_policy(policy(p.model, p.preview)) {
+            p.error = "Check target < trigger, local ceiling and reply + safety."
+            return
+        }
         if !p.confirm {
             p.confirm = true
             p.error = "Confirm ${scope_label(p.scope)}: Save again to apply"
@@ -141,7 +160,15 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     }
     if action != .Change && action != .Inherit { return }
     p.resetting = false
-    if permissions {
+    if p.section == .Context {
+        let key = magi.core.context_keys()[p.index]
+        if action == .Inherit { values.context.retain({ entry => entry.key != key }) }
+        else if key == .Mode || key == .Outputs {
+            let v = p.preview.context(key).0
+            for entry in values.context { if entry.key == key { v = entry.value } }
+            values.set_context(key, (v + 1) % (key.maximum() + 1))
+        } else { p.number = .Some("") }
+    } else if permissions {
         p.selection = "custom"
         let key = magi.core.accesses()[p.index]
         if action == .Inherit { values.permissions.retain({ r => r.key != key }) } else {
@@ -235,10 +262,14 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         return lines
     }
     let p = s.settings
-    let title = if p.section == .Permissions { "Permissions" } else if p.section == .Execution { "Execution" } else { "Budgets" }
+    let title = if p.section == .Permissions { "Permissions" } else if p.section == .Execution { "Execution" } else if p.section == .Context { "Context" } else { "Budgets" }
     let dirty = p.active != p.preview || p.number.is_some()
     lines.push("$title • ${scope_label(p.scope)} ${if dirty { "* draft" } else { "" }}")
     if p.saving { lines.push("Saving settings…") } else if !p.error.is_empty() { lines.push(p.error.clone()) }
+    if p.section == .Context {
+        context_fields(p, mut lines)
+        return lines
+    }
     lines.push("Workspace: ${quoted(s.scene.state.cwd)}")
     if p.section == .Execution {
         let (requested, source) = p.preview.execution()
@@ -298,4 +329,63 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         lines.push("1–${key.maximum()} • default ${key.initial()}")
     }
     lines
+}
+
+priv fn field_text(key: magi.core.ContextKey, value: u64) -> str {
+    match key {
+        .Mode => match value { 0 => "Verified only", 1 => "Off", _ => "Local" }
+        .Outputs => if value == 0 { "References" } else { "Preserve all" }
+        .Ceiling if value == 0 => "unset"
+        _ => "$value"
+    }
+}
+
+priv fn context_fields(p: SettingsPanel, mut lines: Vec<str>) {
+    let w = policy(p.model, p.preview)
+    lines.push("${p.model}: ${planning_label(w)}")
+    if w.preserve { lines.push("Preserve all: no reduction; input limits still apply") }
+    else if w.mode == .Local {
+        if !w.mapped { lines.push("Provider encoding unverified. Auto uses local limit.") }
+        else if w.capacity == 0 { lines.push("Provider capacity unknown. Auto uses local limit.") }
+        else { lines.push("Local limit capped by known usable input") }
+    } else if !automatic(w) { lines.push("Auto off; verified limits still checked") }
+    else { lines.push("Auto uses estimated input; no fit guarantee") }
+    let labels = ["Auto", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"]
+    let keys = magi.core.context_keys()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let (value, source) = p.preview.context(key)
+        let marker = if p.index == i { ">" } else { " " }
+        let stored = "inherit"
+        for entry in p.preview.at(p.scope).context { if entry.key == key { stored = field_text(key, entry.value) } }
+        if p.index == i && p.number is .Some(raw) { stored = "$raw|" }
+        lines.push("$marker ${labels[i]}: $stored → ${field_text(key, value)} · ${scope_label(source)}")
+    }
+    lines.push("Right edits • Left inherits • Ctrl-L scope • Ctrl-R reset")
+}
+
+test "context resets only its scope and rejects malformed or masked edits" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let p = Stage.new(1, 0).settings
+    p.active.global.set_context(.Ceiling, 30000)
+    p.active.workspace.set_context(.Mode, 2)
+    p.active.session.set_context(.Trigger, 85)
+    p.active.session.set_limit(.Steps, 8)
+    p.open(.Context, "")
+    assert policy(DEFAULT_MODEL, p.preview).mode == .Local
+    p.act(e, .Reset)
+    assert p.preview.session.context.is_empty() && p.preview.limit(.Steps).0 == 8
+    assert p.preview.context(.Mode).1 == .Workspace && p.preview.context(.Ceiling).1 == .Global
+    p.act(e, .Next)
+    for raw in ["0", "-5", "01", "18446744073709551616", "1000001"] {
+        p.type_number(raw)
+        p.act(e, .Apply)
+        assert !p.confirm && !p.saving && !p.error.is_empty()
+        p.act(e, .Inherit)
+    }
+    let controls = p.active.clone()
+    controls.global.set_context(.Trigger, 60)
+    assert valid_policy(policy(DEFAULT_MODEL, controls))
+    assert !valid_scopes(DEFAULT_MODEL, Settings {}, controls)
 }

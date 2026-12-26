@@ -109,12 +109,18 @@ priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.co
     let .Configure { scope, draft, revision, section } = command else { return CONFLICT.clone() }
     if scope == .Default || revision != c.revision || !draft.valid() || c.identity.is_empty() || c.identity != workspace_id(cwd) { return CONFLICT.clone() }
     let values: magi.core.Overrides = c.at(scope).to_owned()
-    let permissions = section != .Budgets
+    let permissions = section == .Permissions || section == .Execution
     match section {
         .Execution => values.execution = draft.execution
         .Permissions => values.permissions = draft.permissions.clone()
         .Budgets => values.budgets = draft.budgets.clone()
+        .Context => values.context = draft.context.clone()
         .Skills => return CONFLICT.clone()
+    }
+    if section == .Context {
+        let candidate = c.clone()
+        candidate.put(scope, values.clone())
+        if !valid_scopes(settings.model, settings, candidate) { return "Invalid inherited policy. Check local ceiling, target, trigger and reserves." }
     }
     if scope != .Session {
         let next = settings.clone()
@@ -125,7 +131,7 @@ priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.co
             // Retain a revision even after reset: an old approval must not become valid again.
             let permission_epoch = if permissions { settings.generation.saturating_add(1) } else { workspace_epoch(settings, c.identity) }
             next.workspaces.retain({ w => w.identity != c.identity })
-            if permission_epoch != 0 || values.execution.is_some() || !values.permissions.is_empty() || !values.budgets.is_empty() {
+            if permission_epoch != 0 || values.execution.is_some() || !values.permissions.is_empty() || !values.budgets.is_empty() || !values.context.is_empty() {
                 next.workspaces.push(WorkspaceSettings { identity: c.identity.clone(), overrides: values.clone(), permission_epoch })
             }
         }
@@ -157,4 +163,19 @@ priv fn instructions(cwd: str, user_home: str, settings: Settings) -> str needs 
     if rules is .Some(text) { out.push("\nRules of this project, from AGENTS.md:\n$text\n") }
     append_skills(mut out, discover_skills(cwd, user_home, settings.skill_dirs), settings.skill_policy)
     out
+}
+
+/// Validate every inherited layer, including overrides hidden by this session.
+priv fn valid_scopes(model: str, settings: Settings, c: magi.core.Controls) -> bool {
+    if !valid_policy(policy(model, c)) { return false }
+    let parents = magi.core.Controls { global: c.global.clone() }
+    if !valid_policy(policy(model, parents)) { return false }
+    parents.workspace = c.workspace.clone()
+    if !valid_policy(policy(model, parents)) { return false }
+    for workspace in settings.workspaces {
+        if workspace.identity == c.identity { continue }
+        parents.workspace = workspace.overrides.clone()
+        if !valid_policy(policy(model, parents)) { return false }
+    }
+    true
 }
