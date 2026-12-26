@@ -93,3 +93,26 @@ test "multibyte model uses cells not bytes at status threshold" {
     assert s.status_for(width) == full
     assert s.status_for(full.len()+48) == full
 }
+
+test "same width restart preserves visible terminal rows and clamps removed anchor" {
+    let s = Scene.new(73, 0)
+    for i in 0..100 { s.state.apply(.Said { role: .Assistant, text: "row $i" }) }
+    s.state.apply(.TurnStarted)
+    s.state.receive(.Stream { flow: .Text { delta: "tail\n".repeat(10) } })
+    let _ = s.window(68, 20)
+    s.back = 25
+    let (a, b) = s.window(68, 20)
+    let first = s.book.rows[a].clone()
+    let last = s.book.rows[b-1].clone()
+    let wrapped = s.book.wrapped
+    s.hear(.Signal { signal: .Stream { flow: .Restart } })
+    assert s.window(68, 20) == (a, b)
+    assert s.book.rows[a] == first && s.book.rows[b-1] == last && s.book.wrapped == wrapped
+    s.back = 0
+    s.state.receive(.Stream { flow: .Thought { delta: "tail\n".repeat(40) } })
+    let _ = s.window(68, 20)
+    assert s.back == 0
+    s.back = 4
+    s.hear(.Signal { signal: .Stream { flow: .Restart } })
+    assert s.window(68, 20).1 == s.book.rows.len() && s.back == 0
+}

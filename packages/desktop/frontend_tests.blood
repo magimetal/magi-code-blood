@@ -57,3 +57,22 @@ test "preedit cancellation keeps draft and posted commit is inserted once" {
         assert d.composing.is_empty() && d.stage.input.text() == "aか" && d.stage.scene.waiting == 0
     }
 }
+
+test "desktop restart preserves variable heading viewport at unchanged geometry" {
+    let d = Desk { stage: magi.app.Stage.new(73, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(73) }
+    for i in 0..100 { d.stage.scene.state.apply(.Said { role: .Assistant, text: "# Heading $i\nbody $i" }) }
+    d.stage.scene.state.apply(.TurnStarted)
+    d.stage.hear(.Signal { signal: .Stream { flow: .Thought { delta: "thought\n".repeat(6) } } })
+    d.stage.hear(.Signal { signal: .Stream { flow: .Text { delta: "tail\n".repeat(6) } } })
+    arrange(mut d)
+    d.stage.scene.back = 25
+    arrange(mut d)
+    let a = d.from
+    let b = d.to
+    let first = d.stage.scene.book.rows[a].clone()
+    let last = d.stage.scene.book.rows[b-1].clone()
+    d.stage.hear(.Signal { signal: .Stream { flow: .Restart } })
+    arrange(mut d)
+    assert d.from == a && d.to == b
+    assert d.stage.scene.book.rows[d.from] == first && d.stage.scene.book.rows[d.to-1] == last
+}
