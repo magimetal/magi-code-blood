@@ -5,7 +5,7 @@ const MAX_RESULT_BYTES: u64 = 65_536
 
 pub const TOOL_NAME: str = "code_mode"
 
-pub const TOOL_DESCRIPTION: str = "Runs a JavaScript function body and returns its `return` value and console output. Every file and shell action happens through these functions:\n- read(path, { offset, limit }?) returns text. offset is the first line, from 1.\n- edit(path, old, new, { all }?) replaces old, which must occur exactly once unless all is true. Returns the number of changes.\n- write(path, content) creates or replaces a file and its parent directories.\n- bash(command, { timeout_ms }?) returns { code, output, timed_out, dropped }. dropped counts bytes missing from the start of a very long output. A nonzero code does not throw.\nRelative paths start at the working directory. Failed functions throw. Do related work in one script, and return only what you need: long results are cut in the middle. Modules, network and timers are not available."
+pub const TOOL_DESCRIPTION: str = "Runs a JavaScript function body and returns its `return` value and console output. Every file and shell action happens through these functions:\n- read(path, { offset, limit }?) returns text. offset is the first line, from 1.\n- edit(path, old, new, { all }?) replaces old, which must occur exactly once unless all is true. Returns the number of changes.\n- write(path, content) creates or replaces a file (parent must exist).\n- bash(command, { timeout_ms }?) returns { code, output, timed_out, dropped }. dropped counts bytes missing from the start of a very long output. A nonzero code does not throw.\nRelative paths start at the working directory. Failed functions throw. Do related work in one script, and return only what you need: long results are cut in the middle. Modules, network and timers are not available."
 
 /// JSON Schema of the arguments.
 pub const TOOL_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript function body\"}},\"required\":[\"code\"],\"additionalProperties\":false}"
@@ -18,48 +18,6 @@ pub fn shorten(text: str, max: u64) -> str {
     "${text[0..head]}\n[... ${tail - head} bytes cut ...]\n${text[tail..text.len()]}"
 }
 
-priv fn first_line(text: str) -> str {
-    let trimmed = text.trim()
-    let end = std.text.find(trimmed, "\n") ?? trimmed.len()
-    trimmed[0..end].clone()
-}
-
-priv fn serve(
-    cwd: str,
-    name: str,
-    args_json: str,
-    cancel: std.tasks.CancelToken,
-    step: |str, str| -> magi.core.Permit from { step },
-) -> codemode.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    try {
-        let args = std.json.Value.parse(args_json)?
-        if name == "bash" {
-            let command = text_arg(args, 0, "command")?
-            if step(name, first_line(command)) == .Refuse { return codemode.Reply.error("Action refused") }
-            let ran = run_bash(cwd, command, number_option(args, 1, "timeout_ms"), cancel)?
-            return codemode.Reply.value(std.json.encode(ran))
-        }
-        let shown = text_arg(args, 0, "path")?
-        let path = std.path.join(cwd, shown)
-        if step(name, shown) == .Refuse { return codemode.Reply.error("Action refused") }
-        match name {
-            "read" => codemode.Reply.text(read_file(path, number_option(args, 1, "offset"), number_option(args, 1, "limit"))?)
-            "write" => {
-                write_file(path, text_arg(args, 1, "content")?)?
-                codemode.Reply.value("null")
-            }
-            "edit" => {
-                let count = edit_file(path, text_arg(args, 1, "old")?, text_arg(args, 2, "new")?, flag_option(args, 3, "all"))?
-                codemode.Reply.value("$count")
-            }
-            _ => codemode.Reply.error("unknown function $name")
-        }
-    } catch {
-        Refused { message } => codemode.Reply.error("$name: $message")
-        std.json.Bad { .. } => codemode.Reply.error("$name: invalid arguments")
-        std.sys.IoError { .. } => codemode.Reply.error("$name: the process could not run")
-    }
-}
 
 priv fn report(logs: Vec<str>, last: str) -> str {
     let parts = logs.clone()
@@ -74,15 +32,15 @@ priv fn readable(json: str) -> str {
 }
 
 /// Runs scripts with `cwd` as the working directory. `program` is as in `codemode.Options`.
-pub layer CodeMode(cwd: str, program: str): magi.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    fn run(name: str, args: str, cancel: std.tasks.CancelToken, step: |str, str| -> magi.core.Permit) -> magi.core.Outcome {
+pub layer CodeMode(cwd: str, program: str, home: str): magi.core.Tools needs { std.os.Libc, Approval, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter, step: |magi.core.Trace| -> magi.core.Permit) -> magi.core.Outcome {
         if name != TOOL_NAME { return magi.core.Outcome { output: "Unknown tool $name. Use $TOOL_NAME.", ok: false } }
         let code = try { std.json.Cursor.new(args).field("code")?.as_str()? } catch {
             std.json.Bad { .. } => return magi.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
         }
         let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
-            serve(cwd, function, values, cancel, { (tool: str, detail: str) -> magi.core.Permit => step(tool, detail) })
+                serve(Roots { cwd: cwd.clone(), home: home.clone() }, function, values, cancel, mut meter, { (trace: magi.core.Trace) -> magi.core.Permit => step(trace) })
         })
         match end {
             .Done { value, logs } => magi.core.Outcome { output: report(logs, readable(value)), ok: true }

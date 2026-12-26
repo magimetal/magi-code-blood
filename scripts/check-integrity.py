@@ -147,7 +147,7 @@ class Integrity(unittest.TestCase):
             try {write('three','3')} catch(e) {} return 'caught'""")
         self.assertTrue((self.root/'one').exists())
         self.assertFalse((self.root/'two').exists() or (self.root/'three').exists())
-        self.assertEqual(len(self.events('prefix')), 6)
+        self.assertEqual(len(self.events('prefix')), 7)  # first completed host outcome
         self.assertEqual(self.steps(), ['write', 'write', 'write'])
         self.assertIn('refused', str(self.events()))
 

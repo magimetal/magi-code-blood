@@ -74,7 +74,7 @@ priv layer NoModel: magi.core.Model {
 }
 
 priv layer NoTools: magi.core.Tools {
-    fn run(_n: str, _a: str, _c: std.tasks.CancelToken, _s: |str, str| -> magi.core.Permit) -> magi.core.Outcome {
+    fn run(_n: str, _a: str, _c: std.tasks.CancelToken, mut _meter: magi.core.Meter, _s: |magi.core.Trace| -> magi.core.Permit) -> magi.core.Outcome {
         assert false
         magi.core.Outcome { output: "", ok: false }
     }
@@ -109,7 +109,8 @@ test "header and turn start failures reject both sends, not newer typing or next
             provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(header) } {
                 for _ in 0..2 {
                     let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
-                    Desk.execute(mut desk, text, source.token(), out)
+                    let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
+                    Desk.execute(mut desk, text, mut meter, source.token(), out)
                 }
             }
             Desk.change(mut desk, setup, .New, 1, out)
@@ -165,7 +166,8 @@ test "recovery commands preserve typing while acknowledgement waits" {
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
             provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(true) } {
-                Desk.execute(mut desk, text, source.token(), out)
+                let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
+                Desk.execute(mut desk, text, mut meter, source.token(), out)
             }
             while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
             stage.write(command)

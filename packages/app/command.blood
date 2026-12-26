@@ -6,6 +6,9 @@ pub enum Command {
     Send { text: str },
     /// Ends the running turn or the waiting sign-in.
     Stop,
+    Decide { id: u64, answer: magi.core.Decision },
+    Revoke,
+    Configure { scope: magi.core.Scope, draft: magi.core.Overrides, revision: u64, permissions: bool },
     New,
     Save,
     Abandon,

@@ -1,6 +1,6 @@
 namespace magi.app
 
-bundle Machine = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+bundle Machine = { std.os.Libc, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
 /// Newest sessions in the list.
 const LISTED: u64 = 50
@@ -14,6 +14,10 @@ priv struct Gate {
     /// `Stop` came before the work that it was meant for.
     priv stop_next: bool = false
     priv busy: bool = false
+    priv awaiting: u64 = 0
+    priv next: u64 = 0
+    priv answer: Option<magi.core.Decision> = .None
+    priv grants: Vec<str> = []
 }
 
 /// The connection between a front end and the engine task. Its fields make it linear, so it must be
@@ -32,6 +36,18 @@ pub fn Engine.new() -> Engine {
 
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
+    if command is .Decide { id, answer } {
+        e.gate.with_mutex { mut g =>
+            if id != 0 && id == g.awaiting && g.answer.is_none() && !g.source.is_cancelled() { g.answer = .Some(answer) }
+        }
+        return
+    }
+    if command is .Revoke || command is .Configure { permissions: true, .. } || command is .Open { .. } || command is .New || command is .Abandon {
+        e.gate.with_mutex { mut g =>
+            if command is .Revoke || command is .Configure { permissions: true, .. } { g.grants.clear(); if g.busy { g.source.cancel() } }
+            if g.awaiting != 0 { g.source.cancel() }
+        }
+    }
     if command is .Stop {
         e.gate.with_mutex { mut g =>
             g.source.cancel()
@@ -170,7 +186,7 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 }
 
 /// `serve` with the DNS and TLS of Blood. Run it in its own task.
-pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     provide { http.DnsLookup, http.tls.Live } { e.serve(setup, out) }
 }
 
@@ -179,7 +195,11 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
-    let settings = load_settings(setup)
+    let settings = checked_settings(setup) catch { std.sys.IoError { .. } => {
+        tell(out, .Problem { text: CONFLICT.clone() })
+        Settings {}
+    } }
+    let controls = resolve(settings, setup.cwd, 1)
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let offers: Vec<magi.core.Offer> = []
     let desk = Desk.fresh(setup.cwd)
@@ -190,6 +210,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Account { signed_in: setup.client.is_signed_in(), url: "" })
     tell(out, .Switched { events: desk.history.clone() })
+    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
     loop {
         let .Ok(command) = try e.commands.recv() else { break }
@@ -217,11 +238,23 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         }
                     }
                 }
-                e.turn(setup, choice, settings, mut desk, text, source.token(), out)
+                if !settings_current(setup, desk.cwd, settings, controls) {
+                    e.rest()
+                    tell(out, .Rejected { prompt: text.clone() })
+                    tell(out, .Problem { text: CONFLICT.clone() })
+                    continue
+                }
+                e.turn(setup, choice, settings, controls, mut desk, text, source.token(), out)
                 e.rest()
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
-            .Stop => {}
+            .Stop | .Decide { .. } => {}
+            .Revoke => tell(out, .Grants { list: [] })
+            .Configure { permissions, .. } => {
+                let error = configure(setup, desk.cwd, mut settings, mut controls, command)
+                if permissions { tell(out, .Grants { list: [] }) }
+                tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
+            }
             .New | .Open { .. } | .Save | .Abandon => {
                 serial += 1
                 let before = desk.id.clone()
@@ -237,6 +270,12 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                 }
                 let changed = desk.change(setup, command, serial, out)
+                if changed && !(command is .Save) {
+                    controls = resolve(settings, desk.cwd, controls.revision + 1)
+                    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                    e.gate.with_mutex { mut g => g.grants.clear() }
+                    tell(out, .Grants { list: [] })
+                }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))
                 } else { release_lease(move candidate) }
@@ -261,8 +300,8 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ConfigureSkills { change } => {
                 let next = settings.clone()
                 apply_skill_change(mut next.skill_policy, change)
-                if (try save_settings(setup, next)) is .Err(_) {
-                    tell(out, .SkillChangeFailed { text: "Could not save skill preferences." })
+                if (try save_settings(setup, settings, next)) is .Err(_) {
+                    tell(out, .SkillChangeFailed { text: CONFLICT.clone() })
                 } else {
                     settings = move next
                     tell_skills(setup, desk.cwd, settings, out)
@@ -271,8 +310,8 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .SaveSkillDirs { dirs } => {
                 let next = settings.clone()
                 next.skill_dirs = dirs.clone()
-                if (try save_settings(setup, next)) is .Err(_) {
-                    tell(out, .SkillDirsFailed { text: "Could not save skill directories." })
+                if (try save_settings(setup, settings, next)) is .Err(_) {
+                    tell(out, .SkillDirsFailed { text: CONFLICT.clone() })
                 } else {
                     settings = move next
                     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: true })
@@ -295,12 +334,15 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 } else { reset || is_offered(setup, wanted, mut offers, source.token(), out) }
                 e.rest()
                 if !offered { continue }
-                choice = move wanted
-                settings.model = choice.model.clone()
-                settings.effort = choice.effort.clone()
-                if (try save_settings(setup, settings)) is .Err(_) {
-                    tell(out, .Problem { text: "The model choice is not saved." })
+                let next = settings.clone()
+                next.model = wanted.model.clone()
+                next.effort = wanted.effort.clone()
+                if (try save_settings(setup, settings, next)) is .Err(_) {
+                    tell(out, .Problem { text: CONFLICT.clone() })
+                    continue
                 }
+                settings = move next
+                choice = move wanted
                 tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
             }
         }
@@ -346,7 +388,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     accepted
 }
 
-fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks } {
+fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock } {
     if !d.pending.is_empty() { tell(out, .Rejected { prompt: text.clone() }); return }
     let start = d.history.len()
     let result = try {
@@ -354,7 +396,7 @@ fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.
             magi.core.Journal.append(d.history[0])?
             d.saved = true
         }
-        magi.core.run_turn(mut d.history, mut d.pending, text, cancel, out)?
+        magi.core.run_metered(mut d.history, mut d.pending, text, cancel, out, mut meter)?
     }
     if result is .Err(error) {
         if d.history.len() == start { tell(out, .Rejected { prompt: text.clone() }) }
@@ -368,14 +410,26 @@ fn Desk.execute(mut d: Desk, text: str, cancel: std.tasks.CancelToken, out: std.
     }
 }
 
-priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, settings: Settings, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn Engine.turn(_e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+    let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
+    let deadline = meter.deadline
+    let finished = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move finished)
+    scope {
+        let timer = fork {
+            if !finished.token().wait_timeout(deadline.saturating_sub(std.sys.Clock.now())) { cancel.cancel() }
+        }
     let path = magi.core.session_path(setup.sessions(), desk.id)
     provide {
         magi.core.Journal.File(path)
-        magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone())
+        Decisions(_e.gate, out, setup, settings, controls, desk.cwd)
+        magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
         Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
     } {
-        desk.execute(text, cancel, out)
+        desk.execute(text, mut meter, cancel, out)
+    }
+        finished.cancel()
+        std.tasks.Task.join_ok(move timer)
     }
 }
 

@@ -1,0 +1,49 @@
+namespace magi.app
+
+/// The worker never drains commands while awaiting a decision. The small gate stores
+/// only the active sequence number, single reply and exact session read paths.
+priv fn settings_current(setup: Setup, cwd: str, settings: Settings, controls: magi.core.Controls) -> bool needs { std.sys.Fs } {
+    if controls.identity.is_empty() || workspace_id(cwd) != controls.identity { return false }
+    let .Ok(actual) = try checked_settings(setup) else { return false }
+    actual == settings
+}
+
+priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn current() -> bool {
+        let active = gate.with_mutex { mut g => !g.closing && !g.source.is_cancelled() }
+        active && settings_current(setup, cwd, settings, controls)
+    }
+
+    fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
+        let id = gate.with_mutex { mut g =>
+            if proposal.remember && g.grants.contains(proposal.target) { return 0u64 }
+            g.next += 1
+            g.awaiting = g.next
+            g.answer = .None
+            g.next
+        }
+        if id == 0 { return .Once }
+        defer { gate.with_mutex { mut g => g.awaiting = 0; g.answer = .None } }
+        let shown = proposal.clone()
+        shown.id = id
+        if out.send(.Review { proposal: move shown }).is_err() { cancel.cancel(); return .Deny }
+        defer { let _ = out.send(.Dismiss { id }) }
+        loop {
+            if cancel.is_cancelled() || !settings_current(setup, cwd, settings, controls) { cancel.cancel(); return .Deny }
+            let left = until.saturating_sub(std.sys.Clock.now())
+            if left == 0 { return .Deny }
+            let answer = gate.with_mutex { mut g => g.answer }
+            if answer is .Some(choice) {
+                if choice == .Remember && proposal.remember {
+                    let list = gate.with_mutex { mut g =>
+                        if g.grants.len() < 16 && !g.source.is_cancelled() { g.grants.push(proposal.target.clone()) }
+                        g.grants.clone()
+                    }
+                    let _ = out.send(.Grants { list })
+                }
+                return choice
+            }
+            if cancel.wait_timeout(std.num.min(left, 40_000_000u64)) { return .Deny }
+        }
+    }
+}
