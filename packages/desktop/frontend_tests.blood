@@ -1,7 +1,7 @@
 namespace magi.desktop
 
 test "posted Unicode and slash completion survive picker dismissal and focus changes" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -34,7 +34,7 @@ test "posted Unicode and slash completion survive picker dismissal and focus cha
 // Headless hosts expose read-only preedit. Deliver toolkit snapshots through
 // the actual adapter, then commit via the host event queue.
 test "preedit cancellation keeps draft and posted commit is inserted once" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let e = magi.app.Engine.new()
         defer magi.app.Engine.release(move e)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()

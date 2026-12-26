@@ -30,6 +30,10 @@ priv fn supported(text: [u8]) -> magi.core.Coverage {
 }
 
 priv fn comparison(mut view: magi.core.Change, old: std.bytes.Bytes, body: str) {
+    compare(mut view, old, body, { _ => () })
+}
+
+priv fn compare(mut view: magi.core.Change, old: std.bytes.Bytes, body: str, computed: |bool| -> ()) {
     let bytes: [u8] = body
     if view.kind != .Create { view.kind = if old.view_of() == bytes { .Same } else { .Modify } }
     view.coverage = supported(old.view_of())
@@ -39,6 +43,7 @@ priv fn comparison(mut view: magi.core.Change, old: std.bytes.Bytes, body: str) 
     if (try old.to_str()).is_err() { view.coverage = .Binary; return }
     if old.view_of() == bytes { return }
     let patch = diff.format_unified(old.view_of(), bytes, "before", "after", 3)
+    computed(true)
     if patch.len() > DETAIL { view.coverage = .Limited; return }
     let rows = diff.patch_rows(patch.view_of())
     let hunks: u64 = 0

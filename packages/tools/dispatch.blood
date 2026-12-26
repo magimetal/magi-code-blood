@@ -2,6 +2,7 @@ namespace magi.tools
 
 pub shareable service Approval {
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision;
+    fn compared();
     fn interruption() -> Option<magi.core.Status>;
 }
 
@@ -206,7 +207,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             let (decision, inspect) = authorize_inspection(mut proposal, r.access, creating, rule, cancel, mut m)
             status = decision
             if status == .Requested && inspect {
-                inspected = try inspect_change(r)
+                inspected = try inspect_change(r, { _ => Approval.compared() })
                 if inspected is .Some(found) { proposal.change = .Some(found.view.clone()) }
                 else { status = .Refused }
             }

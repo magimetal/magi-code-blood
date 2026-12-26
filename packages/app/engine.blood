@@ -1,6 +1,6 @@
 namespace magi.app
 
-bundle Machine = { std.os.Libc, Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+bundle Machine = { Observer, std.os.Libc, Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
 /// Newest sessions in the list.
 const LISTED: u64 = 50
@@ -239,7 +239,7 @@ pub layer LiveSession: SessionTask needs { std.os.Libc, std.sys.Net, Browser, co
 pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let live = setup.clone()
     live.client = codex.Client { store: setup.client.store.clone() }
-    provide { codex.Verified(codex.SYSTEM_CA) } { e.serve(live, out) }
+    provide { Quiet, codex.Verified(codex.SYSTEM_CA) } { e.serve(live, out) }
 }
 
 /// Runs commands until `close`. It holds the task that calls it.
@@ -247,7 +247,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let counter = Counter.new()
     defer Counter.release(move counter)
     scope {
-        let actor = fork { counter.run() }
+        let actor = fork { counter.observed() }
         let saved = e.work(setup, out, counter)
         counter.close()
         std.tasks.Task.join_ok(move actor)
@@ -292,6 +292,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             continue
         }
         // Check retained local material off the render thread, including while idle.
+        if monitor { Observer.mark(.Poll, 0) }
         if monitor && !authority_current(setup, desk.cwd, settings, controls) {
             e.gate.with_mutex { mut g => g.grants.clear() }
             tell(out, .Grants { list: [] })
@@ -305,6 +306,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if incoming.is_some() { watching = move incoming; previous = "" }
                 let .Some(work) = watching else { continue }
                 if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
+                if epoch == 0 { Observer.mark(.Watch, 0) } else { Observer.mark(.Start, work.revision) }
                 let sent = show_context(e, setup, desk, controls, counter, work, mut previous, mut warm, out)
                 if !current_preview(e, work) {
                     e.gate.with_mutex { mut g => g.stats.superseded += 1 }

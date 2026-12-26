@@ -36,7 +36,7 @@ priv fn click(host: u64, x: i64, y: i64) needs { WakeSys } {
 priv fn type_letter(host: u64, letter: u32) needs { WakeSys } { poke(host, ui.engine.EV_TEXT, 0, letter.to_i64()) }
 
 test "a click raises a session, and the keys still reach the prompt" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -78,7 +78,7 @@ test "a click raises a session, and the keys still reach the prompt" {
 }
 
 test "the desktop routes arrow keys and Tab to slash completion" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -105,7 +105,7 @@ test "the desktop routes arrow keys and Tab to slash completion" {
 }
 
 test "chords reach the clipboard and the details, not the prompt" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -139,7 +139,7 @@ test "chords reach the clipboard and the details, not the prompt" {
 }
 
 test "the desktop settings editor receives text and Command-S" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -174,7 +174,7 @@ test "the desktop settings editor receives text and Command-S" {
 }
 
 test "a desktop click toggles a skill and keeps the picker open" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -210,7 +210,7 @@ test "a desktop click toggles a skill and keeps the picker open" {
 }
 
 test "desktop Enter restores a refused prompt for editing only" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -230,7 +230,7 @@ test "desktop Enter restores a refused prompt for editing only" {
 }
 
 test "desktop review ignores stale pointer actions and keeps draft focus" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -251,19 +251,19 @@ test "desktop review ignores stale pointer actions and keeps draft focus" {
     }
 }
 
-priv fn flush_review(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) needs { ui.WindowHost, WakeSys } {
+priv fn flush_review(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
     r.invalidate(ui.app.MAIN)
     for _ in 0..3 { r.wake_now(); assert turn(mut r, mut d, engine) }
 }
 
-priv fn review_key(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, key: u32, repeat: bool) needs { ui.WindowHost, WakeSys } {
+priv fn review_key(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, key: u32, repeat: bool) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
     let mods = if repeat { 8u64 | ui.engine.MOD_REPEAT.to_u64() } else { 8u64 }
     assert WakeSys.post_event(r.window_handle(ui.app.MAIN), ui.engine.EV_KEY.to_u64(), mods, key.to_i64(), 0) == 1
     flush_review(mut r, mut d, engine)
 }
 
 test "desktop repeated approvals cannot cross a displayed decision" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -307,7 +307,7 @@ priv fn review_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, id: u64, button: u64
 }
 
 test "desktop canceled review clicks never activate on Enter or Space" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -362,7 +362,7 @@ test "desktop canceled review clicks never activate on Enter or Space" {
 }
 
 test "desktop pending review remains reachable across minimum size resize" {
-    provide { ui.WindowHost, WakeSys } {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()

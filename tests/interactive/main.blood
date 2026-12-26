@@ -1,5 +1,26 @@
 namespace interactive
 
+priv layer Events: magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
+    fn mark(point: magi.app.Pulse, value: u64) {
+        let at = std.sys.Clock.now()
+        let tag = match point {
+            .Tick => "Tick"
+            .Wake => "Wake"
+            .BeginDraw => "BeginDraw"
+            .Draw => "Draw"
+            .Enqueue => "Enqueue"
+            .Start => "Start"
+            .Delivery => "Delivery"
+            .Job => "Job"
+            .Counted => "Counted"
+            .Diff => "Diff"
+            .Poll => "Poll"
+            .Watch => "Watch"
+        }
+        std.sys.Stdio.eprintln("@m:$tag:$value:$at;")
+    }
+}
+
 // The test pipe carries only enum names, scalar counts and booleans.
 // Nothing from prompts, stored sessions or provider responses is printed.
 priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64) needs { std.sys.Stdio } {
@@ -31,6 +52,17 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64) needs { std.sys.
         }
     }
     row.push(" grants:${s.grant_count()}")
+    let estimate = 0u64
+    let status = s.scene.prompt_status()
+    let number = false
+    for c in status.chars() {
+        if c == '~' { number = true; continue }
+        if !number { continue }
+        if c < '0' || c > '9' { break }
+        estimate = estimate*10 + (c-'0').to_u64()
+    }
+    row.push(" offset:${s.review_offset()} cursor:${s.input.caret()} estimate:$estimate unavailable:${status.contains("context ?")}")
+    row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()}")
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
 }
 
@@ -82,7 +114,7 @@ priv layer NoBrowser: magi.app.Browser needs { std.sys.Stdio } {
     fn authorize(_url: [u8]) { std.sys.Stdio.eprintln("blocked-browser") }
 }
 
-priv layer Local(origin: str, ca: str): magi.app.SessionTask needs { std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer Local(origin: str, ca: str): magi.app.SessionTask needs { magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     pub fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         if setup.open_browser || !valid(setup.client, origin) { return false }
         provide { codex.Verified(ca) } { engine.serve(setup, out) }
@@ -131,9 +163,10 @@ priv fn pump_input(host: u64, handles: std.sync.Channel<u64>) -> bool needs { st
                     return true
                 }
                 let kind = if b >= 32 { ui.engine.EV_TEXT } else { ui.engine.EV_KEY }
+                // Tab and Ctrl-comma use distinct host key events.
                 // Reserve 28 for Ctrl-D (4 exits the feeder); keep Ctrl-O for details.
-                let ctrl = b == 28 || (b < 27 && b != 13 && b != 14)
-                let key = if b == 28 { 100 } else if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
+                let ctrl = b == 28 || b == 29 || (b < 27 && b != 9 && b != 13 && b != 14)
+                let key = if b == 9 { ui.engine.HOST_KEY_TAB.to_i64() } else if b == 29 { 44 } else if b == 28 { 100 } else if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
                 if magi.desktop.WakeSys.post_event(host, kind.to_u64(), if ctrl { 8 } else { 0 }, if b >= 32 { 0 } else { key }, if b >= 32 { b.to_i64() } else { 0 }) != 1 { return false }
             }
         }
@@ -162,7 +195,7 @@ pub fn main() -> u8 {
             authorize_url: "", token_url: "$origin/token", models_url: "$origin/models", responses_url: "$origin/reply" }
         if !valid(setup.client, origin) { return 64 }
         let .Ok(allowed) = try std.sys.SocketAddr.parse("127.0.0.1:$port") else { return 64 }
-        provide { Connections(allowed), Local(origin, "$root/fixture-ca.pem") } {
+        provide { Events, Connections(allowed), Local(origin, "$root/fixture-ca.pem") } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }

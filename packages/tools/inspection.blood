@@ -7,7 +7,7 @@ priv struct Inspection {
     priv view: magi.core.Change
 }
 
-priv fn inspect_change(r: Request) -> Inspection needs { std.sys.Fs, std.os.Libc }
+priv fn inspect_change(r: Request, computed: |bool| -> ()) -> Inspection needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Refused } {
     let .Some(t) = r.target else { fail std.sys.io(.Invalid, "target") }
     let original = std.bytes.Bytes.new()
@@ -21,7 +21,7 @@ priv fn inspect_change(r: Request) -> Inspection needs { std.sys.Fs, std.os.Libc
         change.before = "${st.dev}:${st.inode_hi}:${st.inode}:${std.enc.hex_str(std.hash.blake3(original.view_of()))}"
     }
     if (try intended(r.action, original)) is .Ok(next) {
-        comparison(mut change, original, next.body)
+        compare(mut change, original, next.body, computed)
         if t.file is .Some(st) {
             change.after = "${st.dev}:${st.inode_hi}:${st.inode}:${std.enc.hex_str(std.hash.blake3(next.body))}"
         }

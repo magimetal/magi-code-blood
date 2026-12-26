@@ -15,6 +15,7 @@ import shutil
 import signal
 import socket
 import ssl
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -275,6 +276,47 @@ TOKEN = ('POST', '/token')
 REPLY = ('POST', '/reply')
 
 
+PULSE = re.compile(rb'@m:(\w+):(\d+):(\d+);\r?\n')
+
+
+def snapshot(mode, phase, buf):
+    # Start = empty bounded phase buffer. No timer or snapshot wake in actor.
+    points = sorted((int(t), tag.decode(), int(v)) for tag, v, t in PULSE.findall(buf))
+    wraps = [v for _, tag, v in points if tag == 'Draw']
+    counts = {key: sum(tag == key for _, tag, _ in points) for key in
+              'Tick Wake Draw Job Counted Diff Poll Watch Delivery Start'.split()}
+    counts['wrap_delta'] = wraps[-1]-wraps[0] if wraps else 0
+    values = {}
+    for start, end in [('BeginDraw', 'Draw'), ('Job', 'Counted'), ('Enqueue', 'Start'), ('Delivery', 'Draw')]:
+        pending = None
+        samples = []
+        for at, tag, value in points:
+            if tag == start:
+                pending = (at, value)
+            if tag == end and pending and (end != 'Start' or pending[1] == value):
+                samples.append((at-pending[0])/1e6)
+                pending = None
+        if samples:
+            values[start+'_'+end+'_ms'] = [len(samples), round(statistics.median(samples), 5), round(max(samples), 5)]
+    other = len(PULSE.sub(b'', buf))
+    print(json.dumps(dict(mode=mode, scenario=phase, counts=counts, timing=values,
+                          observer_bytes=len(buf)-other, other_bytes=other)), flush=True)
+    return counts
+
+
+def still(counts):
+    return not any(counts[k] for k in ('Tick', 'Wake', 'Draw', 'Job', 'Counted', 'Diff', 'Delivery', 'Start', 'wrap_delta'))
+
+
+def pause(mode, wait, buf, phase, seconds, monitor=None):
+    until = time.monotonic()+seconds
+    wait(phase, lambda: time.monotonic() >= until, timeout=seconds+3)
+    counts = snapshot(mode, phase, buf)
+    require(still(counts) and not PULSE.sub(b'', buf), 'busy '+phase)
+    if monitor:
+        require(counts[monitor] > 0, 'missing '+monitor)
+
+
 def resources(pid):
     raw = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'time=', '-o', 'rss='], timeout=2, text=True)
     cpu, rss = raw.split()
@@ -285,6 +327,9 @@ def resources(pid):
 def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     wait('close picker', lambda: True, b'\x1b')
     time.sleep(.2)
+    until = time.monotonic()+9
+    wait('quiet settle', lambda: time.monotonic() >= until, timeout=12)
+    pause(mode, wait, buf, 'quiet', 2.2)
     def closed():
         paths = set((root/'state/sessions').glob('*.jsonl')) - previous
         return len(paths) == 1 and b'TurnEnded' in next(iter(paths)).read_bytes()
@@ -299,21 +344,58 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     edited = time.monotonic()
     until = edited+9
     wait('estimate', lambda: re.search(rb'bytes:13 [^\n]*counted:true', buf), keys, 8)
+    estimate = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
+    require(estimate > 0, 'missing numeric estimate')
+    require(not still(snapshot(mode, 'input', buf)), 'negative control missed real work')
     print(json.dumps(dict(mode=mode, scenario='edit', estimate_ms=round((time.monotonic()-edited)*1000, 2))))
     wait('settle', lambda: time.monotonic() >= until, timeout=12)
     cpu, rss = resources(proc.pid)
-    start = time.monotonic()
-    wait('watched idle', lambda: time.monotonic() >= start+duration, timeout=duration+3)
+    pause(mode, wait, buf, 'watched idle', duration, 'Watch' if duration > 2 else None)
     after, end_rss = resources(proc.pid)
-    require(not buf, 'idle output')
     print(json.dumps(dict(mode=mode, scenario='watched', seconds=duration, warmup=9,
         cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss], emitted_bytes=len(buf))), flush=True)
     settings = root/'state/settings.json'
     original = settings.read_bytes()
     settings.write_bytes(b'{')
-    wait('invalidated', lambda: b'counted:false' in buf)
+    wait('invalidated', lambda: b'cursor:13 estimate:0 unavailable:true' in buf)
+    until = time.monotonic()+.25
+    wait('error settle', lambda: time.monotonic() >= until)
+    pause(mode, wait, buf, 'persistent failure', 4.4, 'Watch')
     settings.write_bytes(original)
-    wait('restored', lambda: b'counted:true' in buf)
+    wait('restored', lambda: f'cursor:13 estimate:{estimate} '.encode() in buf)
+    require(snapshot(mode, 'recovery', buf)['Delivery'] == 1, 'recovery publications')
+
+    # No-op cursor at end: deliberately request an identical render. The
+    # normal rest predicate must reject it, even without a changed frame row.
+    until = time.monotonic()+.4
+    wait('negative control', lambda: time.monotonic() >= until, b'\x1b[C' if mode == 'terminal' else b'\x05')
+    control = snapshot(mode, 'negative control', buf)
+    require(control['Draw'] and not still(control) and not control['Start'], 'missed redundant draw')
+
+    changed = json.dumps(dict(json.loads(original), generation=1, effort='high')).encode()
+    comma = b'\x1b[44;5u' if mode == 'terminal' else b'\x1d'
+    expected = None
+    for action in ('revoke', 'conflict'):
+        wait('open Skills '+action, lambda: b'pick:settings bytes:13' in buf, comma)
+        if action == 'revoke':
+            wait('permissions', lambda: b'permissions:true' in buf, b'\t')
+            wait('rearmed', lambda: b'@m:Delivery:' in buf, b'\x18')
+        else:
+            settings.write_bytes(changed)
+            wait('stale save', lambda: b'error:true' in buf and b'@m:Delivery:' in buf, b'~/other\x13')
+            require(settings.read_bytes() == changed, 'stale save replaced second writer')
+        wait('dismiss '+action, lambda: b'pick:none bytes:13' in buf, b'\x1b')
+        settings.write_bytes(b'{')
+        wait('lost authority '+action, lambda: b'cursor:13 estimate:0 unavailable:true' in buf)
+        settings.write_bytes(changed)
+        wait('changed projection '+action, lambda: re.search(rb'cursor:13 estimate:[1-9]\d* ', buf))
+        current = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
+        require(current != estimate and current == (expected or current), 'incorrect changed projection')
+        require(snapshot(mode, action, buf)['Delivery'] == 1 and len(server.seen) == 3, 'rearm ownership')
+        expected = current
+        settings.write_bytes(original)
+        wait('original projection', lambda: f'cursor:13 estimate:{estimate} '.encode() in buf)
+        require(len(server.seen) == 3, 'unexpected provider work')
 
 
 class Step(NamedTuple):
@@ -434,6 +516,7 @@ def journey(root, server, trap, mode, case, duration=0):
             cpu, rss = resources(proc.pid)
             active = time.monotonic()
             wait('active animation', lambda: time.monotonic()-active >= 1)
+            require(snapshot(mode, 'stream frames', buf)['Draw'] > 0, 'no real draw')
             output = len(buf)
             after, end_rss = resources(proc.pid)
             wait('clear edit', lambda: b'bytes:0 open:false waiting:0 running:true' in buf, b'\x03')
@@ -538,16 +621,20 @@ def journey(root, server, trap, mode, case, duration=0):
             decision(1, b'first\r')
             until = time.monotonic()+.2
             wait('review settling', lambda: time.monotonic() >= until)
-            until = time.monotonic()+.5
-            wait('review paused', lambda: time.monotonic() >= until)
-            require(not buf, 'output while awaiting review')
+            pause(mode, wait, buf, 'review paused', .5, 'Poll')
             decision(2, b'\x12\x19')
+            down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+            if case == 'review':
+                require(snapshot(mode, 'inspect', buf)['Diff'] == 1, 'missing comparison')
+            wait('pending next', lambda: b'offset:1 ' in buf, down)
+            require(snapshot(mode, 'navigate', buf)['Diff'] == 0, 'recomputed patch')
             wait('denied', lambda: len(server.seen) == 4, b'\x19\x1b')
             decision(3, b'second\r')
             decision(4, b'\x12\x19')
             wait('approved', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x19\x12\x19')
             require(source.read_text() == 'new', 'missing approved mutation')
             wait('completed review', lambda: b'completed:1' in buf and b'grants:0' in buf, b'\x04' if mode == 'terminal' else b'\x1c')
+            wait('completed next', lambda: b'offset:1 ' in buf, down)
             wait('close review', lambda: re.search(rb'signed:true grants:0', buf), b'\x1b')
             wait('healthy after edit', lambda: len(server.seen) == 7, b'healthy\r')
             require(b'healthy' in server.seen[-1][1] and source.read_text() == 'new', 'edit recovery')

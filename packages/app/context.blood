@@ -188,9 +188,19 @@ pub fn Counter.run(c: Counter) {
     count_loop(c, vocab)
 }
 
+fn Counter.observed(c: Counter) needs { Observer } {
+    let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
+    count_with(c, vocab, { point => Observer.mark(point, 0) })
+}
+
 priv fn count_loop(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>) {
+    count_with(c, vocab, { _ => () })
+}
+
+priv fn count_with(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>, mark: |Pulse| -> ()) {
     let counts = Counts {}
     while (try c.jobs.recv()) is .Ok(job) {
+        mark(.Job)
         let cost = match job {
             .Whole { request, draft, window } => match vocab {
                 .Some(t) => measure(mut counts, t, request, draft, window)
@@ -205,6 +215,7 @@ priv fn count_loop(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>) {
                 .None => Cost { bytes: 0 }
             }
         }
+        mark(.Counted)
         if c.results.send(cost).is_err() { break }
     }
     c.results.close()

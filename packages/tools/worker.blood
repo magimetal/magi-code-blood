@@ -62,7 +62,7 @@ priv fn exchange() needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Std
         match read_phase()? {
             .Inspect => {
                 if r.access == .Read || !valid_request(r, cwd, cwd) { return }
-                inspected = try inspect_change(r)
+                inspected = try inspect_change(r, { _ => () })
                 let .Some(found) = inspected else { return }
                 let v = found.view
                 let frame = std.json.encode(PreviewFrame { kind: v.kind, coverage: v.coverage, patch: v.patch.clone(),
