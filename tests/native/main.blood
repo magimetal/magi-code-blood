@@ -144,7 +144,11 @@ pub fn main() -> u8 {
             return magi.tools.launch()
         }
         if mode == magi.tools.FILE_WORKER {
-            if (std.sys.Fs.exists("fixture-disconnect") ?? false) || (std.sys.Fs.exists("fixture-oversized") ?? false) || (std.sys.Fs.exists("fixture-order") ?? false) {
+            let contradiction = std.sys.Fs.exists("fixture-contradiction") ?? false
+            let invalid = std.sys.Fs.exists("fixture-invalid-answer") ?? false
+            let extra = std.sys.Fs.exists("fixture-extra-answer") ?? false
+            if contradiction || invalid || extra || (std.sys.Fs.exists("fixture-disconnect") ?? false) ||
+                (std.sys.Fs.exists("fixture-oversized") ?? false) || (std.sys.Fs.exists("fixture-order") ?? false) {
                 let bytes = std.bytes.Bytes.new()
                 if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 { return 125 }
                 let path = std.path.join(std.sys.Fs.resolve(".") ?? "", "target")
@@ -158,8 +162,20 @@ pub fn main() -> u8 {
                     let _ = try std.sys.Stdio.write_out("\"CommitReviewed\"\n\"Dispatch\"\n")
                     return 125
                 }
-                if (try std.sys.Stdio.write_out("{\"kind\":\"Create\",\"coverage\":\"Complete\",\"patch\":\"\",\"adds\":0,\"deletes\":0,\"before\":\"\",\"after\":\"\"}\n")).is_err() { return 125 }
-                if (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 { std.sys.Stdio.eprintln("synthetic diagnostic") }
+                let patch = if contradiction { "" } else { "--- before\n+++ after\n@@ -0,0 +1 @@\n+ok\n\\ No newline at end of file\n" }
+                let adds: u64 = if contradiction { 0 } else { 1 }
+                let preview = "{\"kind\":\"Create\",\"coverage\":\"Complete\",\"patch\":${std.json.encode(patch)},\"adds\":$adds,\"deletes\":0,\"before\":\"\",\"after\":\"\"}\n"
+                if (try std.sys.Stdio.write_out(preview)).is_err() { return 125 }
+                let commit = std.bytes.Bytes.new()
+                if (std.sys.Stdio.read_in(mut commit) ?? 0) == 0 || !commit.view_of().eq("\"CommitReviewed\"\n") { return 125 }
+                if (try std.sys.Fs.write("target", [111u8, 107u8])).is_err() { return 125 }
+                if invalid || extra {
+                    let answer = "{\"reply\":{\"ok\":true,\"json\":\"null\"},\"status\":\"Completed\",\"restored\":$invalid}\n"
+                    let _ = try std.sys.Stdio.write_out(answer)
+                    if extra { let _ = try std.sys.Stdio.write_out(answer) }
+                    return 0
+                }
+                std.sys.Stdio.eprintln("synthetic diagnostic")
                 return 125
             }
             return magi.tools.file_worker()

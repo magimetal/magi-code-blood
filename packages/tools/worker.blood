@@ -122,3 +122,27 @@ priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.Cance
         if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(bytes)? }
     }
 }
+
+// The reply is terminal. Even a separately buffered second frame, a nonzero
+// exit or a pipe held open after the deadline makes the result uncertain.
+priv fn finished(mut child: std.sys.IoChild, cancel: std.tasks.CancelToken, deadline: u64) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    let tail = std.bytes.Bytes.new()
+    let end = std.num.min(deadline, std.sys.Clock.now().saturating_add(1_000_000_000))
+    while !cancel.is_cancelled() {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return false }
+        match (try child.read_stdout_within(mut tail, std.num.min(left, 30_000_000u64))) {
+            .Ok(0) => break
+            .Ok(_) => return false
+            .Err(e) => if !(e.kind is .TimedOut) { return false }
+        }
+    }
+    while !cancel.is_cancelled() {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return false }
+        let .Ok(exit) = try child.wait_within(std.num.min(left, 30_000_000u64)) else { return false }
+        if exit is .Some(status) { return status == .Code { code: 0 } }
+    }
+    false
+}

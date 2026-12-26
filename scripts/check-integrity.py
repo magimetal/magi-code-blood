@@ -791,8 +791,10 @@ class Integrity(unittest.TestCase):
             self.assertEqual(src.read_text(), original)
 
     def test_isolation_faults(self):
-        faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-disconnect', 'Unknown'),
-                  ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused')]
+        faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-contradiction', 'Refused'),
+                  ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused'),
+                  ('fixture-disconnect', 'Unknown'), ('fixture-invalid-answer', 'Unknown'),
+                  ('fixture-extra-answer', 'Unknown')]
         turns = [item for n in range(len(faults)+1) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
         a, project, file = self.isolated(turns)
         self.check_actor(a, 'set session full', 'ok full')
@@ -800,8 +802,18 @@ class Integrity(unittest.TestCase):
             (project/marker).touch()
             self.check_actor(a, 'send', 'done')
             (project/marker).unlink()
-            self.assertFalse((project/'target').exists())
-            self.assertEqual([e['ToolOutcome']['status'] for e in self.events(file) if 'ToolOutcome' in e][-1], status)
+            target = project/'target'
+            if status == 'Unknown':
+                self.assertEqual(target.read_bytes(), b'ok')
+                target.unlink()
+            else:
+                self.assertFalse(target.exists())
+            steps = [e['ToolStep'] for e in self.events(file) if 'ToolStep' in e]
+            outcomes = [e['ToolOutcome'] for e in self.events(file) if 'ToolOutcome' in e]
+            self.assertEqual(len(steps), faults.index((marker, status))+1)
+            self.assertEqual([(e['call_id'], 1) for e in steps],
+                             [(e['call_id'], e['ordinal']) for e in outcomes])
+            self.assertEqual(outcomes[-1]['status'], status, marker)
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'target').read_text(), 'ok')
         self.assertNotIn('synthetic diagnostic', str(self.requests))

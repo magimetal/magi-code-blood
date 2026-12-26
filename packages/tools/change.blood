@@ -57,9 +57,9 @@ priv fn compare(mut view: magi.core.Change, old: std.bytes.Bytes, body: str, com
         }
         count += 1
     }
-    if count > ROWS || hunks > 128 || hunks == 0 { view.coverage = .Limited; return }
+    if count > ROWS || hunks > 128 || hunks == 0 { view.adds = 0; view.deletes = 0; view.coverage = .Limited; return }
     view.patch = patch.to_str() ?? ""
-    if view.patch.is_empty() { view.coverage = .Binary }
+    if view.patch.is_empty() { view.adds = 0; view.deletes = 0; view.coverage = .Binary }
 }
 
 test "bounded patch rows reconstruct exact bytes and preserve absent versus empty" {
