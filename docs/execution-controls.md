@@ -47,9 +47,12 @@ This is not a snapshot or a transaction against concurrent edits to that same in
 Direct changes to application storage are denied even after a Full Access preview.
 A reviewed shell command can bypass these checks. See [security](../SECURITY.md).
 
-Settings writers compare the acknowledged typed file, including its generation, under
-`Fs.with_lock` before atomic replacement. Every persistent save advances the generation,
-even a reset to old values. A conflict retains the old view and requires reopening.
+Settings writers compare the full typed file and generation under `Fs.with_lock`.
+Every persistent save advances generation. Permission saves additionally stamp a global
+or workspace epoch, even on reset. Empty workspace entries retain this stamp. The worker
+compares only relevant permission rules, epochs and workspace identity while running.
+Unrelated saves no longer cancel work. Budgets remain frozen. Refresh happens before
+the next turn and on destination change. A stale save fails instead of overwriting.
 There is no lock across a review. The worker checks for cancellation and stale policy
 at most 40 ms apart while awaiting a decision, then checks again before dispatch.
 Settings cannot retract an action already dispatched. The timer cancels cooperative
@@ -71,3 +74,56 @@ Run [development checks](development.md) with synthetic fixtures only.
 * `test_step` and the outcome tests inject journal errors around real effects,
   reconcile and compare two loads. App tests compare provider items, live and replayed
   rows and shared editor actions. Fault injection does not simulate power loss.
+
+## Replacement and recovery
+
+Blood 0.0.22 `Fs.write_atomic` creates an exclusive sibling and renames it over a
+pathname. `Fs.exchange` swaps two existing names. Neither checks that the destination
+is still the approved inode at commit. Even a directory-relative rename would have
+this problem. Neither path preserves the existing descriptor, links or all metadata.
+No extra native adapter or pathname fallback is used.
+
+Direct replacement locks the verified descriptor nonblocking, snapshots up to 16 MiB
+of original bytes (including non-UTF-8 for write) and checks metadata again. It uses
+`Fs.write_at` before shortening, `Fs.sync(.Ordered)` and checked close. Write, truncate or
+sync errors trigger restoration and readback on that same handle. Failed rollback or
+close means Unknown, not success. A failed new file may remain. Ordinary modes and inode
+are retained; timestamps and special bits can change. No temporary file to clean up.
+The snapshot exists in memory only. Readers can see intermediate bytes. A crash, power
+loss, persistent disk exhaustion or noncooperating concurrent writer can still cause
+loss. Back up important files. No atomicity or power-loss durability guarantee.
+
+An unsaved intent keeps an explicit refusal in the pending suffix. A failed outcome
+append retains the known status and real operation reply, stops later dispatch and
+reports append failure separately from operation status. Reconciliation compares the
+durable prefix before adding missing events. If memory is lost before outcome bytes
+reach disk, recovery cannot establish completion. Never repeat automatically.
+
+The native regression suite uses a child-only file-size limit for real partial writes
+and rollback failures, not a full production disk. Close errors are tested at the
+status boundary, not by forcing a physical device failure. Loopback requests after
+recovery verify provider output separately from the replayed activity rows.
+
+## Release measurement (macOS, Blood 0.0.22)
+
+Run `python3 -B scripts/measure-controls.py dist/reviewed-integrity dist/integrity`
+with local release binaries. The baseline is PR #23 at 3145ac2, not main: main lacks
+this controller and per-operation events. Each column gives median of three isolated
+runs. Wall time covers Send through turn end with a loopback provider. CPU (user plus
+system) and peak resident memory come from wait4 for the fixture process, including
+startup and teardown. They are not per-operation allocation counts.
+
+| Workload | Wall ms before → after | CPU ms before → after | Peak MiB after | Journal bytes |
+|---|---:|---:|---:|---:|
+| 100 tiny reads | 34.78 → 34.52 | 36.85 → 37.19 | 5.70 | 16,694 |
+| 500 sequential reads | 145.08 → 142.22 | 147.24 → 146.08 | 5.81 | 81,894 |
+| 100 replacements | 40.80 → 69.12 | 42.83 → 47.28 | 5.69 | 17,700 |
+| 100 reads, 256 populated workspace overrides | 91.49 → 92.70 | 93.04 → 94.82 | 6.67 | 16,694 |
+| 2 seconds awaiting approval | 2008.73 → 2010.28 | 10.99 → 11.30 | 5.34 | 563 |
+
+Each completed operation wrote one intent and one outcome. The OS reported zero block
+counters even for writes, so those counters cannot quantify physical I/O. Allocation
+counts were not available from these uninstrumented binaries. This is a small local
+sample, not a throughput guarantee. The added snapshot, lock and ordered flush cost
+about 0.28 ms per tiny replacement here. Larger stores increase validation cost:
+consider optimizing duplicate-key checks separately, not caching stale authority.
