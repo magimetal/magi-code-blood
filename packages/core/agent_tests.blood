@@ -10,8 +10,8 @@ priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): 
 }
 
 priv layer Echo: Tools {
-    fn run(name: str, args: str, _cancel: std.tasks.CancelToken, step: |str, str| -> ()) -> Outcome {
-        step("read", "x.txt")
+    fn run(name: str, args: str, _cancel: std.tasks.CancelToken, step: |str, str| -> Permit) -> Outcome {
+        assert step("read", "x.txt") == .Run
         Outcome { output: "$name $args", ok: true }
     }
 }
@@ -19,7 +19,7 @@ priv layer Echo: Tools {
 priv fn call(id: str) -> Event { .Called { id: id.clone(), name: "code_mode", args: "1" } }
 priv fn say(text: str) -> Event { .Said { role: .Assistant, text: text.clone() } }
 
-priv fn play(move replies: Vec<Vec<Event>>, cancelled: bool) -> (TurnEnd, Vec<Event>, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Damaged } {
+priv fn play(move replies: Vec<Vec<Event>>, cancelled: bool) -> (TurnEnd, Vec<Event>, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Damaged, SaveError } {
     let shared = std.sync.Shared.new_mutex(move replies)
     defer std.sync.Shared.release_mutex(move shared)
     let ch: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
@@ -30,8 +30,9 @@ priv fn play(move replies: Vec<Vec<Event>>, cancelled: bool) -> (TurnEnd, Vec<Ev
     defer std.tasks.CancelSource.close(move source)
     if cancelled { source.cancel() }
     let history: Vec<Event> = []
+    let pending: Vec<Event> = []
     let end = provide { Scripted(shared), Echo, Journal.File("/s.jsonl") } {
-        run_turn(mut history, "go", source.token(), out)
+        run_turn(mut history, mut pending, "go", source.token(), out)?
     }
     (end, history, load_session("/s.jsonl")?)
 }

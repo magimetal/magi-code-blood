@@ -32,6 +32,11 @@ pub struct Scene {
     pub back: u64 = 0
     /// Prompts that wait for the running turn.
     pub waiting: u64 = 0
+    priv requested: u64 = 0
+    priv acknowledged: u64 = 0
+    priv unsaved: bool = false
+    priv confirm: bool = false
+    priv held: bool = false
     priv warmth: f32 = 1.0
 }
 
@@ -64,6 +69,19 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     if s.picking == .Skills { s.skills_error = text.clone() }
                     else { s.state.receive(signal) }
                     return
+                }
+                .Rejected { .. } => s.waiting = s.waiting.saturating_sub(1)
+                .Unsaved { .. } => s.unsaved = true
+                .Destination { serial, error, .. } => {
+                    if serial <= s.acknowledged || serial > s.requested { return }
+                    s.acknowledged = serial
+                    s.confirm = !error.is_empty()
+                    if error.is_empty() {
+                        s.unsaved = false
+                        s.warmth = 1.0
+                        s.back = 0
+                        s.book.reset()
+                    }
                 }
                 .Fact { event: .TurnStarted } => {
                     s.waiting = s.waiting.saturating_sub(1)
@@ -118,11 +136,24 @@ pub fn Scene.scroll(mut s: Scene, up: bool, rows: u64) { s.back = if up { s.back
 
 /// Handles one submitted line.
 pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
+    s.held = false
     if line.trim().is_empty() { return .Stay }
     s.back = 0
     match read_entry(line) {
         .Run { command } => {
-            if command is .Send { .. } { s.waiting += 1 }
+            if command is .Send { .. } {
+                if s.requested != s.acknowledged || s.unsaved || s.confirm {
+                    s.held = true
+                    s.state.receive(.Problem { text: "Draft kept. ${s.whisper()}" })
+                    return .Stay
+                }
+                s.waiting += 1
+            }
+            if (command is .Abandon || command is .Save) && !s.unsaved {
+                s.state.receive(.Problem { text: "No unsaved work." })
+                return .Stay
+            }
+            if command is .New || command is .Save || command is .Abandon { s.requested += 1 }
             engine.send(command)
         }
         .ShowSessions => {
@@ -149,10 +180,19 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             s.skills_pending += 1
             engine.send(.ListSkills)
         }
-        .Quit => return .Quit
+        .Quit => return s.quit(engine)
         .Wrong { text } => s.state.receive(.Problem { text })
     }
     .Stay
+}
+
+fn Scene.quit(mut s: Scene, engine: Engine) -> Next {
+    if s.unsaved || s.state.running || s.waiting > 0 || s.requested != s.acknowledged {
+        engine.send(.Stop)
+        s.state.receive(.Problem { text: "Wait for work to stop. Use /save or /abandon for unsaved work before quitting." })
+        return .Stay
+    }
+    .Quit
 }
 
 /// Closes the list, or else stops what runs.
@@ -229,7 +269,10 @@ pub fn Scene.choose(mut s: Scene, engine: Engine) {
     if !exists { return }
     match kind {
         .Nothing | .Settings | .Skills => {}
-        .Session => engine.send(.Open { id: s.state.sessions[s.picked].id.clone() })
+        .Session => {
+            s.requested += 1
+            engine.send(.Open { id: s.state.sessions[s.picked].id.clone() })
+        }
         .Model => {
             let offer = s.state.models[s.picked]
             // The effort stays when the new model accepts it.
@@ -293,9 +336,21 @@ pub fn Scene.listing(s: Scene) -> Listing {
     Listing { title: "THE BURIED", hint: "up/down, enter raises, esc leaves", empty: "No session is buried here.", rows }
 }
 
+fn Scene.confirm_directory(mut s: Scene, engine: Engine) {
+    if s.requested != s.acknowledged { return }
+    if s.unsaved { let _ = s.submit("/save", engine); return }
+    if s.confirm {
+        s.confirm = false
+        s.state.receive(.Problem { text: "Confirmed ${s.state.cwd}. Enter sends here." })
+    }
+}
+
 /// One line about what happens now.
 pub fn Scene.whisper(s: Scene) -> str {
     let t = s.state
+    if s.unsaved { return "Unsaved: /save to retry or /abandon to discard" }
+    if s.requested != s.acknowledged { return "Switch pending. Check destination before sending." }
+    if s.confirm { return "Switch failed. Ctrl-S confirms ${t.cwd} or choose another session." }
     if !t.sign_in_url.is_empty() { return "waiting for your mark in the browser" }
     if !t.running { return if t.signed_in { "the altar waits" } else { "no pact yet: type /login" } }
     if !t.calls.is_empty() {

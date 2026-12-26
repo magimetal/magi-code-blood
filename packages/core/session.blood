@@ -85,7 +85,7 @@ pub fn list_sessions(dir: str, limit: u64) -> Vec<Saved> needs { std.sys.Fs } {
     for back in 1..names.len() + 1 {
         if out.len() == limit { break }
         let .Ok(head) = try read_head(std.path.join(dir, names[names.len() - back])) else { continue }
-        if parse_head(head) is .Some(saved) { out.push(saved) }
+        if parse_head(head) is .Some(saved) && names[names.len() - back] == "${saved.id}.jsonl" { out.push(saved) }
     }
     out
 }
@@ -103,6 +103,52 @@ pub layer Journal.File(path: str): Journal needs { std.sys.Fs } {
 
 priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, line)?
+    let written = try std.sys.Fs.write_all(fd, line)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e.clone() }
+}
+
+/// Recovery only. A failed append may have written its newline. Compare by position,
+/// not by value alone: two identical consecutive actions are legitimate.
+pub fn reconcile(path: str, mut history: Vec<Event>, mut pending: Vec<Event>) needs { std.sys.Fs, Journal } fails { SaveError } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } if history.is_empty() => []
+        std.sys.IoError { .. } => fail SaveError { message: "Cannot read $path" }
+    }
+    let parsed: Option<Loaded> = try parse_session(bytes)
+    let .Some(found) = move parsed else { fail SaveError { message: "Damaged session: $path" } }
+    let disk = found.events
+    let conflict = SaveError { message: "Session changed on disk: $path" }
+    if disk.len() < history.len() || disk.len() > history.len() + pending.len() { fail conflict.clone() }
+    for i in 0..disk.len() {
+        if i < history.len() {
+            if disk[i] != history[i] { fail conflict.clone() }
+        } else if disk[i] != pending[i - history.len()] { fail conflict.clone() }
+    }
+    if found.torn && (try std.sys.Fs.write_atomic(path, bytes.view_of()[..committed_bytes(bytes)])) is .Err(_) {
+        fail SaveError { message: "Cannot repair $path" }
+    }
+    while !pending.is_empty() {
+        if history.len() >= disk.len() { Journal.append(pending[0])? }
+        if pending.try_remove(0) is .Some(event) { history.push(move event) }
+    }
+    finish_interrupted(mut history, mut pending)?
+}
+
+/// Reload only closes holes. Never re-execute a call whose result is missing.
+pub fn finish_interrupted(mut history: Vec<Event>, mut pending: Vec<Event>) needs { Journal } fails { SaveError } {
+    for event in move unanswered(history) {
+        if (try Journal.append(event)) is .Err(e) { pending.push(move event); fail e.clone() }
+        history.push(move event)
+    }
+    let running = false
+    for event in history {
+        if event is .TurnStarted { running = true }
+        if event is .TurnEnded { .. } { running = false }
+    }
+    if running {
+        let end = Event.TurnEnded { end: .Failed { message: "Turn interrupted. Check for changes before retrying." } }
+        if (try Journal.append(end)) is .Err(e) { pending.push(move end); fail e.clone() }
+        history.push(move end)
+    }
 }

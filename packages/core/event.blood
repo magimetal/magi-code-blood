@@ -66,6 +66,9 @@ pub enum Signal {
     Stream { flow: Flow },
     /// Another session is on the screen now. A new one has no events.
     Switched { events: Vec<Event> },
+    Destination { serial: u64, events: Vec<Event>, error: str },
+    Rejected { prompt: str },
+    Unsaved { text: str },
     /// `url` is the page to open while a sign-in waits, or empty.
     Account { signed_in: bool, url: str },
     Sessions { list: Vec<Saved> },

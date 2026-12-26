@@ -35,11 +35,11 @@ pub fn pump(signals: std.sync.Channel<magi.core.Signal>, show: |Beat| -> ()) nee
             .Ok(signal) => {
                 match signal {
                     .Fact { event: .TurnStarted } => running = true
-                    .Fact { event: .TurnEnded { .. } } => {
+                    .Unsaved { .. } | .Fact { event: .TurnEnded { .. } } => {
                         running = false
                         rest_at = std.sys.Clock.now() + AFTERGLOW_NS
                     }
-                    .Switched { .. } => rest_at = std.sys.Clock.now() + AFTERGLOW_NS
+                    .Destination { .. } | .Switched { .. } => rest_at = std.sys.Clock.now() + AFTERGLOW_NS
                     _ => {}
                 }
                 show(.Signal { signal: signal.clone() })

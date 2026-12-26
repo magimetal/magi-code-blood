@@ -54,7 +54,7 @@ priv fn tool_list() -> str {
 }
 
 /// Answers with a ChatGPT subscription.
-priv layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str): magi.core.Model needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
         let request = codex.Request {
             model: choice.model.clone(),

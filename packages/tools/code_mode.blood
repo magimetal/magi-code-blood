@@ -29,19 +29,19 @@ priv fn serve(
     name: str,
     args_json: str,
     cancel: std.tasks.CancelToken,
-    step: |str, str| -> () from { step },
+    step: |str, str| -> magi.core.Permit from { step },
 ) -> codemode.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     try {
         let args = std.json.Value.parse(args_json)?
         if name == "bash" {
             let command = text_arg(args, 0, "command")?
-            step(name, first_line(command))
+            if step(name, first_line(command)) == .Refuse { return codemode.Reply.error("Action refused") }
             let ran = run_bash(cwd, command, number_option(args, 1, "timeout_ms"), cancel)?
             return codemode.Reply.value(std.json.encode(ran))
         }
         let shown = text_arg(args, 0, "path")?
         let path = std.path.join(cwd, shown)
-        step(name, shown)
+        if step(name, shown) == .Refuse { return codemode.Reply.error("Action refused") }
         match name {
             "read" => codemode.Reply.text(read_file(path, number_option(args, 1, "offset"), number_option(args, 1, "limit"))?)
             "write" => {
@@ -75,14 +75,14 @@ priv fn readable(json: str) -> str {
 
 /// Runs scripts with `cwd` as the working directory. `program` is as in `codemode.Options`.
 pub layer CodeMode(cwd: str, program: str): magi.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    fn run(name: str, args: str, cancel: std.tasks.CancelToken, step: |str, str| -> ()) -> magi.core.Outcome {
+    fn run(name: str, args: str, cancel: std.tasks.CancelToken, step: |str, str| -> magi.core.Permit) -> magi.core.Outcome {
         if name != TOOL_NAME { return magi.core.Outcome { output: "Unknown tool $name. Use $TOOL_NAME.", ok: false } }
         let code = try { std.json.Cursor.new(args).field("code")?.as_str()? } catch {
             std.json.Bad { .. } => return magi.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
         }
         let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
-            serve(cwd, function, values, cancel, { (tool: str, detail: str) -> () => step(tool, detail) })
+            serve(cwd, function, values, cancel, { (tool: str, detail: str) -> magi.core.Permit => step(tool, detail) })
         })
         match end {
             .Done { value, logs } => magi.core.Outcome { output: report(logs, readable(value)), ok: true }
