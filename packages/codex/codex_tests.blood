@@ -79,3 +79,21 @@ test "the model list keeps visible models and their efforts" {
     assert got == [Model { name: "a", efforts: ["low", "high"] }, Model { name: "c" }]
     assert (try parse_models("{\"detail\":\"no\"}")).is_err()
 }
+
+test "every UTF-8 and frame split yields the same SSE events" {
+    let raw = std.bytes.of_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"🩸\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\n\n")
+    for split in 0..raw.len() {
+        let parser = http.SseParser.new()
+        let answer = Answer {}
+        let seen: Vec<Update> = []
+        let complete = false
+        for chunk in [raw.slice(0, split), raw.slice(split, raw.len())] {
+            let at: u64 = 0
+            while parser.step(chunk, mut at)? is .Some(event) {
+                assert !complete
+                complete = take_event(mut answer, event.data, { (u: Update) -> () => seen.push(u.clone()) })?
+            }
+        }
+        assert complete && seen == [Update.Text { delta: "🩸" }]
+    }
+}

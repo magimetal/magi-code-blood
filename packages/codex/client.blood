@@ -11,6 +11,8 @@ pub struct Client {
     pub version: str = "0.177.3"
     /// Allows a plain HTTP server on this computer. For tests only.
     pub allow_loopback: bool = false
+    /// Delay before the first transient retry. Each subsequent delay doubles.
+    pub retry_ns: u64 = 1_000_000_000
 }
 
 bundle Web = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }

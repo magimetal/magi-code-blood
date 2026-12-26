@@ -41,6 +41,7 @@ priv fn run_child(
     cancel: std.tasks.CancelToken,
     serve: |str, str| -> Reply from { serve },
 ) -> End needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if cancel.is_cancelled() { return .Cancelled }
     let program = if options.program.is_empty() { std.sys.Process.self_path()? } else { options.program.clone() }
     let cmd = std.sys.command(program)
     cmd.args = [CHILD_ARG]
@@ -53,14 +54,12 @@ priv fn run_child(
 
     let job = std.json.encode(Job { code: code.clone(), functions: options.functions.clone(), max_heap_bytes: options.max_heap_bytes })
     job.push("\n")
-    child.write_all(job)?
-
-    let left_ns = options.compute_ms * 1_000_000
+    let left_ns = std.num.min<u64>(options.compute_ms, std.u64.MAX / 1_000_000) * 1_000_000
+    if send_line(mut child, job, cancel, mut left_ns, options.compute_ms)? is .Some(end) { return end }
     let line = std.bytes.Bytes.new()
     loop {
         if cancel.is_cancelled() { return .Cancelled }
         if left_ns == 0 { return failed("the script ran longer than ${options.compute_ms} ms") }
-        if line.len() > options.max_message_bytes { return failed("the script sent more than ${options.max_message_bytes} bytes") }
         let start = std.sys.Clock.now()
         let got = try child.read_stdout_within(mut line, std.num.min(left_ns, 50_000_000u64))
         let spent = std.sys.Clock.now() - start
@@ -73,6 +72,9 @@ priv fn run_child(
                 fail e.clone()
             }
         }
+        if cancel.is_cancelled() { return .Cancelled }
+        if line.len() > options.max_message_bytes { return failed("the script sent more than ${options.max_message_bytes} bytes") }
+        if left_ns == 0 { return failed("the script ran longer than ${options.compute_ms} ms") }
         if line.view_of()[line.len() - 1] != '\n' { continue }
         let message = try { std.json.decode<Message>(line.to_str()?)? } catch {
             std.Malformed { .. } | std.json.Bad { .. } => return failed("the script process sent an invalid message")
@@ -84,8 +86,29 @@ priv fn run_child(
             .Call { name, args } => {
                 let answer = std.json.encode(serve(name, args))
                 answer.push("\n")
-                child.write_all(answer)?
+                if send_line(mut child, answer, cancel, mut left_ns, options.compute_ms)? is .Some(end) { return end }
             }
         }
     }
+}
+
+/// The child must consume each message before its next request. A blocked write
+/// is child time, not host time. Keep the offset in bytes (possibly mid-scalar).
+priv fn send_line(mut child: std.sys.IoChild, bytes: [u8], cancel: std.tasks.CancelToken, mut left_ns: u64, limit: u64) -> Option<End> needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let start = std.sys.Clock.now()
+    while at < bytes.len {
+        if cancel.is_cancelled() { return .Some(.Cancelled) }
+        let remaining = left_ns.saturating_sub(std.sys.Clock.now() - start)
+        if remaining == 0 { return .Some(failed("the script ran longer than $limit ms")) }
+        match (try child.write_some(bytes[at..])) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e.clone() }
+                if cancel.wait_timeout(std.num.min<u64>(remaining, 2_000_000)) { return .Some(.Cancelled) }
+            }
+        }
+    }
+    left_ns = left_ns.saturating_sub(std.sys.Clock.now() - start)
+    .None
 }

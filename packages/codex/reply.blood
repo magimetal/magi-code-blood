@@ -111,8 +111,9 @@ priv fn take_item(mut answer: Answer, item: std.json.Value) {
 
 /// Reads one stream event. Returns true when the reply is complete.
 priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }) -> bool fails { Failure } {
-    let .Ok(event) = try std.json.Value.parse(data) else { return false }
-    match text_at(event, "type") ?? "" {
+    let .Ok(event) = try std.json.Value.parse(data) else { fail Failure.Reply { message: "invalid stream event" } }
+    let .Some(kind) = text_at(event, "type") else { fail Failure.Reply { message: "stream event has no type" } }
+    match kind {
         "response.output_text.delta" => on(.Text { delta: text_at(event, "delta") ?? "" })
         "response.reasoning_summary_text.delta" => on(.Thought { delta: text_at(event, "delta") ?? "" })
         "response.reasoning_summary_part.added" => if number_at(event, "summary_index") > 0 { on(.Thought { delta: "\n\n" }) }
@@ -178,6 +179,7 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
             .Ok(.None) => fail Failure.Network { message: "the reply ended early" }
             .Err(e) => fail from_client(e)
         }
+        if cancel.is_cancelled() { fail Failure.Cancelled }
         if take_event(mut answer, event.data, { (u: Update) -> () => on(u) })? { break }
     }
     answer
@@ -189,7 +191,11 @@ const MAX_ATTEMPTS: u64 = 4
 priv fn is_passing(f: Failure) -> bool {
     match f {
         .Network { .. } => true
-        .Refused { status, message } => status >= 500 || (status == 429 && !message.contains("limit"))
+        .Refused { status, message } => {
+            if status != 429 { return status >= 500 }
+            let lower = std.text.ascii_lower_str(message)
+            !lower.contains("quota") && !lower.contains("usage limit") && !lower.contains("usage_limit")
+        }
         _ => false
     }
 }
@@ -209,7 +215,7 @@ pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: 
             refreshed = true
             tokens = fresh_tokens(c, tokens.access, cancel)?
         } else if is_passing(failure) && tries < MAX_ATTEMPTS {
-            if cancel.wait_timeout((500_000_000u64) << tries) { fail Failure.Cancelled }
+            if cancel.wait_timeout(c.retry_ns << (tries - 1)) { fail Failure.Cancelled }
             tries += 1
         } else {
             fail failure
