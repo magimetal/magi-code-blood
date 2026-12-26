@@ -1,12 +1,13 @@
 namespace magi.app
 
-priv struct Preview { revision: u64, session: str, draft: str, watch: bool }
+priv struct Preview { revision: u64, session: str, draft: str, watch: bool, manual: bool }
 
 fn Stage.invalidate_context(mut s: Stage) {
     s.dirty = true
     s.scene.revision += 1
     s.scene.status = ""
     s.scene.context.clear()
+    s.scene.ticket = ""
 }
 
 /// Both adapters call after event delivery. No transcript or timer on UI thread.
@@ -15,7 +16,7 @@ pub fn Stage.update_context(mut s: Stage, e: Engine) {
     s.dirty = false
     let draft = match read_entry(s.input.text()) { .Run { command: .Send { text } } => text, _ => "" }
     let watch = !draft.is_empty() || s.scene.picking == .Context
-    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch }
+    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, manual: s.scene.picking == .Context && s.scene.compact }
     let notify = e.gate.with_mutex { mut g => std.mem.replace(mut g.preview, .Some(move update)).is_none() }
     if notify { e.send(.Preview) }
 }
@@ -60,7 +61,7 @@ priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
 priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let .Ok(settings) = try checked_settings(setup) else {
         previous = ""
-        tell(out, .Context { revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"] })
+        tell(out, .Context { revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
         return
     }
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
@@ -69,10 +70,20 @@ priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, cou
     if previous == key { return }
     previous = key
     let w = window_for(choice.model)
-    let request = project(choice, rules, desk.id, desk.history, work.draft)
-    let cost = estimate(counter, request, work.draft, w)
+    let preview = plan(counter, choice, rules, desk.id, desk.history, work.draft, work.manual, w)
+    let cost = preview.cost
     let rows: Vec<str> = ["${choice.model} ${choice.effort}"]
+    let current = active_view(desk.history, desk.id, choice.model)
+    if work.manual || preview.reason != .Original {
+        rows.push("Wire: ${preview.before.bytes} -> ${cost.bytes} bytes; ${preview.before.ordinary} -> ${cost.ordinary} ordinary")
+        rows.push(explain(preview))
+    }
+    if current.cut > 0 { rows.push("Reduced prefix [0, ${current.cut}); /compact then R restores") }
+    else { rows.push("Full original view") }
+    if w.mapped && w.capacity != 0 { rows.push("Auto 90%, target 75%; last 3 turns protected") }
+    else { rows.push("Auto off: no verified token limit for this encoding") }
     let status = context_rows(cost, w, mut rows)
     usage_rows(desk.history, controls, mut rows)
-    tell(out, .Context { revision: work.revision, session: desk.id.clone(), status, rows })
+    let ticket = if work.manual { view_ticket(desk, settings, rules) } else { "" }
+    tell(out, .Context { revision: work.revision, session: desk.id.clone(), status, rows, ticket })
 }

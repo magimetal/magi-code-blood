@@ -198,9 +198,20 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
+    if s.scene.picking == .Context && s.review.is_none() {
+        if code == ui.tokens.KEY_ESCAPE { s.scene.picking = .Nothing; s.invalidate_context(); return .Stay }
+        if code == ui.tokens.KEY_UP || code == ui.tokens.KEY_DOWN { s.scene.move_pick(code == ui.tokens.KEY_DOWN); return .Stay }
+        if s.scene.compact && !s.scene.ticket.is_empty() && (code == ui.tokens.KEY_ENTER || code == 'r' || code == 'R') {
+            engine.send(.Compact { ticket: s.scene.ticket.clone(), restore: code != ui.tokens.KEY_ENTER })
+            s.scene.picking = .Nothing
+            s.invalidate_context()
+        }
+        return .Stay
+    }
     s.invalidate_context()
     if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
         s.scene.picking = .Context
+        s.scene.compact = false
         s.scene.picked = 0
         return .Stay
     }

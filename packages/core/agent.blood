@@ -5,6 +5,8 @@ namespace magi.core
 pub enum ModelError {
     Cancelled,
     Failed { message: str },
+    /// No provider request yet. Acknowledge the new view first.
+    Prepare { point: Checkpoint },
 }
 
 @derive(Eq, Show)
@@ -40,6 +42,10 @@ priv fn record(mut history: Vec<Event>, mut pending: Vec<Event>, move event: Eve
     // A closed front end does not stop the turn from being saved.
     let _ = out.send(.Fact { event: event.clone() })
     history.push(move event)
+}
+
+pub fn publish_view(mut history: Vec<Event>, mut pending: Vec<Event>, point: Checkpoint, out: std.sync.Sink<Signal>) needs { Journal } fails { SaveError } {
+    record(mut history, mut pending, .Checkpoint { point: point.clone() }, out)?
 }
 
 /// Results for calls that have none. Providers refuse a history with an unanswered call.
@@ -103,7 +109,15 @@ priv fn steps(
     for _ in 0..maximum {
         if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         if cancel.is_cancelled() { return .Cancelled }
-        let reply = match (try Model.reply(history, cancel, out)) {
+        let answer = try Model.reply(history, cancel, out)
+        if answer is .Err(.Prepare { point }) {
+            if cancel.is_cancelled() { return .Cancelled }
+            publish_view(mut history, mut pending, point, out)?
+            if cancel.is_cancelled() { return .Cancelled }
+            answer = try Model.reply(history, cancel, out)
+        }
+        let reply = match move answer {
+            .Err(.Prepare { .. }) => return .Failed { message: "Context changed. Review /context before retrying." }
             .Ok(events) => events
             .Err(.Cancelled) => return .Cancelled
             .Err(.Failed { message }) => return .Failed { message }

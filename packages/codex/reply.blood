@@ -136,6 +136,15 @@ priv fn take_item(mut answer: Answer, item: std.json.Value) fails { Failure } {
 }
 
 /// Reads one stream event. Returns true when the reply is complete.
+priv fn too_long(root: std.json.Value) -> bool {
+    if text_at(root, "code") == .Some("context_length_exceeded") { return true }
+    if root.get_view("error") is .Some(e) && text_at(e, "code") == .Some("context_length_exceeded") { return true }
+    if root.get_view("response") is .Some(r) && r.get_view("error") is .Some(e) {
+        return text_at(e, "code") == .Some("context_length_exceeded")
+    }
+    false
+}
+
 priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }) -> bool fails { Failure } {
     let .Ok(event) = try std.json.Value.parse(data) else { fail Failure.Reply { message: "invalid stream event" } }
     match required(event, "type")? {
@@ -159,7 +168,10 @@ priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }
             }
             return true
         }
-        "response.failed" | "response.incomplete" | "error" => fail Failure.Reply { message: "incomplete response" }
+        "response.failed" | "response.incomplete" | "error" => {
+            if too_long(event) { fail Failure.ContextFull }
+            fail Failure.Reply { message: "incomplete response" }
+        }
         _ => {}
     }
     false
@@ -193,6 +205,7 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
         let status = stream.status()
         let refusal = body_text(mut stream, cancel)?
         // Keep structured 429 data until the retry decision. Only expose readable text.
+        if status == 400 && (try std.json.Value.parse(refusal)) is .Ok(root) && too_long(root) { fail Failure.ContextFull }
         if status == 429 && !is_passing(.Refused { status, message: refusal }) { fail Failure.Quota }
         fail Failure.Refused { status, message: "" }
     }

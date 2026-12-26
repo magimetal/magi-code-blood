@@ -112,6 +112,7 @@ priv fn finish_step(mut step: Step, status: Status, elapsed_ms: u64) {
 
 pub fn State.apply(mut s: State, event: Event) {
     match event {
+        .Checkpoint { .. } => {}
         .Opened { id, cwd, .. } => {
             s.id = id.clone()
             s.cwd = cwd.clone()

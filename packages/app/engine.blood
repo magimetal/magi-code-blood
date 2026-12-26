@@ -68,6 +68,7 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
+    if command is .Compact { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let _ = e.commands.send(command.clone())
@@ -221,6 +222,18 @@ pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.S
 
 /// Runs commands until `close`. It holds the task that calls it.
 pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    scope {
+        let actor = fork { counter.run() }
+        let saved = e.work(setup, out, counter)
+        counter.close()
+        std.tasks.Task.join_ok(move actor)
+        saved
+    }
+}
+
+priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, counter: Counter) -> bool needs { Machine } {
     if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
@@ -242,8 +255,6 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     if !setup.client.allow_loopback && !codex.live_ready() { tell(out, .Problem { text: codex.Failure.Unavailable.text() }) }
     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
-    let counter = Counter.new()
-    defer Counter.release(move counter)
     let watching: Option<Preview> = .None
     let previous = ""
     loop {
@@ -264,6 +275,15 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
                 show_context(setup, desk, controls, counter, work, mut previous, out)
                 if !work.watch { watching = .None }
+            }
+            .Compact { ticket, restore } => {
+                let .Some(source) = e.begin() else { continue }
+                defer std.tasks.CancelSource.close(move source)
+                let message = if lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
+                    else { compact(e, setup, mut desk, counter, ticket, restore, source.token(), out) }
+                e.rest()
+                tell(out, .Problem { text: message })
+                watching = .None
             }
             .Send { text } => {
                 let .Some(source) = e.begin() else { tell(out, .Rejected { prompt: text.clone() }); continue }
@@ -313,7 +333,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: message })
                     continue
                 }
-                e.turn(setup, choice, settings, controls, mut desk, text, source.token(), out)
+                e.turn(setup, choice, settings, controls, counter, mut desk, text, source.token(), out)
                 e.rest()
                 report_account(setup.client, out)
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
@@ -491,7 +511,7 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
     }
 }
 
-priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     e.gate.with_mutex { mut g =>
         g.isolated = controls.execution().0 == .Isolated
         if g.isolated && g.switching { g.source.cancel() }
@@ -520,7 +540,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone())
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter)
         } {
             desk.execute(text, mut meter, cancel, out)
         }

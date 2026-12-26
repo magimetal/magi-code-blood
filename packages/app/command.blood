@@ -4,6 +4,7 @@ namespace magi.app
 @derive(Eq, Show)
 pub enum Command {
     Preview,
+    Compact { ticket: str, restore: bool },
     Send { text: str },
     /// Ends the running turn or the waiting sign-in.
     Stop,
@@ -39,6 +40,7 @@ pub enum SkillChange {
 pub enum Entry {
     Run { command: Command },
     Context,
+    Compact,
     /// Show the saved sessions.
     ShowSessions,
     /// Show the models that the server offers.
@@ -60,6 +62,7 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/new", about: "open a fresh vein" },
         Help { name: "/sessions", about: "raise an old session" },
         Help { name: "/context", about: "inspect next input (Ctrl-K keeps draft)" },
+        Help { name: "/compact", about: "preview reduction or restore originals" },
         Help { name: "/login", about: "sign the pact with ChatGPT" },
         Help { name: "/logout", about: "break the pact" },
         Help { name: "/model", about: "list models, or name [effort]" },
@@ -83,6 +86,7 @@ pub fn read_entry(line: str) -> Entry {
     let words = std.text.words_views(text)
     match words[0] {
         "/context" => .Context
+        "/compact" => if words.len() == 1 { .Compact } else { .Wrong { text: "Use /compact, then Enter to apply or R to restore." } }
         "/new" => .Run { command: .New }
         "/save" => .Run { command: .Save }
         "/abandon" => if words.len() == 1 { .Run { command: .Abandon } } else { .Wrong { text: "Use /abandon alone to discard unsaved events." } }

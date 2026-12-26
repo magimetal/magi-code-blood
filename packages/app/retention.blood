@@ -1,0 +1,139 @@
+namespace magi.app
+
+@derive(Copy, Eq)
+priv struct View { cut: u64 = 0, summarize: bool = false }
+
+/// Prefix ends after a closed turn; always keep three completed turns and
+/// everything newer. Refuse cuts across incomplete or misordered groups.
+priv fn coherent(history: [magi.core.Event]) -> bool {
+    let calls: Vec<str> = []
+    let next: u64 = 0
+    let seen: Map<str, bool> = Map.new()
+    for event in history {
+        match event {
+            .Called { id, .. } => {
+                if id.is_empty() || seen.get_cloned(id).is_some() { return false }
+                seen.insert(id.clone(), true)
+                calls.push(id.clone())
+            }
+            .Returned { id, .. } => {
+                if next >= calls.len() || calls[next] != id { return false }
+                next += 1
+            }
+            .TurnStarted | .TurnEnded { .. } => if next != calls.len() { return false }
+            _ => {}
+        }
+    }
+    next == calls.len()
+}
+
+priv fn eligible(history: [magi.core.Event]) -> u64 {
+    let closed: Vec<u64> = []
+    let running = false
+    for i in 0..history.len() {
+        match history[i] {
+            .TurnStarted => { if running { return 0 }; running = true }
+            .TurnEnded { .. } => { if !running { return 0 }; running = false; closed.push(i + 1) }
+            _ => {}
+        }
+    }
+    if closed.len() <= 3 || !coherent(history) { return 0 }
+    closed[closed.len() - 4]
+}
+
+/// Do not abstract an interrupted, unsuccessful or unresolved effect.
+priv fn reducible(history: [magi.core.Event], index: u64) -> bool {
+    let i = index
+    while i > 0 && !(history[i] is .TurnStarted) { i -= 1 }
+    while i < history.len() {
+        match history[i] {
+            .ToolOutcome { status, .. } => if status != .Completed { return false }
+            .Returned { ok: false, .. } => return false
+            .TurnEnded { end } => return end == .Done
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn omitted(index: u64, text: str) -> str {
+    // Never splice a partial JSON value. Preserve provenance, not authority.
+    "{\"context_omission\":\"Historical successful tool result. Original retained locally. Inspect before relying on it.\",\"source_event\":$index,\"original_bytes\":${text.len()}}"
+}
+
+/// Extractive second pass: collapse only consecutive *identical* lines.
+/// Never guess which unique decisions or outstanding questions may be lost.
+priv fn extract(text: str) -> str {
+    if text.len() < 512 { return text.clone() }
+    let lines: Vec<str> = []
+    let count: u64 = 0
+    for line in text.split_views("\n") {
+        if !lines.is_empty() && lines[lines.len()-1] == line { count += 1; continue }
+        lines.push(line.to_owned())
+    }
+    if count == 0 { return text.clone() }
+    let result = "[Historical excerpt: $count repeated lines omitted]\n${std.text.join(lines, "\n")}"
+    if result.len() < text.len() { result } else { text.clone() }
+}
+
+priv fn prefix_digest(history: [magi.core.Event]) -> str {
+    let hash = std.hash.Blake3.new()
+    for event in history { hash.update(std.json.encode(event)); hash.update("\n") }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn checkpoint(history: [magi.core.Event], session: str, model: str, cut: u64, summarize: bool) -> magi.core.Checkpoint {
+    magi.core.Checkpoint { version: 1, session: session.clone(), model: model.clone(), prefix: history.len(), digest: prefix_digest(history), cut, summarize }
+}
+
+priv fn active_view(history: [magi.core.Event], session: str, model: str) -> View {
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        let .Checkpoint { point } = history[i] else { continue }
+        if point.version != 1 || point.prefix != i || point.session != session || i == 0 { continue }
+        if !(history[0] is .Opened { id, .. } && id == session) { continue }
+        if point.digest != prefix_digest(history[..i]) { continue }
+        if point.cut == 0 && !point.summarize { return View {} }
+        if point.model == model && point.cut > 0 && point.cut == eligible(history[..i]) {
+            return View { cut: point.cut, summarize: point.summarize }
+        }
+    }
+    View {}
+}
+
+priv fn fits(w: Window, n: u64) -> bool { !w.mapped || w.capacity == 0 || n <= usable_input(w) }
+
+@derive(Copy, Eq)
+priv enum Reason { Original, Results, Extract, Oversized, Invalid, Unavailable }
+
+priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
+
+priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window) -> Plan {
+    let current = active_view(history, session, choice.model)
+    let request = projection(choice, rules, session, history, draft, current)
+    let before = estimate(counter, move request, draft, w)
+    let answer = Plan { selected: current, before, cost: before, reason: .Original }
+    if !coherent(history) { answer.reason = .Invalid; return answer }
+    if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
+    let room = usable_input(w)
+    if !manual && (!w.mapped || w.capacity == 0 || before.next < room * 9 / 10) { return answer }
+    let cut = eligible(history)
+    if cut > 0 {
+        for summarize in [false, true] {
+            let selected = View { cut, summarize: summarize || current.summarize }
+            if selected == current || selected == answer.selected { continue }
+            let smaller = projection(choice, rules, session, history, draft, selected)
+            let cost = estimate(counter, move smaller, draft, w)
+            if cost.bytes < answer.cost.bytes && cost.next.saturating_add(32) < answer.cost.next {
+                answer.cost = cost
+                answer.selected = selected
+                answer.reason = if selected.summarize { .Extract } else { .Results }
+                if !manual && cost.next <= room * 3 / 4 { break }
+            }
+        }
+    }
+    if !manual && !fits(w, answer.cost.next) { answer.reason = .Oversized }
+    answer
+}

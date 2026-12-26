@@ -1,0 +1,41 @@
+namespace magi.app
+
+priv fn long_turns(n: u64) -> Vec<magi.core.Event> {
+    let events: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+    for i in 0..n {
+        events.push(.TurnStarted)
+        events.push(.Said { role: .User, text: "preserve constraint $i" })
+        events.push(.Called { id: "call$i", name: "code_mode", args: "{}" })
+        events.push(.Returned { id: "call$i", output: "line ".repeat(900), ok: true })
+        events.push(.Said { role: .Assistant, text: "decision $i" })
+        events.push(.TurnEnded { end: .Done })
+    }
+    events
+}
+
+test "selection protects recent and pending groups and rejects stale derived records" {
+    let events = long_turns(6)
+    let cut = eligible(events)
+    assert cut == 19
+    let point = checkpoint(events, "test", "model", cut, false)
+    events.push(.Checkpoint { point: point.clone() })
+    assert active_view(events, "test", "model").cut == cut
+    assert active_view(events, "test", "other").cut == 0
+    let invalid = point.clone()
+    invalid.version += 1
+    events.push(.Checkpoint { point: invalid })
+    assert active_view(events, "test", "model").cut == cut
+    events[2] = .Said { role: .User, text: "changed" }
+    assert active_view(events, "test", "model").cut == 0
+    events.push(.TurnStarted)
+    events.push(.Called { id: "live", name: "code_mode", args: "{}" })
+    assert !coherent(events)
+    events.push(.Returned { id: "other", output: "", ok: false })
+    assert !coherent(events)
+}
+
+test "one token over usable input stops dispatch without sacrificing active work" {
+    let w = Window { mapped: true, capacity: 130, reserve: 20, safety: 10 }
+    assert fits(w, 99) && fits(w, 100) && !fits(w, 101)
+    assert fits(window_for("unknown"), 1000000)
+}

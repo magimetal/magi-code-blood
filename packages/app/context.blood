@@ -88,26 +88,43 @@ priv fn measure(mut counts: Counts, t: tokenizer.Tokenizer, request: codex.Reque
     cost
 }
 
-/// Owned by one engine worker. No tokenizer escapes to the UI.
+/// Single producer (the engine), single scoped consumer. Vocabulary contains
+/// borrowed views and must never cross a fork or be cloned into model layers.
+priv struct CountJob { request: codex.Request, draft: str, window: Window }
+
 pub struct Counter {
-    priv vocab: Option<tokenizer.Tokenizer>
-    priv store: std.sync.Shared<std.sync.Mutex<Counts>>
+    priv jobs: std.sync.Channel<CountJob>
+    priv results: std.sync.Channel<Cost>
 }
 
 pub fn Counter.new() -> Counter {
-    let vocab: Option<tokenizer.Tokenizer> = try tokenizer.Tokenizer.new()
-    Counter { vocab, store: std.sync.Shared.new_mutex(Counts {}) }
+    Counter { jobs: std.sync.Channel.new(1), results: std.sync.Channel.new(1) }
 }
+
+pub fn Counter.run(c: Counter) {
+    let vocab: Option<tokenizer.Tokenizer> = try tokenizer.Tokenizer.new()
+    let counts = Counts {}
+    while (try c.jobs.recv()) is .Ok(job) {
+        let cost = match vocab {
+            .Some(t) => measure(mut counts, t, job.request, job.draft, job.window)
+            .None => Cost { bytes: job.request.body().len() }
+        }
+        if c.results.send(cost).is_err() { break }
+    }
+    c.results.close()
+}
+
+pub fn Counter.close(c: Counter) { c.jobs.close() }
 
 pub fn Counter.release(move counter: Counter) {
-    let Counter { store, .. } = move counter
-    std.sync.Shared.release_mutex(move store)
+    let Counter { jobs, results } = move counter
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
 }
 
-priv fn estimate(counter: Counter, request: codex.Request, draft: str, w: Window) -> Cost {
-    let .Some(t) = counter.vocab else { return Cost { bytes: request.body().len() } }
-    let counts = counter.store.with_mutex { mut c => std.mem.replace(mut c, Counts {}) }
-    let cost = measure(mut counts, t, request, draft, w)
-    counter.store.with_mutex { mut c => c = move counts }
-    cost
+priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: Window) -> Cost {
+    let bytes = request.body().len()
+    let job = CountJob { request: move request, draft: draft.clone(), window: w }
+    if counter.jobs.send(move job).is_err() { return Cost { bytes } }
+    counter.results.recv() ?? Cost { bytes }
 }

@@ -17,6 +17,8 @@ pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills, Context }
 pub struct Scene {
     pub state: magi.core.State
     priv revision: u64 = 0
+    priv compact: bool = false
+    priv ticket: str = ""
     priv status: str = ""
     priv context: Vec<str> = []
     pub pool: gore.Pool
@@ -63,9 +65,10 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
-                .Context { revision, session, status, rows } => {
+                .Context { revision, session, status, rows, ticket } => {
                     if revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
                         s.context = rows.clone()
+                        s.ticket = ticket.clone()
                         s.status = status.clone()
                     }
                     return
@@ -171,7 +174,11 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             if command is .New || command is .Save || command is .Abandon { s.requested += 1 }
             engine.send(command)
         }
-        .Context => { s.picking = .Context; s.picked = 0 }
+        .Context | .Compact => {
+            s.compact = read_entry(line) is .Compact
+            s.picking = .Context
+            s.picked = 0
+        }
         .ShowSessions => {
             s.picking = .Session
             s.picked = 0
@@ -328,6 +335,7 @@ priv fn Scene.skill_listing(s: Scene) -> Listing {
 
 pub fn Scene.listing(s: Scene) -> Listing {
     if s.picking == .Context {
+        if s.compact { return Listing { title: "COMPACT • originals stay on disk", hint: "Enter applies, R restores, Esc cancels", empty: "Checking...", rows: s.context.clone() } }
         return Listing { title: "NEXT REQUEST", hint: "up/down scroll, esc closes", empty: "Waiting for idle engine...", rows: s.context.clone() }
     }
     if s.picking == .Skills { return s.skill_listing() }

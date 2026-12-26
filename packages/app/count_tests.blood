@@ -15,12 +15,12 @@ test "warm edits match full ordinary encoding and evict without stale counts" {
 }
 
 test "encoding evidence and capacity evidence are independent" {
-    let counter = Counter.new()
-    defer Counter.release(move counter)
+    let t = tokenizer.Tokenizer.new()?
+    let cache = Counts {}
     for model in ["unknown", DEFAULT_MODEL, "gpt-4o", "gpt-5.5"] {
         let w = window_for(model)
         let request = project(Choice { model: model.clone() }, "rules", "t", [], "draft")
-        let c = estimate(counter, request, "draft", w)
+        let c = measure(mut cache, t, request, "draft", w)
         assert c.bytes == request.body().len() && c.ordinary > 0 && c.next > c.ordinary
         assert (c.quality == .Estimate) == w.mapped
         assert (w.capacity == 0) == (model == "unknown" || model == "gpt-4o")

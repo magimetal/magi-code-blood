@@ -598,6 +598,91 @@ class HTTPS(unittest.TestCase):
         self.assertTrue(hashlib.sha256(body.encode()).hexdigest() ==
                         '8097aaf3519838afa8eb832d9acd1ef6bcbba4e6de022b406fef1a8b1de9318b')
 
+    def history(self, turns, size=1200):
+        path = self.case.session('long')
+        with path.open('a') as out:
+            for n in range(turns):
+                call = 'item%d' % n
+                for event in ['TurnStarted', dict(Said=dict(role='User', text='retain constraint %d' % n)),
+                              dict(Called=dict(id=call, name='code_mode', args='{}')),
+                              dict(Returned=dict(id=call, output='bulk 🩸 '*size, ok=True)),
+                              dict(Said=dict(role='Assistant', text='decision %d' % n)),
+                              dict(Used=dict(input=10, cached=6, output=2)), dict(TurnEnded=dict(end='Done'))]:
+                    print(json.dumps(event, ensure_ascii=False), file=out)
+        return path
+
+    def reopen(self):
+        actor = self.case.actor()
+        self.case.check_actor(actor, 'open long', 'ok')
+        return actor
+
+    def finish_actor(self, actor):
+        actor.stdin.write('quit\n')
+        actor.stdin.flush()
+        self.assertEqual(actor.wait(timeout=6), 0)
+
+    def test_context_manual(self):
+        path = self.history(8)
+        prefix = path.read_bytes()
+        self.serve([(200, FINAL)]*3)
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        self.assertTrue(path.read_bytes() == prefix)
+        (self.root/'AGENTS.md').write_text('new rules')
+        check(actor, 'apply', 'Context changed')
+        self.assertTrue(path.read_bytes() == prefix)
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        saved = path.read_bytes()
+        self.assertTrue(saved.startswith(prefix))
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'No useful')
+        self.assertTrue(path.read_bytes() == saved)
+        self.assertEqual(self.connections, 0)
+        self.finish_actor(actor)
+        for _ in range(2):
+            actor = self.reopen()
+            check(actor, 'send', 'done')
+            self.assertEqual(self.requests[-1][1].count(b'context_omission'), 5)
+            self.finish_actor(actor)
+        actor = self.reopen()
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'restore', 'Original context')
+        check(actor, 'send', 'done')
+        self.assertFalse(b'context_omission' in self.requests[-1][1])
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        self.assertTrue(path.read_bytes().startswith(saved))
+        self.assertEqual(self.connections, 3)
+
+    def test_context_auto(self):
+        path = self.history(200, 450)
+        prefix = path.read_bytes()
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        self.serve([(200, 'abort'), (200, FINAL)])
+        actor = self.reopen()
+        preview = self.case.check_actor(actor, 'preview', 'Wire:')
+        print('stress', preview if all(c in 'Wire: ->bytes;odnay0123456789' for c in preview) else 'checked')
+        self.assertTrue(path.read_bytes() == prefix)
+        self.case.check_actor(actor, 'send', 'done')
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        self.assertEqual(self.paths(), ['/reply']*2)
+        self.assertTrue(self.requests[0][1] == self.requests[1][1])
+        doc = json.loads(self.requests[-1][1])
+        self.assertTrue(doc['input'][-1]['content'][0]['text'] == 'go')
+        self.assertEqual(self.requests[0][1].count(b'context_omission'), 197)
+        self.assertEqual(self.requests[0][1].count(b'function_call_output'), 200)
+        self.assertEqual(self.requests[0][1].count(b'retain constraint'), 200)
+        self.assertEqual(self.requests[0][1].count(b'decision '), 200)
+
+    def test_context_refusal(self):
+        self.serve([(400, json.dumps(dict(error=dict(code='context_length_exceeded'))))])
+        actor = self.case.actor()
+        self.case.check_actor(actor, 'send', 'Provider context full')
+        self.assertEqual(self.paths(), ['/reply'])
+
     def test_replay(self):
         code = "bash('echo once >> applied')"
         accepted = fixture['stream'](fixture['call']('accepted',code), fixture['completed']())
