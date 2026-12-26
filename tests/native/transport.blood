@@ -32,7 +32,8 @@ priv fn transport(c: codex.Client, mode: str, source: std.tasks.CancelSource)
         }
         return
     }
-    if mode == "web-models" {
+    if mode == "web-twice" { let _ = try c.models(source.token()) }
+    if mode == "web-models" || mode == "web-twice" {
         let list = c.models(source.token())?
         if list.len() != 1 || list[0].name != "fixture" { fail codex.Failure.Reply { message: "invalid list" } }
         return

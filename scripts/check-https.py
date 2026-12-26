@@ -71,6 +71,19 @@ class HTTPS(unittest.TestCase):
         self.store = self.root/'auth.json'
         self.store.write_text(json.dumps(dict(access='synthetic-access', refresh='synthetic-refresh',
             expires_at_ms=9000000000000, account_id='synthetic-account')))
+        saved = json.loads(self.store.read_text())
+        subject = saved['account_id']
+        other = os.urandom(12).hex()
+        refresh = os.urandom(12).hex()
+        self.other = TOKEN.replace(JWT, JWT.replace(JWT.split('.')[1],
+            base64.urlsafe_b64encode(json.dumps(CLAIMS).replace(subject, other).encode()).decode().rstrip('=')))
+        self.other = self.other.replace(json.loads(TOKEN)['refresh_token'], refresh)
+        self.next_access = json.loads(self.other)['access_token']
+        self.private = [other, refresh, self.next_access]
+        self.generations = {saved['refresh']: 'original', json.loads(TOKEN)['refresh_token']: 'rotated',
+                            refresh: 'next'}
+        self.bearers = {('Bearer '+saved['access'], subject): 'original', ('Bearer '+JWT, subject): 'rotated',
+                        ('Bearer '+self.next_access, other): 'next'}
         self.requests = []
         self.case.check_output = self.clean
         self.active = 0
@@ -123,6 +136,11 @@ class HTTPS(unittest.TestCase):
                 payload = self.rfile.read(int(self.headers.get('Content-Length', 0)))
                 owner.requests.append((self.path.split('?')[0], payload, self.headers))
                 status, body = replies.pop(0) if replies else (400, 'unexpected')
+                if body == 'pause':
+                    owner.ready.set()
+                    if not owner.release.wait(8):
+                        return
+                    body = ECHO
                 if isinstance(body, int):
                     head = b'HTTP/1.1 200 OK\r\nConnection: close\r\nX-Fill: '
                     self.wfile.write(head + b'x'*(body-len(head)-4) + b'\r\n\r\n')
@@ -187,7 +205,7 @@ class HTTPS(unittest.TestCase):
         self.assertTrue('final' in str(self.case.events()))
 
     def clean(self, data):
-        for i, marker in enumerate(MARKERS):
+        for i, marker in enumerate(MARKERS + self.private):
             if marker in data:
                 self.fail(f'private marker index {i}')
 
@@ -234,6 +252,65 @@ class HTTPS(unittest.TestCase):
         self.web('models', 'limit')
         self.web('models')
         self.assertEqual(self.paths(), ['/models','/models','/token','/models','/models','/models'])
+
+    def expire(self):
+        saved = json.loads(self.store.read_text())
+        saved['expires_at_ms'] = 1
+        self.store.write_text(json.dumps(saved))
+
+    def traffic(self):
+        # Only safe labels leave this function, even on assertion failure.
+        labels = []
+        for path, data, headers in self.requests:
+            if path == '/token':
+                fields = parse_qs(data.decode())
+                if fields.get('grant_type') == ['authorization_code']:
+                    labels.append('login')
+                elif fields.get('grant_type') == ['refresh_token']:
+                    key = fields.get('refresh_token', [''])[0]
+                    labels.append('refresh-' + self.generations.get(key, 'unknown'))
+                else:
+                    labels.append('unknown')
+            else:
+                pair = headers.get('Authorization'), headers.get('chatgpt-account-id')
+                labels.append(path + '-' + self.bearers.get(pair, 'unknown'))
+        return labels
+
+    def finish(self, p):
+        out, err = p.communicate(timeout=5)
+        self.clean((out+err).decode())
+        self.assertEqual(p.returncode, 0)
+        return err.decode()
+
+    def switch(self, mode, path, status=401):
+        self.serve([(status, 'pause'), (200, self.other), (200, MODELS if mode == 'models' else FINAL)])
+        with self.child('web-'+mode) as first:
+            self.assertTrue(self.ready.wait(3))
+            self.web('paste')
+            self.release.set()
+            result = self.finish(first)
+        self.assertEqual(self.traffic(), [path+'-original', 'login'])
+        self.assertTrue('account changed' in result)
+        self.assertTrue(json.loads(self.store.read_text())['access'] == self.next_access)
+
+    def test_account_responses(self):
+        self.switch('delta', '/reply')
+
+    def test_account_discovery(self):
+        self.switch('models', '/models')
+
+    def test_account_transient(self):
+        self.switch('delta', '/reply', 503)
+
+    def test_recovery_restart(self):
+        self.expire()
+        self.serve([(200, 'abort')]*3)
+        with self.child('web-twice') as p:
+            again = self.finish(p)
+        with self.child('web-models') as p:
+            restart = self.finish(p)
+        self.assertEqual(self.traffic(), ['refresh-original'])
+        self.assertTrue('sign in again' in again and 'sign in again' in restart)
 
     def test_concurrent_rotation(self):
         stored = json.loads(self.store.read_text())
