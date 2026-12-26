@@ -437,11 +437,12 @@ class Integrity(unittest.TestCase):
         check(actor, 'send', 'review inspect')
         check(actor, 'deny', 'done')
         inspect = check(actor, 'send', 'review inspect')
-        change = check(actor, 'remember', 'review edit')
+        change = check(actor, 'allow', 'review edit')
         self.assertNotEqual(inspect.split()[2], change.split()[2])
         self.assertIn('LOCAL_ONLY', change)
         check(actor, 'deny', 'done')
-        self.assertIn('LOCAL_ONLY', check(actor, 'send', 'review edit'))
+        check(actor, 'send', 'review inspect')
+        self.assertIn('LOCAL_ONLY', check(actor, 'allow', 'review edit'))
         check(actor, 'deny', 'done')
         check(actor, 'set session denyread', 'ok')
         self.assertNotIn('LOCAL_ONLY', check(actor, 'send', 'review edit'))
@@ -450,6 +451,41 @@ class Integrity(unittest.TestCase):
         self.assertEqual(src.read_text(), 'LOCAL_ONLY\nold\n')
         self.assertEqual(journal.read_text().count('ToolStep'), 4)
         self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
+
+    def inspection_scope(self, isolated):
+        project, journal = self.project()
+        src = project/'src'
+        src.write_text('LOCAL_ONLY\nold\n')
+        inspect = self.operation("edit('src','old','new')")
+        read = self.operation("return read('src')")
+        self.serve([inspect, (200, FINAL), read, (200, FINAL)] + [read, (200, FINAL)] * 3)
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        if isolated:
+            check(a, 'set session isolated', 'ok')
+        check(a, 'set session askread', 'ok')
+        check(a, 'send', 'review inspect')
+        self.assertIn('LOCAL_ONLY', check(a, 'allow', 'review edit'))
+        check(a, 'deny', 'done')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'done')
+        self.assertNotIn('LOCAL_ONLY', journal.read_text() + str(self.requests))
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'done')
+        self.assertIn('LOCAL_ONLY', str(self.requests[-1][1]))
+        src.write_text('FUTURE_CONTENT')
+        check(a, 'send', 'done')
+        self.assertIn('FUTURE_CONTENT', str(self.requests[-1][1]))
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'done')
+
+    def test_review_grant_direct(self):
+        self.inspection_scope(False)
+
+    def test_review_grant_isolated(self):
+        self.inspection_scope(True)
 
     def test_review_empty_create(self):
         actor, project, journal = self.isolated([self.operation("write('new','')"), (200, FINAL)]*2)

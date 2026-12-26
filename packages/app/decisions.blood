@@ -31,9 +31,10 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
     }
 
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
+        let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
             if g.switching { g.source.cancel() }
-            if proposal.remember && g.grants.contains(proposal.target) { return 0u64 }
+            if grantable && g.grants.contains(proposal.target) { return 0u64 }
             g.next += 1
             g.awaiting = g.next
             g.answer = .None
@@ -52,7 +53,8 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
             if left == 0 { return .Interrupted { status: .TimedOut } }
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
-                if choice == .Remember && proposal.remember {
+                if choice == .Remember && !grantable { return .Deny }
+                if choice == .Remember {
                     let list = gate.with_mutex { mut g =>
                         if g.grants.len() < 16 && !g.source.is_cancelled() { g.grants.push(proposal.target.clone()) }
                         g.grants.clone()

@@ -48,7 +48,7 @@ priv fn authorize_inspection(mut proposal: magi.core.Proposal, access: magi.core
     let inspect = m.controls.rule(read).0
     if inspect == .Ask && rule == .Ask {
         let ask = magi.core.Proposal { id: 0, operation: "inspect", cwd: proposal.cwd.clone(), target: proposal.target.clone(),
-            summary: "Read for local preview only; not permission to change", remember: read == .Read }
+            summary: "Read once for local preview only", remember: false }
         let answer = decide(.Ask, ask, cancel, mut m)
         if answer != .Requested { return (answer, false) }
         return (ready(cancel, mut m), true)
