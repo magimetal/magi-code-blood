@@ -218,6 +218,17 @@ priv fn report_account(client: codex.Client, out: std.sync.Sink<magi.core.Signal
     }
 }
 
+/// Composition boundary for the single scoped worker shared by both UI loops.
+pub shareable service SessionTask {
+    fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool;
+}
+
+pub layer LiveSession: SessionTask needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    pub fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+        engine.serve_live(setup, out)
+    }
+}
+
 /// Install the verified provider with fixed system roots on the engine task.
 pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let live = setup.clone()
