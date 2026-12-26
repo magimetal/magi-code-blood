@@ -39,13 +39,22 @@ pub layer CodeMode(cwd: str, program: str, home: str): magi.core.Tools needs { s
             std.json.Bad { .. } => return magi.core.Outcome { output: "The arguments need a string field `code`.", ok: false }
         }
         let options = codemode.Options { program: program.clone(), functions: ["read", "edit", "write", "bash"] }
+        let roots = Roots { cwd: cwd.clone(), home: home.clone() }
+        let blocked = false
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
-                serve(Roots { cwd: cwd.clone(), home: home.clone() }, function, values, cancel, mut meter, { (trace: magi.core.Trace) -> magi.core.Permit => step(trace) })
+            if blocked { return codemode.Reply.error("Action refused") }
+            let reply = serve(roots, function, values, cancel, mut meter, { (trace: magi.core.Trace) -> magi.core.Permit =>
+                let permit = step(trace)
+                if permit == .Refuse { blocked = true }
+                permit
+            })
+            if !meter.reason.is_empty() { cancel.cancel() }
+            move reply
         })
         match end {
             .Done { value, logs } => magi.core.Outcome { output: report(logs, readable(value)), ok: true }
             .Failed { message, logs } => magi.core.Outcome { output: report(logs, message), ok: false }
-            .Cancelled => magi.core.Outcome { output: "Stopped by the user.", ok: false }
+            .Cancelled => magi.core.Outcome { output: "Stopped.", ok: false }
         }
     }
 }

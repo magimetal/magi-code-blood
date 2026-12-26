@@ -75,8 +75,13 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
         let start = std.sys.Clock.now()
-        let left = std.num.min(m.deadline.saturating_sub(start), (m.controls.limit(.Shell).0 * 1_000_000).saturating_sub(m.shell_ns)) / 1_000_000
-        if left == 0 { fail Refused { message: "no time remaining" } }
+        let shell = (m.controls.limit(.Shell).0 * 1_000_000).saturating_sub(m.shell_ns)
+        let left = std.num.min(m.deadline.saturating_sub(start), shell) / 1_000_000
+        if left == 0 {
+            if shell < 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
+            else { m.stop(.Duration, start.saturating_sub(m.started) / 1_000_000) }
+            fail Refused { message: "no time remaining" }
+        }
         let ran = run_bash(cwd, r.path, .Some(std.num.min(left, timeout ?? DEFAULT_TIMEOUT_MS)), cancel)?
         let status: magi.core.Status = if ran.timed_out { .TimedOut } else if ran.code != 0 { .Failed } else { .Completed }
         return (codemode.Reply.value(std.json.encode(ran)), status)
@@ -108,18 +113,23 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
 ) -> codemode.Reply needs { Approval, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cwd = roots.cwd
     let home = roots.home
-    m.requests = m.requests.saturating_add(1)
-    if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || !Approval.current() { return codemode.Reply.error("Stopped") }
-    if m.requests > m.controls.limit(.Requests).0 { m.stop(.Requests, m.requests) }
-    if name == "bash" && m.shell_ns >= m.controls.limit(.Shell).0 * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
-    if (name == "write" || name == "edit") && m.mutations >= m.controls.limit(.Mutations).0 { m.stop(.Mutations, m.mutations) }
+    if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) { return codemode.Reply.error("Stopped") }
+    if !Approval.current() { cancel.cancel(); return codemode.Reply.error("Stopped") }
+    m.attempt(match name { "bash" => .Shell, "write" | "edit" => .Mutation, _ => .Request })
     let request: Option<Request> = if m.reason.is_empty() { try prepare(roots, name, args) } else { .None }
     let status = magi.core.Status.Refused
     let detail = "unverified target"
     if request is .Some(r) {
         let rule = m.controls.rule(r.access).0
         let sensitive = r.target is .Some(t) && t.sensitive
-        detail = if sensitive { "application data" } else { std.text.show(r.access) }
+        detail = if sensitive { "application data" } else { match r.access {
+            .Read => "workspace file"
+            .Create => "new workspace file"
+            .Modify => "existing workspace file"
+            .ExternalRead | .ExternalWrite => "external file"
+            .Shell => "shell"
+            .Sensitive => "application data"
+        } }
         if sensitive && rule != .Deny { rule = m.controls.rule(.Sensitive).0 }
         // A direct rewrite of settings, sessions or locks would defeat the authority boundary.
         if sensitive && !(r.action is .Read { .. }) { rule = .Deny }
@@ -127,7 +137,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         if rule == .Ask {
             let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: r.path.clone(), summary: r.summary.clone(), remember: !sensitive && r.access == .Read }
             let start = std.sys.Clock.now()
-            let until = std.num.min(m.deadline, start.saturating_add(m.controls.limit(.Approval).0 * 1_000_000))
+            let until = m.review_until(start)
             let decision = Approval.ask(proposal, until, cancel)
             let now = std.sys.Clock.now()
             if m.expired(now) || now >= until {
@@ -142,7 +152,8 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
     let reply = codemode.Reply.error("Action refused")
     let elapsed: u64 = 0
     if request is .Some(r) && status == .Requested {
-        if !Approval.current() || !r.valid(cwd, home) { status = .Refused }
+        if !Approval.current() { status = .Cancelled; cancel.cancel() }
+        else if !r.valid(cwd, home) { status = .Refused }
         else if cancel.is_cancelled() { status = .Cancelled }
         else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
         else {
@@ -156,9 +167,8 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             reply = move pair.0
             status = pair.1
             if r.access == .Shell {
-                m.shell_ns = m.shell_ns.saturating_add(elapsed)
-                if cancel.is_cancelled() { status = .Cancelled }
-                if m.shell_ns >= m.controls.limit(.Shell).0 * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
+                m.charge_shell(elapsed)
+                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { .Cancelled } }
             }
         }
     }

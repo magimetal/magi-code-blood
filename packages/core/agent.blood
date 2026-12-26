@@ -124,11 +124,12 @@ priv fn steps(
             let lost: Option<SaveError> = .None
             meter.requests = 0
             let ordinal: u64 = 0
+            let deadline = meter.deadline
             let result = Tools.run(call.1, call.2, cancel, mut meter, { (trace: Trace) -> Permit =>
                 if lost.is_some() { return .Refuse }
+                let stopped = cancel.is_cancelled()
                 let event = match trace {
                     .Intent { tool, detail } => {
-                        if cancel.is_cancelled() { return .Refuse }
                         ordinal += 1
                         Event.ToolStep { call_id: call.0.clone(), tool: tool.clone(), detail: detail.clone() }
                     }
@@ -139,7 +140,15 @@ priv fn steps(
                     return .Refuse
                 }
                 // Stop can arrive during the append. The step records intent, not permission.
-                if cancel.is_cancelled() { .Refuse } else { .Run }
+                if stopped || cancel.is_cancelled() {
+                    if trace is .Intent { .. } {
+                        let status: Status = if std.sys.Clock.now() >= deadline { .TimedOut } else { .Cancelled }
+                        let closed = Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms: 0 }
+                        if (try record(mut history, mut pending, move closed, out)) is .Err(error) { lost = .Some(error.clone()) }
+                    }
+                    return .Refuse
+                }
+                .Run
             })
             if lost is .Some(error) {
                 let output = "Step not saved; this and later actions refused. Script output: ${result.output}"

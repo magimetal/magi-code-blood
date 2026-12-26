@@ -46,6 +46,27 @@ test "monotonic deadline and reported usage stop at equality and saturate" {
     }
 }
 
+test "requests, mutations, review and shell boundaries use separate counters" {
+    let c = Controls {}
+    for key in [Limit.Requests, Limit.Mutations, Limit.Shell, Limit.Approval] { c.session.set_limit(key, 2) }
+    for n in [1u64, 2u64, 3u64] {
+        let a = Meter.start(c, 0)
+        a.requests = n - 1
+        a.attempt(.Request)
+        assert a.requests == n && a.reason.is_empty() == (n <= 2)
+        let b = Meter.start(c, 0)
+        b.mutations = n
+        b.attempt(.Mutation)
+        assert b.reason.is_empty() == (n < 2)
+        let d = Meter.start(c, 0)
+        d.charge_shell(1_000_000)
+        d.charge_shell((n - 1) * 1_000_000)
+        assert d.reason.is_empty() == (n < 2)
+        assert (n * 1_000_000 >= d.review_until(0)) == (n >= 2)
+        assert d.review_until(d.deadline - 1) == d.deadline
+    }
+}
+
 test "ordinal is local to each occurrence; unfinished activity stays unknown" {
     let rows: Vec<Event> = []
     for status in [Status.Completed, Status.Failed, Status.Unknown] {

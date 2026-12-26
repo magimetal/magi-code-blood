@@ -167,6 +167,26 @@ pub fn Meter.expired(mut m: Meter, now: u64) -> bool {
     !m.reason.is_empty()
 }
 
+@derive(Copy, Eq)
+pub enum Cost { Request, Shell, Mutation }
+
+/// Count attempts before review. Mutations charge on dispatch, even if opening fails.
+pub fn Meter.attempt(mut m: Meter, cost: Cost) {
+    m.requests = m.requests.saturating_add(1)
+    if m.requests > m.controls.limit(.Requests).0 { m.stop(.Requests, m.requests) }
+    if cost == .Shell { m.charge_shell(0) }
+    if cost == .Mutation && m.mutations >= m.controls.limit(.Mutations).0 { m.stop(.Mutations, m.mutations) }
+}
+
+pub fn Meter.charge_shell(mut m: Meter, elapsed: u64) {
+    m.shell_ns = m.shell_ns.saturating_add(elapsed)
+    if m.shell_ns >= m.controls.limit(.Shell).0 * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
+}
+
+pub fn Meter.review_until(m: Meter, now: u64) -> u64 {
+    std.num.min(m.deadline, now.saturating_add(m.controls.limit(.Approval).0 * 1_000_000))
+}
+
 pub fn Meter.charge(mut m: Meter, input: u64, output: u64) {
     m.input = m.input.saturating_add(input)
     m.output = m.output.saturating_add(output)
