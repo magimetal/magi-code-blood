@@ -18,7 +18,7 @@ With separate tools, these steps need three calls, and each result goes to the m
 | --- | --- |
 | `read(path, { offset, limit }?)` | The text. `offset` is the first line, counted from 1. |
 | `edit(path, old, new, { all }?)` | The number of changes. `old` must occur exactly once unless `all` is true. |
-| `write(path, content)` | Nothing. Creates or replaces the file, and creates its parent directories. |
+| `write(path, content)` | Nothing. Creates or replaces a regular file. Parent must exist. |
 | `bash(command, { timeout_ms }?)` | `{ code, output, timed_out, dropped }` |
 
 Relative paths start at the working directory. A function that fails throws an error. A command with a nonzero exit code does not throw; check `code`.
@@ -44,4 +44,4 @@ Waiting for the script child to read or write a protocol message uses the script
 
 Each script runs in its own process with an empty environment. That process cannot open files, use the network or start programs. It sends each function call to magi-code, which does the work.
 
-**This does not protect your files.** `bash`, `write` and `edit` run with your privileges, also outside the project, and magi-code does not ask first. The separate process protects magi-code from scripts that crash or never end. See [the reasons](architecture.md#code-mode-runs-in-a-child-process).
+**Not a sandbox.** [Permissions and budgets](usage.md#execution-controls) apply to every parent request. A script may catch an ordinary error, user denial or policy refusal. Stop, exhausted budgets, journal failures and invalidated authority prevent further work. Shell commands can bypass file controls. The separate process protects magi-code from interpreter crashes, not from commands.

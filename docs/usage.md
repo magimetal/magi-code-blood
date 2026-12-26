@@ -86,15 +86,54 @@ Changes save automatically and apply to subsequent turns. The picker lists skill
 
 Open `/settings` to edit **Additional skill directories**. Enter adds a line. Enter one absolute or `~/` path per line, including paths with spaces. Save with Ctrl-S (or Command-S or the Save button on desktop). Esc discards unsaved edits; an empty list removes the extra roots. A submitted save runs in the engine's command queue and applies to subsequent turns.
 
+## Execution controls
+
+Use Tab in `/settings` to go from skill directories to Permissions, Budgets and back. Ctrl-, opens settings without replacing a draft. Use `/permissions` or `/budgets` to go directly there. Esc discards changes. Select scope before editing: Ctrl-L cycles Session (initial), Workspace and Global. Changing sections or scope discards unconfirmed field edits. Ctrl-S previews confirmation. Check scope, workspace and effective values, then press Ctrl-S again to apply. Desktop also accepts Command-S and clicks. Outside settings Ctrl-S still handles journal recovery or destination confirmation.
+
+Each row shows selected override → effective value and source. Session overrides Workspace, then Global, then built-in defaults. Controls are independent. Left removes one override. Ctrl-R clears this section at this scope only. Review inherited access before confirming a reset. Session changes and grants expire on departure or restart; reopening the current ID keeps them. Global and explicitly trusted Workspace changes go only to application settings. Workspace keys include resolved path, device and file identity. Project files cannot grant permissions. A stale writer must reopen and retry. Invalid or unreadable files block turns and saves: correct or restore settings first. Missing fields in legacy settings inherit defaults. Back up settings and journals before upgrading; older binaries do not understand new outcomes or coordinate writers.
+
+### Permissions
+
+Use `/permissions <name>` or Ctrl-P to preview a preset. Custom starts with current values. Up/Down selects a rule, Right cycles values. `/permissions reset` previews removal. Elevated access shows `!` in status. Shell can bypass all file controls, even with just one approval.
+
+| Name | Read | Create | Modify | Outside read | Outside write | Shell | App data |
+|---|---|---|---|---|---|---|---|
+| readonly | Allow | Deny | Deny | Deny | Deny | Deny | Deny |
+| supervised (default) | Allow | Ask | Ask | Deny | Deny | Ask | Deny |
+| workspace | Allow | Allow | Allow | Deny | Deny | Ask | Deny |
+| full | Allow | Allow | Allow | Allow | Allow | Allow | Ask |
+| custom | Editable | Editable | Editable | Editable | Editable | Editable | Ask or Deny |
+
+App data adds a second gate. Deny always wins. Direct mutations inside the application store are refused, even in Full Access, to protect settings, credentials, locks and journals. Paths require existing parents. Linked components, multiply linked files and ambiguous paths are refused. Writes to existing files count as modifications. Direct writes are in-place, not transactional. The policy governs model host requests, not startup discovery of project instructions or skills. Use trusted skill roots.
+
+At a review, Up/Down pages through the quoted directory and complete target or command. Newlines show as `\n`. Ctrl-Y allows once. Esc denies. Ctrl-C stops. Only a workspace read can be remembered (Ctrl-G, up to 16 exact paths in this session; includes future contents at that path). In Permissions, Ctrl-N cycles grants and Ctrl-X revokes all grants. Permission edits invalidate pending approvals. Never approve a command you do not trust.
+
+### Budgets
+
+Up/Down selects a field. Type digits to replace its value; Right starts an empty field. Use Backspace to correct input. Only positive decimal integers in range are valid. Blank input, zero, leading zeros, overflow and invalid text do not apply. Edits take effect next turn, not during the current one.
+
+| Limit | Default | Maximum |
+|---|---:|---:|
+| Turn ms | 900,000 | 86,400,000 |
+| Model steps | 200 | 10,000 |
+| Requests per script | 100 | 10,000 |
+| Shell ms | 300,000 | 86,400,000 |
+| Direct file mutations | 100 | 10,000 |
+| Input tokens | 2,000,000 | 1,000,000,000 |
+| Output tokens | 100,000 | 1,000,000,000 |
+| Approval ms | 60,000 | 86,400,000 |
+
+Monotonic turn time includes retries, backoff, approvals and operations. Retries share one model step. Each decision has its own timeout, capped by time left. Requests include denied and malformed attempts. Mutations charge on dispatch, including failures. Shell time includes command failures and timeouts, not approval waits. Shell mutations cannot be counted. Existing script, heap, message and command ceilings still apply. Reported usage stops further work at or above threshold. Cached tokens are part of input, not added again. A reply can overshoot. Unreported usage, including failed attempts, cannot be charged. Session totals remain separate.
+
 ## Files
 
 | Path | Content |
 | --- | --- |
 | `~/.magi-code-blood/auth.json` | Sign-in tokens, readable only by you |
-| `~/.magi-code-blood/settings.json` | Model, effort, skill preferences, and additional skill directories |
+| `~/.magi-code-blood/settings.json` | Model, effort, skills, global and workspace execution controls |
 | `~/.magi-code-blood/sessions/*.jsonl` | One file for each session |
 
-Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain your prompts, scripts, and results in plain text. New tool steps are saved as one `ToolStep` record per line, with the call ID, function name, and file path or first line of the shell command. Those steps also appear when you reopen a session. Older sessions did not record individual steps.
+Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain prompts, scripts and results in plain text. New `ToolStep` events retain operation and target class, not file names, bodies or shell text. `ToolOutcome` adds call ID, ordinal, status and elapsed milliseconds excluding approval. Nonzero shell exits are failures, not proof of no effects. Missing completion means unknown. Legacy steps can still contain paths and commands. Reopening never repeats an operation. Do not share journals as redacted logs.
 
 For example, to find file reads across saved sessions:
 
