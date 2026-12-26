@@ -1,0 +1,126 @@
+namespace magi.tools
+
+/// Internal operation seam. Only the parent owns the meter and journal callback.
+priv service Executor {
+    fn run(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter,
+        trace: |magi.core.Trace| -> magi.core.Permit) -> codemode.Reply;
+}
+
+priv layer Direct: Executor needs { Approval, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter,
+        trace: |magi.core.Trace| -> magi.core.Permit) -> codemode.Reply {
+        serve(roots, name, args, cancel, mut meter, { t => trace(t) })
+    }
+}
+
+priv layer Seatbelt: Executor needs { Approval, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn run(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter,
+        trace: |magi.core.Trace| -> magi.core.Permit) -> codemode.Reply {
+        isolated(roots, name, args, cancel, mut meter, { t => trace(t) })
+    }
+}
+
+priv fn route(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter,
+    trace: |magi.core.Trace| -> magi.core.Permit from { trace }) -> codemode.Reply
+    needs { Approval, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    match meter.controls.execution().0 {
+        .Direct => provide { Direct } { execute(.Direct, roots, name, args, cancel, mut meter, { t => trace(t) }) }
+        .Isolated => provide { Seatbelt } { execute(.Isolated, roots, name, args, cancel, mut meter, { t => trace(t) }) }
+    }
+}
+
+priv fn execute(mode: magi.core.Execution, roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter,
+    trace: |magi.core.Trace| -> magi.core.Permit from { trace }) -> codemode.Reply
+    needs { Executor, Approval, std.sys.Clock, std.tasks.Tasks } {
+    if cancel.is_cancelled() || meter.expired(std.sys.Clock.now()) { return codemode.Reply.error("Stopped") }
+    if Approval.interruption().is_some() { cancel.cancel(); return codemode.Reply.error("Stopped") }
+    meter.attempt(match name { "bash" => .Shell, "write" | "edit" => .Mutation, _ => .Request })
+    if mode != meter.controls.execution().0 { return rejected(name, .Invalidated, { t => trace(t) }) }
+    if mode == .Isolated && meter.controls.backend != .Seatbelt { return rejected(name, .Unavailable, { t => trace(t) }) }
+    Executor.run(roots, name, args, cancel, mut meter, { t => trace(t) })
+}
+
+priv fn rejected(name: str, status: magi.core.Status, trace: |magi.core.Trace| -> magi.core.Permit from { trace }) -> codemode.Reply {
+    let tool = match name { "read" | "edit" | "write" | "bash" => name.clone(), _ => "invalid" }
+    if trace(.Intent { tool, detail: "isolated", status }) == .Run {
+        let _ = trace(.Finish { status, elapsed_ms: 0 })
+    }
+    codemode.Reply.error(status.label())
+}
+
+priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut m: magi.core.Meter,
+    trace: |magi.core.Trace| -> magi.core.Permit from { trace }) -> codemode.Reply
+    needs { Approval, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !m.reason.is_empty() { return rejected(name, .Refused, { t => trace(t) }) }
+    let cwd = roots.cwd
+    if backend(cwd, roots.home) != .Seatbelt {
+        return rejected(name, .Unavailable, { t => trace(t) })
+    }
+    let .Ok(program) = try std.sys.Process.self_path() else { return rejected(name, .Unavailable, { t => trace(t) }) }
+    let cmd = std.sys.command(program)
+    cmd.env = .Some([])
+    cmd.cwd = cwd.clone()
+    cmd.args = [LAUNCH.clone(), cwd.clone()]
+    if name == "bash" {
+        let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Refused, { t => trace(t) }) }
+        let .Ok(command) = try text_arg(values, 0, "command") else { return rejected(name, .Refused, { t => trace(t) }) }
+        if command.len() > 16_384 || command.contains("\0") { return rejected(name, .Refused, { t => trace(t) }) }
+        let proposal = magi.core.Proposal { id: 0, operation: "bash", cwd: cwd.clone(), target: command.clone(), summary: "Isolated shell: workspace writes, no network or fork", remember: false }
+        let status = decide(m.controls.rule(.Shell).0, proposal, cancel, mut m)
+        if status != .Requested { return rejected(name, status, { t => trace(t) }) }
+        if trace(.Intent { tool: "bash", detail: "isolated shell", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }
+        let start = std.sys.Clock.now()
+        let reply = codemode.Reply.error("Isolated shell stopped")
+        let remaining = (m.controls.limit(.Shell).0 * 1_000_000).saturating_sub(m.shell_ns)
+        let left = std.num.min(remaining, m.deadline.saturating_sub(start)) / 1_000_000
+        if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
+        else if left == 0 || cancel.is_cancelled() {
+            if left == 0 { status = .TimedOut; m.stop(if remaining < 1_000_000 { .Shell } else { .Duration }, if remaining < 1_000_000 { m.shell_ns / 1_000_000 } else { start.saturating_sub(m.started) / 1_000_000 }) }
+            else { status = .Cancelled }
+        } else {
+            cmd.args.push(command.clone())
+            let timeout = std.num.min(left, number_option(values, 1, "timeout_ms") ?? DEFAULT_TIMEOUT_MS)
+            match (try run_command(cmd, .Some(timeout), cancel)) {
+                .Err(_) => { status = .Unknown; reply = codemode.Reply.error("Isolated shell completion unknown") }
+                .Ok(ran) => {
+                    status = if ran.result.timed_out || std.sys.Clock.now() >= m.deadline { .TimedOut }
+                        else if cancel.is_cancelled() { Approval.interruption() ?? .Cancelled } else if !ran.ready { .StartupFailed }
+                        else if ran.result.code == 0 { .Completed } else { .Failed }
+                    reply = if status == .StartupFailed { codemode.Reply.error(status.label()) } else { codemode.Reply.value(std.json.encode(ran.result)) }
+                }
+            }
+            m.charge_shell(std.sys.Clock.now().saturating_sub(start))
+        }
+        let _ = trace(.Finish { status, elapsed_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000 })
+        return move reply
+    }
+    if name != "read" && name != "write" && name != "edit" { return rejected(name, .Restricted, { t => trace(t) }) }
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let .Ok(child) = try std.sys.spawn_io(cmd, pipes) else { return rejected(name, .StartupFailed, { t => trace(t) }) }
+    defer std.sys.IoChild.abort(move child)
+    let job = std.json.encode(Job { name: name.clone(), args: args.clone(), identity: m.controls.identity.clone() })
+    let header: Option<str> = try roundtrip(mut child, job, cancel, std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000)))
+    let .Some(line) = header else {
+        let failure = if m.expired(std.sys.Clock.now()) { magi.core.Status.TimedOut } else { Approval.interruption() ?? .StartupFailed }
+        return rejected(name, failure, { t => trace(t) })
+    }
+    let .Ok(offer) = try std.json.decode<Offer>(line) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary: offer.summary.clone(), remember: offer.access == .Read }
+    let status = decide(m.controls.rule(offer.access).0, proposal, cancel, mut m)
+    if status != .Requested { return rejected(name, status, { t => trace(t) }) }
+    if trace(.Intent { tool: name.clone(), detail: "isolated workspace file", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }
+    let start = std.sys.Clock.now()
+    let reply = codemode.Reply.error("Isolated file operation stopped")
+    if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
+    else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
+    else if cancel.is_cancelled() { status = .Cancelled }
+    else {
+        if offer.access != .Read { m.mutations += 1 }
+        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, "dispatch", cancel, m.deadline)?)? }
+        if result is .Some(answer) { reply = answer.reply.clone(); status = answer.status }
+        else { status = .Unknown; reply = codemode.Reply.error("Completion unknown; inspect workspace before retrying") }
+    }
+    let _ = trace(.Finish { status, elapsed_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000 })
+    move reply
+}

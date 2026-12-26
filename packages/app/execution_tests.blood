@@ -1,0 +1,60 @@
+namespace magi.app
+
+test "execution inherits independently and legacy settings reject unknown modes" {
+    let c = magi.core.Controls {}
+    assert c.execution() == (magi.core.Execution.Direct, magi.core.Scope.Default)
+    c.global.execution = .Some(.Isolated)
+    c.workspace.execution = .Some(.Direct)
+    c.session.execution = .Some(.Isolated)
+    assert c.execution() == (magi.core.Execution.Isolated, magi.core.Scope.Session)
+    assert mode(c).contains("unavailable")
+    c.session.execution = .None
+    assert c.execution() == (magi.core.Execution.Direct, magi.core.Scope.Workspace)
+    c.workspace.execution = .None
+    assert c.execution() == (magi.core.Execution.Isolated, magi.core.Scope.Global)
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.write_text(setup.settings(), "{\"model\":\"existing\"}")?
+        let original = checked_settings(setup)?
+        assert original.global.execution.is_none()
+        let next = original.clone()
+        next.global = c.global.clone()
+        save_settings(setup, original, mut next)?
+        assert checked_settings(setup)? == next
+        assert (try save_settings(setup, original, mut next)).is_err()
+        std.sys.write_text(setup.settings(), "{\"global\":{\"execution\":\"unknown\"}}")?
+        assert (try checked_settings(setup)).is_err()
+    }
+}
+
+test "execution completion previews authority, reset and Direct require confirmation" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 0)
+    let c = magi.core.Controls { revision: 1, identity: "verified", backend: .Seatbelt }
+    c.session.execution = .Some(.Isolated)
+    stage.hear(.Signal { signal: .ControlsChanged { controls: c.clone(), error: "", ack: false } })
+    for option in ["status", "isolated", "reset", "direct"] {
+        stage.write("/execution ${option[..3]}")
+        let _ = stage.press(engine, ui.tokens.KEY_TAB, 0)
+        assert stage.input.text() == "/execution $option"
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert stage.settings.section == .Execution
+        assert stage.settings.active == c
+        stage.settings.type_number("1")
+        assert stage.settings.number.is_none()
+        if option == "direct" || option == "reset" {
+            assert std.text.join(stage.lines(30), " ").contains("No sandbox")
+            stage.control(engine, .Apply, 0)
+            assert stage.settings.confirm && !stage.settings.saving
+        }
+        assert !(engine.commands.try_recv() is .Ok(_))
+        let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    }
+    stage.write("/execution direct")
+    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    stage.control(engine, .Apply, 0)
+    stage.control(engine, .Apply, 0)
+    assert engine.commands.try_recv() is .Ok(.Configure { section: .Execution, scope: .Session, .. })
+}

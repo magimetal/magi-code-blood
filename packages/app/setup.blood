@@ -1,5 +1,12 @@
 namespace magi.app
 
+pub fn worker() -> Option<u8> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let arg = std.sys.Env.arg(0) ?? ""
+    if arg == magi.tools.LAUNCH { return .Some(magi.tools.launch()) }
+    if arg == magi.tools.FILE_WORKER { return .Some(magi.tools.file_worker()) }
+    .None
+}
+
 /// Where the program keeps its files and how it reaches the provider.
 pub struct Setup {
     /// Directory for the sign-in, the settings and the sessions.
@@ -89,20 +96,26 @@ priv fn workspace_id(cwd: str) -> str needs { std.sys.Fs } {
     "${info.dev}:${info.inode_hi}:${info.inode}:$path"
 }
 
-priv fn resolve(settings: Settings, cwd: str, revision: u64) -> magi.core.Controls needs { std.sys.Fs } {
+priv fn resolve(setup: Setup, settings: Settings, cwd: str, revision: u64) -> magi.core.Controls needs { std.sys.Fs, std.sys.Process } {
     let identity = workspace_id(cwd)
     let workspace = magi.core.Overrides {}
     for w in settings.workspaces { if w.identity == identity { workspace = w.overrides.clone() } }
-    magi.core.Controls { global: settings.global.clone(), workspace, identity, revision }
+    magi.core.Controls { backend: magi.tools.backend(cwd, setup.home), global: settings.global.clone(), workspace, identity, revision }
 }
 
 priv const CONFLICT: str = "Settings changed, unavailable or invalid. Check settings.json and reopen before retrying."
 
 priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.core.Controls, command: Command) -> str needs { std.sys.Fs } {
-    let .Configure { scope, draft, revision, permissions } = command else { return CONFLICT.clone() }
+    let .Configure { scope, draft, revision, section } = command else { return CONFLICT.clone() }
     if scope == .Default || revision != c.revision || !draft.valid() || c.identity.is_empty() || c.identity != workspace_id(cwd) { return CONFLICT.clone() }
     let values: magi.core.Overrides = c.at(scope).to_owned()
-    if permissions { values.permissions = draft.permissions.clone() } else { values.budgets = draft.budgets.clone() }
+    let permissions = section != .Budgets
+    match section {
+        .Execution => values.execution = draft.execution
+        .Permissions => values.permissions = draft.permissions.clone()
+        .Budgets => values.budgets = draft.budgets.clone()
+        .Skills => return CONFLICT.clone()
+    }
     if scope != .Session {
         let next = settings.clone()
         if scope == .Global {
@@ -112,7 +125,7 @@ priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.co
             // Retain a revision even after reset: an old approval must not become valid again.
             let permission_epoch = if permissions { settings.generation.saturating_add(1) } else { workspace_epoch(settings, c.identity) }
             next.workspaces.retain({ w => w.identity != c.identity })
-            if permission_epoch != 0 || !values.permissions.is_empty() || !values.budgets.is_empty() {
+            if permission_epoch != 0 || values.execution.is_some() || !values.permissions.is_empty() || !values.budgets.is_empty() {
                 next.workspaces.push(WorkspaceSettings { identity: c.identity.clone(), overrides: values.clone(), permission_epoch })
             }
         }

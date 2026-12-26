@@ -123,8 +123,9 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
         if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
+        if magi.app.worker() is .Some(status) { return status }
         std.sys.Process.ignore_sigpipe()
         let .Ok(setup) = try magi.app.Setup.from_env() else {
             std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")

@@ -43,7 +43,7 @@ pub layer CodeMode(cwd: str, program: str, home: str): magi.core.Tools needs { s
         let blocked = false
         let end = codemode.run(code, options, cancel, { (function: str, values: str) -> codemode.Reply =>
             if blocked { return codemode.Reply.error("Later action blocked: journal unavailable") }
-            let reply = serve(roots, function, values, cancel, mut meter, { (trace: magi.core.Trace) -> magi.core.Permit =>
+            let reply = route(roots, function, values, cancel, mut meter, { (trace: magi.core.Trace) -> magi.core.Permit =>
                 let permit = step(trace)
                 if permit == .Refuse { blocked = true }
                 permit

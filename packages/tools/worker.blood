@@ -1,0 +1,81 @@
+namespace magi.tools
+
+@derive(std.Json)
+priv struct Job { priv name: str, priv args: str, priv identity: str }
+@derive(std.Json)
+priv struct Offer { priv access: magi.core.Access, priv path: str, priv summary: str }
+@derive(std.Json)
+priv struct Answer { priv reply: codemode.Reply, priv status: magi.core.Status }
+
+priv const MAX_FRAME: u64 = 40_000_000
+priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 || bytes.len() > MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { return bytes.to_str()? }
+    }
+}
+
+priv fn send(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if text.len() > MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn exchange() needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let job = std.json.decode<Job>(receive()?)?
+    let cwd = std.sys.Fs.resolve(".")?
+    let st = std.sys.Fs.stat(cwd)?
+    if job.identity != "${st.dev}:${st.inode_hi}:${st.inode}:$cwd" { fail std.sys.io(.Invalid, "workspace") }
+    let roots = Roots { cwd: cwd.clone(), home: cwd.clone(), base: cwd.clone() }
+    let request: Option<Request> = try prepare(roots, job.name, job.args)
+    if request is .Some(r) && (r.access == .Read || r.access == .Modify || r.access == .Create) {
+        send(std.json.encode(Offer { access: r.access, path: r.path.clone(), summary: r.summary.clone() }))?
+        if receive()?.trim_view() != "dispatch" { return }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let meter = magi.core.Meter.start(magi.core.Controls {}, std.sys.Clock.now())
+        let pair = if !valid_request(r, cwd, cwd) { (codemode.Reply.error("Target changed"), magi.core.Status.Refused) } else {
+            try { perform(r, cwd, mut meter, source.token())? } catch {
+                std.sys.IoError { .. } | std.os.Errno { .. } => (codemode.Reply.error("Workspace I/O failed"), magi.core.Status.Failed)
+                Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
+            }
+        }
+        send(std.json.encode(Answer { reply: move pair.0, status: pair.1 }))?
+    } else { send("null")? }
+}
+
+pub fn file_worker() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let outcome: Option<()> = try exchange()
+    if outcome.is_some() { 0 } else { 125 }
+}
+
+priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.CancelToken, deadline: u64) -> str
+    needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    if text.len() > MAX_FRAME { fail std.sys.io(.Invalid, "frame") }
+    let line = "$text\n"
+    let data: [u8] = line
+    let at: u64 = 0
+    while at < line.len() {
+        if cancel.is_cancelled() || std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "worker") }
+        match (try child.write_some(data[at..])) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e.clone() }
+                let _ = cancel.wait_timeout(2_000_000)
+            }
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if cancel.is_cancelled() || left == 0 { fail std.sys.io(.TimedOut, "worker") }
+        match (try child.read_stdout_within(mut bytes, std.num.min(left, 30_000_000u64))) {
+            .Err(e) => { if e.kind is .TimedOut { continue }; fail e.clone() }
+            .Ok(0) => fail std.sys.io(.Invalid, "worker")
+            .Ok(_) => {}
+        }
+        if bytes.len() > MAX_FRAME { fail std.sys.io(.Invalid, "worker") }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { return bytes.to_str()? }
+    }
+}

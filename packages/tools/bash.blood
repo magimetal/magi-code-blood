@@ -41,13 +41,21 @@ pub fn run_bash(
     timeout_ms: Option<u64>,
     cancel: std.tasks.CancelToken,
 ) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let start = std.sys.Clock.now()
     let cmd = std.sys.command("/bin/bash")
     cmd.args = ["-c", command.clone()]
     cmd.cwd = cwd.clone()
+    let ran = run_command(cmd, timeout_ms, cancel)?
+    move ran.result
+}
+
+priv struct CommandResult { priv ready: bool, priv result: Ran }
+
+priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken) -> CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stdin = .Null
-    pipes.stderr = .MergeStdout
+    pipes.stderr = if cmd.env.is_some() { .Null } else { .MergeStdout }
     let child = std.sys.spawn_io(cmd, pipes)?
     defer std.sys.IoChild.abort(move child)
 
@@ -56,6 +64,7 @@ pub fn run_bash(
     let exit: Option<std.sys.Exit> = .None
     let timed_out = false
     let dropped: u64 = 0
+    let ready = cmd.env.is_none()
     loop {
         if cancel.is_cancelled() { break }
         if std.sys.Clock.now() - start >= budget_ns {
@@ -69,7 +78,16 @@ pub fn run_bash(
                 exit = child.wait_within(std.num.min(wait, 50_000_000u64))?
                 if exit is .Some(_) { break }
             }
-            .Ok(_) => dropped += keep_tail(mut out, KEEP_BYTES * 2)
+            .Ok(_) => {
+                if !ready {
+                    if out.view_of()[0] != '!' { break }
+                    let body = std.bytes.Bytes.new()
+                    body.push_bytes(out.view_of()[1..])
+                    out = move body
+                    ready = true
+                }
+                dropped += keep_tail(mut out, KEEP_BYTES * 2)
+            }
             .Err(e) => {
                 if !(e.kind is .TimedOut) { fail e.clone() }
                 // A background process can hold the pipe open after the shell ends.
@@ -80,5 +98,5 @@ pub fn run_bash(
     }
     dropped += keep_tail(mut out, KEEP_BYTES)
     let code = if exit is .Some(e) { exit_code(e) } else { -1 }
-    Ran { code, output: std.text.from_utf8_lossy(out.view_of()), timed_out, dropped }
+    CommandResult { ready, result: Ran { code, output: std.text.from_utf8_lossy(out.view_of()), timed_out, dropped } }
 }

@@ -5,6 +5,7 @@ namespace magi.tools
 @derive(Eq)
 priv struct Target {
     priv parent: str
+    priv base: str
     priv leaf: str
     priv directory: std.sys.FileId
     priv file: Option<std.sys.Stat>
@@ -12,14 +13,16 @@ priv struct Target {
     priv sensitive: bool
 }
 
-priv fn directory(path: str, root: std.sys.FileId, data: std.sys.FileId) -> (std.os.Fd, bool, bool)
+priv fn directory(path: str, base: str, root: std.sys.FileId, data: std.sys.FileId) -> (std.os.Fd, bool, bool)
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
     let flags = std.os.o_directory() | std.os.o_nofollow() | std.os.O_RDONLY
-    let fd = std.os.open("/", flags, 0)?
+    let fd = std.os.open(base, flags, 0)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let inside = false
     let sensitive = false
-    for name in path.split("/") {
+    if base != "/" && path != base && !path.starts_with("$base/") { fail std.sys.io(.Invalid, path) }
+    let relative = path[base.len()..path.len()].clone()
+    for name in relative.split("/") {
         if name == "." || name == ".." { fail std.sys.io(.Invalid, path) }
         if !name.is_empty() {
             let child = std.os.openat(fd, name, flags, 0)?
@@ -32,13 +35,13 @@ priv fn directory(path: str, root: std.sys.FileId, data: std.sys.FileId) -> (std
     (move fd, inside, sensitive)
 }
 
-priv fn inspect(path: str, root: std.sys.FileId, data: std.sys.FileId) -> Target
+priv fn inspect(path: str, base: str, root: std.sys.FileId, data: std.sys.FileId) -> Target
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
     if !path.starts_with("/") || path.ends_with("/") || path.len() > 4096 || path.contains("\0") { fail std.sys.io(.Invalid, path) }
     let parent = std.path.parent(path) ?? "/"
     let leaf = path[if parent == "/" { 1 } else { parent.len() + 1 }..path.len()].clone()
     if leaf.is_empty() || leaf.contains("/") || leaf == "." || leaf == ".." { fail std.sys.io(.Invalid, path) }
-    let (fd, inside, sensitive) = directory(parent, root, data)?
+    let (fd, inside, sensitive) = directory(parent, base, root, data)?
     defer std.sys.Fs.close_quiet(move fd)
     let .Some(directory) = std.sys.Fs.stat_fd(fd)?.file_id() else { fail std.sys.io(.Invalid, path) }
     let file: Option<std.sys.Stat> = match (try std.sys.Fs.lstat(path)) {
@@ -48,14 +51,14 @@ priv fn inspect(path: str, root: std.sys.FileId, data: std.sys.FileId) -> Target
         }
         .Err(e) => if e.kind is .NotFound { .None } else { fail e.clone() }
     }
-    Target { parent, leaf, directory, file, inside, sensitive }
+    Target { parent, base: base.clone(), leaf, directory, file, inside, sensitive }
 }
 
 /// Rewalk after the wait and again after intent. Even a final rename race cannot
 /// redirect a write: exclusive creation or nontruncating open + fstat before use.
 priv fn bound(t: Target, root: std.sys.FileId, data: std.sys.FileId, writing: bool) -> std.os.Fd
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
-    let (parent, inside, sensitive) = directory(t.parent, root, data)?
+    let (parent, inside, sensitive) = directory(t.parent, t.base, root, data)?
     defer std.sys.Fs.close_quiet(move parent)
     if inside != t.inside || sensitive != t.sensitive || std.sys.Fs.stat_fd(parent)?.file_id() != .Some(t.directory) { fail std.sys.io(.Invalid, t.leaf) }
     let flags = std.os.o_nofollow() | std.os.O_NONBLOCK

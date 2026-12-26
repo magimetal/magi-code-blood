@@ -8,10 +8,10 @@ priv fn settings_current(setup: Setup, cwd: str, settings: Settings, controls: m
 }
 
 priv fn same_authority(previous: Settings, actual: Settings, c: magi.core.Controls) -> bool {
-    if previous.permission_epoch != actual.permission_epoch || previous.global.permissions != actual.global.permissions { return false }
+    if previous.global.execution != actual.global.execution || previous.permission_epoch != actual.permission_epoch || previous.global.permissions != actual.global.permissions { return false }
     if workspace_epoch(previous, c.identity) != workspace_epoch(actual, c.identity) { return false }
-    for w in actual.workspaces { if w.identity == c.identity { return w.overrides.permissions == c.workspace.permissions } }
-    c.workspace.permissions.is_empty()
+    for w in actual.workspaces { if w.identity == c.identity { return w.overrides.execution == c.workspace.execution && w.overrides.permissions == c.workspace.permissions } }
+    c.workspace.permissions.is_empty() && c.workspace.execution.is_none()
 }
 
 priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.core.Controls) -> bool needs { std.sys.Fs } {

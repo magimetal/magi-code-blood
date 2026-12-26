@@ -1,0 +1,58 @@
+namespace magi.tools
+
+priv layer Current: Approval {
+    fn ask(_p: magi.core.Proposal, _until: u64, _token: std.tasks.CancelToken) -> magi.core.Decision { .Deny }
+    fn interruption() -> Option<magi.core.Status> { .None }
+}
+
+priv layer Record(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Executor needs { Executor } {
+    fn run(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken, mut meter: magi.core.Meter,
+        trace: |magi.core.Trace| -> magi.core.Permit) -> codemode.Reply {
+        calls.with_mutex { mut seen => seen.push("${roots.cwd}:$name:$args") }
+        Executor.run(roots, name, args, cancel, mut meter, { t => trace(t) })
+    }
+}
+
+priv layer Reject(status: magi.core.Status): Executor {
+    fn run(_roots: Roots, name: str, _args: str, _cancel: std.tasks.CancelToken, mut _meter: magi.core.Meter,
+        trace: |magi.core.Trace| -> magi.core.Permit) -> codemode.Reply {
+        rejected(name, status, { t => trace(t) })
+    }
+}
+
+test "isolated attempts never dispatch Direct, unavailable, cancelled or duplicate operations" {
+    let calls = std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move calls)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let roots = Roots { cwd: "/project", home: "/store" }
+    let controls = magi.core.Controls {}
+    controls.global.execution = .Some(.Isolated)
+    for access in magi.core.accesses() { controls.session.set_rule(access, magi.core.preset("full", access)) }
+    let meter = magi.core.Meter.start(controls, 0)
+    let results: Vec<magi.core.Status> = []
+    for status in [magi.core.Status.Refused, magi.core.Status.StartupFailed] {
+        provide { Current, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Reject(status), Record(calls) } {
+            for mode in [magi.core.Execution.Direct, magi.core.Execution.Isolated] {
+                let _ = execute(mode, roots, "bash", "[]", source.token(), mut meter, { t =>
+                    if t is .Finish { status: result, .. } { results.push(result) }
+                    magi.core.Permit.Run
+                })
+            }
+            meter.controls.backend = .Seatbelt
+            let _ = execute(.Isolated, roots, "write", "[]", source.token(), mut meter, { t =>
+                if t is .Finish { status: result, .. } { results.push(result) }
+                magi.core.Permit.Run
+            })
+            meter.controls.backend = .Unsupported
+        }
+    }
+    provide { Current, std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Reject(.Denied), Record(calls) } {
+        source.cancel()
+        meter.controls.backend = .Seatbelt
+        let _ = execute(.Isolated, roots, "read", "[]", source.token(), mut meter, { _ => magi.core.Permit.Run })
+    }
+    assert meter.requests == 6 && meter.mutations == 0
+    assert calls.with_mutex({ mut seen => seen.clone() }) == ["/project:write:[]", "/project:write:[]"]
+    assert results == [.Invalidated, .Unavailable, .Refused, .Invalidated, .Unavailable, .StartupFailed]
+}

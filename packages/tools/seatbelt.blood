@@ -1,5 +1,29 @@
 namespace magi.tools
 
+/// Only canonical, dedicated projects disjoint from the private store and executable.
+pub fn backend(cwd: str, home: str) -> magi.core.Backend needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) || !(std.sys.Fs.exists(SANDBOX) ?? false) { return .Unsupported }
+    let .Ok(data) = try std.sys.Fs.resolve(home) else { return .Unverified }
+    let .Ok(root) = try std.sys.Fs.resolve(cwd) else { return .Unverified }
+    if root != cwd || root == "/" || root.len() > 4096 { return .Unverified }
+    let .Ok(program) = try std.sys.Process.self_path() else { return .Unverified }
+    let .Ok(binary) = try std.sys.Fs.resolve(program) else { return .Unverified }
+    let .Ok(project) = try std.sys.Fs.stat(root) else { return .Unverified }
+    let .Ok(store) = try std.sys.Fs.stat(data) else { return .Unverified }
+    if project.file_id().is_none() || store.file_id().is_none() || root == data { return .Unverified }
+    for path in [data.clone(), root.clone(), binary] {
+        let current = path.clone()
+        loop {
+            let .Ok(stat) = try std.sys.Fs.stat(current) else { return .Unverified }
+            let forbidden = if path == root { store.file_id() } else { project.file_id() }
+            if stat.file_id() == forbidden { return .Overlap }
+            if current == "/" { break }
+            current = std.path.parent(current) ?? "/"
+        }
+    }
+    .Seatbelt
+}
+
 pub const LAUNCH: str = "--magi-seatbelt"
 pub const FILE_WORKER: str = "--magi-file"
 priv const SANDBOX: str = "/usr/bin/sandbox-exec"
@@ -22,6 +46,9 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
         args.push("--noprofile")
         args.push("--norc")
         args.push("-c")
+        // One byte distinguishes sandbox startup from any user exit code.
+        args.push("printf '!'; exec /bin/bash --noprofile --norc -c -- \"$1\"")
+        args.push("isolated")
         args.push(command.clone())
     } else {
         args.push(program.clone())
@@ -37,6 +64,6 @@ pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std
     if std.sys.ProcSys.attrs_flags(mut attrs, SETEXEC | CLOEXEC_DEFAULT) != 0 { return 125 }
     let pid = std.sys.SpawnPid { value: 0 }
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$cwd", "TMPDIR=$cwd", "LC_ALL=C"]
-    let _ = try std.sys.ProcSys.spawn_attrs(mut pid, SANDBOX, .Some(actions), .Some(attrs), args, env)
+    if (try std.sys.ProcSys.spawn_attrs(mut pid, SANDBOX, .Some(actions), .Some(attrs), args, env)).is_err() { return 125 }
     125
 }

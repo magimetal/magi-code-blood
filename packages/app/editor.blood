@@ -1,7 +1,7 @@
 namespace magi.app
 
 @derive(Copy, Eq, Show)
-pub enum Section { Skills, Permissions, Budgets }
+pub enum Section { Skills, Permissions, Budgets, Execution }
 
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
@@ -28,7 +28,8 @@ priv fn access_label(k: magi.core.Access) -> str {
 
 pub fn mode(c: magi.core.Controls) -> str {
     let elevated = c.rule(.Shell).0 == .Allow || c.rule(.ExternalWrite).0 == .Allow || c.rule(.ExternalRead).0 == .Allow
-    if elevated { "! ${c.profile()}" } else { c.profile() }
+    let authority = if c.execution().0 == .Direct { "Direct!" } else if c.backend == .Seatbelt { "Isolated" } else { "Isolated unavailable" }
+    "$authority ${if elevated { "! " } else { "" }}${c.profile()}"
 }
 
 priv fn SettingsPanel.set_profile(mut p: SettingsPanel, name: str) {
@@ -37,7 +38,14 @@ priv fn SettingsPanel.set_profile(mut p: SettingsPanel, name: str) {
     p.resetting = name == "reset"
     p.selection = name.clone()
     let values = p.preview.at(p.scope).to_owned()
-    if p.resetting {
+    if p.section == .Execution {
+        match name {
+            "direct" => values.execution = .Some(.Direct)
+            "isolated" => values.execution = .Some(.Isolated)
+            "reset" => values.execution = .None
+            _ => {}
+        }
+    } else if p.resetting {
         if p.section == .Permissions { values.permissions.clear() } else { values.budgets.clear() }
     } else if name != "custom" && !name.is_empty() {
         for key in magi.core.accesses() { values.set_rule(key, magi.core.preset(name, key)) }
@@ -86,7 +94,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     p.error = ""
     if action != .Apply { p.confirm = false }
     if action == .Tab {
-        p.open(match p.section { .Skills => .Permissions, .Permissions => .Budgets, .Budgets => .Skills }, "")
+        p.open(match p.section { .Skills => .Permissions, .Permissions => .Budgets, .Budgets => .Execution, .Execution => .Skills }, "")
         return
     }
     if action == .Scope {
@@ -100,6 +108,13 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     if action == .Reset { p.number = .None; p.set_profile("reset"); return }
     if action == .Grant { p.grant_index = p.grant_index.saturating_add(1); return }
     if action == .Revoke { engine.send(.Revoke); return }
+    if p.section == .Execution && action != .Apply {
+        if action == .Inherit { p.set_profile("reset") }
+        if action == .Change || action == .Next || action == .Previous {
+            p.set_profile(if (p.preview.at(p.scope).execution ?? p.preview.execution().0) == .Direct { "isolated" } else { "direct" })
+        }
+        return
+    }
     let permissions = p.section == .Permissions
     if action == .Preset && permissions {
         let name = match p.selection { "readonly" => "supervised", "supervised" => "workspace", "workspace" => "full", "full" => "custom", _ => "readonly" }
@@ -121,7 +136,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
         }
         p.confirm = false
         p.saving = true
-        engine.send(.Configure { scope: p.scope, draft: move values, revision: p.preview.revision, permissions })
+        engine.send(.Configure { scope: p.scope, draft: move values, revision: p.preview.revision, section: p.section })
         return
     }
     if action != .Change && action != .Inherit { return }
@@ -220,14 +235,40 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         return lines
     }
     let p = s.settings
-    let title = if p.section == .Permissions { "Permissions" } else { "Budgets" }
+    let title = if p.section == .Permissions { "Permissions" } else if p.section == .Execution { "Execution" } else { "Budgets" }
     let dirty = p.active != p.preview || p.number.is_some()
     lines.push("$title • ${scope_label(p.scope)} ${if dirty { "* draft" } else { "" }}")
     if p.saving { lines.push("Saving settings…") } else if !p.error.is_empty() { lines.push(p.error.clone()) }
     lines.push("Workspace: ${quoted(s.scene.state.cwd)}")
-    if p.section == .Permissions {
+    if p.section == .Execution {
+        let (requested, source) = p.preview.execution()
+        lines.push("Active: ${mode(p.active)}")
+        lines.push(match p.preview.at(p.scope).execution {
+            .Some(.Direct) => "Scope: Direct! Host access"
+            .Some(.Isolated) => "Scope: Isolated"
+            .None => "Scope: Inherit"
+        })
+        lines.push("Requested: ${if requested == .Direct { "Direct" } else { "Isolated" }} · ${scope_label(source)}")
+        lines.push("Effective: ${mode(p.preview)}")
+        if requested == .Direct {
+            lines.push("Warning: host files, network and environment.")
+            lines.push("Shell bypasses file rules. No sandbox.")
+        } else {
+            lines.push(match p.preview.backend {
+                .Seatbelt => "macOS Seatbelt preview • no network"
+                .Unsupported => "Unavailable: macOS sandbox-exec required"
+                .Overlap => "Unavailable: move app and data outside project"
+                .Unverified => "Unavailable: cannot verify local workspace"
+            })
+            lines.push("Workspace + system reads. No fork.")
+            lines.push("Shell can modify workspace. No Direct retry.")
+            lines.push("HOME and TMPDIR use workspace.")
+        }
+        if p.resetting { lines.push("Reset can increase host access.") }
+        lines.push("Right toggles • Left inherits • Save twice")
+    } else if p.section == .Permissions {
         lines.push("${p.selection} → effective: ${mode(p.preview)}")
-        lines.push("Shell bypasses file controls. No sandbox.")
+        lines.push(if p.preview.execution().0 == .Direct { "Shell bypasses file controls. No sandbox." } else { "Shell bypasses file rules inside isolation." })
         if p.resetting { lines.push("Reset may increase access.") }
         let keys = magi.core.accesses()
         for i in 0..keys.len() {
