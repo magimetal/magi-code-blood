@@ -253,6 +253,8 @@ pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
     if s.scene.picking != .Settings { return }
     if action == .Close { s.scene.picking = .Nothing; return }
     if action == .Apply && s.settings.section == .Skills { s.press_settings(engine, 's', ui.tokens.MOD_CTRL); return }
+    // Revoke returns Grants, which also arrives unsolicited. Rearm only here.
+    if action == .Revoke { s.invalidate_context() }
     s.settings.act(engine, action)
 }
 

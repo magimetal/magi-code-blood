@@ -272,26 +272,27 @@ pub fn Scene.move_pick(mut s: Scene, down: bool) {
     s.picked = if down { std.num.min<u64>(s.picked + 1, last) } else { s.picked.saturating_sub(1) }
 }
 
-fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) {
-    if s.skills_pending > 0 || s.picked >= s.pick_count() { return }
-    let .Some(catalog) = s.skills else { return }
+fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) -> bool {
+    if s.skills_pending > 0 || s.picked >= s.pick_count() { return false }
+    let .Some(catalog) = s.skills else { return false }
     let change: SkillChange = if s.picked == 0 {
-        if reset { return }
+        if reset { return false }
         .Default { enabled: !catalog.enabled_by_default }
     } else {
         let skill = catalog.list[s.picked - 1]
-        if reset && skill.enabled.is_none() { return }
+        if reset && skill.enabled.is_none() { return false }
         .Override { name: skill.name.clone(), enabled: if reset { .None } else { .Some(!(skill.enabled ?? catalog.enabled_by_default)) } }
     }
     s.skills_error = ""
     s.skills_pending += 1
     engine.send(.ConfigureSkills { change })
+    true
 }
 
 /// Acts on the marked row. Only the skills list stays open after a choice.
 pub fn Scene.choose(mut s: Scene, engine: Engine) {
     let kind = s.picking
-    if kind == .Skills { s.change_skill(engine, false); return }
+    if kind == .Skills { let _ = s.change_skill(engine, false); return }
     let exists = s.picked < s.pick_count()
     s.picking = .Nothing
     if !exists { return }

@@ -267,3 +267,44 @@ test "held candidate cannot cross switch round trip, policy, stop or shutdown" {
         }
     }
 }
+
+test "revoke and conflicting saves rearm unchanged draft once without a grants loop" {
+    for path in ["key", "button", "save"] {
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(73, 0)
+        s.hear(.Signal { signal: .Switched { events: [.Opened { id: "A", cwd: "/repo", at_ms: 1 }] } })
+        s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+        s.write("draft")
+        let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
+        s.update_context(e)
+        let held = next_preview(e)
+        let stale = magi.core.Signal.Context { session: "A", revision: held.revision, rows: ["old"], status: "old", ticket: "old" }
+        if path != "button" { s.hear(.Signal { signal: stale.clone() }) }
+        let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+        if path == "save" {
+            let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+            assert e.commands.try_recv() is .Ok(.SaveSkillDirs { .. })
+            s.hear(.Signal { signal: .SkillDirsFailed { text: "conflict" } })
+            assert s.settings.error == "conflict"
+        } else {
+            let _ = s.press(e, ui.tokens.KEY_TAB, 0)
+            s.hear(.Signal { signal: .Grants { list: ["src"] } })
+            if path == "button" { s.control(e, .Revoke, 0) }
+            else { let _ = s.press(e, 'x', ui.tokens.MOD_CTRL) }
+            assert e.commands.try_recv() is .Ok(.Revoke)
+            s.hear(.Signal { signal: .Grants { list: [] } })
+            assert s.settings.grants.is_empty()
+        }
+        let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
+        s.update_context(e)
+        assert !current_preview(e, held) && s.scene.revision > held.revision
+        s.hear(.Signal { signal: move stale })
+        assert s.scene.status.is_empty() && s.scene.ticket.is_empty()
+        let fresh = next_preview(e)
+        assert fresh.draft == "draft" && fresh.watch && s.input.caret() == 4
+        s.hear(.Signal { signal: .Grants { list: [] } })
+        s.update_context(e)
+        assert e.commands.try_recv().is_err() && current_preview(e, fresh)
+    }
+}

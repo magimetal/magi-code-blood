@@ -50,8 +50,9 @@ fn Stage.invalidate_context(mut s: Stage) {
 pub fn Stage.update_context(mut s: Stage, e: Engine) {
     if !s.dirty || s.scene.state.id.is_empty() || s.scene.waiting != 0 || s.scene.state.running || s.scene.unsaved || s.scene.requested != s.scene.acknowledged { return }
     s.dirty = false
-    let oversized = s.input.text().len() > PREVIEW_BYTES
-    let draft = if oversized { "" } else { match read_entry(s.input.text()) { .Run { command: .Send { text } } => text, _ => "" } }
+    let text = s.input.text()
+    let oversized = text.len() > PREVIEW_BYTES
+    let draft = if oversized { "" } else { match read_entry(text) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
     let watch = !draft.is_empty() || s.scene.picking == .Context
     let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, oversized, manual: s.scene.picking == .Context && s.scene.compact }
     let epoch = e.gate.with_mutex { mut g =>

@@ -170,7 +170,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             n if n >= '0' && n <= '9' => { s.settings.type_number("${n - '0'}"); return }
             _ => return
         }
-        s.settings.act(engine, action)
+        s.control(engine, action, 0)
         return
     }
     if s.settings.dirs.is_none() { return }
@@ -179,6 +179,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             .Ok(dirs) => {
                 s.settings.error = ""
                 s.settings.saving = true
+                s.invalidate_context()
                 engine.send(.SaveSkillDirs { dirs })
             }
             .Err(message) => s.settings.error = message
@@ -221,6 +222,12 @@ priv fn Stage.refresh_slash(mut s: Stage) {
     for help in slash_commands() {
         if help.name.starts_with(prefix) { s.slash.matches.push(help.clone()) }
     }
+}
+
+/// Picker commands can end the engine watch even on a failed save or selection.
+pub fn Stage.choose(mut s: Stage, engine: Engine) {
+    s.invalidate_context()
+    s.scene.choose(engine)
 }
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
@@ -311,8 +318,10 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     if s.scene.picking != .Nothing {
         if code == ui.tokens.KEY_UP { s.scene.move_pick(false) }
         if code == ui.tokens.KEY_DOWN { s.scene.move_pick(true) }
-        if code == ui.tokens.KEY_ENTER { s.invalidate_context(); s.scene.choose(engine) }
-        if s.scene.picking == .Skills && code == ui.tokens.KEY_BACKSPACE && mods == 0 { s.scene.change_skill(engine, true) }
+        if code == ui.tokens.KEY_ENTER { s.choose(engine) }
+        if s.scene.picking == .Skills && code == ui.tokens.KEY_BACKSPACE && mods == 0 {
+            if s.scene.change_skill(engine, true) { s.invalidate_context() }
+        }
         if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
         return .Stay
     }
