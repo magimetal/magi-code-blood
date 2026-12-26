@@ -141,7 +141,7 @@ int32_t codex_ssl_write(uint64_t h, const uint8_t *data, size_t len, int32_t ms)
 #include <stdlib.h>
 struct lookup {
     DNSServiceRef service;
-    char address[INET6_ADDRSTRLEN];
+    char address[INET_ADDRSTRLEN];
     int done;
 };
 static void found(DNSServiceRef ref, DNSServiceFlags flags, uint32_t interface,
@@ -151,11 +151,9 @@ static void found(DNSServiceRef ref, DNSServiceFlags flags, uint32_t interface,
     if (!err && address && (flags & kDNSServiceFlagsAdd) && !query->address[0]) {
         if (address->sa_family == AF_INET)
             inet_ntop(AF_INET, &((const struct sockaddr_in *)address)->sin_addr, query->address, sizeof query->address);
-        if (address->sa_family == AF_INET6)
-            inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)address)->sin6_addr, query->address, sizeof query->address);
     }
-    // A negative AAAA reply can precede a usable A reply (or vice versa).
-    if (query->address[0] || (err && err != kDNSServiceErr_NoSuchRecord)) query->done = 1;
+    // Blood 0.0.22 fetch_dial_one accepts IPv4 only. Do not race an unusable AAAA.
+    query->done = 1;
 }
 uint64_t codex_ssl_lookup(const char *host, size_t n) {
     if (!n || n > 253 || memchr(host, 0, n)) return 0;
@@ -164,7 +162,7 @@ uint64_t codex_ssl_lookup(const char *host, size_t n) {
     name[n] = '.';
     struct lookup *query = calloc(1, sizeof *query);
     if (!query) return 0;
-    if (DNSServiceGetAddrInfo(&query->service, 0, 0, 0, name, found, query)) {
+    if (DNSServiceGetAddrInfo(&query->service, 0, 0, kDNSServiceProtocol_IPv4, name, found, query)) {
         free(query);
         return 0;
     }

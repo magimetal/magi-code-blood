@@ -85,8 +85,9 @@ or Direct command can modify local dependencies or state. Isolation is separate.
   URL name, never the dialed IP. No CN fallback, partial wildcard or trust callback.
   No OpenSSL configuration file loading by this adapter. Trust the OS, clock,
   Homebrew and parent launch environment; not designed for hostile loader injection.
-- DNS-SD resolves an absolute name. The first usable answer goes to a per-request
-  HostLookup that accepts only that host. Blood checks the dialed IPv4 or IPv6
+- DNS-SD resolves an absolute name for IPv4 only: Blood 0.0.22 fetch_dial_one
+  rejects IPv6. The first answer goes to a per-request
+  HostLookup that accepts only that host. Blood checks the dialed IPv4
   literal against its non-global exclusions. No alternate-address racing or second
   lookup. Private addresses cannot be used to reach a live destination.
 - The root must provide the extern service (a private local provider was refused

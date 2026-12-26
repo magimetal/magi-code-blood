@@ -26,7 +26,7 @@ pub fn live_ready() -> bool needs { Secure } { Secure.ready() == 1 }
 pub const SYSTEM_CA: str = "/etc/ssl/cert.pem"
 
 priv fn address(host: str, cancel: std.tasks.CancelToken, deadline: u64) -> str needs { Secure, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
-    if host == "localhost" || host == "127.0.0.1" { return "127.0.0.1" }
+    if host == "127.0.0.1" { return "127.0.0.1" }
     let query = Handle { raw: Secure.lookup(host) }
     if query.raw == 0 { fail Failure.Unavailable }
     defer Secure.release(query)
@@ -36,7 +36,11 @@ priv fn address(host: str, cancel: std.tasks.CancelToken, deadline: u64) -> str 
         if std.sys.Clock.now() >= deadline { fail Failure.Timeout }
         let n = Secure.resolve(query, mut buf)
         if n < 0 { fail Failure.Network { message: "DNS resolution failed" } }
-        if n > 0 { return std.text.from_utf8_lossy(buf[..n.to_u64()]) }
+        if n > 0 {
+            let ip = std.text.from_utf8_lossy(buf[..n.to_u64()])
+            if host == "localhost" && ip != "127.0.0.1" { fail Failure.Destination }
+            return ip
+        }
     }
 }
 
