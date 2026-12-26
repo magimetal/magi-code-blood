@@ -10,7 +10,8 @@ In a private report, include the affected commit, Blood version, operating syste
 
 ## Known limitations
 
-- The JavaScript child isolates engine crashes, not host tools. Supervised asks before writes and commands. [Permission settings](docs/usage.md#execution-controls) can remove those prompts. Shell commands have your privileges and can bypass every file rule, read credentials and change settings. Do not run untrusted commands. Use private local application storage outside untrusted projects. Session locks coordinate cooperating apps, not hostile processes.
+- The JavaScript child isolates engine crashes, not host tools. Supervised asks before writes and commands. [Permission settings](docs/usage.md#execution-controls) can remove those prompts. Direct shell commands have your privileges and can bypass every file rule, read credentials and change settings. Do not run untrusted commands. Use private local application storage outside untrusted projects. Session locks coordinate cooperating apps, not hostile processes.
+- [Isolated](docs/isolation.md) uses deprecated macOS sandbox-exec for file tools and shell, not the entire app. No Direct fallback. Use a dedicated local workspace without secrets, aliases to private files, external hard links, nested mounts or concurrent writers. Keep executable and private state outside. Shell can destroy workspace data, including project instructions and code you might run later. Inspect changes before trusting them. Stop cannot roll back effects.
 - Blood's native TLS and cryptography are [unaudited](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). Live sign-in is at your own risk.
 - Sessions store prompts, scripts, and tool results in plain text. Treat session files as private.
 

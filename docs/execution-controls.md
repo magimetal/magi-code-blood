@@ -13,7 +13,7 @@ check, lint, diff and all three release builds. Guard ran 77 and refused four VM
   Invalidate with Stop, switch, close or permission change. Do not give scripts policy state.
 * Blood has std.os.openat, Fd.fstat and directory-relative metadata. Fs.resolve alone
   cannot bind the later open. Use verified descriptors and exclusive creation, refuse ambiguous
-  paths. No shell containment. Keep transport warnings.
+  paths. No Direct shell containment. Keep transport warnings.
 * Snapshot limits per turn. Count logical model replies separately from retries. Charge reported
   input once (cached subset), output separately, script attempts before permission, mutation
   starts including failures and measured shell time. Use monotonic deadline and cancellation.
@@ -22,6 +22,10 @@ check, lint, diff and all three release builds. Guard ran 77 and refused four VM
   journal failure latch for intent and completion; recovery only saves, never executes.
 
 ## Implemented boundary
+
+[Isolated execution](isolation.md) adds a second boundary. Permissions never expand it. Direct file mutations to app storage remain forbidden, including Full Access and Custom. Authorizing such writes could replace settings, locks, journals or authentication outside their owning services. This deliberate difference from #4 needs an owner decision. Direct shell can still bypass these rules.
+
+Execution overrides share permission epochs, including reset. Session changes invalidate temporary grants. A different window changing relevant authority invalidates pending reviews and stops running turns on the next check (200 ms timer plus synchronous dispatch checks). Other workspaces and unrelated preferences do not. Dispatch already in progress may have effects. The journal records known outcomes, including startup failure, unavailability and restrictions. A lost file-worker answer after dispatch is Unknown.
 
 The native evidence is for local storage on macOS. The writer path accepts macOS and
 Linux, but Linux has not been verified here. Other targets, missing file identity,
