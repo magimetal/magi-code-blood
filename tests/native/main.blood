@@ -168,6 +168,7 @@ pub fn main() -> u8 {
         let program = std.sys.Env.arg(1) ?? ""
         let code = std.sys.Env.arg(2) ?? ""
         if std.sys.Env.var("INTEGRITY_FIXTURE") != .Some("isolated") { return 2 }
+        if mode == "paste-probe" { return magi.app.paste_probe() }
         if mode == "context-probe" { return magi.app.context_probe() }
         if mode == "guidance-probe" { return magi.app.guidance_probe() }
         let source = std.tasks.CancelSource.new()
