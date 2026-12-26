@@ -2,7 +2,8 @@ namespace interactive
 
 // The test pipe carries only enum names, scalar counts and booleans.
 // Nothing from prompts, stored sessions or provider responses is printed.
-priv fn frame(s: magi.app.Stage, mut last: str) needs { std.sys.Stdio } {
+priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64) needs { std.sys.Stdio } {
+    turns += 1
     let id = s.review_id()
     let picked = match s.scene.picking {
         .Nothing => "none"
@@ -22,7 +23,8 @@ priv fn frame(s: magi.app.Stage, mut last: str) needs { std.sys.Stdio } {
         }
     }
     row.push(" history:${!s.scene.state.blocks.is_empty()} saved:${!s.scene.state.sessions.is_empty()}")
-    if row != last { std.sys.Stdio.eprintln(row); last = row }
+    row.push(" signed:${s.scene.state.signed_in}")
+    if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
 }
 
 priv fn valid(c: codex.Client, origin: str) -> bool {
@@ -82,7 +84,8 @@ pub fn main() -> u8 {
         if !valid(setup.client, origin) { return 64 }
         provide { Local(origin, "$root/fixture-ca.pem") } {
             let last = ""
-            if mode == "terminal" { return magi.tui.run(setup, { s => frame(s, mut last) }) }
+            let turns: u64 = 0
+            if mode == "terminal" { return magi.tui.run(setup, { s => frame(s, mut last, mut turns) }) }
             if mode == "window" {
                 let r = ui.app.Runner.open<ui.app.Main, magi.desktop.Msg>()
                 defer r.close()
@@ -95,7 +98,7 @@ pub fn main() -> u8 {
             defer std.sync.Channel.release(move handles)
             scope {
                 let input = fork { feed(handles) }
-                let status = magi.desktop.run(setup, mut r, { h => let _ = handles.send(h) }, { s => frame(s, mut last) })
+                let status = magi.desktop.run(setup, mut r, { h => let _ = handles.send(h) }, { s => frame(s, mut last, mut turns) })
                 handles.close()
                 std.tasks.Task.join_ok(move input)
                 return status

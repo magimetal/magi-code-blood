@@ -289,6 +289,11 @@ def journey(root, server, trap, mode, case, duration=0):
         rules['execution'] = 'Isolated'
     (root/'state/settings.json').write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
     previous = set((root/'state/sessions').glob('*.jsonl'))
+    if case in ('stale', 'authority', 'stop-review'):
+        edit = F['call']('invalidate', "return edit('src','old','new')")
+        replies.append((REPLY, F['stream'](edit, F['completed']())))
+        if case == 'stale':
+            replies.append((REPLY, F['FINAL']))
     if case in ('review', 'isolated'):
         for key in (('blocked',) if case == 'isolated' else ('deny', 'allow')):
             edit = F['call'](key, "return edit('src','old','new')")
@@ -336,6 +341,19 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('retry', lambda: len(server.seen) == 4, b'hello\r')
             require(server.seen[2][1] == server.seen[3][1], 'retry body')
             wait('stream', server.streaming.is_set, b'stop now\r')
+            wait('stream edit', lambda: b'bytes:1 open:false waiting:0 running:true' in buf, b'x')
+            first = int(re.findall(rb'turn:(\d+)', buf)[-1])
+            cpu, rss = resources(proc.pid)
+            active = time.monotonic()
+            wait('active animation', lambda: time.monotonic()-active >= 1)
+            output = len(buf)
+            after, end_rss = resources(proc.pid)
+            wait('clear edit', lambda: b'bytes:0 open:false waiting:0 running:true' in buf, b'\x03')
+            last = int(re.findall(rb'turn:(\d+)', buf)[-1])
+            require(last > first+1 and not server.stopped.is_set(), 'stream not active')
+            print(json.dumps(dict(mode=mode, scenario='active', elapsed_ms=round((time.monotonic()-active)*1000, 2),
+                                  cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss],
+                                  callbacks=last-first, emitted_bytes=output)))
             start = time.monotonic()
             wait('stop', server.stopped.is_set, b'\x03')
             cancel = time.monotonic()
@@ -391,6 +409,27 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('nested Seatbelt refusal', lambda: len(server.seen) == 4, b'first\r')
             require(source.read_text() == 'old', 'nested worker mutated workspace')
+        elif case in ('stale', 'authority', 'stop-review'):
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('inspect', lambda: b'review:1 ' in buf, b'inspect\r')
+            keys = b'\x03'
+            expected = 'old'
+            if case != 'stop-review':
+                wait('mutation', lambda: b'review:2 ' in buf, b'\x12\x19')
+                require(source.read_text() == expected, 'inspection changed source')
+                if case == 'stale':
+                    expected = 'newer old'
+                    source.write_text(expected)
+                    keys = b'\x12\x19'
+                else:
+                    (root/'state/settings.json').write_bytes(b'{')
+                    keys = b''
+            wait('dismiss decision', lambda: b'review:0 ' in buf and b'running:false' in buf, keys)
+            require(source.read_text() == expected, 'invalidated write')
+        elif case == 'logout':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
+            wait('signed out', lambda: b'signed:false' in buf and not store.exists(), b'/logout \r')
+            wait('signed out draft', lambda: b'bytes:5' in buf and b'signed:false' in buf, b'draft')
         elif case == 'review':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
 
@@ -430,6 +469,12 @@ def journey(root, server, trap, mode, case, duration=0):
             print(mode, 'Isolated positive path BLOCKED: nested Seatbelt, no fallback', flush=True)
         else:
             require(len(statuses) == 2 and 'Denied' in statuses[0] and 'Completed' in statuses[1], 'review outcomes')
+    if case in ('stale', 'authority', 'stop-review'):
+        journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        outcomes = [e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e]
+        require(outcomes == ['Cancelled' if case == 'stop-review' else 'Invalidated'], 'interrupted outcome')
+        require(all(b'newer old' not in body for _, body in server.seen), 'baseline leak')
     print(mode, case, 'captures', len(replies), 'guard 1', flush=True)
 
 
@@ -485,7 +530,8 @@ def main():
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
-                    for case in ('isolated', 'queue', 'switch', 'review', 'run', 'redirect', 'relaunch'):
+                    for case in ('isolated', 'queue', 'switch', 'review', 'stale', 'authority',
+                                 'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:
                 server.shutdown()

@@ -214,3 +214,56 @@ test "every legal candidate matches unsegmented wire bytes and independent raw a
         }
     }
 }
+
+test "held candidate cannot cross switch round trip, policy, stop or shutdown" {
+    for action in ["switch", "policy", "model", "stop", "close"] {
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let c = Counter.new()
+        defer Counter.release(move c)
+        let s = Stage.new(73, 0)
+        s.hear(.Signal { signal: .Switched { events: [.Opened { id: "test", cwd: "/repo", at_ms: 1 }] } })
+        s.write("old")
+        s.update_context(e)
+        let work = next_preview(e)
+        let choice = Choice { model: "gpt-5.5" }
+        let w = Window { mapped: true, capacity: 1000, reserve: 0, safety: 0 }
+        let events = long_turns(9)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let task = fork { search_plan(c, choice, "rules", "test", events, work.draft, false, w, true, { _ => current_preview(e, work) }) }
+                assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { draft: "old", .. })
+                assert c.results.send(Cost { bytes: 2000, next: 999, quality: .Estimate }).is_ok()
+                assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Candidate { .. })
+                if action == "switch" {
+                    e.send(.Open { id: "other" })
+                    e.send(.Open { id: "test" })
+                    assert e.commands.try_recv() is .Ok(.Open { id: "other" })
+                    assert e.commands.try_recv() is .Ok(.Open { id: "test" })
+                } else if action == "policy" {
+                    e.send(.Configure { scope: .Session, draft: magi.core.Overrides {}, revision: 1, section: .Execution })
+                    assert e.commands.try_recv() is .Ok(.Configure { section: .Execution, .. })
+                } else if action == "model" {
+                    e.send(.Use { model: "other", effort: "" })
+                    assert e.commands.try_recv() is .Ok(.Use { model: "other", effort: "" })
+                } else if action == "stop" {
+                    e.send(.Send { text: "first" })
+                    e.send(.Stop)
+                    assert e.commands.try_recv() is .Ok(.Send { text: "first" })
+                    assert e.gate.with_mutex({ mut g => g.stop_next && g.unbegun == 1 })
+                } else { e.close() }
+                assert !current_preview(e, work)
+                assert c.results.send(Cost { bytes: 900, next: 600, quality: .Estimate }).is_ok()
+                let result = std.tasks.Task.join_ok(move task)
+                assert result.reason == .Unavailable && c.jobs.try_recv().is_err() && c.results.try_recv().is_err()
+                if action != "close" {
+                    e.send(.Send { text: "next" })
+                    assert e.commands.try_recv() is .Ok(.Send { text: "next" })
+                    assert e.gate.with_mutex({ mut g => g.stop_next == (action == "stop") })
+                    e.close()
+                }
+                c.close()
+            }
+        }
+    }
+}
