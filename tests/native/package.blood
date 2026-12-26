@@ -5,7 +5,7 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
-        Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
         Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

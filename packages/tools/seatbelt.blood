@@ -1,0 +1,42 @@
+namespace magi.tools
+
+pub const LAUNCH: str = "--magi-seatbelt"
+pub const FILE_WORKER: str = "--magi-file"
+priv const SANDBOX: str = "/usr/bin/sandbox-exec"
+
+// Policy is constant. Neither path nor shell input is interpolated into SBPL.
+priv const PROFILE: str = "(version 1)(deny default)(import \"system.sb\")(allow process-exec)(allow sysctl-read)(allow file-read-metadata)(allow file-read* file-map-executable (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/System\") (subpath \"/usr/lib\") (literal (param \"PROGRAM\")))(deny network*)(deny mach-lookup)(deny process-fork)(deny file-write*)(allow file-read* file-write* (subpath (param \"ROOT\")))"
+
+/// Darwin sys/spawn.h. Replace this fresh launcher, never the application.
+priv const SETEXEC: i16 = 0x0040
+priv const CLOEXEC_DEFAULT: i16 = 0x4000
+
+pub fn launch() -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return 125 }
+    let .Ok(program) = try std.sys.Process.self_path() else { return 125 }
+    let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return 125 }
+    if cwd == "/" || cwd != (std.sys.Env.arg(1) ?? "") { return 125 }
+    let args: Vec<str> = [SANDBOX.clone(), "-D", "ROOT=$cwd", "-D", "PROGRAM=$program", "-p", PROFILE.clone()]
+    if std.sys.Env.arg(2) is .Some(command) {
+        args.push("/bin/bash")
+        args.push("--noprofile")
+        args.push("--norc")
+        args.push("-c")
+        args.push(command.clone())
+    } else {
+        args.push(program.clone())
+        args.push(FILE_WORKER.clone())
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { return 125 }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    for n in 0..3 { if std.sys.ProcSys.actions_dup(mut actions, n.to_i32(), n.to_i32()) != 0 { return 125 } }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 { return 125 }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    if std.sys.ProcSys.attrs_flags(mut attrs, SETEXEC | CLOEXEC_DEFAULT) != 0 { return 125 }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$cwd", "TMPDIR=$cwd", "LC_ALL=C"]
+    let _ = try std.sys.ProcSys.spawn_attrs(mut pid, SANDBOX, .Some(actions), .Some(attrs), args, env)
+    125
+}

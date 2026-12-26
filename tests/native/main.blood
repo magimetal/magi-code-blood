@@ -116,9 +116,10 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
         let mode = std.sys.Env.arg(0) ?? ""
         if mode == codemode.CHILD_ARG { return codemode.child_main() }
+        if mode == magi.tools.LAUNCH { return magi.tools.launch() }
         std.sys.Process.ignore_sigpipe()
         let program = std.sys.Env.arg(1) ?? ""
         let code = std.sys.Env.arg(2) ?? ""
