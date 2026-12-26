@@ -87,23 +87,27 @@ priv fn projection(choice: Choice, rules: str, thread: str, history: [magi.core.
         thread: thread.clone(), items, tools: tool_list() }
 }
 
-pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<Setup>, controls: magi.core.Controls): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<(Setup, Settings)>, controls: magi.core.Controls): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
         let w = policy(choice.model, controls)
         if !valid_policy(w) { fail magi.core.ModelError.Failed { message: "Invalid context policy. Review /context settings." } }
         let decision = plan(counter, choice, instructions, thread, history, "", false, w)
         if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+        if source is .Some(snapshot) && !authority_current(snapshot.0, snapshot.0.cwd, snapshot.1, controls) {
+            fail magi.core.ModelError.Cancelled
+        }
         match decision.reason {
             .Invalid => fail magi.core.ModelError.Failed { message: "Incomplete or mismatched tool history. Check session before sending." }
             .Oversized => fail magi.core.ModelError.Oversized
             .Unavailable => if usable_input(w) > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
             .Results => {
                 let point = saved_view(history, thread, choice.model, decision.selected.cut, w)
-                if source is .Some(setup) {
+                if source is .Some(snapshot) {
+                    let setup = snapshot.0
                     let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
                     if current.model != choice.model || current.effort != choice.effort ||
                         policy(current.model, current_controls(current, controls)) != w ||
-                        !same_rules(setup, current, instructions) || engine.gate.with_mutex({ mut g => g.switching || g.closing }) {
+                        !same_rules(setup, current, controls, instructions) || engine.gate.with_mutex({ mut g => g.switching || g.closing }) {
                         fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
                     }
                 }

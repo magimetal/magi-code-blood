@@ -593,6 +593,15 @@ class HTTPS(unittest.TestCase):
         self.assertTrue([i['type'] for i in doc['input']] == ['message', 'reasoning', 'message',
                         'function_call', 'function_call', 'function_call_output', 'function_call_output', 'message'])
         self.assertTrue(len(doc['tools']) == 1 and doc['tools'][0]['name'] == 'code_mode')
+        guidance = ('Executor: Direct; host authority, not containment. Shell: ask. '
+                    'Workspace read/create/modify: allow/ask/ask. External read/write: deny/deny. '
+                    'Protected writes forbidden. Sensitive read: deny. '
+                    'JavaScript limits differ from shell limits. Permissions and budgets apply. '
+                    'Report skipped checks, denial, startup failure, timeout and program failure separately; nonzero alone does not prove denial.')
+        insertion = json.dumps('\n' + guidance + '\n')[1:-1]
+        self.assertEqual(body.count(insertion), 1)
+        self.assertIn('Working directory: /workspace\\n' + insertion, body)
+        body = body.replace(insertion, '', 1)
         # Captured from 6c8a681. Normalize only the disposable workspace path.
         self.assertEqual(len(body.encode()), 2755)
         self.assertTrue(hashlib.sha256(body.encode()).hexdigest() ==
@@ -997,6 +1006,39 @@ class HTTPS(unittest.TestCase):
         self.assertEqual([e['Used']['output'] for e in self.case.events() if 'Used' in e], [7, 3, 2, 2, 2])
         self.assertEqual(sum('ToolOutcome' in e for e in self.case.events()), 1)
         self.assertEqual(self.requests[-1][1].count(b'function_call_output'), 1)
+
+    def test_executor_guidance(self):
+        project, journal = self.case.project()
+        self.serve([(200, FINAL)]*7)
+        a = self.case.actor()
+        check = self.case.check_actor
+        check(a, 'open A', 'ok')
+
+        def verify(mode, shell):
+            check(a, 'send', 'done')
+            rules = json.loads(self.requests[-1][1])['instructions']
+            self.assertEqual(rules.count('Executor: '), 1)
+            self.assertIn('Executor: ' + mode, rules)
+            self.assertIn('Shell: ' + shell, rules)
+            self.assertEqual('exec one compatible program' in rules, mode == 'Isolated' and shell != 'deny')
+
+        verify('Direct', 'ask')
+        check(a, 'set global readonly', 'ok')
+        verify('Direct', 'deny')
+        check(a, 'set workspace full', 'ok')
+        check(a, 'set session isolated', 'ok')
+        verify('Isolated', 'allow')
+        check(a, 'set session readonly', 'ok')
+        verify('Isolated', 'deny')
+        check(a, 'open absent', 'busy')
+        verify('Isolated', 'deny')
+        check(a, 'new', 'ok')
+        verify('Direct', 'deny')
+        self.finish_actor(a)
+        a = self.case.actor(expected='ok readonly')
+        check(a, 'open A', 'ok')
+        verify('Direct', 'allow')
+        self.assertNotIn('Executor:', journal.read_text())
 
     def test_isolation(self):
         project, file = self.case.project()

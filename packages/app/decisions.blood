@@ -14,13 +14,14 @@ priv fn same_authority(previous: Settings, actual: Settings, c: magi.core.Contro
     c.workspace.permissions.is_empty() && c.workspace.execution.is_none()
 }
 
-priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.core.Controls) -> bool needs { std.sys.Fs } {
+priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.core.Controls) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if c.execution().0 == .Isolated && magi.tools.backend(cwd, setup.home) != c.backend { return false }
     if c.identity.is_empty() || workspace_id(cwd) != c.identity { return false }
     let .Ok(actual) = try checked_settings(setup) else { return false }
     same_authority(settings, actual, c)
 }
 
-priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     fn interruption() -> Option<magi.core.Status> {
         let cause: Option<magi.core.Status> = gate.with_mutex { mut g =>
             if g.switching || g.closing || g.source.is_cancelled() { .Some(g.interrupted) } else { .None }

@@ -11,16 +11,17 @@ priv fn explain(decision: Plan) -> str {
 }
 
 priv fn view_ticket(desk: Desk, settings: Settings, rules: str, controls: magi.core.Controls) -> str {
-    fingerprint("${prefix_digest(desk.history)}:${controls.revision}:${std.json.encode(controls.session.context)}:${std.json.encode(settings)}:$rules")
+    fingerprint("${prefix_digest(desk.history)}:${controls.revision}:${controls.backend}:${std.json.encode(controls.session.context)}:${std.json.encode(settings)}:$rules")
 }
 
-priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.core.Controls, counter: Counter, ticket: str, restore: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.core.Controls, counter: Counter, ticket: str, restore: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let stale = "Context changed. Review /compact again."
     let .Ok(settings) = try checked_settings(setup) else { return stale }
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-    let rules = instructions(desk.cwd, setup.user_home, settings)
-    if ticket != view_ticket(desk, settings, rules, controls) { return stale }
-    let w = policy(choice.model, current_controls(settings, controls))
+    let effective = live_controls(setup, desk.cwd, settings, controls)
+    let rules = instructions(desk.cwd, setup.user_home, settings, effective)
+    if ticket != view_ticket(desk, settings, rules, effective) { return stale }
+    let w = policy(choice.model, effective)
     if !valid_policy(w) { return "Invalid policy. Review /context settings." }
     let selected = View {}
     if restore {
@@ -32,7 +33,8 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     }
     let point = saved_view(desk.history, desk.id, choice.model, selected.cut, w)
     let .Ok(current) = try checked_settings(setup) else { return stale }
-    if settings != current || instructions(desk.cwd, setup.user_home, current) != rules { return stale }
+    if settings != current || live_controls(setup, desk.cwd, current, controls).backend != effective.backend ||
+        instructions(desk.cwd, setup.user_home, current, effective) != rules { return stale }
     if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.switching || g.closing }) { return "Stopped. View unchanged." }
     provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), desk.id)) } {
         if (try magi.core.publish_view(mut desk.history, mut desk.pending, point, out)).is_err() {
@@ -44,6 +46,6 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     else { "Context reduced. Original history retained. /compact then R restores it." }
 }
 
-priv fn same_rules(setup: Setup, settings: Settings, rules: str) -> bool needs { std.sys.Fs } {
-    instructions(setup.cwd, setup.user_home, settings) == rules
+priv fn same_rules(setup: Setup, settings: Settings, controls: magi.core.Controls, rules: str) -> bool needs { std.sys.Fs } {
+    instructions(setup.cwd, setup.user_home, settings, controls) == rules
 }
