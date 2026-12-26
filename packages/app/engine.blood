@@ -697,12 +697,25 @@ test "mandatory Stop drains exactly one held reply and skips later search" {
         let _ = e.commands.try_recv()
         let .Some(source) = e.begin() else { assert false; return }
         defer std.tasks.CancelSource.close(move source)
-        let history = long_turns(12)
+        let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+        for i in 0..12 {
+            history.push(.TurnStarted)
+            history.push(.Said { role: .User, text: "question $i" })
+            history.push(.Called { id: "call$i", name: "code_mode", args: "{}" })
+            history.push(.Returned { id: "call$i", output: "x".repeat(3000), ok: true })
+            history.push(.TurnEnded { end: .Done })
+        }
         let w = Window { mapped: true, capacity: 1000, reserve: 0, safety: 0 }
         let choice = Choice { model: "gpt-5.5" }
+        let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move done)
         provide { std.tasks.PoolTasks } {
             scope {
-                let task = fork { mandatory_plan(c, choice, "rules", "test", history, "", manual, w, source.token()) }
+                let task = fork {
+                    let result = mandatory_plan(c, choice, "rules", "test", history, "", manual, w, source.token())
+                    let _ = done.send(true)
+                    result
+                }
                 let held = false
                 let jobs = 0u64
                 while jobs < 12 {
@@ -720,9 +733,12 @@ test "mandatory Stop drains exactly one held reply and skips later search" {
                     assert c.results.send(cost).is_ok()
                     if held { break }
                 }
-                // Close admission so a regression cannot hang a guarded test.
-                c.close()
+                // Keep admission open until completion. A stray job would
+                // block awaiting another reply; release it on timeout only.
+                let drained = done.recv_timeout(2_000_000_000).is_ok()
+                if !drained { c.results.close() }
                 let result = std.tasks.Task.join_ok(move task)
+                assert drained
                 assert held && c.results.try_recv().is_err() && c.jobs.try_recv().is_err()
                 assert result.reason == .Cancelled
                 e.rest()
@@ -732,9 +748,16 @@ test "mandatory Stop drains exactly one held reply and skips later search" {
                     let .Some(next) = e.begin() else { assert false; return }
                     defer std.tasks.CancelSource.close(move next)
                     assert !next.is_cancelled()
+                    scope {
+                        let healthy = fork { mandatory_plan(c, choice, "rules", "test", history, "", false, w, next.token()) }
+                        assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+                        assert c.results.send(Cost { bytes: 101, next: 100, quality: .Estimate }).is_ok()
+                        assert std.tasks.Task.join_ok(move healthy).cost.bytes == 101
+                    }
                     e.rest()
                     e.close()
                 }
+                c.close()
             }
         }
     }
