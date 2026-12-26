@@ -8,6 +8,7 @@ pub struct Handle { priv raw: u64 }
 
 pub shareable extern service Secure {
     fn version() -> u64 = "codex_ssl_version"
+    fn ready() -> i32 = "codex_ssl_ready"
     fn lookup(host: [u8]) -> u64 = "codex_ssl_lookup"
     fn resolve(query: Handle, mut buf: [u8]) -> i32 = "codex_ssl_resolve"
     fn release(query: Handle) = "codex_ssl_release"
@@ -20,6 +21,7 @@ pub shareable extern service Secure {
 }
 
 pub fn backend_version() -> u64 needs { Secure } { Secure.version() }
+pub fn live_ready() -> bool needs { Secure } { Secure.ready() == 1 }
 
 pub const SYSTEM_CA: str = "/etc/ssl/cert.pem"
 
@@ -51,6 +53,7 @@ priv fn tls_error(kind: http.TlsErrorKind) -> http.ClientError {
 
 priv fn check_io(result: i32) fails { http.ClientError } {
     if result >= -1 { return }
+    if result == -6 { fail http.ClientError.Request { method: .Get, url: "", kind: .Transport { detail: "" } } }
     fail tls_error(match result {
         -3 => .HostnameMismatch
         -4 => .Expired

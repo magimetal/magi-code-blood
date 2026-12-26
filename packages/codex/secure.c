@@ -1,4 +1,4 @@
-// ABI bridge only: no HTTP, credentials, callbacks, retries or worker threads.
+// SSL and DNS-SD ABI only. No HTTP, credentials, retries or callbacks into Blood.
 #include <stdint.h>
 #include <stddef.h>
 #if defined(__APPLE__) && __has_include(<openssl/ssl.h>)
@@ -26,7 +26,7 @@
     X(SSL_CTX_load_verify_locations) X(SSL_new) X(SSL_free) X(SSL_ctrl) \
     IDENTITY(X) X(SSL_set_hostflags) X(SSL_set_fd) X(SSL_get_fd) \
     X(SSL_connect) X(SSL_read_ex) X(SSL_write_ex) X(SSL_get_error) \
-    X(SSL_get_verify_result) X(ERR_clear_error) X(SHA256)
+    X(SSL_get_verify_result) X(ERR_clear_error) X(SHA256) X(ERR_peek_error)
 #define DECLARE(name) static __typeof__(&name) p_##name;
 API(DECLARE)
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -46,6 +46,14 @@ uint64_t codex_ssl_version(void) {
 }
 int32_t codex_ssl_digest(const uint8_t *data, size_t n, uint8_t *out, size_t size) {
     return size == 32 && codex_ssl_version() && p_SHA256(data, n, out) != NULL;
+}
+int32_t codex_ssl_ready(void) {
+    if (!codex_ssl_version()) return 0;
+    SSL_CTX *ctx = p_SSL_CTX_new(p_TLS_client_method());
+    if (!ctx) return 0;
+    int ok = p_SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL);
+    p_SSL_CTX_free(ctx);
+    return ok;
 }
 uint64_t codex_ssl_open(uint64_t socket, const char *host, size_t n, const char *ca, size_t m) {
     if (!codex_ssl_version() || socket > INT32_MAX || !n || n > 253 || !m || m > 4095 ||
@@ -99,7 +107,10 @@ static int32_t result(SSL *ssl, int rc, size_t n, int ms) {
     switch (p_SSL_get_verify_result(ssl)) {
     case X509_V_ERR_HOSTNAME_MISMATCH: return -3;
     case X509_V_ERR_CERT_HAS_EXPIRED: return -4;
-    case X509_V_OK: return -2;
+    case X509_V_OK:
+        if (error == SSL_ERROR_SYSCALL) return -6;
+        if (error == SSL_ERROR_SSL && ERR_GET_REASON(p_ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) return -6;
+        return -2;
     default: return -5;
     }
 }
@@ -143,7 +154,8 @@ static void found(DNSServiceRef ref, DNSServiceFlags flags, uint32_t interface,
         if (address->sa_family == AF_INET6)
             inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)address)->sin6_addr, query->address, sizeof query->address);
     }
-    if (!(flags & kDNSServiceFlagsMoreComing)) query->done = 1;
+    // A negative AAAA reply can precede a usable A reply (or vice versa).
+    if (query->address[0] || (err && err != kDNSServiceErr_NoSuchRecord)) query->done = 1;
 }
 uint64_t codex_ssl_lookup(const char *host, size_t n) {
     if (!n || n > 253 || memchr(host, 0, n)) return 0;
@@ -181,6 +193,7 @@ uint64_t codex_ssl_lookup(const char *name, size_t n) { return 0; }
 int32_t codex_ssl_resolve(uint64_t h, uint8_t *buf, size_t n) { return -1; }
 void codex_ssl_release(uint64_t h) {}
 uint64_t codex_ssl_version(void) { return 0; }
+int32_t codex_ssl_ready(void) { return 0;
 int32_t codex_ssl_digest(const uint8_t *p, size_t n, uint8_t *o, size_t m) { return 0; }
 uint64_t codex_ssl_open(uint64_t f, const char *h, size_t n, const char *c, size_t m) { return 0; }
 void codex_ssl_close(uint64_t h) {}

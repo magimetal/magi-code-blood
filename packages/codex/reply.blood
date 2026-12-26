@@ -179,7 +179,7 @@ priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.Client
 
 priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web } fails { Failure } {
     let built = try request(c, tokens, r, body)
-    let .Ok(req) = move built else { fail Failure.Network { message: "invalid request header" } }
+    let .Ok(req) = move built else { fail Failure.Destination }
     let stream = open(c, req, cancel)?
     defer http.HttpStream.close(move stream)
     if !stream.is_ok() {

@@ -22,6 +22,16 @@ priv fn transport(c: codex.Client, mode: str, source: std.tasks.CancelSource)
     needs { codex.Secure, http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { codex.Failure } {
     if mode == "web-out" { c.sign_out()?; return }
+    if mode == "web-stop-models" {
+        scope {
+            let worker = fork { try c.models(source.token()) }
+            let _ = try wait_key()
+            source.cancel()
+            let result = std.tasks.Task.join_ok(move worker)
+            if result is .Err(e) { fail e.clone() }
+        }
+        return
+    }
     if mode == "web-models" {
         let list = c.models(source.token())?
         if list.len() != 1 || list[0].name != "fixture" { fail codex.Failure.Reply { message: "invalid list" } }
@@ -38,7 +48,14 @@ priv fn transport(c: codex.Client, mode: str, source: std.tasks.CancelSource)
     let login = c.start_login()?
     let tail = std.text.split_once(login.url, "&state=") ?? { codex.Login.discard(move login); return }
     let state = tail.after.split("&")[0].clone()
-    if mode == "web-listen" || mode == "web-timeout" {
+    if mode == "web-stop-listener" {
+        scope {
+            let worker = fork { let _ = try wait_key(); source.cancel() }
+            let result = try c.finish_login(move login, source.token())
+            std.tasks.Task.join_ok(move worker)
+            if result is .Err(e) { fail e.clone() }
+        }
+    } else if mode == "web-listen" || mode == "web-timeout" {
         let wrong = mode == "web-timeout"
         scope {
             let browser = fork { callback(if wrong { "wrong" } else { state }, source.token()) }

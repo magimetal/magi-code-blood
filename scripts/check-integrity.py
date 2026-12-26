@@ -66,12 +66,14 @@ class Integrity(unittest.TestCase):
 
         with subprocess.Popen([EXE, mode, program, code], env=self.env, cwd=self.root,
                               preexec_fn=limit_writes if file_limit else None,
-                              stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                              stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
                 if ready:
                     self.until(ready)
-                _, log = proc.communicate('stop\n', timeout=timeout)
-                self.assertEqual(proc.returncode, 0, log)
+                output, log = proc.communicate('stop\n', timeout=timeout)
+                if hasattr(self, "check_output"):
+                    self.check_output(output + log)
+                self.assertEqual(proc.returncode, 0)
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -102,13 +104,18 @@ class Integrity(unittest.TestCase):
 
     def actor(self, expected='ok supervised 100'):
         proc = subprocess.Popen([EXE, 'control', EXE], cwd=self.root, env=self.env,
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def close():
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=3)
             proc.stdin.close()
             proc.stdout.close()
+            if proc.stderr:
+                errors = proc.stderr.read()
+                proc.stderr.close()
+                if hasattr(self, "check_output"):
+                    self.check_output(errors)
         self.addCleanup(close)
         self.check_actor(proc, None, expected)
         return proc
@@ -119,7 +126,9 @@ class Integrity(unittest.TestCase):
             proc.stdin.flush()
         self.assertTrue(select.select([proc.stdout], [], [], 10)[0], message)
         reply = proc.stdout.readline().strip()
-        self.assertTrue(reply.startswith(expected), (message, reply, expected))
+        if hasattr(self, 'check_output'):
+            self.check_output(reply)
+        self.assertTrue(reply.startswith(expected), (message, expected))
         return reply
 
     def session(self, key, cwd=None):
@@ -1342,4 +1351,5 @@ class Integrity(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    result = unittest.main(exit=False).result
+    raise SystemExit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)

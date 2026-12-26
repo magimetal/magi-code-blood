@@ -76,7 +76,7 @@ priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
 /// Shows the window until the user closes it. Returns the process exit status.
 pub fn run(setup: magi.app.Setup) -> u8 needs {
     std.os.Libc,
-    std.sys.Net, std.sys.Dns, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio,
+    std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio,
     std.tasks.Tasks, ui.WindowHost, WakeSys
 } {
     let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.unbounded()
@@ -123,7 +123,7 @@ pub fn run(setup: magi.app.Setup) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
+    provide { std.os.Libc, magi.app.Browser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
         if (std.sys.Env.arg(0) ?? "") == codemode.CHILD_ARG { return codemode.child_main() }
         if magi.app.worker() is .Some(status) { return status }
         std.sys.Process.ignore_sigpipe()

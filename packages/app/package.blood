@@ -1,7 +1,11 @@
 /// `magi.app`: the engine behind every front end. Commands go in, signals come out.
 Package {
     name: "magi.app"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["magi_open_authorization"]
+        common: Link { c_sources: ["browser.c"] }
+        macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
+    }
     deps: [
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }

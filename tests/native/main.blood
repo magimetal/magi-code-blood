@@ -128,7 +128,7 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 pub fn main() -> u8 {
-    provide { codex.Secure, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, codex.Verified("fixture-ca.pem") } {
+    provide { magi.app.Browser, codex.Secure, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, codex.Verified("fixture-ca.pem") } {
         let mode = std.sys.Env.arg(0) ?? ""
         if mode == "backend" {
             let version = codex.backend_version()

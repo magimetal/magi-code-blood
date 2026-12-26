@@ -1,5 +1,6 @@
 """Offline HTTPS through the actual OpenSSL provider and native integrity driver."""
 import base64
+import contextlib
 import select
 from urllib.parse import parse_qs
 import http.server
@@ -71,6 +72,9 @@ class HTTPS(unittest.TestCase):
         self.store.write_text(json.dumps(dict(access='synthetic-access', refresh='synthetic-refresh',
             expires_at_ms=9000000000000, account_id='synthetic-account')))
         self.requests = []
+        self.case.check_output = self.clean
+        self.active = 0
+        self.lock = threading.Lock()
         self.env['HTTPS_PROXY'] = 'http://127.0.0.1:1'
         self.connections = 0
         self.ready = threading.Event()
@@ -83,6 +87,17 @@ class HTTPS(unittest.TestCase):
         owner = self
 
         class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+            def process_request_thread(self, request, client_address):
+                with owner.lock:
+                    owner.active += 1
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    with owner.lock:
+                        owner.active -= 1
+
             def get_request(self):
                 sock, addr = super().get_request()
                 owner.connections += 1
@@ -97,7 +112,8 @@ class HTTPS(unittest.TestCase):
                 return ctx.wrap_socket(sock, server_side=True), addr
 
             def handle_error(self, request, address):
-                owner.disconnected.set()
+                # Premature client close during unwrap is normal, not proof of Stop.
+                pass
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -107,11 +123,16 @@ class HTTPS(unittest.TestCase):
                 payload = self.rfile.read(int(self.headers.get('Content-Length', 0)))
                 owner.requests.append((self.path.split('?')[0], payload, self.headers))
                 status, body = replies.pop(0) if replies else (400, 'unexpected')
-                if body != 'headers':
+                if isinstance(body, int):
+                    head = b'HTTP/1.1 200 OK\r\nConnection: close\r\nX-Fill: '
+                    self.wfile.write(head + b'x'*(body-len(head)-4) + b'\r\n\r\n')
+                    body = MODELS
+                elif body != 'headers':
                     self.send_response(status)
                     if status == 307:
                         self.send_header('Location', owner.location)
                     self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Set-Cookie', 'id=synthetic-cookie')
                     self.send_header('Connection', 'close')
                     self.end_headers()
                 if body == 'gate':
@@ -129,10 +150,17 @@ class HTTPS(unittest.TestCase):
                     body = TOKEN
                 if body in ('headers', 'stall'):
                     owner.ready.set()
-                    if not self.connection.recv(1):
+                    try:
+                        if not self.connection.recv(1):
+                            owner.disconnected.set()
+                    except (ConnectionResetError, ssl.SSLEOFError):
                         owner.disconnected.set()
                 else:
+                    if body == 'abort':
+                        self.wfile.write(PARTIAL.encode())
+                        return
                     self.wfile.write(body.encode())
+                    owner.ready.set()
                     self.connection.unwrap()
             do_GET = do_POST
 
@@ -141,6 +169,16 @@ class HTTPS(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, args=(.02,), daemon=True).start()
+
+    @contextlib.contextmanager
+    def child(self, mode):
+        with subprocess.Popen([EXE, mode], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                yield proc
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_trusted(self):
         self.serve([(200, FINAL)])
@@ -158,7 +196,7 @@ class HTTPS(unittest.TestCase):
                            capture_output=True, text=True, timeout=6)
         self.assertEqual(p.returncode, 0)
         self.clean(p.stderr+p.stdout)
-        self.assertIn(expected, p.stderr)
+        self.assertTrue(expected in p.stderr, expected)
 
     def paths(self):
         return [r[0] for r in self.requests]
@@ -184,14 +222,14 @@ class HTTPS(unittest.TestCase):
             fields = parse_qs(data.decode())
             self.assertTrue(fields['code'] == ['synthetic-code'])
             self.assertEqual(len(fields['code_verifier'][0]), 43)
-            self.assertNotIn('Authorization', headers)
+            self.assertTrue('Authorization' not in headers)
         self.assertTrue(self.requests[1][2].get('Authorization') == 'Bearer '+JWT)
         self.assertTrue(self.requests[2][2].get('chatgpt-account-id') == 'synthetic-account')
 
     def test_models(self):
         self.serve([(200, 'invalid'), (401, ECHO), (200, TOKEN), (401, ECHO),
                     (200, 'x' * 16_777_217), (200, MODELS)])
-        self.web('models', 'failed')
+        self.web('models', 'Invalid')
         self.web('models', 'refused')
         self.web('models', 'limit')
         self.web('models')
@@ -202,12 +240,9 @@ class HTTPS(unittest.TestCase):
         stored['expires_at_ms'] = 1
         self.store.write_text(json.dumps(stored))
         self.serve([(200, 'hold-token'), (200, MODELS), (200, MODELS)])
-        def start():
-            return subprocess.Popen([EXE, 'web-models'], cwd=self.root, env=self.env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with start() as first:
+        with self.child('web-models') as first:
             self.assertTrue(self.ready.wait(2))
-            with start() as second:
+            with self.child('web-models') as second:
                 self.web('out','storage')
                 self.release.set()
                 for p in (first, second):
@@ -241,7 +276,7 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(len(self.requests), 0)
         self.assertEqual(self.connections, 1)
         self.clean(log+str(self.case.events()))
-        self.assertIn(diagnostic, str(self.case.events()))
+        self.assertTrue(diagnostic in str(self.case.events()), diagnostic)
 
     def test_wrong_identity(self):
         self.rejected('wrong', 'identity mismatch')
@@ -258,7 +293,7 @@ class HTTPS(unittest.TestCase):
             self.case.run_fixture('reply')
             self.assertEqual(self.connections, 1)
             self.assertFalse(select.select([other], [], [], 0)[0])
-            self.assertIn('Blocked provider', str(self.case.events()))
+            self.assertTrue('Blocked provider' in str(self.case.events()))
 
     def test_privacy(self):
         self.serve([(503, ECHO), (429, json.dumps(dict(error=dict(code='rate_limit_exceeded',message=ECHO)))),
@@ -270,6 +305,7 @@ class HTTPS(unittest.TestCase):
         self.clean(self.requests[-1][1].decode())
         for path in (self.root/'state/sessions').glob('*.jsonl'):
             self.clean(path.read_text())
+        self.assertFalse(any(headers.get('Cookie') for _, _, headers in self.requests))
 
     def test_quota(self):
         self.serve([(429, json.dumps(dict(error=dict(code='insufficient_quota',message=ECHO))))])
@@ -279,18 +315,26 @@ class HTTPS(unittest.TestCase):
     def test_replay(self):
         code = "bash('echo once >> applied')"
         accepted = fixture['stream'](fixture['call']('accepted',code), fixture['completed']())
-        self.serve([(200, PARTIAL), (200, accepted), (200, FINAL), (200, FINAL)])
+        self.serve([(200, PARTIAL), (200, accepted), (200, FINAL), (200, FINAL), (200, FINAL)])
         self.case.run_fixture('reply')
         self.case.run_fixture('resume', 'next')
+        self.case.run_fixture('resume', 'again')
         self.assertEqual((self.root/'applied').read_text(), 'once\n')
         self.assertFalse((self.root/'effects').exists())
-        self.assertEqual(self.connections, 4)
-        self.assertNotIn('bad🩸', str(self.case.events()))
+        self.assertEqual(self.connections, 5)
+        self.assertTrue('bad🩸' not in str(self.case.events()))
+        self.assertEqual([e['Used']['output'] for e in self.case.events() if 'Used' in e], [7, 3, 2, 2, 2])
+        self.assertEqual(sum('ToolOutcome' in e for e in self.case.events()), 1)
         self.assertEqual(self.requests[-1][1].count(b'function_call_output'), 1)
 
     def test_isolation(self):
         project, file = self.case.project()
-        code = "return bash('printf %s \"$FIXTURE_URL$HTTPS_PROXY\";printf x > /dev/tcp/127.0.0.1/1')"
+        other = socket.socket()
+        self.addCleanup(other.close)
+        other.bind(('127.0.0.1', 0))
+        other.listen()
+        port = other.getsockname()[1]
+        code = f"return bash('env;printf x > /dev/tcp/127.0.0.1/{port}')"
         self.serve([self.case.operation(code), (200, FINAL)])
         a = self.case.actor()
         self.case.check_actor(a, 'open A', 'ok')
@@ -298,8 +342,9 @@ class HTTPS(unittest.TestCase):
         self.case.check_actor(a, 'send', 'review bash')
         self.case.check_actor(a, 'allow', 'done')
         self.clean(file.read_text())
-        self.assertNotIn(self.env['FIXTURE_URL'], file.read_text())
-        self.assertIn('Failed',file.read_text())
+        self.assertFalse(select.select([other], [], [], 0)[0])
+        self.assertTrue(self.env['FIXTURE_URL'] not in file.read_text())
+        self.assertTrue('Failed' in file.read_text())
 
     def test_unavailable(self):
         (self.root/'fixture-ca.pem').unlink()
@@ -328,10 +373,146 @@ class HTTPS(unittest.TestCase):
         self.case.check_actor(a,'send','done')
 
     def test_reject(self):
-        self.serve([], 'unknown')
-        self.case.run_fixture('reply')
-        self.assertEqual(len(self.requests), 0)
+        self.rejected('unknown', 'TLS verification failed')
+
+    def test_cancel_listener(self):
+        self.serve([(200, TOKEN)])
+        with self.child('web-stop-listener') as p:
+            def listening():
+                try:
+                    probe = socket.create_connection(('127.0.0.1', 1455), timeout=.1)
+                except OSError:
+                    return False
+                probe.close()
+                return True
+            self.case.until(listening)
+            with socket.create_connection(('127.0.0.1', 1455), timeout=.5):
+                self.web('out', 'storage')
+                out, err = p.communicate(b'stop\n', timeout=2)
+                self.clean((out+err).decode())
+                self.assertTrue(err.strip() == b'Stopped.')
+        self.assertEqual(self.connections, 0)
+        self.web('listen')
         self.assertEqual(self.connections, 1)
+
+    def test_stop_models(self):
+        self.serve([(200, 'stall'), (200, MODELS)])
+        with self.child('web-stop-models') as p:
+            self.assertTrue(self.ready.wait(2))
+            out, err = p.communicate(b'stop\n', timeout=2)
+            self.clean((out+err).decode())
+            self.assertTrue(err.strip() == b'Stopped.')
+        self.assertTrue(self.disconnected.wait(1))
+        self.web('models')
+
+    def test_store_failure(self):
+        self.store.unlink()
+        self.store.mkdir()
+        self.serve([(200, TOKEN)])
+        self.web('paste', 'storage')
+        self.assertTrue(self.store.is_dir())
+        self.assertEqual(self.paths(), ['/token'])
+
+    def test_ambiguous_exchange(self):
+        self.serve([(200, 'abort')])
+        self.web('paste', 'Connection failed')
+        self.assertEqual(self.paths(), ['/token'])
+
+    def test_ambiguous_refresh(self):
+        self.serve([(401, ECHO), (200, 'abort')])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.paths(), ['/reply', '/token'])
+
+    def test_mixed_retries(self):
+        self.serve([(503, ECHO), (401, ECHO), (200, TOKEN), (429, 'rate'), (500, ECHO), (503, ECHO)])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.paths(), ['/reply']*2 + ['/token'] + ['/reply']*3)
+        self.clean(str(self.case.events()))
+
+    def test_truncated_retry(self):
+        self.serve([(200, 'abort'), (200, FINAL)])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.connections, 2)
+        self.assertTrue('final' in str(self.case.events()))
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_invalid_terminal(self):
+        event = fixture['completed']()
+        event['response']['status'] = 'incomplete'
+        self.serve([(200, PARTIAL + fixture['stream'](event))])
+        self.case.run_fixture('reply')
+        self.assertEqual(self.connections, 1)
+        self.assertFalse((self.root/'effects').exists())
+        self.assertTrue('Invalid or incomplete' in str(self.case.events()))
+
+    def test_deadline(self):
+        self.serve([(200, 'stall'), (200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'set session 0 500', 'ok')
+        self.case.check_actor(a, 'send', 'Budget: Turn ms')
+        self.assertTrue(self.disconnected.wait(1))
+        self.case.check_actor(a, 'send', 'done')
+
+    def test_shutdown(self):
+        self.serve([(200, 'stall')])
+        a = self.case.actor()
+        self.case.check_actor(a, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(2))
+        a.stdin.write('quit\n')
+        a.stdin.flush()
+        self.assertTrue(self.disconnected.wait(1))
+        self.assertEqual(a.wait(timeout=2), 0)
+
+    def test_backoff_stop(self):
+        self.serve([(503, ECHO), (200, FINAL)])
+        a = self.case.actor()
+        self.case.check_actor(a, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(2))
+        self.case.until(lambda: self.active == 0)
+        self.case.check_actor(a, 'stop', 'cancelled')
+        self.assertEqual(self.connections, 1)
+        self.case.check_actor(a, 'send', 'done')
+
+    def test_repeat(self):
+        self.serve([(200, FINAL)] * 12)
+        a = self.case.actor()
+        for _ in range(12):
+            self.case.check_actor(a, 'send', 'done')
+            self.case.until(lambda: self.active == 0)
+        self.assertEqual(self.connections, 12)
+        print('reused engine: 12 turns, active handlers:', self.active)
+
+    def test_header_limits(self):
+        self.serve([(200, n) for n in (65535, 65536, 65537)])
+        self.web('models')
+        self.web('models')
+        self.web('models', 'Invalid')
+
+    def test_refusal_limits(self):
+        self.serve([(403, 'x'*n) for n in (65535, 65536, 65537)])
+        self.web('models', '403')
+        self.web('models', '403')
+        self.web('models', 'limit')
+
+    def test_model_limits(self):
+        self.serve([(200, MODELS.ljust(n)) for n in (16777215, 16777216, 16777217)])
+        self.web('models')
+        self.web('models')
+        self.web('models', 'limit')
+
+    def test_sse_limits(self):
+        replies = []
+        for offset in (-1, 0, 1):
+            replies.append((200, ':'.ljust(1048576+offset)+'\n'+FINAL))
+        for offset in (-1, 0, 1):
+            # Five data lines. Count four inserted newlines in event data.
+            data = json.dumps(fixture['completed'](2)).ljust(4194304+offset-4)
+            replies.append((200, ''.join('data: '+data[i:i+900000]+'\n' for i in range(0, len(data), 900000))+'\n'))
+        self.serve(replies)
+        for _ in range(2):
+            self.web('delta')
+            self.web('delta')
+            self.web('delta', 'Invalid')
 
     def test_cancel(self):
         self.serve([(200, 'stall')])
@@ -340,4 +521,5 @@ class HTTPS(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    result = unittest.main(exit=False).result
+    raise SystemExit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)

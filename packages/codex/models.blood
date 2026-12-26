@@ -13,8 +13,9 @@ const MAX_MODELS_BYTES: u64 = 16_777_216
 
 /// Reads the reply of the server. Models that it marks as hidden are left out.
 priv fn parse_models(body: str) -> Vec<Model> fails { Failure } {
-    let .Ok(root) = try std.json.Value.parse(body) else { fail Failure.Network { message: "the model list is invalid JSON" } }
-    let .Some(list) = root.get_view("models") else { fail Failure.Network { message: "the reply has no model list" } }
+    let .Ok(root) = try std.json.Value.parse(body) else { fail Failure.Reply { message: "the model list is invalid JSON" } }
+    let .Some(list) = root.get_view("models") else { fail Failure.Reply { message: "the reply has no model list" } }
+    if !list.is_array() { fail Failure.Reply { message: "invalid model list" } }
     let models: Vec<Model> = []
     for i in 0..list.len() {
         let .Some(entry) = list.at_view(i) else { continue }
@@ -35,7 +36,7 @@ priv fn parse_models(body: str) -> Vec<Model> fails { Failure } {
 
 priv fn ask_models(c: Client, tokens: Tokens, cancel: std.tasks.CancelToken) -> Vec<Model> needs { Web } fails { Failure } {
     let built = try identified(http.ClientRequest.get("${c.models_url}?client_version=${c.version}"), c, tokens)
-    let .Ok(req) = move built else { fail Failure.Network { message: "invalid request header" } }
+    let .Ok(req) = move built else { fail Failure.Destination }
     let stream = open(c, req.with_max_response_bytes(MAX_MODELS_BYTES), cancel)?
     defer http.HttpStream.close(move stream)
     let body = body_text(mut stream, cancel)?

@@ -38,7 +38,7 @@ namespace demo
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, codex.Secure, codex.Verified(codex.SYSTEM_CA) } {
-        if codex.backend_version() == 0 { return 2 }
+        if !codex.live_ready() { return 2 }
         let request = codex.Request {
             model: "example-model"
             instructions: "Answer briefly."
@@ -59,6 +59,6 @@ pub fn main() -> u8 {
 
 Use the same providers as the example for network calls. Keep default service URLs, client ID, version and trust path. The fixture's allow_loopback setting is not a live option. Do not pass untrusted URLs, root files or environment overrides. A failed backend check means live requests are unavailable. Local state still works. See [transport decision](../../docs/secure-transport.md).
 
-The package refreshes tokens when needed. Call `client.sign_out()` to remove its local token file.
+The package refreshes tokens when needed. Call `client.sign_out()` to remove its local token file. Login holds a nonblocking exclusive credential lock until completion or discard. Refresh waits up to 60 seconds for that lock. If sign-out reports storage busy, stop the other operation and retry.
 
 License: [Apache-2.0](LICENSE).

@@ -107,3 +107,46 @@ test "structured quota errors override misleading retry text" {
     assert !is_passing(.Refused { status: 429, message: "Quota exhausted" })
     assert is_passing(.Refused { status: 429, message: "rate limit" })
 }
+
+test "only exact method and provider destinations are eligible" {
+    let c = Client { store: "unused" }
+    assert destination(c, http.ClientRequest.post(c.token_url))? == "auth.openai.com"
+    assert destination(c, http.ClientRequest.post(c.responses_url))? == "chatgpt.com"
+    assert (try destination(c, http.ClientRequest.get(c.token_url))) is .Err(.Destination)
+    for url in ["http://127.0.0.1:80/reply", "https://auth.openai.com@localhost/token", "https://chatgpt.com/backend-api/codex/responses#x"] {
+        assert (try destination(c, http.ClientRequest.post(url))) is .Err(.Destination)
+    }
+    assert !fixture_endpoint("https://localhost:0/token", "/token")
+    assert !fixture_endpoint("https://localhost:99999/token", "/token")
+    assert !fixture_endpoint("https://localhost:80@other/token", "/token")
+}
+
+test "terminal errors never expose backend detail or retry" {
+    for kind in [http.TlsErrorKind.Expired, .BadCert, .HostnameMismatch, .Protocol, .Disabled] {
+        let failure = from_client(.Request { method: .Post, url: "private", kind: .Tls { kind, detail: "private" } })
+        assert !is_passing(failure) && !failure.text().contains("private")
+        if kind == .Disabled { assert failure == .Unavailable } else { assert failure == .Trust { kind } }
+    }
+    for failure in [Failure.Destination, .Cancelled, .Store { message: "private" }, .Refused { status: 401, message: "private" }, .Quota] {
+        assert !is_passing(failure) && !failure.text().contains("private")
+    }
+    assert is_passing(.Network { message: "" })
+    assert is_passing(.Refused { status: 503, message: "" })
+    assert (try parse_models("{\"models\":{}}")) is .Err(.Reply { .. })
+    assert (try parse_tokens("{}", "", 0)) is .Err(.Reply { .. })
+}
+
+test "callbacks reject duplicate or misplaced credentials" {
+    for url in ["/auth/callback?code=a&code=b&state=s", "/auth/callback?code=a&state=s&state=s", "/auth/callback?code=a&state=s#fragment", "https://example.org/auth/callback?code=a&state=s"] {
+        assert read_callback(url, "s") == .Other
+    }
+}
+
+test "a failed storage operation never reports a sign-in" {
+    provide { std.sys.MemFs } {
+        let c = Client { store: "/missing/auth.json" }
+        let t = Tokens { access: "", refresh: "", account_id: "", expires_at_ms: 1 }
+        assert (try save_tokens(c, t)) is .Err(.Store { .. })
+        assert !c.is_signed_in()
+    }
+}

@@ -4,7 +4,13 @@ const CALLBACK_PORT: u16 = 1455
 const REDIRECT: str = "http://localhost:1455/auth/callback"
 
 /// A sign-in that waits for the browser. It has no `Show`, because `verifier` is secret.
-pub linear struct Login { pub url: str, priv verifier: str, priv state: str }
+pub linear struct Login {
+    pub url: str
+    priv verifier: str
+    priv state: str
+    priv client: Client
+    priv lock: std.os.Fd
+}
 
 priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { Failure } {
     let .Ok(raw) = try std.sys.Random.bytes(n) else { fail Failure.Store { message: "no random numbers" } }
@@ -12,9 +18,10 @@ priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { Failure } {
 }
 
 /// Prepares a sign-in. Open `url` in a browser, then call `Client.finish_login`.
-pub fn Client.start_login(c: Client) -> Login needs { Secure, std.sys.Random } fails { Failure } {
+pub fn Client.start_login(c: Client) -> Login needs { Secure, std.sys.Fs, std.sys.Random } fails { Failure } {
     let defaults = Client { store: "" }
     if c.authorize_url != defaults.authorize_url || c.client_id != defaults.client_id { fail Failure.Destination }
+    if !c.allow_loopback && !live_ready() { fail Failure.Unavailable }
     let verifier = random_text(32)?
     let state = random_text(16)?
     let digest = Vec.filled(32u64, 0u8)
@@ -22,7 +29,11 @@ pub fn Client.start_login(c: Client) -> Login needs { Secure, std.sys.Random } f
     let challenge = std.enc.base64_str(digest, .UrlNoPad)
     let scope = encoded("openid profile email offline_access")
     let url = "${c.authorize_url}?response_type=code&client_id=${encoded(c.client_id)}&redirect_uri=${encoded(REDIRECT)}&scope=$scope&code_challenge=$challenge&code_challenge_method=S256&state=$state&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs"
-    Login { url, verifier, state }
+    // Serialize from challenge creation through exchange, including the browser wait.
+    let lock = open_lock(c)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { fail Failure.Store { message: "sign-in busy" } }
+    Login { url, verifier, state, client: c.clone(), lock: move lock }
 }
 
 @derive(Eq, Show)
@@ -71,12 +82,13 @@ priv fn callback_target(rx: [u8], end: u64) -> str {
     http.target(rx, head)
 }
 
-priv fn request_target(conn: std.os.Fd, cancel: std.tasks.CancelToken) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn request_target(conn: std.os.Fd, deadline: u64, cancel: std.tasks.CancelToken) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) { return "" }
     let start = std.sys.Clock.now()
     let head = std.bytes.Bytes.new()
     let scanned: u64 = 0
     while std.sys.Clock.now() - start < 2_000_000_000 && head.len() < CALLBACK_HEAD_BYTES {
+        if cancel.is_cancelled() || std.sys.Clock.now() >= deadline { return "" }
         let room = std.num.min(CALLBACK_HEAD_BYTES - head.len(), 4096u64)
         match (try std.sys.Net.recv_upto(conn, mut head, room)) {
             .Ok(0) => break
@@ -107,7 +119,10 @@ priv fn wait_for_code(login: Login, timeout_ms: u64, cancel: std.tasks.CancelTok
             continue
         }
         defer std.sys.Net.close_quiet(move conn)
-        match read_callback(request_target(conn, cancel), login.state) {
+        let target = request_target(conn, end, cancel)
+        if cancel.is_cancelled() { fail Failure.Cancelled }
+        if std.sys.Clock.now() >= end { fail Failure.Timeout }
+        match read_callback(target, login.state) {
             .Code { code } => {
                 answer(conn, "200 OK", "You can close this tab. Return to the app to finish signing in.")
                 return code
@@ -134,14 +149,15 @@ pub fn Client.finish_pasted(c: Client, move login: Login, address: str, cancel: 
     c.redeem(login, code, cancel)?
 }
 
-pub fn Login.discard(move login: Login) {
-    let Login { url: _, verifier: _, state: _ } = move login
+pub fn Login.discard(move login: Login) needs { std.sys.Fs } {
+    let Login { url: _, verifier: _, state: _, client: _, lock } = move login
+    std.sys.Fs.close_quiet(move lock)
 }
 
 priv fn Client.redeem(c: Client, login: Login, code: str, cancel: std.tasks.CancelToken) needs { Web, std.sys.Fs } fails { Failure } {
+    if c.store != login.client.store || c.client_id != login.client.client_id || c.token_url != login.client.token_url ||
+        c.allow_loopback != login.client.allow_loopback { fail Failure.Destination }
     let form = "grant_type=authorization_code&client_id=${encoded(c.client_id)}&code=${encoded(code)}&redirect_uri=${encoded(REDIRECT)}&code_verifier=${encoded(login.verifier)}"
-    let lock = acquire(c, cancel)?
-    defer std.sys.Fs.close_quiet(move lock)
     let tokens = post_form(c, form, "", cancel)?
     save_tokens(c, tokens)?
 }

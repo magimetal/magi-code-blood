@@ -18,11 +18,12 @@ priv fn account_of(jwt: str) -> Option<str> {
 }
 
 priv fn parse_tokens(body: str, old_refresh: str, now: u64) -> Tokens fails { Failure } {
-    let .Ok(root) = try std.json.Value.parse(body) else { fail Failure.Network { message: "the sign-in server sent invalid JSON" } }
-    let .Some(access) = text_at(root, "access_token") else { fail Failure.Network { message: "the sign-in server sent no access token" } }
+    let .Ok(root) = try std.json.Value.parse(body) else { fail Failure.Reply { message: "the sign-in server sent invalid JSON" } }
+    let .Some(access) = text_at(root, "access_token") else { fail Failure.Reply { message: "the sign-in server sent no access token" } }
     let account = account_of(access)
     if account is .None { account = account_of(text_at(root, "id_token") ?? "") }
-    let .Some(account_id) = account else { fail Failure.Network { message: "the sign-in has no ChatGPT account" } }
+    let .Some(account_id) = account else { fail Failure.Reply { message: "the sign-in has no ChatGPT account" } }
+    if account_id.is_empty() || access.is_empty() { fail Failure.Reply { message: "empty token fields" } }
     let lifetime = number_at(root, "expires_in")
     Tokens {
         access,
@@ -40,7 +41,7 @@ priv fn encoded(value: str) -> str {
 
 priv fn post_form(c: Client, form: str, old_refresh: str, cancel: std.tasks.CancelToken) -> Tokens needs { Web } fails { Failure } {
     let built = try http.ClientRequest.post(c.token_url).with_header("content-type", "application/x-www-form-urlencoded")
-    let .Ok(plain) = move built else { fail Failure.Network { message: "invalid sign-in request" } }
+    let .Ok(plain) = move built else { fail Failure.Destination }
     let stream = open(c, plain.with_text_body(form), cancel)?
     defer http.HttpStream.close(move stream)
     let body = body_text(mut stream, cancel)?
@@ -69,9 +70,17 @@ pub fn Client.sign_out(c: Client) needs { std.sys.Fs } fails { Failure } {
     if result is .Err(e) && !(e.kind is .NotFound) { fail Failure.Store { message: "cannot remove sign-in" } }
 }
 
-priv fn acquire(c: Client, cancel: std.tasks.CancelToken) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+priv fn open_lock(c: Client) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
     let opened = try std.sys.Fs.open("${c.store}.lock", .ReadWriteCreateNoFollow)
     let .Ok(lock) = move opened else { fail Failure.Store { message: "cannot lock sign-in" } }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let .Ok(info) = try std.sys.Fs.stat_fd(lock) else { fail Failure.Store { message: "cannot check lock" } }
+    if !(info.kind is .File) { fail Failure.Store { message: "invalid lock" } }
+    move lock
+}
+
+priv fn acquire(c: Client, cancel: std.tasks.CancelToken) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let lock = open_lock(c)?
     errdefer std.sys.Fs.close_quiet(move lock)
     let deadline = std.sys.Clock.now().saturating_add(60_000_000_000)
     loop {
@@ -98,6 +107,7 @@ priv fn fresh_tokens(c: Client, rejected: str, cancel: std.tasks.CancelToken) ->
     let form = "grant_type=refresh_token&client_id=${encoded(c.client_id)}&refresh_token=${encoded(latest.refresh)}"
     match (try post_form(c, form, latest.refresh, cancel)) {
         .Ok(tokens) => {
+            if tokens.account_id != latest.account_id { fail Failure.SignedOut }
             save_tokens(c, tokens)?
             tokens
         }
