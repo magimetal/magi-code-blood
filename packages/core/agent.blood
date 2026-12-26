@@ -167,7 +167,8 @@ priv fn steps(
                     }
                     .Finish { status, elapsed_ms, change } => {
                         if change is .Some(view) {
-                            let _ = out.send(.LocalChange { call_id: call.0.clone(), ordinal, change: view.clone() })
+                            // Detail is optional. Never wait for display capacity before saving the outcome.
+                            let _ = out.try_send(.LocalChange { call_id: call.0.clone(), ordinal, change: view.clone() })
                         }
                         Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms }
                     }
