@@ -431,6 +431,34 @@ STEPS = (
 )
 
 
+def review_history(journal, expected):
+    # ToolStep has no ordinal. Derive it within each call and turn, never
+    # from the length of the session or a substring in user/model text.
+    active = False
+    pending = None
+    records = []
+    turns = 0
+    for line in journal.read_text().splitlines():
+        event = json.loads(line)
+        if event == 'TurnStarted':
+            require(not active, 'overlapping turns')
+            active = True
+        elif isinstance(event, dict) and 'ToolStep' in event:
+            step = event['ToolStep']
+            require(active and pending is None and step['tool'] == 'edit', 'unexpected step')
+            pending = (turns, step['call_id'], 1)  # single operation per call in this journey
+        elif isinstance(event, dict) and 'ToolOutcome' in event:
+            end = event['ToolOutcome']
+            require(active and pending == (turns, end['call_id'], end['ordinal']), 'unpaired outcome')
+            records.append((turns, end['call_id'], end['status']))
+            pending = None
+        elif isinstance(event, dict) and 'TurnEnded' in event:
+            require(active and pending is None, 'unfinished action')
+            turns += 1
+            active = False
+    require(not active and turns == len(expected)+1 and records == expected, 'review turn ownership')
+
+
 def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
@@ -445,7 +473,9 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'run':
         replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop')]
     source = root/'work/src'
-    source.write_text('old')
+    sentinel = 'LOCAL_ONLY_7829'
+    prefix = sentinel+'\n' if case in ('review', 'isolated') else ''
+    source.write_text(prefix+'old')
     rules = dict(permissions=[dict(key='Read', value='Ask')])
     if case == 'isolated':
         rules['execution'] = 'Isolated'
@@ -595,9 +625,9 @@ def journey(root, server, trap, mode, case, duration=0):
         elif case == 'isolated' and not server.nested:
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('nested Seatbelt refusal', lambda: len(server.seen) == 4, b'first\r')
-            require(source.read_text() == 'old', 'nested worker mutated workspace')
+            require(source.read_text() == prefix+'old', 'nested worker mutated workspace')
             wait('healthy after refusal', lambda: len(server.seen) == 5, b'healthy\r')
-            require(b'healthy' in server.seen[-1][1] and source.read_text() == 'old', 'worker refusal recovery')
+            require(b'healthy' in server.seen[-1][1] and source.read_text() == prefix+'old', 'worker refusal recovery')
         elif case in ('stale', 'authority', 'stop-review'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('inspect', lambda: b'review:1 ' in buf, b'inspect\r')
@@ -663,17 +693,24 @@ def journey(root, server, trap, mode, case, duration=0):
         elif case in ('review', 'isolated'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
 
+            workers = []
             def decision(n, keys):
                 def displayed():
                     return f'review:{n} '.encode() in buf
                 wait('decision '+str(n), displayed, keys)
-                require(source.read_text() == 'old', 'premature mutation')
+                require(source.read_text() == prefix+'old', 'premature mutation')
                 if case == 'isolated':
                     # At both decisions the real worker must be awaiting a phase.
                     ids = subprocess.check_output(['/usr/bin/pgrep', '-P', str(proc.pid)], timeout=2).split()
-                    argv = subprocess.check_output(['/bin/ps', '-ww', '-p', b','.join(ids), '-o', 'command='],
-                                                   timeout=2, text=True).splitlines()
-                    require(argv.count(str(root/'interactive')+' --magi-file') == 1, 'Isolated worker absent')
+                    lines = subprocess.check_output(['/bin/ps', '-ww', '-p', b','.join(ids), '-o', 'pid=,command='],
+                                                    timeout=2, text=True).splitlines()
+                    pid, = [int(row.split(None, 1)[0]) for row in lines
+                            if row.split(None, 1)[1] == str(root/'interactive')+' --magi-file']
+                    if n % 2:
+                        require(pid not in workers, 'reused file worker')
+                        workers.append(pid)
+                    else:
+                        require(pid == workers[-1], 'wrong worker after inspection')
 
             decision(1, b'first\r')
             until = time.monotonic()+.2
@@ -686,22 +723,29 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('pending next', lambda: b'offset:1 ' in buf, down)
             require(snapshot(mode, 'navigate', buf)['Diff'] == 0, 'recomputed patch')
             wait('denied', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\x19\x1b')
+            require(source.read_text() == prefix+'old', 'denied mutation')
             decision(3, b'second\r')
             decision(4, b'\x12\x19')
             wait('approved', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x19\x12\x19')
-            require(source.read_text() == 'new', 'missing approved mutation')
+            require(source.read_text() == prefix+'new', 'missing approved mutation')
             wait('completed review', lambda: b'completed:1' in buf and b'grants:0' in buf, b'\x04' if mode == 'terminal' else b'\x1c')
             wait('completed next', lambda: b'offset:1 ' in buf, down)
             wait('close review', lambda: re.search(rb'signed:true grants:0', buf), b'\x1b')
             wait('healthy after edit', lambda: len(server.seen) == 7, b'healthy\r')
-            require(b'healthy' in server.seen[-1][1] and source.read_text() == 'new', 'edit recovery')
+            require(b'healthy' in server.seen[-1][1] and source.read_text() == prefix+'new', 'edit recovery')
+            for pid in workers:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                raise RuntimeError('file worker not reaped')
         else:
             wait('dismiss', lambda: server.connections == 3, b'\x1b')
         if case in ('review', 'isolated'):
             wanted = 2 if case == 'isolated' and not server.nested else 3
             def healthy():
                 journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
-                return journal.read_bytes().count(b'TurnEnded') == wanted
+                return sum('TurnEnded' in json.loads(line) for line in journal.read_text().splitlines()) == wanted
             wait('healthy journal', healthy)
             require(server.seen[-1][1].count(b'healthy') == 1, 'wrong next request')
         time.sleep(.2)
@@ -711,15 +755,14 @@ def journey(root, server, trap, mode, case, duration=0):
         route = b'Executor: Isolated' if case == 'isolated' else b'Executor: Direct'
         require(all(body.count(route) == 1 for _, body in server.seen[2:]), 'execution guidance')
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
-        events = [json.loads(line) for line in journal.read_text().splitlines()]
-        statuses = [str(e['ToolOutcome']['status']) for e in events if 'ToolOutcome' in e]
-        if case == 'isolated' and not server.nested:
-            require(statuses == ['StartupFailed'], 'expected nested Seatbelt refusal')
+        require(sentinel not in journal.read_text() and all(sentinel.encode() not in body for _, body in server.seen),
+                'private comparison context escaped')
+        blocked = case == 'isolated' and not server.nested
+        expected = [(0, 'blocked', 'StartupFailed')] if blocked else [(0, 'deny', 'Denied'), (1, 'allow', 'Completed')]
+        review_history(journal, expected)
+        require(source.read_text() == prefix+('old' if blocked else 'new'), 'post-exit file')
+        if blocked:
             print(mode, 'Isolated positive path BLOCKED: nested Seatbelt, no fallback', flush=True)
-        else:
-            require(len(statuses) == 2 and 'Denied' in statuses[0] and 'Completed' in statuses[1], 'review outcomes')
-            require([e['ToolOutcome']['call_id'] for e in events if 'ToolOutcome' in e] == ['deny', 'allow'],
-                    'review call ownership')
     if case in ('stale', 'authority', 'stop-review'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
@@ -733,7 +776,9 @@ def main():
     args = argparse.ArgumentParser()
     args.add_argument('--idle', type=int, default=0, help='only run settled wake probe, in seconds')
     args.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
+    args.add_argument('--isolated', choices=('positive', 'refusal'), help='require one specific outcome on both adapters')
     options = args.parse_args()
+    require(not options.isolated or not (options.idle or options.window), 'choose one mode')
     duration = options.idle
     require(not (options.window and duration), 'choose one mode')
     require(duration >= 0, 'duration')
@@ -768,6 +813,8 @@ def main():
             other.bind(('::1', server.server_address[1]))
             other.listen()
             server.nested = capability(root, server.server_address[1])
+            if options.isolated:
+                require(server.nested == (options.isolated == 'positive'), 'required Isolated lane unavailable')
             server.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
             worker = threading.Thread(target=server.serve_forever)
@@ -779,6 +826,9 @@ def main():
                     journey(root, server, trap, 'window', 'manual')
                     return
                 for mode in ('terminal', 'desktop'):
+                    if options.isolated:
+                        journey(root, server, trap, mode, 'isolated')
+                        continue
                     if duration:
                         journey(root, server, trap, mode, 'idle', duration)
                         continue

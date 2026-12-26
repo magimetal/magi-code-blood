@@ -17,12 +17,14 @@ jobs:
     env:
       BLOOD_TOOLCHAIN_AUTO: '0'
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install pinned Blood toolchain
+      - &toolchain
+        name: Install pinned Blood toolchain
         shell: bash
         run: |
           set -euo pipefail
@@ -76,3 +78,28 @@ jobs:
 
       - name: Verify standalone packages
         run: sh scripts/check-package-distribution.sh HEAD
+
+  isolated:
+    name: Isolated UI / ${{ matrix.lane }}
+    runs-on: macos-15
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [refusal, positive]
+    env:
+      BLOOD_TOOLCHAIN_AUTO: '0'
+    steps:
+      - *checkout
+      - *toolchain
+      - name: Build private actor from this checkout
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          mkdir -p dist
+          blood build interactive.main --release -o dist/interactive --frozen
+      - name: Require both adapters, not fallback or skip
+        timeout-minutes: 3
+        env:
+          LANE: ${{ matrix.lane }}
+        run: python3 -B scripts/check-interactive.py --isolated "$LANE"
