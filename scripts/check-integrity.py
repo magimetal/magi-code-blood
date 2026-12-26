@@ -121,6 +121,104 @@ class Integrity(unittest.TestCase):
         file.write_text(json.dumps(dict(Opened=dict(id=key, cwd=str(cwd or self.root), at_ms=1)))+'\n')
         return file
 
+    def test_control_simultaneous_open(self):
+        file = self.session('A')
+        before = file.read_bytes()
+        actors = [self.actor(), self.actor()]
+        for proc in actors:
+            proc.stdin.write('open A\n')
+            proc.stdin.flush()
+        replies = [self.check_actor(p, None, '').split()[0] for p in actors]
+        self.assertCountEqual(replies, ['ok', 'busy'])
+        self.assertEqual(file.read_bytes(), before)
+        loser = actors[replies.index('busy')]
+        self.session('B')
+        self.check_actor(loser, 'open B', 'ok')
+        self.check_actor(loser, 'open A', 'busy')
+        self.assertEqual(file.read_bytes(), before)
+
+    def test_control_scope_effects(self):
+        other = self.root/'other'
+        other.mkdir()
+        self.session('B', other)
+        (other/'settings.json').write_text('{"profile":"full"}')
+        code = "for(const name of ['one','two','three']){try{write(name,'ok')}catch(e){}}"
+        turns = [(200, stream(call(str(n), code), completed())) for n in range(5)]
+        self.serve([turns[0], turns[1], (200, FINAL), turns[2], turns[3], (200, FINAL), turns[4]])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set workspace workspace', 'ok workspace')
+        check(a, 'set workspace 4 1', 'ok workspace 1')
+        check(a, 'set session 4 2', 'ok workspace 2')
+        check(a, 'open missing', 'busy')
+        check(a, 'send', 'Budget: File mutations limit 2')
+        self.assertEqual((self.root/'two').read_text(), 'ok')
+        self.assertFalse((self.root/'three').exists())
+        check(a, 'open B', 'ok supervised')
+        check(a, 'set workspace readonly', 'ok readonly')
+        check(a, 'set workspace 4 3', 'ok readonly 3')
+        check(a, 'send', 'done')
+        self.assertFalse((other/'one').exists())
+        check(a, 'new', 'ok workspace 1')
+        (self.root/'two').unlink()
+        b = self.actor('ok workspace 1')
+        check(b, 'send', 'Budget: File mutations limit 1')
+        self.assertFalse((self.root/'two').exists())
+        check(b, 'open B', 'ok readonly 3')
+        check(b, 'send', 'done')
+        self.assertFalse((other/'one').exists())
+        check(b, 'set workspace reset', 'ok supervised 3')
+        check(b, 'send', 'review write')
+        check(b, 'stop', 'cancelled')
+        self.assertFalse((other/'one').exists())
+        self.counts(7)
+
+    def test_control_save_failure_and_conflicts(self):
+        self.serve([])
+        settings = self.root/'state/settings.json'
+        lock = self.root/'state/settings.json.lock'
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        lock.mkdir()
+        check(a, 'set global full', 'conflict')
+        self.assertFalse(settings.exists())
+        lock.rmdir()
+        check(a, 'set global readonly', 'ok readonly')
+        check(b, 'model', 'conflict')
+        check(b, 'set global 4 40', 'conflict')
+        check(a, 'model', 'saved')
+        check(a, 'dirs', 'saved')
+        check(a, 'set global 4 7', 'ok readonly 7')
+        self.actor('ok readonly 7')
+        saved = json.loads(settings.read_text())
+        self.assertEqual((saved['model'], saved['effort'], saved['skill_dirs']), ('next', 'high', ['/fixture']))
+        self.assertEqual(saved['generation'], 4)
+
+    def test_control_policy_reset_invalidates_pending(self):
+        self.serve([(200, stream(call('change', "write('never','x')"), completed()))])
+        a, b = self.actor(), self.actor()
+        check = self.check_actor
+        check(a, 'send', 'review write')
+        check(b, 'set global readonly', 'ok readonly')
+        check(b, 'set global reset', 'ok supervised')
+        check(a, 'allow', 'cancelled')
+        check(a, 'set global full', 'conflict')
+        self.assertFalse((self.root/'never').exists())
+
+    def test_control_short_commands(self):
+        code = "for(let i=0;i<20;i++){try{bash('echo ok >> ticks; exec sleep 0.08')}catch(e){}}; write('never','x')"
+        self.serve([(200, stream(call('loops', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session full', 'ok full')
+        check(a, 'set session 3 450', 'ok')
+        check(a, 'send', 'Budget: Shell ms')
+        count = len((self.root/'ticks').read_text().splitlines())
+        self.assertTrue(1 < count < 20, count)
+        self.assertFalse((self.root/'never').exists())
+        check(a, 'send', 'done')
+        self.counts(2)
+
     def test_control_lease(self):
         file = self.session('A')
         self.session('B')
@@ -242,6 +340,79 @@ class Integrity(unittest.TestCase):
         self.assertEqual(a.wait(timeout=3), 0)
         self.assertFalse((self.root/'never').exists())
 
+    def test_control_sensitive_and_aliases(self):
+        secret = self.root/'state/credential'
+        secret.write_text('SENSITIVE_SENTINEL')
+        os.link(secret, self.root/'alias')
+        self.session('A')
+        code = """for(const f of ['alias','state/credential','state/sessions/A.jsonl']) {
+            try {console.log(read(f))}catch(e){} }
+            try {write('state/credential','changed')}catch(e){}"""
+        self.serve([(200, stream(call('first', code), completed())), (200, FINAL),
+                    (200, stream(call('second', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'send', 'done')
+        (self.root/'alias').unlink()
+        check(a, 'set session full', 'ok full')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'review read')
+        check(a, 'deny', 'done')
+        self.assertEqual(secret.read_text(), 'SENSITIVE_SENTINEL')
+        self.assertNotIn('SENSITIVE_SENTINEL', str(self.requests))
+        self.counts(4)
+
+    def test_control_remember_expires(self):
+        (self.root/'same').write_text('ok')
+        self.session('A')
+        replies = []
+        for i in range(3):
+            replies.extend([(200, stream(call(str(i), "read('same')"), completed())), (200, FINAL)])
+        self.serve(replies)
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set workspace askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'done')
+        check(a, 'open A', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'done')
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=3), 0)
+        b = self.actor('ok custom')
+        check(b, 'open A', 'ok custom')
+        check(b, 'send', 'review read')
+        check(b, 'deny', 'done')
+        self.counts(6)
+
+    def test_control_step_limit(self):
+        one = (200, stream(call('a', "write('x','one')"), completed()))
+        two = (200, stream(call('b', "write('y','two')"), completed()))
+        self.serve([(200, FINAL), one, (200, FINAL), one, two, (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session workspace', 'ok')
+        check(a, 'set session 1 2', 'ok')
+        check(a, 'send', 'done')
+        check(a, 'send', 'done')
+        check(a, 'send', 'Budget: Model steps limit 2, observed 2')
+        self.assertEqual((self.root/'y').read_text(), 'two')
+        check(a, 'send', 'done')
+        self.counts(6)
+
+    def test_control_duplicate_rows(self):
+        code = """for(let i=0;i<2;i++) {
+            if(i===1) { try{read('missing')}catch(e){} }
+            bash('echo ok >> once')
+        }"""
+        self.run_fixture(code=code)
+        self.assertEqual((self.root/'once').read_text(), 'ok\nok\n')
+        self.assertEqual(self.steps(), ['bash', 'read', 'bash'])
+        rows = [e['ToolOutcome'] for e in self.events() if 'ToolOutcome' in e]
+        self.assertEqual([r['ordinal'] for r in rows], [1, 2, 3])
+        for row, status in zip(rows, ['Completed', 'Failed', 'Completed']):
+            self.assertIn(status, str(row['status']))
+
     def test_control_links(self):
         victim = self.root/'state/settings.json'
         victim.write_text('{}')
@@ -254,6 +425,118 @@ class Integrity(unittest.TestCase):
         self.check_actor(a, 'send', 'done')
         self.assertEqual(victim.read_text(), '{}')
         self.assertEqual((self.root/'local').read_text(), 'ok')
+
+    def test_control_holder_death_during_command(self):
+        file = self.session('A')
+        code = "bash('echo $$ > alive; exec sleep 15')"
+        self.serve([(200, stream(call('child', code), completed()))])
+        a, b = self.actor(), self.actor()
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'send', 'review bash')
+        a.stdin.write('allow\n')
+        a.stdin.flush()
+        marker = self.root/'alive'
+        self.until(lambda: marker.exists() and marker.read_text().strip())
+        child = int(marker.read_text())
+        try:
+            self.check_actor(b, 'open A', 'busy')
+            a.kill()
+            a.wait(timeout=3)
+            os.kill(child, 0)
+            self.check_actor(b, 'open A', 'ok')
+            self.check_actor(b, 'open A', 'ok')
+            events = self.events(file)
+            self.assertEqual(sum('Returned' in e for e in events), 1)
+            self.assertNotIn('ToolOutcome', str(events))
+            self.assertIn('Completion unknown', str(events))
+        finally:
+            try:
+                os.kill(child, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_control_grants(self):
+        (self.root/'one').write_text('ok')
+        (self.root/'two').write_text('other')
+        code = "read('one'); read('one'); try {read('two')}catch(e){}"
+        self.serve([(200, stream(call('a', code), completed())), (200, FINAL),
+                    (200, stream(call('b', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'review read')
+        check(a, 'deny', 'done')
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'done')
+        self.counts(4)
+
+    def test_control_attempts_and_snapshot(self):
+        code = "try{write('denied','x')}catch(e){}; write('ran','ok')"
+        self.serve([(200, stream(call('a', code), completed())), (200, FINAL),
+                    (200, stream(call('b', code), completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'send', 'review write')
+        check(a, 'set session 2 1', 'queued')
+        check(a, 'deny', 'review write')
+        check(a, 'allow', 'done')
+        self.assertEqual((self.root/'ran').read_text(), 'ok')
+        (self.root/'ran').unlink()
+        check(a, 'wait', 'ok')
+        check(a, 'send', 'review write')
+        check(a, 'deny', 'Budget: Requests/script limit 1, observed 2')
+        self.assertFalse((self.root/'ran').exists())
+        check(a, 'send', 'done')
+        self.counts(4)
+
+    def test_control_cumulative(self):
+        call1 = call('a', "write('first','ok')")
+        call2 = call('b', "write('second','bad')")
+        self.serve([(200, stream(call1, call2, completed())),
+                    (200, stream(call2, completed())), (200, stream(call2, completed())),
+                    (200, stream(call1, completed())), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'set session workspace', 'ok')
+        check(a, 'set session 4 1', 'ok')
+        check(a, 'set session 2 1', 'ok')
+        check(a, 'send', 'Budget: File mutations')
+        check(a, 'set session 5 20', 'ok')
+        check(a, 'send', 'Budget: Input tokens limit 20, observed 20')
+        check(a, 'set session 5 21', 'ok')
+        check(a, 'set session 6 3', 'ok')
+        check(a, 'send', 'Budget: Output tokens limit 3, observed 3')
+        check(a, 'set session 6 4', 'ok')
+        check(a, 'set session 1 1', 'ok')
+        check(a, 'send', 'Budget: Model steps')
+        self.assertEqual((self.root/'first').read_text(), 'ok')
+        self.assertFalse((self.root/'second').exists())
+        check(a, 'send', 'done')
+        self.counts(5)
+        for _, request in self.requests:
+            calls = [x['call_id'] for x in request['input'] if x.get('type') == 'function_call']
+            results = [x['call_id'] for x in request['input'] if x.get('type') == 'function_call_output']
+            self.assertEqual(calls, results)
+
+    def test_control_conflicting_revocation(self):
+        code = "write('never','bad')"
+        self.serve([(200, stream(call('a', code), completed()))])
+        a, b = self.actor(), self.actor()
+        self.check_actor(a, 'send', 'review write')
+        self.check_actor(b, 'set global readonly', 'ok readonly')
+        self.check_actor(a, 'allow', 'cancelled')
+        self.assertFalse((self.root/'never').exists())
+
+    def test_control_bad_settings(self):
+        file = self.root/'state/settings.json'
+        file.write_text('{"global":{"budgets":[')
+        a = self.actor()
+        self.check_actor(a, 'set global full', 'conflict')
+        self.check_actor(a, 'dirs', 'conflict')
+        self.check_actor(a, 'send', 'rejected')
+        self.assertEqual(file.read_text(), '{"global":{"budgets":[')
 
     def test_limit(self):
         log = self.run_fixture('protocol', child="read job; printf '%100s\\n' x")

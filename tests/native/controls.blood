@@ -27,6 +27,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
             else if msg == "wait" {}
             else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
+            else if msg == "model" { engine.send(.Use { model: "next", effort: "high" }) }
             else if msg == "quit" { return true }
             else if msg.starts_with("set ") {
                 let parts = msg.split(" ")
@@ -61,6 +62,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             }
             .SkillDirs { saved: true, .. } => "saved"
             .SkillDirsFailed { .. } => "conflict"
+            .Using { .. } if pending == "model" => "saved"
+            .Problem { .. } if pending == "model" => "conflict"
             .Grants { .. } if pending == "revoke" => "revoked"
             .Review { proposal } => { last = proposal.id; "review ${proposal.operation}" }
             .Fact { event: .TurnEnded { end } } => {
