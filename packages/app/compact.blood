@@ -42,3 +42,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, counter: Counter, 
     if restore { "Original context restored. Capacity checked before sending." }
     else { "Context reduced. Original history retained. /compact then R restores it." }
 }
+
+priv fn same_rules(setup: Setup, settings: Settings, rules: str) -> bool needs { std.sys.Fs } {
+    instructions(setup.cwd, setup.user_home, settings) == rules
+}

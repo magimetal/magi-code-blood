@@ -22,6 +22,7 @@ priv struct Gate {
     priv answer: Option<magi.core.Decision> = .None
     priv grants: Vec<str> = []
     priv preview: Option<Preview> = .None
+    priv epoch: u64 = 1
 }
 
 /// The connection between a front end and the engine task. Its fields make it linear, so it must be
@@ -67,6 +68,10 @@ pub fn Engine.send(e: Engine, command: Command) {
             if !g.busy && g.unbegun > 0 { g.stop_next = true }
         }
         return
+    }
+    // Do not let a notification queued before a command consume its successor's draft.
+    if !(command is .Preview { .. }) {
+        e.gate.with_mutex { mut g => g.epoch += 1; g.preview = .None }
     }
     if command is .Compact { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
@@ -257,23 +262,28 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
     let watching: Option<Preview> = .None
     let previous = ""
+    let warm: Option<Warm> = .None
     loop {
         let command = match e.commands.recv_timeout(if watching.is_some() { 2_000_000_000 } else { 3_600_000_000_000 }) {
             .Ok(cmd) => cmd
             .Err(.Closed) => break
-            .Err(.Timeout) => Command.Preview
+            .Err(.Timeout) => Command.Preview { epoch: 0 }
         }
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
         }
+        if !(command is .Preview { .. }) { warm = .None; watching = .None }
         match command {
-            .Preview => {
-                let incoming = e.gate.with_mutex { mut g => std.mem.take(mut g.preview) }
+            .Preview { epoch } => {
+                let incoming = e.gate.with_mutex { mut g =>
+                    if epoch != g.epoch { Option<Preview>.None } else { std.mem.take(mut g.preview) }
+                }
+                if epoch != 0 && incoming.is_none() { continue }
                 if incoming.is_some() { watching = move incoming; previous = "" }
                 let .Some(work) = watching else { continue }
                 if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
-                show_context(setup, desk, controls, counter, work, mut previous, out)
+                show_context(setup, desk, controls, counter, work, mut previous, mut warm, out)
                 if !work.watch { watching = .None }
             }
             .Compact { ticket, restore } => {
@@ -535,12 +545,14 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 }
             }
         }
+        let snapshot = setup.clone()
+        snapshot.cwd = desk.cwd.clone()
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter)
+            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings), desk.id.clone(), counter, e, .Some(snapshot))
         } {
             desk.execute(text, mut meter, cancel, out)
         }
@@ -598,4 +610,33 @@ priv fn sign_in(setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<
 /// Only for the browser handoff, never for a service request or redirect.
 pub shareable extern service Browser {
     fn authorize(url: [u8]) = "magi_open_authorization"
+}
+
+test "compact stop and workspace switch invalidate pending publication" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    engine.send(.Compact { ticket: "test", restore: false })
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    engine.send(.New)
+    assert engine.gate.with_mutex({ mut g => g.switching })
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let setup = Setup { home: "/state", cwd: "/repo", client: codex.Client { store: "/state/auth.json" } }
+        let desk = Desk { history: long_turns(6), id: "test", cwd: "/repo", saved: true }
+        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}))
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        // A late, otherwise useful three-pass result must not reach Journal.
+        let counter = Counter { jobs: std.sync.Channel.new(3), results: std.sync.Channel.new(3) }
+        defer Counter.release(move counter)
+        for n in [8000u64, 4000u64, 2000u64] {
+            assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
+        }
+        assert compact(engine, setup, mut desk, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."
+        assert desk.history.len() == 37 && desk.pending.is_empty() && ch.try_recv().is_err()
+    }
+    engine.send(.Stop)
+    assert source.is_cancelled()
 }

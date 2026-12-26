@@ -26,3 +26,22 @@ test "encoding evidence and capacity evidence are independent" {
         assert (w.capacity == 0) == (model == "unknown" || model == "gpt-4o")
     }
 }
+
+test "draft tail deltas exactly match unsegmented wire recounts across edits" {
+    let t = tokenizer.Tokenizer.new()?
+    let counts = Counts {}
+    let choice = Choice { model: "gpt-5.5", effort: "high" }
+    let history = long_turns(8)
+    let first = project(choice, "initial", "test", history, "tiny")
+    let base = measure(mut counts, t, first, "tiny", window_for(choice.model))
+    let initial = tail_count(mut counts, t, "tiny", first.trailer())
+    base.ordinary -= initial.ordinary
+    base.next -= initial.ordinary
+    base.bytes -= initial.bytes
+    for draft in ["a", "😀\n🐟", "\"+\t1", "δοκιμή".repeat(3000), "    !".repeat(2000)] {
+        let r = project(choice, "initial", "test", history, draft)
+        let cost = draft_cost(base, tail_count(mut counts, t, draft, r.trailer()))
+        assert cost.ordinary == t.count_ordinary(r.body()) && cost.bytes == r.body().len()
+        assert cost.draft == t.count_ordinary(draft)
+    }
+}

@@ -115,6 +115,8 @@ pub enum Signal {
     Switched { events: Vec<Event> },
     Destination { serial: u64, events: Vec<Event>, error: str, storage_only: bool },
     Rejected { prompt: str },
+    /// Saved locally, never sent. Do not consume another queued turn.
+    Recover { prompt: str },
     Unsaved { text: str },
     /// `url` is the page to open while a sign-in waits, or empty.
     Account { signed_in: bool, url: str },

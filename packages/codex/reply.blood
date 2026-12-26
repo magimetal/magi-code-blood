@@ -65,6 +65,13 @@ pub fn Request.body(r: Request) -> str {
         first = false
         push_item(mut out, item)
     }
+    out.push(r.trailer())
+    out
+}
+
+/// The immutable section after input, also used for incremental draft counts.
+pub fn Request.trailer(r: Request) -> str {
+    let out = ""
     out.push("],\"tools\":${r.tools},\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":${std.json.encode(r.thread)},\"reasoning\":{\"summary\":\"detailed\"")
     if !r.effort.is_empty() { out.push(",\"effort\":${std.json.encode(r.effort)}") }
     out.push("}}")

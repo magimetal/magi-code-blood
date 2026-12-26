@@ -3,7 +3,7 @@ namespace magi.app
 /// What the user can ask for. Both front ends send the same commands.
 @derive(Eq, Show)
 pub enum Command {
-    Preview,
+    Preview { epoch: u64 },
     Compact { ticket: str, restore: bool },
     Send { text: str },
     /// Ends the running turn or the waiting sign-in.

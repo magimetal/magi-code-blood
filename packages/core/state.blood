@@ -67,7 +67,7 @@ pub fn State.replay(events: [Event]) -> State {
 
 pub fn State.receive(mut s: State, signal: Signal) {
     match signal {
-        .Context { .. } => {}
+        .Context { .. } | .Recover { .. } => {}
         .Fact { event } => s.apply(event)
         .Destination { error, .. } if !error.is_empty() => s.blocks.push(.Notice { text: error.clone() })
         .Rejected { prompt } => s.blocks.push(.Notice { text: "Not sent. Use /restore to edit: $prompt" })

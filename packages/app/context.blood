@@ -57,7 +57,6 @@ priv fn ordinary(mut counts: Counts, t: tokenizer.Tokenizer, text: str) -> u64 {
     total
 }
 
-@derive(Copy)
 priv struct Cost {
     quality: Quality = .Unavailable
     bytes: u64
@@ -90,7 +89,10 @@ priv fn measure(mut counts: Counts, t: tokenizer.Tokenizer, request: codex.Reque
 
 /// Single producer (the engine), single scoped consumer. Vocabulary contains
 /// borrowed views and must never cross a fork or be cloned into model layers.
-priv struct CountJob { request: codex.Request, draft: str, window: Window }
+priv enum CountJob {
+    Whole { request: codex.Request, draft: str, window: Window },
+    Tail { draft: str, trailer: str },
+}
 
 pub struct Counter {
     priv jobs: std.sync.Channel<CountJob>
@@ -105,9 +107,15 @@ pub fn Counter.run(c: Counter) {
     let vocab: Option<tokenizer.Tokenizer> = try tokenizer.Tokenizer.new()
     let counts = Counts {}
     while (try c.jobs.recv()) is .Ok(job) {
-        let cost = match vocab {
-            .Some(t) => measure(mut counts, t, job.request, job.draft, job.window)
-            .None => Cost { bytes: job.request.body().len() }
+        let cost = match job {
+            .Whole { request, draft, window } => match vocab {
+                .Some(t) => measure(mut counts, t, request, draft, window)
+                .None => Cost { bytes: request.body().len() }
+            }
+            .Tail { draft, trailer } => match vocab {
+                .Some(t) => tail_count(mut counts, t, draft, trailer)
+                .None => Cost { bytes: 0 }
+            }
         }
         if c.results.send(cost).is_err() { break }
     }
@@ -123,8 +131,24 @@ pub fn Counter.release(move counter: Counter) {
 }
 
 priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: Window) -> Cost {
-    let bytes = request.body().len()
-    let job = CountJob { request: move request, draft: draft.clone(), window: w }
+    // Channel closure is not a usable estimate, even when a snapshot existed.
+    let bytes: u64 = 0
+    let job = CountJob.Whole { request: move request, draft: draft.clone(), window: w }
     if counter.jobs.send(move job).is_err() { return Cost { bytes } }
     counter.results.recv() ?? Cost { bytes }
+}
+
+/// Cut between the final field name and its closing quote. In o200k_base
+/// this ASCII word and the punctuation after it cannot share a scanner piece.
+priv fn tail_count(mut counts: Counts, t: tokenizer.Tokenizer, draft: str, trailer: str) -> Cost {
+    let item = codex.Item.User { text: draft.clone() }.wire()
+    let .Ok(split) = try item.find("\"text\":") else { return Cost { bytes: 0 } }
+    let tail = "${item[split+5..item.len()]}$trailer"
+    Cost { quality: .Estimate, bytes: tail.len(), ordinary: ordinary(mut counts, t, tail), draft: ordinary(mut counts, t, draft) }
+}
+
+priv fn draft_tail(counter: Counter, choice: Choice, session: str, draft: str) -> Cost {
+    let trailer = project(choice, "", session, [], "").trailer()
+    if counter.jobs.send(.Tail { draft: draft.clone(), trailer }).is_err() { return Cost { bytes: 0 } }
+    counter.results.recv() ?? Cost { bytes: 0 }
 }

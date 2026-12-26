@@ -23,9 +23,12 @@ priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
 
 priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex.Item> {
     let items: Vec<codex.Item> = []
+    let reduce = false
     for i in 0..history.len() {
         let event = history[i]
         match event {
+            .TurnStarted => reduce = i < view_plan.cut && reducible(history, i)
+            .TurnEnded { .. } => reduce = false
             .Said { role: .User, text } => {
                 // A closed prompt-only turn has no accepted reply. Keep it on disk,
                 // never as an instruction for the next request. The live prompt has no end.
@@ -34,17 +37,17 @@ priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex
                 if after < history.len() && history[after] is .TurnEnded { end } && end != .Done { continue }
                 items.push(.User { text: text.clone() })
             }
-            .Said { role: .Assistant, text } => items.push(.Assistant { text: if i < view_plan.cut && view_plan.summarize { extract(text) } else { text.clone() } })
+            .Said { role: .Assistant, text } => items.push(.Assistant { text: if reduce && view_plan.summarize { extract(text) } else { text.clone() } })
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
             .Returned { id, output, ok } => {
-                let text = if i < view_plan.cut && ok && output.len() > 2048 && reducible(history, i) {
+                let text = if reduce && ok && output.len() > 2048 {
                     omitted(i, output)
                 } else { output.clone() }
                 items.push(.Output { id: id.clone(), text })
             }
             .Checkpoint { .. } => {}
-            .Opened { .. } | .TurnStarted | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } | .TurnEnded { .. } => {}
+            .Opened { .. } | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } => {}
         }
     }
     items
@@ -84,17 +87,24 @@ priv fn projection(choice: Choice, rules: str, thread: str, history: [magi.core.
         thread: thread.clone(), items, tools: tool_list() }
 }
 
-pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str, counter: Counter): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<Setup>): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
         let w = window_for(choice.model)
         let decision = plan(counter, choice, instructions, thread, history, "", false, w)
         if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
         match decision.reason {
             .Invalid => fail magi.core.ModelError.Failed { message: "Incomplete or mismatched tool history. Check session before sending." }
-            .Oversized => fail magi.core.ModelError.Failed { message: "Input too large even after reduction. Shorten input or rules, change model, or use /new." }
+            .Oversized => fail magi.core.ModelError.Oversized
             .Unavailable => if w.mapped && w.capacity > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
             .Results | .Extract => {
                 let point = checkpoint(history, thread, choice.model, decision.selected.cut, decision.selected.summarize)
+                if source is .Some(setup) {
+                    let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
+                    if current.model != choice.model || current.effort != choice.effort ||
+                        !same_rules(setup, current, instructions) || engine.gate.with_mutex({ mut g => g.switching || g.closing }) {
+                        fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
+                    }
+                }
                 fail magi.core.ModelError.Prepare { point }
             }
             .Original => {}

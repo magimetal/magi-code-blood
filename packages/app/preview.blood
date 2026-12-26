@@ -17,8 +17,10 @@ pub fn Stage.update_context(mut s: Stage, e: Engine) {
     let draft = match read_entry(s.input.text()) { .Run { command: .Send { text } } => text, _ => "" }
     let watch = !draft.is_empty() || s.scene.picking == .Context
     let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, manual: s.scene.picking == .Context && s.scene.compact }
-    let notify = e.gate.with_mutex { mut g => std.mem.replace(mut g.preview, .Some(move update)).is_none() }
-    if notify { e.send(.Preview) }
+    let epoch = e.gate.with_mutex { mut g =>
+        if std.mem.replace(mut g.preview, .Some(move update)).is_none() { g.epoch } else { 0u64 }
+    }
+    if epoch != 0 { e.send(.Preview { epoch }) }
 }
 
 priv fn usage_rows(history: [magi.core.Event], controls: magi.core.Controls, mut rows: Vec<str>) {
@@ -58,32 +60,76 @@ priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
     if !w.mapped { "context ? | " } else { "~${c.next} next | " }
 }
 
-priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+priv struct Warm { key: str, base: Cost, cut: u64, usage: Vec<str> }
+
+priv fn draft_cost(base: Cost, tail: Cost) -> Cost {
+    let cost = base.clone()
+    cost.bytes += tail.bytes
+    cost.ordinary += tail.ordinary
+    cost.next += tail.ordinary
+    cost.draft = tail.draft
+    cost
+}
+
+priv fn show_context(setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, mut warm: Option<Warm>, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let .Ok(settings) = try checked_settings(setup) else {
-        previous = ""
+        previous.clear()
         tell(out, .Context { revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
         return
     }
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let rules = instructions(desk.cwd, setup.user_home, settings)
-    let key = fingerprint("${std.json.encode(settings)}:${desk.history.len()}:$rules")
+    let key = fingerprint("v1:o200k:codex:${desk.id}:${desk.cwd}:${controls.revision}:${std.json.encode(settings)}:${desk.history.len()}:${tool_list()}:$rules")
     if previous == key { return }
-    previous = key
+    previous = key.clone()
     let w = window_for(choice.model)
+    let editing = !work.manual && !work.draft.is_empty()
+    if editing && warm is .Some(found) && found.key == key {
+        let tail = draft_tail(counter, choice, desk.id, work.draft)
+        let cost = draft_cost(found.base, tail)
+        if tail.quality != .Unavailable && (!w.mapped || w.capacity == 0 || cost.next < usable_input(w) * 9 / 10) {
+            show_cost(work, choice, cost, w, found.cut, found.usage, [], "", out)
+            return
+        }
+    }
+    warm = .None
     let preview = plan(counter, choice, rules, desk.id, desk.history, work.draft, work.manual, w)
-    let cost = preview.cost
-    let rows: Vec<str> = ["${choice.model} ${choice.effort}"]
+    let cost = preview.cost.clone()
+    let changes: Vec<str> = []
     let current = active_view(desk.history, desk.id, choice.model)
     if work.manual || preview.reason != .Original {
-        rows.push("Wire: ${preview.before.bytes} -> ${cost.bytes} bytes; ${preview.before.ordinary} -> ${cost.ordinary} ordinary")
-        rows.push(explain(preview))
+        changes.push("Wire: ${preview.before.bytes} -> ${cost.bytes} bytes; ${preview.before.ordinary} -> ${cost.ordinary} ordinary")
+        changes.push(explain(preview))
     }
-    if current.cut > 0 { rows.push("Reduced prefix [0, ${current.cut}); /compact then R restores") }
+    let usage: Vec<str> = []
+    let effective = controls.clone()
+    effective.global = settings.global.clone()
+    effective.workspace = magi.core.Overrides {}
+    for entry in settings.workspaces { if entry.identity == effective.identity { effective.workspace = entry.overrides.clone() } }
+    usage_rows(desk.history, effective, mut usage)
+    if editing && preview.reason == .Original {
+        let tail = draft_tail(counter, choice, desk.id, work.draft)
+        if tail.quality != .Unavailable {
+            let base = cost.clone()
+            base.ordinary = base.ordinary.saturating_sub(tail.ordinary)
+            base.next = base.next.saturating_sub(tail.ordinary)
+            base.bytes = base.bytes.saturating_sub(tail.bytes)
+            warm = .Some(Warm { key: previous.clone(), base, cut: current.cut, usage: usage.clone() })
+        }
+    }
+    let ticket = if work.manual { view_ticket(desk, settings, rules) } else { "" }
+    show_cost(work, choice, cost, w, current.cut, usage, changes, ticket, out)
+}
+
+priv fn show_cost(work: Preview, choice: Choice, cost: Cost, w: Window, cut: u64, usage: [str], changes: [str], ticket: str, out: std.sync.Sink<magi.core.Signal>) {
+    let effort = if choice.effort.is_empty() { "default" } else { choice.effort.clone() }
+    let rows: Vec<str> = ["${choice.model} ($effort)"]
+    for line in changes { rows.push(line.clone()) }
+    if cut > 0 { rows.push("Reduced prefix [0, $cut); /compact then R restores") }
     else { rows.push("Full original view") }
     if w.mapped && w.capacity != 0 { rows.push("Auto 90%, target 75%; last 3 turns protected") }
     else { rows.push("Auto off: no verified token limit for this encoding") }
     let status = context_rows(cost, w, mut rows)
-    usage_rows(desk.history, controls, mut rows)
-    let ticket = if work.manual { view_ticket(desk, settings, rules) } else { "" }
-    tell(out, .Context { revision: work.revision, session: desk.id.clone(), status, rows, ticket })
+    for line in usage { rows.push(line.clone()) }
+    tell(out, .Context { revision: work.revision, session: work.session.clone(), status, rows, ticket: ticket.clone() })
 }

@@ -39,3 +39,53 @@ test "one token over usable input stops dispatch without sacrificing active work
     assert fits(w, 99) && fits(w, 100) && !fits(w, 101)
     assert fits(window_for("unknown"), 1000000)
 }
+
+test "late counts cannot cross draft changes or session switches" {
+    let s = Stage.new(1, 1)
+    s.hear(.Signal { signal: .Switched { events: [.Opened { id: "A", cwd: "/a", at_ms: 1 }] } })
+    s.write("🩸")
+    let late = magi.core.Signal.Context { revision: s.scene.revision, session: "A", status: "stale", rows: ["stale"], ticket: "" }
+    s.write("more")
+    s.hear(.Signal { signal: late.clone() })
+    assert s.scene.status.is_empty()
+    s.hear(.Signal { signal: .Switched { events: [.Opened { id: "B", cwd: "/b", at_ms: 2 }] } })
+    s.hear(.Signal { signal: late })
+    assert s.scene.status.is_empty() && s.input.text() == "🩸more"
+}
+
+test "extractive summary keeps every unique line and failed output" {
+    let summary = extract("Decision: wait\n".repeat(1000))
+    assert summary.contains("Decision: wait") && summary.len() < 200
+    let events = long_turns(5)
+    events[4] = .Returned { id: "call0", output: "denied".repeat(500), ok: false }
+    events[5] = .Said { role: .Assistant, text: "unresolved\n".repeat(200) }
+    let items = selected_items(events, View { cut: eligible(events), summarize: true })
+    assert items[2] is .Output { text, .. } && text.len() == 3000
+    assert items[3] is .Assistant { text } && text == "unresolved\n".repeat(200)
+}
+
+test "synthetic usage counts cached tokens once and keeps measured limits distinct" {
+    let rows: Vec<str> = []
+    let controls = magi.core.Controls {}
+    usage_rows([.TurnStarted, .Used { input: 100, cached: 80, output: 2 }, .Used { input: 50, cached: 25, output: 3 }], controls, mut rows)
+    assert rows[0].contains("50%") && rows[1].contains("150/") && rows[1].contains("5/")
+}
+
+test "queued settings isolate preview revisions even on the same desk" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 1)
+    stage.hear(.Signal { signal: .Switched { events: [.Opened { id: "test", cwd: "/repo", at_ms: 1 }] } })
+    stage.write("first")
+    stage.update_context(engine)
+    stage.write(" 🩸")
+    stage.update_context(engine)
+    let .Ok(.Preview { epoch }) = engine.commands.try_recv() else { assert false; return }
+    assert engine.commands.try_recv().is_err()
+    engine.send(.SetEffort { effort: "high" })
+    stage.write(" pasted")
+    stage.update_context(engine)
+    assert engine.commands.try_recv() is .Ok(.SetEffort { .. })
+    assert engine.commands.try_recv() is .Ok(.Preview { epoch: current }) && current != epoch
+    assert engine.gate.with_mutex({ mut g => g.preview is .Some(p) && p.draft == "first 🩸 pasted" })
+}

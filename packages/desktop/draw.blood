@@ -51,14 +51,16 @@ priv fn draw_welcome(mut v: ui.View<Msg>, d: Desk, height: f32) {
         let name = v.style(ui.Style { color: .Some(ink(magi.app.ARTERY)), font: mono(d.faces, true) })
         let commands = magi.app.slash_commands()
         let menu_width = std.num.min<f32>(book_width(d), 54.0 * d.cell)
-        for i in 0..commands.len() {
+        let fit = (height - 166.0) / (LINE + 4.0)
+        let visible = std.num.min(commands.len(), std.num.max<f32>(0.0, fit).to_u64())
+        for i in 0..visible {
             v.row_ix(i, ui.Box { w: .Fixed(menu_width) }) { mut v =>
                 v.text_box("name", commands[i].name, .Fixed(13.0 * d.cell), .Fixed(LINE), name)
                 v.text_box("about", commands[i].about, .Fill, .Fixed(LINE), quiet)
             }
         }
         let place = v.style(ui.Style { color: .Some(ink(magi.app.ASH)), font: mono(d.faces, false) })
-        v.text("cwd", state.cwd, place)
+        if height >= 166.0 { v.text("cwd", state.cwd, place) }
     }
 }
 
@@ -77,8 +79,9 @@ priv fn draw_status(mut v: ui.View<Msg>, d: Desk) {
             v.text("waiting", "${scene.waiting} waiting", gold)
         }
         // A narrow window keeps the words and drops the numbers.
-        if d.width >= 640.0 {
-            v.text("prompt-status", scene.prompt_status(), quiet)
+        let status = scene.status_for(cells_in(book_width(d), d.cell))
+        if !status.is_empty() {
+            v.text("prompt-status", status, quiet)
         }
     }
 }

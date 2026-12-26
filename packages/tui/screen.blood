@@ -82,8 +82,9 @@ priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width
         v.text_untrusted("[${scene.mode}] ${scene.whisper()}", .{ foreground: ink(magi.app.BONE), width: .Fill })
         if scene.waiting > 0 && t.running { v.text("${scene.waiting} waiting", .{ foreground: ink(magi.app.GOLD) }) }
         // A narrow terminal keeps the words and drops the numbers.
-        if width >= 72 {
-            v.text_untrusted(scene.prompt_status(), .{ foreground: ink(magi.app.ASH) })
+        let status = scene.status_for(width)
+        if !status.is_empty() {
+            v.text_untrusted(status, .{ foreground: ink(magi.app.ASH) })
         }
     }
 }

@@ -20,7 +20,11 @@ priv fn coherent(history: [magi.core.Event]) -> bool {
                 if next >= calls.len() || calls[next] != id { return false }
                 next += 1
             }
-            .TurnStarted | .TurnEnded { .. } => if next != calls.len() { return false }
+            // IDs may be reused by independent responses, never while pending.
+            .TurnStarted | .TurnEnded { .. } => {
+                if next != calls.len() { return false }
+                seen.clear()
+            }
             _ => {}
         }
     }
@@ -44,7 +48,6 @@ priv fn eligible(history: [magi.core.Event]) -> u64 {
 /// Do not abstract an interrupted, unsuccessful or unresolved effect.
 priv fn reducible(history: [magi.core.Event], index: u64) -> bool {
     let i = index
-    while i > 0 && !(history[i] is .TurnStarted) { i -= 1 }
     while i < history.len() {
         match history[i] {
             .ToolOutcome { status, .. } => if status != .Completed { return false }
@@ -94,6 +97,7 @@ priv fn active_view(history: [magi.core.Event], session: str, model: str) -> Vie
         let .Checkpoint { point } = history[i] else { continue }
         if point.version != 1 || point.prefix != i || point.session != session || i == 0 { continue }
         if !(history[0] is .Opened { id, .. } && id == session) { continue }
+        if point.cut != 0 && point.model != model { continue }
         if point.digest != prefix_digest(history[..i]) { continue }
         if point.cut == 0 && !point.summarize { return View {} }
         if point.model == model && point.cut > 0 && point.cut == eligible(history[..i]) {
@@ -114,7 +118,7 @@ priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history
     let current = active_view(history, session, choice.model)
     let request = projection(choice, rules, session, history, draft, current)
     let before = estimate(counter, move request, draft, w)
-    let answer = Plan { selected: current, before, cost: before, reason: .Original }
+    let answer = Plan { selected: current, before: before.clone(), cost: before.clone(), reason: .Original }
     if !coherent(history) { answer.reason = .Invalid; return answer }
     if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
     let room = usable_input(w)
@@ -130,7 +134,7 @@ priv fn plan(counter: Counter, choice: Choice, rules: str, session: str, history
                 answer.cost = cost
                 answer.selected = selected
                 answer.reason = if selected.summarize { .Extract } else { .Results }
-                if !manual && cost.next <= room * 3 / 4 { break }
+                if !manual && answer.cost.next <= room * 3 / 4 { break }
             }
         }
     }

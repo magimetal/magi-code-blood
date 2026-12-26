@@ -98,6 +98,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
                 s.settings.open(s.scene.section, s.scene.profile)
             }
         }
+        .Signal { signal: .Recover { prompt } } => s.rejected.push(prompt.clone())
         .Signal { signal: .Rejected { prompt } } => {
             s.rejected.push(prompt.clone())
             s.scene.hear(beat)

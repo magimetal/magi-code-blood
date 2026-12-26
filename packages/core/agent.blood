@@ -4,6 +4,7 @@ namespace magi.core
 @derive(Eq, Show)
 pub enum ModelError {
     Cancelled,
+    Oversized,
     Failed { message: str },
     /// No provider request yet. Acknowledge the new view first.
     Prepare { point: Checkpoint },
@@ -106,7 +107,7 @@ priv fn steps(
     record(mut history, mut pending, .TurnStarted, out)?
     record(mut history, mut pending, .Said { role: .User, text: prompt.clone() }, out)?
     let maximum = meter.controls.limit(.Steps).0
-    for _ in 0..maximum {
+    for step in 0..maximum {
         if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         if cancel.is_cancelled() { return .Cancelled }
         let answer = try Model.reply(history, cancel, out)
@@ -117,6 +118,13 @@ priv fn steps(
             answer = try Model.reply(history, cancel, out)
         }
         let reply = match move answer {
+            .Err(.Oversized) => {
+                if step == 0 {
+                    let _ = out.send(.Recover { prompt: prompt.clone() })
+                    return .Failed { message: "Input too large. Use /restore to shorten it, reduce rules or use /new." }
+                }
+                return .Failed { message: "Input too large after tool work. Check completed effects before continuing with /new." }
+            }
             .Err(.Prepare { .. }) => return .Failed { message: "Context changed. Review /context before retrying." }
             .Ok(events) => events
             .Err(.Cancelled) => return .Cancelled

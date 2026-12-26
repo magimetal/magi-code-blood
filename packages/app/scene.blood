@@ -68,6 +68,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 .Context { revision, session, status, rows, ticket } => {
                     if revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
                         s.context = rows.clone()
+                        s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1))
                         s.ticket = ticket.clone()
                         s.status = status.clone()
                     }
@@ -400,9 +401,18 @@ pub fn Scene.prompt_status(s: Scene) -> str {
     let t = s.state
     let effort = if t.effort.is_empty() { "default" } else { t.effort.clone() }
     let model = if t.model.is_empty() { "" } else { "${t.model} ($effort) " }
+    if !s.context.is_empty() && s.context[0] != "Cannot read settings" { model = "${s.context[0]} " }
     let cache = if t.input_tokens == 0 { 0 } else {
         let cached = std.num.min<u64>(t.cached_tokens, t.input_tokens)
         (100.0 * cached.to_f64() / t.input_tokens.to_f64() + 0.5).to_u64()
     }
     "${model}${s.status}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
+}
+
+/// Keep space for the mode and any notice; details remain in /context.
+pub fn Scene.status_for(s: Scene, cells: u64) -> str {
+    let detail = s.prompt_status()
+    if detail.len() + 48 <= cells { return detail }
+    if cells >= 68 { return s.status.trim() }
+    ""
 }
