@@ -7,6 +7,7 @@ Package {
         macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
     }
     deps: [
+        Dep { name: "tokenizer" }
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }

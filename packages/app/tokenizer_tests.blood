@@ -1,0 +1,11 @@
+namespace magi.app
+
+test "embedded ordinary counts decode in the application namespace" {
+    let t = tokenizer.Tokenizer.for_encoding(.O200kBase)?
+    assert t.encode_ordinary("Hello, world!") == [13225, 11, 2375, 0]
+    for text in ["Hello, world!", "🍎🩸 カナ", "fn main() -> u8 { 0 }", "{\"ok\":true}", " ".repeat(8192)] {
+        let ids = t.encode_ordinary(text)
+        assert t.count_ordinary(text) == ids.len() && t.decode(ids) == .Some(text.clone())
+    }
+    assert (try tokenizer.Tokenizer.from_snapshot(.O200kBase, [], [])) is .Err(_)
+}
