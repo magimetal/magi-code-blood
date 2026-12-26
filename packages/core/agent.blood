@@ -5,6 +5,7 @@ namespace magi.core
 pub enum ModelError {
     Cancelled,
     Oversized,
+    ContextFull,
     Failed { message: str },
     /// No provider request yet. Acknowledge the new view first.
     Prepare { point: Checkpoint },
@@ -104,6 +105,7 @@ priv fn steps(
     out: std.sync.Sink<Signal>,
     mut meter: Meter,
 ) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
+    let turn = history.len()
     record(mut history, mut pending, .TurnStarted, out)?
     record(mut history, mut pending, .Said { role: .User, text: prompt.clone() }, out)?
     let maximum = meter.controls.limit(.Steps).0
@@ -117,12 +119,17 @@ priv fn steps(
             if cancel.is_cancelled() { return .Cancelled }
             answer = try Model.reply(history, cancel, out)
         }
+        let refused = answer is .Err(.ContextFull)
         let reply = match move answer {
-            .Err(.Oversized) => {
+            .Err(.Oversized) | .Err(.ContextFull) => {
                 if step == 0 {
-                    let _ = out.send(.Recover { prompt: prompt.clone() })
+                    if history[0] is .Opened { id, .. } {
+                        let _ = out.send(.Recover { session: id.clone(), turn, prompt: prompt.clone() })
+                    }
+                    if refused { return .Failed { message: "Provider context full. Submitted but refused. Use /restore to edit or /compact to review." } }
                     return .Failed { message: "Input too large. Use /restore to shorten it, reduce rules or use /new." }
                 }
+                if refused { return .Failed { message: "Provider context full after tool work. Check effects before continuing. Do not repeat completed actions." } }
                 return .Failed { message: "Input too large after tool work. Check completed effects before continuing with /new." }
             }
             .Err(.Prepare { .. }) => return .Failed { message: "Context changed. Review /context before retrying." }

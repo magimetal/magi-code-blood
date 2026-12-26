@@ -121,6 +121,7 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
         match got {
             .Ok(answer) => to_events(answer)
             .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
+            .Err(.ContextFull) => fail magi.core.ModelError.ContextFull
             .Err(.SignedOut) => fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." }
             .Err(e) => fail magi.core.ModelError.Failed { message: e.text() }
         }

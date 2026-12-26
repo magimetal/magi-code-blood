@@ -28,6 +28,18 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 engine.send(.Compact { ticket: ticket.clone(), restore: msg == "restore" })
                 stage.scene.picking = .Nothing
             }
+            else if msg == "edit" || msg == "empty" {
+                stage.write("/restore ")
+                let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                if msg == "empty" && stage.input.is_empty() { report("empty")? }
+                else if msg == "edit" && stage.input.text() == "go" {
+                    stage.write(" edited")
+                    report("edited")?
+                } else { report("unexpected draft")? }
+                pending = ""
+                continue
+            }
+            else if msg == "submit" { let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0) }
             else if msg == "huge" { engine.send(.Send { text: "bulk 🩸 ".repeat(70000) }) }
             else if msg == "recover" {
                 stage.write("/restore ")

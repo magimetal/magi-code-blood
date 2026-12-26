@@ -64,7 +64,8 @@ pub struct Stage {
     pub input: tui.TextInputState
     pub slash: SlashPicker = SlashPicker {}
     pub settings: SettingsPanel
-    priv rejected: Vec<str> = []
+    priv rejected: Vec<(str, str)> = []
+    priv recovered: Map<str, u64> = Map.new()
     priv review: Option<magi.core.Proposal> = .None
     priv dirty: bool = true
     priv page: u64 = 0
@@ -98,9 +99,14 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
                 s.settings.open(s.scene.section, s.scene.profile)
             }
         }
-        .Signal { signal: .Recover { prompt } } => s.rejected.push(prompt.clone())
+        .Signal { signal: .Recover { session, turn, prompt } } => {
+            if session != s.scene.state.id { return }
+            if s.recovered.get_cloned(session) is .Some(last) && last >= turn { return }
+            s.recovered.insert(session.clone(), turn)
+            s.rejected.push((session.clone(), prompt.clone()))
+        }
         .Signal { signal: .Rejected { prompt } } => {
-            s.rejected.push(prompt.clone())
+            s.rejected.push((s.scene.state.id.clone(), prompt.clone()))
             s.scene.hear(beat)
         }
         .Signal { signal: .SkillDirs { dirs, saved } } => {
@@ -297,8 +303,13 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8) -> Next {
             let line = s.input.text()
             if line.trim_view() == "/restore" {
                 s.input.clear()
-                if s.rejected.try_remove(0) is .Some(prompt) { s.write(prompt) }
-                else { s.scene.state.receive(.Problem { text: "No unsent prompts." }) }
+                for i in 0..s.rejected.len() {
+                    // An unsaved opening has no ID until its first successful repair.
+                    if !s.rejected[i].0.is_empty() && s.rejected[i].0 != s.scene.state.id { continue }
+                    if s.rejected.try_remove(i) is .Some(pair) { s.write(pair.1) }
+                    return .Stay
+                }
+                s.scene.state.receive(.Problem { text: "No unsent or refused prompts in this session." })
                 return .Stay
             }
             let next = s.scene.submit(line, engine)
@@ -324,4 +335,30 @@ pub fn Stage.write(mut s: Stage, text: str) {
         if s.settings.section != .Skills { s.settings.type_number(text); return }
         if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.error = "" }
     } else if s.scene.picking == .Nothing && s.input.paste(text) { s.refresh_slash() }
+}
+
+test "submitted refusal recovery stays FIFO by session across replay and switching" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("new draft")
+    for turn in [1u64, 1u64, 5u64] {
+        s.hear(.Signal { signal: .Recover { session: "A", turn, prompt: "edit $turn" } })
+    }
+    assert s.input.text() == "new draft" && s.rejected.len() == 2
+    s.input.clear()
+    s.scene.state.id = "B"
+    s.write("/restore ")
+    let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert s.input.is_empty()
+    s.scene.state.id = "A"
+    for n in [1u64, 5u64] {
+        s.write("/restore ")
+        let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert s.input.text() == "edit $n"
+        s.input.clear()
+        s.hear(.Signal { signal: .Recover { session: "A", turn: n, prompt: "duplicate" } })
+    }
+    assert s.rejected.is_empty() && engine.commands.try_recv().is_err()
 }

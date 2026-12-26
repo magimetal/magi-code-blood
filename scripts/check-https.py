@@ -728,11 +728,56 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.requests[0][1].count(b'retain constraint'), 200)
         self.assertEqual(self.requests[0][1].count(b'decision '), 200)
 
+    def refused_prompt(self, responses, turns=1):
+        path = self.history(turns, 450)
+        if turns > 1:
+            (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        self.serve(responses + [(200, FINAL)])
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'send', 'Provider context full')
+        check(actor, 'edit', 'edited')
+        self.assertEqual(self.connections, len(responses))
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), int(turns > 1))
+        self.assertEqual(path.read_bytes().count(b'Used'), turns)
+        self.assertIn(b'Failed', path.read_bytes()[-320:])
+        check(actor, 'submit', 'done')
+        check(actor, 'empty', 'empty')
+        self.assertEqual(self.connections, len(responses)+1)
+        items = json.loads(self.requests[-1][1])['input']
+        users = [x['content'][0]['text'] for x in items if x.get('role') == 'user']
+        self.assertEqual(users.count('go edited'), 1)
+        self.assertNotIn('go', users)
+
     def test_context_refusal(self):
-        self.serve([(400, json.dumps(dict(error=dict(code='context_length_exceeded'))))])
-        actor = self.case.actor()
-        self.case.check_actor(actor, 'send', 'Provider context full')
-        self.assertEqual(self.paths(), ['/reply'])
+        self.refused_prompt([(400, json.dumps(dict(error=dict(code='context_length_exceeded'))))], 200)
+
+    def failed_stream(self, kind):
+        fault = dict(error=dict(code='context_length_exceeded'))
+        return fixture['stream'](dict(type=kind, **(fault if kind == 'error' else dict(response=fault))))
+
+    def test_context_failed(self):
+        self.refused_prompt([(200, self.failed_stream('response.failed'))])
+
+    def test_context_incomplete(self):
+        self.refused_prompt([(200, self.failed_stream('response.incomplete'))])
+
+    def test_context_error(self):
+        self.refused_prompt([(200, 'abort'), (200, self.failed_stream('error'))])
+
+    def test_context_refused_after_edit(self):
+        path = self.history(1)
+        accepted = fixture['stream'](fixture['call']('once', "bash('echo once >> applied')"), fixture['completed']())
+        self.serve([(200, accepted), (200, self.failed_stream('error'))])
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'send', 'review bash')
+        check(actor, 'allow', 'Provider context full after tool work')
+        check(actor, 'empty', 'empty')
+        self.assertEqual((self.root/'applied').read_text(), 'once\n')
+        self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
+        self.assertEqual(path.read_bytes().count(b'Used'), 2)
+        self.assertEqual(self.connections, 2)
 
     def test_context_effect(self):
         path = self.history(110, 450)

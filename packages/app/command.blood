@@ -73,7 +73,7 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/budgets", about: "turn and script limits" },
         Help { name: "/skills", about: "choose which skills the agent sees" },
         Help { name: "/save", about: "retry saving without repeating work" },
-        Help { name: "/restore", about: "edit the oldest unsent prompt" },
+        Help { name: "/restore", about: "edit oldest unsent or refused prompt" },
         Help { name: "/abandon", about: "discard unsaved events and start fresh" },
         Help { name: "/quit", about: "leave the crypt" },
     ]
