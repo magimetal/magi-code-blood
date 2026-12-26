@@ -209,7 +209,8 @@ pub fn main() -> u8 {
         if mode == "control" || mode.starts_with("route") {
             let setup = magi.app.Setup.from_env() catch { std.sys.IoError { .. } => return 4 }
             setup.client = client.clone()
-            setup.client.retry_ns = if url.starts_with("https:") { 50_000_000 } else { 8_000_000_000 }
+            let long_backoff = std.sys.Env.var("FIXTURE_LONG_BACKOFF") == .Some("1")
+            setup.client.retry_ns = if url.starts_with("https:") && !long_backoff { 50_000_000 } else { 8_000_000_000 }
             setup.client.models_url = "$url/models"
             setup.program = program.clone()
             let engine = magi.app.Engine.new()

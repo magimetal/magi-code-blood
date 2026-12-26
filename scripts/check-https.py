@@ -1212,11 +1212,16 @@ class HTTPS(unittest.TestCase):
 
     def test_backoff_stop(self):
         self.serve([(503, ECHO), (200, FINAL)])
+        # TLS shutdown and CI scheduling can outlast the usual 50 ms retry.
+        # Hold the first retry well beyond this test's cancellation deadline.
+        self.env['FIXTURE_LONG_BACKOFF'] = '1'
         a = self.case.actor()
         self.case.check_actor(a, 'begin', 'sent')
         self.assertTrue(self.ready.wait(2))
         self.case.until(lambda: self.active == 0)
+        start = time.monotonic()
         self.case.check_actor(a, 'stop', 'cancelled')
+        self.assertLess(time.monotonic() - start, 2)
         self.assertEqual(self.connections, 1)
         self.case.check_actor(a, 'send', 'done')
 
