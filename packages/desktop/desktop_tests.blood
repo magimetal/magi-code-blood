@@ -208,3 +208,23 @@ test "a desktop click toggles a skill and keeps the picker open" {
         assert desk.stage.scene.listing().rows[1] == "[ON] docs (override)"
     }
 }
+
+test "desktop Enter restores a refused prompt for editing only" {
+    provide { ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let desk = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut desk, engine)
+        desk.stage.scene.state.id = "fixture"
+        desk.stage.hear(.Signal { signal: .Recover { session: "fixture", turn: 1, prompt: "revise 🩸" } })
+        desk.stage.write("/restore ")
+        poke(r.window_handle(ui.app.MAIN), ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER.to_i64(), 0)
+        for _ in 0..3 {
+            r.wake_now()
+            assert turn(mut r, mut desk, engine)
+        }
+        assert desk.stage.input.text() == "revise 🩸"
+    }
+}

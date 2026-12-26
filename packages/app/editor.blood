@@ -343,8 +343,11 @@ priv fn field_text(key: magi.core.ContextKey, value: u64) -> str {
 priv fn context_fields(p: SettingsPanel, mut lines: Vec<str>) {
     let w = policy(p.model, p.preview)
     lines.push("${p.model}: ${planning_label(w)}")
-    if w.mode == .Local {
-        lines.push(if w.mapped { "Local limit capped by known usable input" } else { "Provider encoding unverified. Auto uses local limit." })
+    if w.preserve { lines.push("Preserve all: no reduction; input limits still apply") }
+    else if w.mode == .Local {
+        if !w.mapped { lines.push("Provider encoding unverified. Auto uses local limit.") }
+        else if w.capacity == 0 { lines.push("Provider capacity unknown. Auto uses local limit.") }
+        else { lines.push("Local limit capped by known usable input") }
     } else if !automatic(w) { lines.push("Auto off; verified limits still checked") }
     else { lines.push("Auto uses estimated input; no fit guarantee") }
     let labels = ["Auto", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"]

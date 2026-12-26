@@ -43,6 +43,16 @@ def run(binary, baseline):
         try:
             render = wait(b'/login')
             first = None if baseline else wait(b'context?')
+            if not baseline:
+                wait(b'Localinputtokens', b'/context settings\r')
+                wait(b'Autouseslocallimit', b'\x1b[C\x1b[C')
+                wait(b'30000', b'\x1b[B30000')
+                wait(b'Saveagaintoapply', b'\x13')
+                wait(b'local~', b'\x13')
+                wait(b'30000', b'/context settings\r')
+                wait(b'Verifiedonly', b'\x12')
+                wait(b'Saveagaintoapply', b'\x13')
+                wait(b'context?', b'\x13')
             wait(b'localdraft', b'localdraft')
             if not baseline:
                 wait(b'ordinary', b'\x0b')

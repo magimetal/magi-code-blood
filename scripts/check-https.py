@@ -761,6 +761,24 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 3)
         self.assertEqual(self.connections, 5)
 
+    def test_context_switch(self):
+        self.history(40, 450)
+        self.case.session('other')
+        self.serve([(200, FINAL)]*2)
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'set policy session 0:2 1:30000', 'ok')
+        check(actor, 'open absent', 'busy')
+        check(actor, 'send', 'done')
+        self.assertIn(b'context_omission', self.requests[-1][1])
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'restore', 'Original context')
+        check(actor, 'open other', 'ok')
+        check(actor, 'open long', 'ok')
+        check(actor, 'send', 'done')
+        self.assertNotIn(b'context_omission', self.requests[-1][1])
+        self.assertEqual(self.connections, 2)
+
     def test_context_write_failure(self):
         self.serve([])
         actor = self.case.actor()

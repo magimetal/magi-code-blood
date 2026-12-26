@@ -66,6 +66,29 @@ test "legacy repeated-line checkpoints never alter assistant content" {
     assert items[3] is .Assistant { text } && text == "unresolved\n".repeat(200)
 }
 
+test "two legacy reloads skip unsafe and stale points then honor restore" {
+    let events = long_turns(6)
+    let text = "step()  \r\n".repeat(120)
+    events[5] = .Said { role: .Assistant, text: text.clone() }
+    let cut = eligible(events)
+    let safe = checkpoint(events, "test", "model", cut, false)
+    events.push(.Checkpoint { point: safe.clone() })
+    let unsafe_point = checkpoint(events, "test", "model", cut, true)
+    events.push(.Checkpoint { point: unsafe_point })
+    events.push(.Checkpoint { point: safe })
+    for _ in 0..2 {
+        events = std.json.decode<Vec<magi.core.Event>>(std.json.encode(events))?
+        let view = active_view(events, "test", "model")
+        assert view.cut == cut
+        let items = selected_items(events, view)
+        assert items[2] is .Output { text: value, .. } && value.contains("context_omission")
+        assert items[3] is .Assistant { text: value } && value == text
+    }
+    let restore = checkpoint(events, "test", "other", 0, false)
+    events.push(.Checkpoint { point: restore })
+    assert active_view(events, "test", "model").cut == 0
+}
+
 test "synthetic usage counts cached tokens once and keeps measured limits distinct" {
     let rows: Vec<str> = []
     let controls = magi.core.Controls {}
