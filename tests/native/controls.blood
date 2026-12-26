@@ -28,6 +28,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 engine.send(.Compact { ticket: ticket.clone(), restore: msg == "restore" })
                 stage.scene.picking = .Nothing
             }
+            else if msg == "huge" { engine.send(.Send { text: "bulk 🩸 ".repeat(70000) }) }
+            else if msg == "recover" {
+                stage.write("/restore ")
+                let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                if stage.input.text() != "bulk 🩸 ".repeat(70000) { return false }
+                report("restored")?
+                pending = ""
+                continue
+            }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
             else if msg == "allow" { stage.control(engine, .Once, last) }
@@ -85,7 +94,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             .Problem { text } if pending == "apply" || pending == "restore" => text.clone()
             .ControlsChanged { controls: c, error, ack } => {
                 controls = c.clone()
-                if pending == "send" || pending == "allow" { continue }
+                if pending == "send" || pending == "allow" || pending == "huge" { continue }
                 if ack && !pending.starts_with("set ") && pending != "wait" { continue }
                 if error.is_empty() { "ok ${c.profile()} ${c.limit(.Mutations).0} ${magi.app.mode(c)}" } else { "conflict" }
             }

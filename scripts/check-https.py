@@ -633,7 +633,9 @@ class HTTPS(unittest.TestCase):
         check(actor, 'apply', 'Context changed')
         self.assertTrue(path.read_bytes() == prefix)
         check(actor, 'preview', 'Wire:')
+        started = time.monotonic()
         check(actor, 'apply', 'Context reduced')
+        print('manual replan and save ms', round((time.monotonic()-started)*1000, 2))
         saved = path.read_bytes()
         self.assertTrue(saved.startswith(prefix))
         check(actor, 'preview', 'Wire:')
@@ -642,7 +644,9 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.connections, 0)
         self.finish_actor(actor)
         for _ in range(2):
+            started = time.monotonic()
             actor = self.reopen()
+            print('process start and reopen ms', round((time.monotonic()-started)*1000, 2))
             check(actor, 'send', 'done')
             self.assertEqual(self.requests[-1][1].count(b'context_omission'), 5)
             self.finish_actor(actor)
@@ -668,6 +672,7 @@ class HTTPS(unittest.TestCase):
         self.case.check_actor(actor, 'send', 'done')
         self.assertTrue(path.read_bytes().startswith(prefix))
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        self.clean(path.read_text())
         self.assertEqual(self.paths(), ['/reply']*2)
         self.assertTrue(self.requests[0][1] == self.requests[1][1])
         doc = json.loads(self.requests[-1][1])
@@ -682,6 +687,110 @@ class HTTPS(unittest.TestCase):
         actor = self.case.actor()
         self.case.check_actor(actor, 'send', 'Provider context full')
         self.assertEqual(self.paths(), ['/reply'])
+
+    def test_context_effect(self):
+        path = self.history(110, 450)
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        original = path.read_bytes()
+        script = "bash('echo once >> applied'); console.log('🩸'.repeat(16000))"
+        accepted = fixture['stream'](fixture['call']('effect', script), fixture['completed']())
+        self.serve([(200, accepted), (200, 'abort'), (200, FINAL), (200, FINAL)])
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'send', 'review bash')
+        check(actor, 'allow', 'done')
+        self.finish_actor(actor)
+        check(self.reopen(), 'send', 'done')
+        self.assertTrue(path.read_bytes().startswith(original))
+        self.assertTrue((self.root/'applied').read_text() == 'once\n')
+        self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        names = [next(iter(e)) if isinstance(e, dict) else e for e in events]
+        self.assertEqual(names.count('Checkpoint'), 1)
+        self.assertLess(names.index('ToolOutcome'), names.index('Checkpoint'))
+        usage = [e['Used'] for e in events[len(original.splitlines()):] if isinstance(e, dict) and 'Used' in e]
+        self.assertEqual(len(usage), 3)
+        self.assertEqual(usage[0], dict(input=20, cached=15, output=3))
+        self.assertEqual(self.requests[1][1].count(b'context_omission'), 107)
+        self.assertTrue(self.requests[1][1] == self.requests[2][1])
+        for _, data, _ in self.requests[1:]:
+            self.assertEqual(sum(x.get('call_id') == 'effect' and x['type'] == 'function_call_output'
+                                 for x in json.loads(data)['input']), 1)
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_context_minimum(self):
+        path = self.history(1, 70000)
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        self.serve([])
+        actor = self.reopen()
+        self.case.check_actor(actor, 'send', 'Input too large')
+        self.assertEqual(self.connections, 0)
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 0)
+
+    def test_context_rules(self):
+        # Protected recent turn fits alone; adding rules must not crop either.
+        path = self.history(1, 50000)
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        (self.root/'AGENTS.md').write_text('🩸'*16384)
+        self.serve([])
+        self.case.check_actor(self.reopen(), 'send', 'Input too large')
+        self.assertEqual(self.connections, 0)
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 0)
+
+    def test_context_prompt(self):
+        path = self.history(1)
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        self.serve([(200, FINAL)])
+        actor = self.reopen()
+        self.case.check_actor(actor, 'huge', 'Input too large. Use /restore')
+        self.case.check_actor(actor, 'recover', 'restored')
+        self.assertEqual(self.connections, 0)
+        self.assertGreater(path.stat().st_size, 700000)
+        self.case.check_actor(actor, 'send', 'done')
+        self.assertLess(len(self.requests[-1][1]), 20000)
+
+    def after_tool(self, turns, size, expected):
+        path = self.history(turns, size)
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        code = "console.log('🩸'.repeat(16000))"
+        events = fixture['stream'](fixture['call']('large', code), fixture['completed']())
+        self.serve([(200, events), (200, FINAL)])
+        self.case.check_actor(self.reopen(), 'send', expected)
+        self.assertFalse(b'context_omission' in self.requests[0][1])
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), int(expected == 'done'))
+
+    def test_context_after_tool(self):
+        self.after_tool(110, 450, 'done')
+        self.assertEqual(self.connections, 2)
+        self.assertEqual(self.requests[1][1].count(b'context_omission'), 107)
+        output = json.loads(self.requests[1][1])['input'][-1]
+        self.assertEqual(output['call_id'], 'large')
+        self.assertEqual(output['output'].count('🩸'), 16000)
+
+    def test_context_active_too_large(self):
+        self.after_tool(1, 55000, 'Input too large after tool work')
+        self.assertEqual(self.connections, 1)
+
+    def test_context_bad_checkpoint(self):
+        path = self.history(8)
+        self.serve([(200, FINAL)])
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        self.finish_actor(actor)
+        with path.open('a') as out:
+            point = dict(version=8, session='long', model='unknown', cut=999, prefix=0,
+                         digest='invalid', summarize=True)
+            print(json.dumps(dict(Checkpoint=dict(point=point))), file=out)
+        actor = self.reopen()
+        check(actor, 'send', 'done')
+        self.assertEqual(self.requests[-1][1].count(b'context_omission'), 5)
+        self.finish_actor(actor)
+        with path.open('a') as out:
+            print('damaged', file=out)
+        check(self.case.actor(), 'open long', 'busy')
+        self.assertEqual(self.connections, 1)
 
     def test_replay(self):
         code = "bash('echo once >> applied')"
