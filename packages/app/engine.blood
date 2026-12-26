@@ -16,6 +16,7 @@ priv struct Gate {
     priv busy: bool = false
     priv awaiting: u64 = 0
     priv switching: bool = false
+    priv interrupted: magi.core.Status = .Cancelled
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
     priv grants: Vec<str> = []
@@ -38,6 +39,7 @@ pub fn Engine.new() -> Engine {
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
     if command is .Decide { id, answer } {
+        if answer is .Interrupted { .. } { return }
         e.gate.with_mutex { mut g =>
             if id != 0 && id == g.awaiting && g.answer.is_none() && !g.source.is_cancelled() { g.answer = .Some(answer) }
         }
@@ -45,8 +47,14 @@ pub fn Engine.send(e: Engine, command: Command) {
     }
     if command is .Revoke || command is .Configure { permissions: true, .. } || command is .Open { .. } || command is .New || command is .Abandon {
         e.gate.with_mutex { mut g =>
-            if command is .Revoke || command is .Configure { permissions: true, .. } { g.grants.clear(); if g.busy { g.source.cancel() } }
-            if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) { g.switching = true }
+            if command is .Revoke || command is .Configure { permissions: true, .. } {
+                g.grants.clear()
+                if g.busy && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
+            }
+            if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) {
+                g.switching = true
+                if !g.source.is_cancelled() { g.interrupted = .Switched }
+            }
             if g.awaiting != 0 { g.source.cancel() }
         }
     }
@@ -66,6 +74,7 @@ pub fn Engine.send(e: Engine, command: Command) {
 pub fn Engine.close(e: Engine) {
     e.gate.with_mutex { mut g =>
         g.closing = true
+        if !g.source.is_cancelled() { g.interrupted = .Disconnected }
         g.source.cancel()
         g.stop_next = false
         g.unbegun = 0
@@ -93,6 +102,7 @@ priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
         g.unbegun = g.unbegun.saturating_sub(1)
         g.busy = true
         g.switching = false
+        g.interrupted = .Cancelled
         .Some(g.source.share())
     }
 }

@@ -4,7 +4,7 @@ priv layer AllowFixture: magi.tools.Approval {
     fn ask(p: magi.core.Proposal, _until: u64, _cancel: std.tasks.CancelToken) -> magi.core.Decision {
         match p.operation { "write" | "edit" | "bash" => .Once, _ => .Deny }
     }
-    fn current() -> bool { true }
+    fn interruption() -> Option<magi.core.Status> { .None }
 }
 
 priv layer Script(code: str): magi.core.Model {

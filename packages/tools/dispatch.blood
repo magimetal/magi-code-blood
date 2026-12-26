@@ -2,7 +2,7 @@ namespace magi.tools
 
 pub shareable service Approval {
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision;
-    fn current() -> bool;
+    fn interruption() -> Option<magi.core.Status>;
 }
 
 priv enum Action {
@@ -125,7 +125,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
     let cwd = roots.cwd
     let home = roots.home
     if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) { return codemode.Reply.error("Stopped") }
-    if !Approval.current() { cancel.cancel(); return codemode.Reply.error("Stopped") }
+    if Approval.interruption().is_some() { cancel.cancel(); return codemode.Reply.error("Stopped") }
     m.attempt(match name { "bash" => .Shell, "write" | "edit" => .Mutation, _ => .Request })
     let request: Option<Request> = if m.reason.is_empty() { try prepare(roots, name, args) } else { .None }
     let status = magi.core.Status.Refused
@@ -154,16 +154,22 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             if m.expired(now) || now >= until {
                 m.stop(.Approval, now.saturating_sub(start) / 1_000_000)
                 status = .TimedOut
-            } else if decision == .Deny { status = .Denied } else { status = .Requested }
+            } else {
+                status = match decision {
+                    .Deny => .Denied
+                    .Once | .Remember => .Requested
+                    .Interrupted { status: reason } => reason
+                }
+            }
         }
         if status == .Requested && !r.valid(cwd, home) { status = .Refused }
     }
     let safe_name = match name { "read" | "write" | "edit" | "bash" => name.clone(), _ => "invalid" }
-    if step(.Intent { tool: safe_name, detail }) == .Refuse { return codemode.Reply.error("Action refused") }
+    if step(.Intent { tool: safe_name, detail, status }) == .Refuse { return codemode.Reply.error("Action refused") }
     let reply = codemode.Reply.error("Action refused")
     let elapsed: u64 = 0
     if request is .Some(r) && status == .Requested {
-        if !Approval.current() { status = .Cancelled; cancel.cancel() }
+        if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
         else if !r.valid(cwd, home) { status = .Refused }
         else if cancel.is_cancelled() { status = .Cancelled }
         else if m.expired(std.sys.Clock.now()) { status = .TimedOut }

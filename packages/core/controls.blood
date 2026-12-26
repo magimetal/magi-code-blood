@@ -130,7 +130,7 @@ pub fn Controls.profile(c: Controls) -> str {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Decision { Deny, Once, Remember }
+pub enum Decision { Deny, Once, Remember, Interrupted { status: Status } }
 @derive(Eq, Show)
 pub struct Proposal {
     pub id: u64

@@ -86,6 +86,7 @@ pub fn run_metered(mut history: Vec<Event>, mut pending: Vec<Event>, prompt: str
     end
 }
 
+@derive(Copy)
 priv enum UnsavedStep { Intent, Outcome { status: Status } }
 
 priv fn steps(
@@ -131,7 +132,7 @@ priv fn steps(
                 if lost.is_some() { return .Refuse }
                 let stopped = cancel.is_cancelled()
                 let event = match trace {
-                    .Intent { tool, detail } => {
+                    .Intent { tool, detail, .. } => {
                         ordinal += 1
                         Event.ToolStep { call_id: call.0.clone(), tool: tool.clone(), detail: detail.clone() }
                     }
@@ -150,8 +151,8 @@ priv fn steps(
                 }
                 // Stop can arrive during the append. The step records intent, not permission.
                 if stopped || cancel.is_cancelled() {
-                    if trace is .Intent { .. } {
-                        let status: Status = if std.sys.Clock.now() >= deadline { .TimedOut } else { .Cancelled }
+                    if trace is .Intent { status: initial, .. } {
+                        let status: Status = if initial != .Requested { initial } else if std.sys.Clock.now() >= deadline { .TimedOut } else { .Cancelled }
                         let closed = Event.ToolOutcome { call_id: call.0.clone(), ordinal, status, elapsed_ms: 0 }
                         if (try record(mut history, mut pending, move closed, out)) is .Err(error) { lost = .Some((error.clone(), .Outcome { status })) }
                     }

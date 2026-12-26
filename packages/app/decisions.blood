@@ -21,9 +21,12 @@ priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.co
 }
 
 priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    fn current() -> bool {
-        let active = gate.with_mutex { mut g => !g.switching && !g.closing && !g.source.is_cancelled() }
-        active && authority_current(setup, cwd, settings, controls)
+    fn interruption() -> Option<magi.core.Status> {
+        let cause: Option<magi.core.Status> = gate.with_mutex { mut g =>
+            if g.switching || g.closing || g.source.is_cancelled() { .Some(g.interrupted) } else { .None }
+        }
+        if cause.is_some() { return cause }
+        if authority_current(setup, cwd, settings, controls) { .None } else { .Some(.Invalidated) }
     }
 
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
@@ -39,12 +42,13 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         defer { gate.with_mutex { mut g => g.awaiting = 0; g.answer = .None } }
         let shown = proposal.clone()
         shown.id = id
-        if out.send(.Review { proposal: move shown }).is_err() { cancel.cancel(); return .Deny }
+        if out.send(.Review { proposal: move shown }).is_err() { cancel.cancel(); return .Interrupted { status: .Disconnected } }
         defer { let _ = out.send(.Dismiss { id }) }
         loop {
-            if cancel.is_cancelled() || !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Deny }
+            if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
+            if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
             let left = until.saturating_sub(std.sys.Clock.now())
-            if left == 0 { return .Deny }
+            if left == 0 { return .Interrupted { status: .TimedOut } }
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
                 if choice == .Remember && proposal.remember {
@@ -56,7 +60,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
                 }
                 return choice
             }
-            if cancel.wait_timeout(std.num.min(left, 40_000_000u64)) { return .Deny }
+            let _ = cancel.wait_timeout(std.num.min(left, 40_000_000u64))
         }
     }
 }

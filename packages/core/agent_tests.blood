@@ -11,7 +11,7 @@ priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): 
 
 priv layer Echo: Tools {
     fn run(name: str, args: str, _cancel: std.tasks.CancelToken, mut _meter: Meter, step: |Trace| -> Permit) -> Outcome {
-        assert step(.Intent { tool: "read", detail: "x.txt" }) == .Run
+        assert step(.Intent { tool: "read", detail: "x.txt", status: .Requested }) == .Run
         Outcome { output: "$name $args", ok: true }
     }
 }

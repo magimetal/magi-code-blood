@@ -14,7 +14,7 @@ priv layer Fault(at: u64, attempts: std.sync.Shared<std.sync.Mutex<u64>>, persis
 priv layer Three(effects: std.sync.Shared<std.sync.Mutex<u64>>): Tools {
     fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, mut _meter: Meter, step: |Trace| -> Permit) -> Outcome {
         for _ in 0..3 {
-            if step(.Intent { tool: "write", detail: "x" }) == .Refuse { continue }
+            if step(.Intent { tool: "write", detail: "x", status: .Requested }) == .Refuse { continue }
             effects.with_mutex { mut n => n += 1 }
         }
         Outcome { output: "known", ok: true }

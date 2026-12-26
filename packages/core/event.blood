@@ -13,7 +13,7 @@ pub enum TurnEnd {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown }
+pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown, Switched, Invalidated, Disconnected }
 
 pub fn Status.label(s: Status) -> str {
     match s {
@@ -25,12 +25,15 @@ pub fn Status.label(s: Status) -> str {
         .Cancelled => "Cancelled"
         .TimedOut => "Timed out"
         .Unknown => "Unknown"
+        .Switched => "Session change"
+        .Invalidated => "Permission invalidated"
+        .Disconnected => "Interface disconnected"
     }
 }
 
 @derive(Eq, Show)
 pub enum Trace {
-    Intent { tool: str, detail: str },
+    Intent { tool: str, detail: str, status: Status },
     Finish { status: Status, elapsed_ms: u64 },
 }
 
