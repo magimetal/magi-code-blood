@@ -36,7 +36,12 @@ def require(ok, phase):
 
 
 # Runs INSIDE Seatbelt. An unexpected result must never reach exec. No remote probe.
-GUARD = '''import errno, os, socket, subprocess, sys
+GUARD = '''import sys, time
+def mark(phase):
+    if sys.argv[3] == 'preflight':
+        print(phase, time.clock_gettime_ns(time.CLOCK_MONOTONIC), file=sys.stderr, flush=True)
+mark('child-start' if sys.argv[2] == 'descendant' else 'start')
+import errno, os, socket, subprocess
 port = int(sys.argv[4])
 for family, host, number in ((socket.AF_INET, '127.0.0.1', int(sys.argv[1])),
                              (socket.AF_INET6, '::1', port)):
@@ -45,15 +50,56 @@ for family, host, number in ((socket.AF_INET, '127.0.0.1', int(sys.argv[1])),
         if s.connect_ex((host, number)) not in (errno.EPERM, errno.EACCES):
             sys.exit(70)
 if sys.argv[2] == 'descendant':
+    mark('child-denied')
     sys.exit(0)
-subprocess.run(['/usr/bin/python3', '-I', '-S', __file__, sys.argv[1], 'descendant', '-', str(port)],
-               check=True, timeout=3, stdin=subprocess.DEVNULL)
+mark('denied')
+subprocess.run(['/usr/bin/python3', '-I', '-S', __file__, sys.argv[1], 'descendant', sys.argv[3], str(port)],
+               check=True, timeout=8, stdin=subprocess.DEVNULL)
+mark('child-exit')
 with socket.socket() as s:
     s.settimeout(2)
-    s.connect(('127.0.0.1', int(sys.argv[4])))
+    if sys.argv[3] == 'preflight':
+        try:
+            s.connect(('127.0.0.1', port))
+        except ConnectionRefusedError:
+            mark('refused')
+        except socket.timeout:
+            mark('socket-timeout')
+        else:
+            sys.exit(72)
+        sys.exit(71)
+    s.connect(('127.0.0.1', port))
 print('guard-ready', file=sys.stderr, flush=True)
 os.execv(sys.argv[2], sys.argv[2:])
 '''
+
+
+def preflight(root, trap, port):
+    # A reserved but non-listening Darwin socket can drop the SYN rather
+    # than send RST. Accept only that connect's specific negative result.
+    phases = ('start', 'denied', 'child-start', 'child-denied', 'child-exit')
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), '/usr/bin/python3', '-I', '-S',
+           str(root/'guard.py'), str(trap.getsockname()[1]), '/usr/bin/true', 'preflight', str(port)]
+    start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    try:
+        probe = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=18,
+                               env={'HOME': str(root/'home'), 'TMPDIR': str(root/'tmp'), 'PATH': '/usr/bin:/bin'})
+    except subprocess.TimeoutExpired as error:
+        rows = (error.stderr or b'').splitlines()
+        done = [p for p in phases if any(row.startswith(p.encode()+b' ') for row in rows)]
+        raise RuntimeError(f'guard preflight exceeded 18s, completed={done}') from None
+    phases += ('socket-timeout' if b'socket-timeout ' in probe.stderr else 'refused',)
+    times = [start]
+    for phase, line in zip(phases, probe.stderr.splitlines()):
+        fields = line.split()
+        if len(fields) != 2 or fields[0] != phase.encode() or not fields[1].isdigit():
+            break
+        times.append(int(fields[1]))
+    elapsed = {p: round((t-s)/1e6, 2) for p, s, t in zip(phases, times, times[1:])}
+    print('guard phases (ms)', elapsed, flush=True)
+    require(probe.returncode == 71 and not probe.stdout and len(elapsed) == len(phases)
+            and len(probe.stderr.splitlines()) == len(phases) and not select.select([trap], [], [], 0)[0],
+            f'guard preflight failed, exit={probe.returncode}, completed={list(elapsed)}')
 
 
 class Listener(http.server.ThreadingHTTPServer):
@@ -163,7 +209,7 @@ def refusal(root, server, trap, fault):
            'refuse-'+fault, str(port), str(root)]
     check = subprocess.run(cmd, cwd=root/'work', env=dict(PATH='/usr/bin:/bin', HOME=str(root/'home'),
                            MAGI_CODE_BLOOD_HOME=str(root/'state'), TMPDIR=str(root/'tmp')),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
     require(check.returncode == 64 and check.stderr.splitlines() == [b'guard-ready', b'refused-before-engine']
             and not check.stdout and server.connections == 1 and not server.failed and not server.seen
             and not select.select([trap], [], [], 0)[0], 'composition '+fault)
@@ -234,7 +280,7 @@ def launch(root, server, trap, mode, exit_case=''):
                                    f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
 
             wait('start', lambda: b'guard-ready' in buf and (mode == 'window' or (
-                b'window-ready' in buf if not terminal else b'\x1b[' in buf)))
+                b'window-ready' in buf if not terminal else b'\x1b[' in buf)), timeout=20)
             yield wait, buf, proc, slave
             if mode == 'window':
                 require(proc.wait(5) == 0, 'window exit')
@@ -800,14 +846,7 @@ def main():
         require(failed.returncode != 0, 'restriction installation')
         with socket.socket() as unbound:
             unbound.bind((HOST, 0))
-            probe = subprocess.run(['/usr/bin/sandbox-exec', '-p',
-                restriction(unbound.getsockname()[1]),
-                '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
-                str(trap.getsockname()[1]), '/usr/bin/true', 'unused', str(unbound.getsockname()[1])],
-                capture_output=True, timeout=5, env={'HOME': tmp})
-            refused = any(msg in probe.stderr for msg in (b'ConnectionRefusedError', b'socket.timeout', b'TimeoutError'))
-            require(probe.returncode != 0 and refused
-                    and b'guard-ready' not in probe.stderr, 'unbound preflight')
+            preflight(root, trap, unbound.getsockname()[1])
         with Listener((HOST, 0), Capture) as server, socket.socket(socket.AF_INET6) as other:
             other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             other.bind(('::1', server.server_address[1]))

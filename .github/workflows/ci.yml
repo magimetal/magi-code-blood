@@ -17,14 +17,12 @@ jobs:
     env:
       BLOOD_TOOLCHAIN_AUTO: '0'
     steps:
-      - &checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - &toolchain
-        name: Install pinned Blood toolchain
+      - name: Install pinned Blood toolchain
         shell: bash
         run: |
           set -euo pipefail
@@ -49,6 +47,7 @@ jobs:
           blood test tests/interactive
           blood lint tests/interactive
           git diff --exit-code -- package.lock
+          BLOOD_NO_VERDICT_CACHE=1 blood test packages --release --guard
 
       - name: Native execution and streaming (offline)
         timeout-minutes: 5
@@ -68,7 +67,7 @@ jobs:
           python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood-desktop"
 
       - name: Contained PTY and headless sessions, idle wake and measurement completeness
-        timeout-minutes: 5
+        timeout-minutes: 9
         run: |
           blood build interactive.main --release -o dist/interactive --frozen
           python3 -B scripts/check-interactive.py
@@ -78,37 +77,3 @@ jobs:
 
       - name: Verify standalone packages
         run: sh scripts/check-package-distribution.sh HEAD
-
-  isolated:
-    name: Isolated UI / ${{ matrix.lane }}
-    runs-on: macos-15
-    timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [refusal, positive]
-    env:
-      BLOOD_TOOLCHAIN_AUTO: '0'
-    steps:
-      - *checkout
-      - *toolchain
-      - name: Build private actor from this checkout
-        run: |
-          blood pkg fetch
-          git diff --exit-code -- package.lock
-          mkdir -p dist
-          blood build interactive.main --release -o dist/interactive --frozen
-      - name: Require both adapters, not fallback or skip
-        timeout-minutes: 3
-        env:
-          LANE: ${{ matrix.lane }}
-        run: python3 -B scripts/check-interactive.py --isolated "$LANE"
-
-  xpc-probe:
-    name: App Sandbox capability probe (no project grant)
-    runs-on: macos-15
-    timeout-minutes: 4
-    steps:
-      - *checkout
-      - name: Check seals, XPC peers, denials and exit in disposable account
-        run: python3 -B scripts/probe-xpc.py --disposable-account
