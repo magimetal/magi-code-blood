@@ -132,6 +132,10 @@ A process that leaves the group can survive. Killing the app with SIGKILL can
 leave even an ordinary child running. Check the project and running work before
 retrying. Reopening repairs history, not processes, and does not replay commands.
 
+## Sign-in changes during review
+
+The existing turn watcher and decision loop check the original login as well as workspace authority. Ctrl-R then Ctrl-L requests logout during review. A late Once or Remember cannot authorize the next action under a replacement login. This applies inside a single script too. Cancellation is cooperative: an operation may already have started. Check the recorded outcome and inspect unknown effects before retrying. See [account recovery](usage.md#if-the-sign-in-changes).
+
 ## Verification map
 
 Run [development checks](development.md) with synthetic fixtures only.

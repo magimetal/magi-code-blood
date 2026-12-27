@@ -15,6 +15,16 @@ If refresh was not confirmed, let any active refresh finish. Otherwise use `/log
 
 If secure transport is unavailable, history and local settings still work. Check the [OpenSSL installation and system roots](secure-transport.md). For certificate failures, check the clock and network. Do not disable verification. No proxy support.
 
+### If the sign-in changes
+
+A normal refresh needs no action. If a different window signs out or signs in again, even to the same account, the app pauses. During a tool review, Ctrl-R then Ctrl-L requests logout. If another writer is busy, check the notice and retry `/logout` after it finishes.
+
+- **Not started:** Use `/restore` to bring back one prompt at a time, oldest first. Finish or copy your current draft before you do. Unsent prompts stay in memory with the original session. Restore them before quitting.
+- **Already started:** Read the session and `/diff`. A completed write stays on disk. If a result is unknown, inspect the project before repeating the action. The app won't replay it.
+- **Saved history:** You can read the transcript and open `/context` without signing in. After reopening a conversation or changing logins, check which login you want to use. Enter `/continue` or press Ctrl-P with your draft in place. Ctrl-Y allows future sends in this session to include prior messages and tool output. Esc cancels without changing the draft. If the login changes again, make a new choice. Use `/new` to start without that history.
+
+Login, confirmation and restoration don't send a prompt. Review the text and submit it yourself.
+
 ## Give it work
 
 Type a task and press Enter. Press Shift-Enter for a new line. Some terminals do not report Shift with Enter; use Alt-Enter there.
