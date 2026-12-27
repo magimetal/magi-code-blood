@@ -177,6 +177,58 @@ class Integrity(unittest.TestCase):
     def test_regression_failed_outcome(self):
         self.outcome_history('outcome-empty', "edit('source','absent','b')", 'Failed', 'a', 'a')
 
+    def write_fault(self, mode):
+        lib = self.root/'barrier.dylib'
+        subprocess.run(['cc', '-dynamiclib', 'tests/write-barrier.c', '-o', lib], check=True, timeout=15)
+        self.env.update(DYLD_INSERT_LIBRARIES=str(lib), INTEGRITY_WRITE=mode)
+
+    def interrupt_write(self, original):
+        target = self.root/'source'
+        if original is not None:
+            target.write_bytes(original)
+        self.write_fault('pause')
+        cmd = [EXE, 'script', EXE, "write('source','requested')"]
+        with subprocess.Popen(cmd, env=self.env, cwd=self.root, stdin=subprocess.DEVNULL) as proc:
+            try:
+                self.until(lambda: os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)[0] == proc.pid)
+                self.assertEqual(target.read_bytes(), b'requ' + (original or b'')[4:])
+                self.assertNotEqual(target.read_bytes(), b'requested')
+            finally:
+                proc.kill()
+                self.assertEqual(proc.wait(timeout=3), -signal.SIGKILL)
+        self.env.pop('DYLD_INSERT_LIBRARIES')
+        # Restart without the writer's address space. Never write back into source.
+        result = subprocess.run(['/usr/bin/stat', '-f', '%d-%i', target], env=self.env,
+                                capture_output=True, check=True, timeout=3)
+        identity = result.stdout.decode().strip()
+        copies = list(self.root.glob('.magi-recover-' + identity + '-*'))
+        self.assertEqual(len(copies), 1, 'partial file with no recovery record')
+        copy = copies[0]
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        kind = 'create' if original is None else 'replace'
+        self.assertIn(f'-{kind}-{len(original or b"")}-9-', copy.name)
+        self.assertEqual(subprocess.check_output(['/bin/cat', copy], env=self.env, timeout=3), original or b'')
+        self.assertEqual(copy.read_bytes(), original or b'')
+        target.rename(self.root/'partial')
+        target.write_text('newer work')
+        self.assertNotEqual(identity, f'{target.stat().st_dev}-{target.stat().st_ino}')
+        self.assertEqual(target.read_text(), 'newer work')
+
+    def test_killed_replace(self):
+        self.interrupt_write(b'unsaved work\xff')
+
+    def test_killed_create(self):
+        self.interrupt_write(None)
+
+    def test_injected_no_space(self):
+        self.write_fault('space')
+        target = self.root/'source'
+        target.write_bytes(b'unsaved work')
+        self.run_fixture(code="try{write('source','requested')}catch(e){return String(e)}")
+        self.assertIn('original bytes restored', str(self.events()))
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+        self.assertEqual(target.read_bytes(), b'unsaved work')
+
     def test_regression_partial_replace(self):
         target = self.root/'source'
         target.write_text('original')
@@ -196,13 +248,55 @@ class Integrity(unittest.TestCase):
         self.assertEqual(target.read_text(), 'replace')
         self.assertIn('original bytes restored', str(self.events()))
 
-    def test_regression_failed_rollback(self):
+    def test_regression_short_recovery_copy(self):
         target = self.root/'source'
         target.write_bytes(b'a'*16384)
         self.run_fixture(code="try{write('source','x'.repeat(32768))}catch(e){return String(e)}", file_limit=8192)
+        self.assertEqual(target.read_bytes(), b'a'*16384)
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events() if 'ToolOutcome' in r], ['Failed'])
+
+    def test_regression_failed_rollback(self):
+        self.write_fault('persistent')
+        target = self.root/'source'
+        target.write_bytes(b'a'*16384)
+        self.run_fixture(code="try{write('source','requested')}catch(e){write('source','requested')}")
+        copy, = self.root.glob('.magi-recover-*')
+        self.assertEqual(copy.read_bytes(), b'a'*16384)
+        self.assertEqual(target.read_bytes(), b'requ' + b'a'*16380)
         self.assertIn('completion unknown', str(self.events()))
         outcome, = [r['ToolOutcome'] for r in self.events() if 'ToolOutcome' in r]
         self.assertIn('Unknown', str(outcome['status']))
+
+    def test_regression_intervening_edit(self):
+        self.write_fault('edit')
+        target = self.root/'source'
+        target.write_bytes(b'unsaved work')
+        self.run_fixture(code="try{write('source','requested')}catch(e){return String(e)}")
+        self.assertEqual(target.read_bytes(), b'newer work!!')
+        copy, = self.root.glob('.magi-recover-*')
+        self.assertEqual(copy.read_bytes(), b'unsaved work')
+        self.assertNotIn('unsaved work', str(self.events()))
+        self.assertIn('Unknown', str(self.events()))
+
+    def test_regression_recovery_boundary(self):
+        target = self.root/'source'
+        target.write_bytes(b'x' * (16*1024*1024))
+        subprocess.run(['/usr/bin/xattr', '-w', 'org.example.fixture', 'test', target], check=True, timeout=3)
+        self.run_fixture(code="write('source','ok')")
+        self.assertEqual(target.read_bytes(), b'ok')
+        attr = subprocess.check_output(['/usr/bin/xattr', '-p', 'org.example.fixture', target], timeout=3)
+        self.assertEqual(attr.strip(), b'test')
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+
+    def test_regression_over_boundary(self):
+        target = self.root/'source'
+        body = b'x' * (16*1024*1024+1)
+        target.write_bytes(body)
+        self.run_fixture(code="try{write('source','no')}catch(e){return String(e)}")
+        self.assertTrue(target.read_bytes() == body)
+        self.assertIn('Refused', str(self.events()))
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
 
     def test_regression_bound_binary_replacement(self):
         target = self.root/'source'
@@ -758,6 +852,36 @@ class Integrity(unittest.TestCase):
         for folder in (old, project):
             self.assertFalse((folder/'never').exists())
 
+    def test_isolation_partial_exit(self):
+        project, _ = self.project()
+        stat = project.stat()
+        identity = f'{stat.st_dev}:0:{stat.st_ino}:{project}'
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8192, 8192))
+
+        for leaf in ('replace', 'create'):
+            target = project/leaf
+            before = b'unsaved work' if leaf == 'replace' else b''
+            if before:
+                target.write_bytes(before)
+            job = dict(name='write', args=json.dumps([leaf, 'x'*32768]), identity=identity)
+            with subprocess.Popen([EXE, '--magi-seatbelt', identity], cwd=project, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=limit) as child:
+                try:
+                    child.stdin.write((json.dumps(job)+'\n').encode())
+                    child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                    self.assertIn(json.loads(child.stdout.readline())['access'], ['Modify', 'Create'])
+                    child.communicate(b'"Dispatch"\n', timeout=5)
+                    self.assertEqual(child.returncode, -signal.SIGXFSZ)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertTrue(target.read_bytes() == b'x'*8192)
+            record, = project.glob(f'.magi-recover-{stat.st_dev}-{target.stat().st_ino}-{leaf}-*')
+            self.assertEqual(subprocess.check_output(['/bin/cat', record], timeout=3), before)
+
     def test_review_private_frames(self):
         project, _ = self.project()
         stat = project.stat()
@@ -835,12 +959,16 @@ class Integrity(unittest.TestCase):
                   ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused'),
                   ('fixture-disconnect', 'Unknown'), ('fixture-invalid-answer', 'Unknown'),
                   ('fixture-extra-answer', 'Unknown')]
-        turns = [item for n in range(len(faults)+1) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
+        turns = []
+        for n, (_, status) in enumerate(faults + [('', 'Completed')]):
+            turns.append(self.operation("write('target','ok')", str(n)))
+            if status != 'Unknown':
+                turns.append((200, FINAL))
         a, project, file = self.isolated(turns)
         self.check_actor(a, 'set session full', 'ok full')
         for marker, status in faults:
             (project/marker).touch()
-            self.check_actor(a, 'send', 'done')
+            self.check_actor(a, 'send', 'Write completion unknown' if status == 'Unknown' else 'done')
             (project/marker).unlink()
             target = project/'target'
             if status == 'Unknown':
@@ -856,6 +984,7 @@ class Integrity(unittest.TestCase):
             self.assertEqual(outcomes[-1]['status'], status, marker)
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'target').read_text(), 'ok')
+        self.counts(13)  # Eight submissions; no follow-up request for three unknown writes.
         self.assertNotIn('synthetic diagnostic', str(self.requests))
 
     def lifecycle(self, action, status):

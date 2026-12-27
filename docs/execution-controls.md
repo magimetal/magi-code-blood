@@ -107,15 +107,40 @@ is still the approved inode at commit. Even a directory-relative rename would ha
 this problem. Neither path preserves the existing descriptor, links or all metadata.
 No extra native adapter or pathname fallback is used.
 
-Direct replacement locks the verified descriptor nonblocking, snapshots up to 16 MiB
-of original bytes (including non-UTF-8 for write) and checks metadata again. It uses
-`Fs.write_at` before shortening, `Fs.sync(.Ordered)` and checked close. Write, truncate or
-sync errors trigger restoration and readback on that same handle. Failed rollback or
-close means Unknown, not success. A failed new file may remain. Ordinary modes and inode
-are retained; timestamps and special bits can change. No temporary file to clean up.
-The snapshot exists in memory only. Readers can see intermediate bytes. A crash, power
-loss, persistent disk exhaustion or noncooperating concurrent writer can still cause
-loss. Back up important files. No atomicity or power-loss durability guarantee.
+Direct and Isolated keep the locked target descriptor. Before overwriting bytes,
+Magi creates an exclusive 0600 sibling, writes the original (up to 16 MiB, including
+binary data), syncs it and checks it by reading it back. Creation uses an empty marker.
+The directory must permit creation. Magi checks the target, cancellation and deadline
+again before installation. Write, truncate or sync failure triggers rollback only
+if the bytes still look like this write. Verified restoration reports Failed. Uncertain
+completion stops the turn. No automatic retry or recovery over a newer edit.
+
+**After interruption:** inspect the file and hidden siblings before continuing.
+On macOS, run `stat -f '%d-%i' ./source` for the affected file. Look for
+`.magi-recover-DEVICE-INODE-KIND-OLDLEN-NEWLEN-TICK` in that directory.
+Match the first two numbers. For `replace`, open the copy separately: it contains
+raw original bytes. Check its length against OLDLEN and compare both files before
+merging any work. For `create`, a file shorter than NEWLEN is incomplete. Equal
+length does not establish success. A kill before staging can leave an empty new file
+or an incomplete copy. Never trust a name alone: inode numbers can be reused and
+copies can be stale or altered. Keep both files if unsure. Do not commit copies.
+
+On success or verified rollback Magi removes its own checked sibling relative to
+the open directory. It never sweeps old files. After a crash, uncertain write or
+cleanup error, remove only the identified copy after saving your work. The file
+tools reserve that prefix. Same-user programs, approved shell commands and sync
+tools can still access copies. Use trusted private directories. Checks and unlink
+are not indivisible. Noncooperating writers, malicious directories and power loss
+are outside this guarantee. Readers can observe partial bytes. Ordinary mode,
+inode and tested extended attribute survive; timestamps and special bits may change.
+
+macOS 27.0.1 arm64, APFS: SIGKILL after four bytes left mixed bytes without recovery
+on M8. The same interruption now left the original or a create marker. Native
+Seatbelt worker SIGXFSZ after 8 KiB also left both kinds of records. Twelve alternating
+pairs with `scripts/probe-edits.py`: median wall time for one release process including
+startup, journal and 20 Direct 4 KiB edits went from 46.072 to 47.481 ms. Extra
+logical data per edit: 0 → 4096 bytes during installation, none after success.
+This includes one additional ordered sync per edit, not a disk allocation estimate.
 
 An unsaved intent keeps an explicit refusal in the pending suffix. A failed outcome
 append retains the known status and real operation reply, stops later dispatch and
@@ -124,7 +149,7 @@ durable prefix before adding missing events. If memory is lost before outcome by
 reach disk, recovery cannot establish completion. Never repeat automatically.
 
 The native regression suite uses a child-only file-size limit for real partial writes
-and rollback failures, not a full production disk. Close errors are tested at the
+and injects ENOSPC for rollback failures, not a full production disk. Close errors are tested at the
 status boundary, not by forcing a physical device failure. Loopback requests after
 recovery verify provider output separately from the replayed activity rows.
 

@@ -95,6 +95,16 @@ priv fn io_failure(r: Request) -> (codemode.Reply, magi.core.Status) {
     (codemode.Reply.error("I/O failure"), .Failed)
 }
 
+priv fn recovery_directory(t: Target, root: std.sys.FileId, data: std.sys.FileId) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let (parent, inside, sensitive) = directory(t.parent, t.base, root, data)?
+    errdefer std.sys.Fs.close_quiet(move parent)
+    if inside != t.inside || sensitive != t.sensitive || std.sys.Fs.stat_fd(parent)?.file_id() != .Some(t.directory) {
+        fail std.sys.io(.Invalid, t.leaf)
+    }
+    std.os.DirFd.from_raw(std.os.into_raw(move parent))
+}
+
 priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken, inspected: Option<Inspection>, mut restored: bool) -> (codemode.Reply, magi.core.Status)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
@@ -133,7 +143,18 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
         return stale_target()
     }
     let next = intended(r.action, original)?
-    if cancel.is_cancelled() || m.expired(std.sys.Clock.now()) || (t.file.is_some() && t.file != .Some(std.sys.Fs.stat_fd(fd)?)) {
+    let info = std.sys.Fs.stat_fd(fd)?
+    let dir = recovery_directory(t, r.root, r.data)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let kind = if t.file.is_none() { "create" } else { "replace" }
+    let name = ".magi-recover-${info.dev}-${info.inode}-$kind-${original.len()}-${next.body.len()}-${std.sys.Clock.now()}"
+    let saved = stage(dir, name, original.view_of())?
+    let retain = false
+    defer { if !retain { let _: Option<()> = try discard(dir, name, saved) } }
+    let current = std.sys.Fs.stat_fd(fd)?
+    if info != current || current.nlink != 1 || (t.file.is_some() && t.file != .Some(current)) ||
+        (t.file.is_none() && current.len != 0) || std.sys.Fs.lstat(r.path)? != current ||
+        cancel.is_cancelled() || m.expired(std.sys.Clock.now()) {
         std.sys.Fs.close_quiet(move fd)
         if t.file.is_none() { return io_failure(r) }
         if cancel.is_cancelled() { return (codemode.Reply.error("Interrupted"), .Cancelled) }
@@ -141,6 +162,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
         return stale_target()
     }
     let status = replace_contents(move fd, original.view_of(), next.body, t.file.is_some())
+    retain = status == .Unknown
     restored = status == .Failed
     let reply = match status {
         .Completed => codemode.Reply.value(next.value)
