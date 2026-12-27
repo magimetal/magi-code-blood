@@ -30,9 +30,9 @@ def call(key, code="bash('printf x >> effects'); bash('printf x >> effects')"):
                 name='code_mode', call_id=key, arguments=json.dumps(dict(code=code))))
 
 
-def completed(n=3):
-    return dict(type='response.completed', response=dict(id='resp', status='completed', usage=dict(input_tokens=20,
-                input_tokens_details=dict(cached_tokens=15), output_tokens=n)))
+def completed(n=3, *, inputs=20, cached=15):
+    return dict(type='response.completed', response=dict(id='resp', status='completed', usage=dict(input_tokens=inputs,
+                input_tokens_details=dict(cached_tokens=cached), output_tokens=n)))
 
 
 PARTIAL = stream(dict(type='response.output_text.delta', delta='bad🩸'),
@@ -1737,6 +1737,70 @@ class Integrity(unittest.TestCase):
         self.assertFalse((self.root/'ran').exists())
         check(a, 'send', 'done')
         self.counts(4)
+
+    def heavy_input(self, cap=None):
+        journal = self.session('A')
+        marker = self.root/'seventh'
+        (self.root/'fixture').write_text('ok')
+        ids = [f'cached-{i}' for i in range(1, 8)]
+        replies = [(200, stream(call(key, "return read('fixture')" if key != ids[-1] else
+                                     "bash('printf once >> seventh')"),
+                                completed(inputs=302561, cached=299535))) for key in ids]
+        self.serve(replies + [(200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        if cap:
+            check(a, f'set workspace 5 {cap}', 'ok')
+        allowed = cap is None or cap > 2117927
+        reply = check(a, 'send', '')
+        if reply.startswith('review bash'):
+            self.assertTrue(allowed)
+            reply = check(a, 'allow', '')
+        rows = self.events(journal)
+        usage = [r['Used'] for r in rows if 'Used' in r]
+        self.assertEqual(sum(u['input'] for u in usage[:6]), 1815366)
+        self.assertEqual(sum(u['input'] for u in usage[:7]), 2117927)
+        self.assertEqual(sum(u['cached'] for u in usage[:7]), 2096745)
+        self.assertEqual([r['Called']['id'] for r in rows if 'Called' in r], ids)
+        results = [r['Returned'] for r in rows if 'Returned' in r]
+        self.assertEqual([r['id'] for r in results], ids)
+        self.assertEqual(marker.read_text() if marker.exists() else '', 'once' if allowed else '',
+                         (reply, len(self.requests), results[-1]))
+        self.counts(8 if allowed else 7)
+        for i, (_, request) in enumerate(self.requests):
+            self.assertEqual([x['call_id'] for x in request['input'] if x.get('type') == 'function_call_output'], ids[:i])
+        self.assertEqual(len(usage), len(self.requests))
+        self.assertEqual(sum(u['input'] for u in usage), 2117927 + (20 if allowed else 0))
+        self.assertEqual(sum(u['cached'] for u in usage), 2096745 + (15 if allowed else 0))
+        self.assertEqual([r['ToolOutcome']['status'] for r in rows if 'ToolOutcome' in r], ['Completed'] * (7 if allowed else 6))
+        if allowed:
+            self.assertTrue(results[-1]['ok'])
+            self.assertEqual([r['Said']['text'] for r in rows if 'Said' in r][-1], 'final')
+        else:
+            self.assertEqual(results[-1]['output'], 'Not started.')
+        if cap:
+            total = 2117947 if allowed else 2117927
+            self.assertEqual(reply, f'Budget: Input tokens limit {cap}, observed {total}. Scope: Workspace. Open /budgets to change or inherit it.')
+            self.assertEqual(rows[-1]['TurnEnded']['end']['Failed']['message'], reply)
+        else:
+            self.assertEqual(reply, 'done')
+            self.assertEqual(rows[-1]['TurnEnded']['end'], 'Done')
+
+    def test_control_cached_default(self):
+        self.heavy_input()
+
+    def test_control_cached_explicit(self):
+        self.heavy_input(2000000)
+
+    def test_control_cached_equal(self):
+        self.heavy_input(2117927)
+
+    def test_control_cached_below(self):
+        self.heavy_input(2117926)
+
+    def test_control_cached_above(self):
+        self.heavy_input(2117928)
 
     def test_control_cumulative(self):
         call1 = call('a', "write('first','ok')")
