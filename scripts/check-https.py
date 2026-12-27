@@ -1183,7 +1183,7 @@ class HTTPS(unittest.TestCase):
         self.serve([self.case.operation(code), (200, FINAL)])
         a = self.case.actor()
         self.case.check_actor(a, 'open A', 'ok')
-        self.case.check_actor(a, 'set session isolated', 'ok supervised 100 Isolated')
+        self.case.check_actor(a, 'set session isolated', 'ok supervised uncapped Isolated')
         self.case.check_actor(a, 'send', 'review bash')
         self.case.check_actor(a, 'allow', 'done')
         self.clean(file.read_text())

@@ -65,7 +65,7 @@ The regular package tests inject journal failures with MemFs. Run only the fiber
 
 ## Execution controls verification
 
-Run the native lane above with `-k control` to repeat writer, settings, grant, deadline and recovery tests. Two independent Engine processes share disposable storage only when testing contention. Commands and acknowledgements on pipes form readiness barriers. See [platform boundaries](execution-controls.md).
+Run the native lane above with `-k control` to repeat writer, settings, grant, deadline and recovery tests. Use `-k control_cached` to compare the seventh shell dispatch, request count and saved results with and without an input cap. The fixture reports synthetic usage in small replies; it needs no account. Two independent Engine processes share disposable storage only when testing contention. Commands and acknowledgements on pipes form readiness barriers. See [platform boundaries](execution-controls.md).
 
 macOS: after building release binaries, run the [Seatbelt checks and measurements](isolation.md#verification). The native CI lane probes the fixture and both real launchers. Missing backend is a test failure there. Keep app storage, HOME, skill roots and projects disposable. Do not sign in.
 

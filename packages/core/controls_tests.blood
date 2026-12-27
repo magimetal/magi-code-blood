@@ -1,6 +1,6 @@
 namespace magi.core
 
-test "limits never mean unlimited and scoped defaults resolve independently" {
+test "explicit limits are positive and scoped defaults resolve independently" {
     let c = Controls {}
     assert c.profile() == "supervised"
     for k in limits() {
@@ -13,12 +13,12 @@ test "limits never mean unlimited and scoped defaults resolve independently" {
         c.global.set_limit(k, 5)
         c.workspace.set_limit(k, 4)
         c.session.set_limit(k, 3)
-        assert c.limit(k) == (3u64, Scope.Session)
+        assert c.limit(k) == (.Some(3u64), Scope.Session)
     }
     c.session = Overrides {}
     c.workspace.set_rule(.Sensitive, .Allow)
     assert !c.workspace.valid()
-    assert c.limit(.Steps) == (4u64, Scope.Workspace)
+    assert c.limit(.Steps) == (.Some(4u64), Scope.Workspace)
 }
 
 test "monotonic deadline and reported usage stop at equality and saturate" {
@@ -62,8 +62,8 @@ test "requests, mutations, review and shell boundaries use separate counters" {
         d.charge_shell(1_000_000)
         d.charge_shell((n - 1) * 1_000_000)
         assert d.reason.is_empty() == (n < 2)
-        assert (n * 1_000_000 >= d.review_until(0)) == (n >= 2)
-        assert d.review_until(d.deadline - 1) == d.deadline
+        assert (due(d.review_until(0), n * 1_000_000)) == (n >= 2)
+        assert d.deadline.is_none()
     }
 }
 
@@ -90,4 +90,65 @@ test "Workspace editing does not authorize commands, external files or protected
     c.session.set_rule(.Modify, .Ask)
     assert c.rule(.Modify) == (Rule.Ask, Scope.Session)
     assert c.execution().1 == .Default
+}
+
+test "uncapped counters cross former defaults and saturate without muting stops" {
+    provide { std.sys.Clock.Test } {
+        let m = Meter.start(Controls {}, std.sys.Clock.now())
+        std.sys.Clock.TestControl.advance(std.time.millis(900_001))
+        m.charge(2_117_927, 100_001)
+        m.charge_shell(300_001_000_000)
+        m.mutations = 101
+        m.attempt(.Mutation)
+        assert !m.expired(std.sys.Clock.now())
+        assert m.input == 2_117_927 && m.output == 100_001 && m.shell_ns == 300_001_000_000
+        assert m.shell_until(0).is_none() && m.review_until(0).is_none()
+        m.charge(std.u64.MAX, std.u64.MAX)
+        m.charge_shell(std.u64.MAX)
+        assert m.input == std.u64.MAX && m.output == std.u64.MAX && m.shell_ns == std.u64.MAX
+        for _ in 1..100 { m.attempt(.Request) }
+        assert !m.expired(std.u64.MAX) && m.requests == 100
+        m.attempt(.Request)
+        assert m.expired(0) && m.reason.contains("Requests/script limit 100, observed 101")
+        m.stop(.Steps, 200)
+        assert m.reason.contains("Requests/script")
+    }
+}
+
+test "old numbers remain explicit at every scope; sparse reset reveals the next source" {
+    for (key, n) in [(Limit.Duration, 900_000u64), (Limit.Shell, 300_000u64), (Limit.Approval, 60_000u64),
+        (Limit.Input, 2_000_000u64), (Limit.Output, 100_000u64), (Limit.Mutations, 100u64)] {
+        let c = Controls {}
+        for scope in [Scope.Global, Scope.Workspace, Scope.Session] {
+            let o = Overrides {}
+            o.set_limit(key, n)
+            assert o.valid()
+            c.put(scope, std.json.decode<Overrides>(std.json.encode(o))?)
+            o.budgets.push(Budget { key, value: n })
+            assert !o.valid()
+        }
+        for scope in [Scope.Session, Scope.Workspace, Scope.Global] {
+            assert c.limit(key) == (.Some(n), scope)
+            c.put(scope, Overrides {})
+        }
+        assert c.limit(key).0.is_none()
+    }
+}
+
+test "shell cleanup past both deadlines reports the earlier bound and charges all work" {
+    provide { std.sys.Clock.Test } {
+        for turn in [1u64, 2u64] {
+            let c = Controls {}
+            c.session.set_limit(.Duration, turn)
+            c.workspace.set_limit(.Shell, 1)
+            let m = Meter.start(c, std.sys.Clock.now())
+            std.sys.Clock.TestControl.advance(std.time.nanos(500_000))
+            let start = std.sys.Clock.now()
+            let elapsed = if turn == 1 { 1_100_000u64 } else { 1_600_000u64 }
+            std.sys.Clock.TestControl.advance(std.time.nanos(elapsed))
+            m.finish_shell(start, std.sys.Clock.now())
+            assert m.expired(std.sys.Clock.now()) && m.shell_ns == elapsed
+            assert m.reason.contains(if turn == 1 { "Turn ms" } else { "Shell ms" })
+        }
+    }
 }

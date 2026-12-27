@@ -40,11 +40,12 @@ pub fn run_bash(
     command: str,
     timeout_ms: Option<u64>,
     cancel: std.tasks.CancelToken,
+    until: Option<u64> = .None,
 ) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let cmd = std.sys.command("/bin/bash")
     cmd.args = ["-c", command.clone()]
     cmd.cwd = cwd.clone()
-    let ran = run_command(cmd, timeout_ms, cancel)?
+    let ran = run_command(cmd, timeout_ms, cancel, until)?
     move ran.result
 }
 
@@ -62,19 +63,43 @@ test "command probe includes the final short slice" {
     assert next_probe(90_000_001, 90_000_000) == 90_000_000
 }
 
-priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken) -> CommandResult
+// Probe even on the deadline tick: a silent descendant may still hold stdout.
+priv fn probe_leader(now: u64, deadline: u64, poll: () -> Option<std.sys.Exit> fails E)
+    -> (Option<std.sys.Exit>, bool) fails E {
+    let exit = poll()?
+    (exit, exit.is_none() && now >= deadline)
+}
+
+test "final leader probe precedes the timeout decision" {
+    let deadline = 498_000_000u64
+    let tick = next_probe(455_000_000, deadline)
+    let probes = 0u64
+    let exited = probe_leader(tick, deadline, { () -> Option<std.sys.Exit> => probes += 1; .Some(.Code { code: 7 }) })
+    assert exited.0 == .Some(.Code { code: 7 }) && !exited.1
+    let running = probe_leader(tick, deadline, { () -> Option<std.sys.Exit> => probes += 1; .None })
+    assert running.0.is_none() && running.1 && probes == 2
+}
+
+priv fn command_deadline(start: u64, timeout_ms: Option<u64>, until: Option<u64>) -> u64 {
+    let command_ns = std.num.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) * 1_000_000
+    start.saturating_add(magi.core.wait_slice(until, start, command_ns))
+}
+
+priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken, until: Option<u64>) -> CommandResult
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let start = std.sys.Clock.now()
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stdin = .Null
     pipes.stderr = if cmd.env.is_some() { .Null } else { .MergeStdout }
+    let start = std.sys.Clock.now()
+    let deadline = command_deadline(start, timeout_ms, until)
+    if deadline == start || cancel.is_cancelled() {
+        return CommandResult { ready: false, result: Ran { code: -1, output: "", timed_out: deadline == start, dropped: 0 } }
+    }
     let child = std.sys.spawn_io(cmd, pipes)?
     defer std.sys.IoChild.abort(move child)
 
-    let budget_ns = std.num.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) * 1_000_000
     let out = std.bytes.Bytes.new()
     let exit: Option<std.sys.Exit> = .None
-    let deadline = start.saturating_add(budget_ns)
     let probe = next_probe(start, deadline)
     let drained: u64 = 0
     let timed_out = false
@@ -86,11 +111,10 @@ priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.t
         // time too, then drain queued trailing bytes, not an unbounded producer.
         let now = std.sys.Clock.now()
         if exit.is_none() && now >= probe {
-            exit = child.try_wait()?
-            if exit.is_none() && now >= deadline {
-                timed_out = true
-                break
-            }
+            let result = probe_leader(now, deadline, { () -> Option<std.sys.Exit> => child.try_wait()? })?
+            exit = result.0
+            timed_out = result.1
+            if timed_out { break }
             probe = next_probe(now, deadline)
         }
         let slice = if exit.is_some() { 0 } else { probe.saturating_sub(now) }

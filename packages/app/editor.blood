@@ -9,10 +9,6 @@ pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, G
 
 pub struct Button { pub action: Control, pub label: str }
 
-priv fn scope_label(scope: magi.core.Scope) -> str {
-    match scope { .Default => "Default", .Session => "Session", .Workspace => "Workspace", .Global => "Global" }
-}
-
 priv fn rule_label(r: magi.core.Rule) -> str { match r { .Allow => "Allow", .Ask => "Ask", .Deny => "Deny" } }
 priv fn access_label(k: magi.core.Access) -> str {
     match k {
@@ -198,10 +194,10 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
         }
         if permissions {
             p.confirm = true
-            p.error = "Confirm ${scope_label(p.scope)}: Ctrl-Y to apply"
+            p.error = "Confirm ${p.scope.label()}: Ctrl-Y to apply"
         } else if !p.confirm {
             p.confirm = true
-            p.error = "Confirm ${scope_label(p.scope)}: Save again to apply"
+            p.error = "Confirm ${p.scope.label()}: Save again to apply"
         } else { p.submit(engine) }
         return
     }
@@ -382,7 +378,7 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
     let p = s.settings
     let title = if p.section == .Permissions { "Permissions" } else if p.section == .Execution { "Execution" } else if p.section == .Context { "Context" } else { "Budgets" }
     let dirty = p.active != p.preview || p.number.is_some()
-    lines.push("$title • ${scope_label(p.scope)} ${if dirty { "* draft" } else { "" }}")
+    lines.push("$title • ${p.scope.label()} ${if dirty { "* draft" } else { "" }}")
     if p.saving { lines.push("Saving settings…") } else if !p.error.is_empty() { lines.push(p.error.clone()) }
     if p.section == .Context {
         context_fields(p, mut lines)
@@ -398,7 +394,7 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
             .Some(.Isolated) => "Scope: Isolated"
             .None => "Scope: Inherit"
         })
-        lines.push("Requested: ${if requested == .Direct { "Direct" } else { "Isolated" }} · ${scope_label(source)}")
+        lines.push("Requested: ${if requested == .Direct { "Direct" } else { "Isolated" }} · ${source.label()}")
         lines.push("Effective: ${mode(p.preview)}")
         if requested == .Direct {
             lines.push("Warning: host files, network and environment.")
@@ -436,7 +432,7 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
             let marker = if i == p.index { ">" } else { " " }
             let stored = "inherit"
             for rule in p.preview.at(p.scope).permissions { if rule.key == keys[i] { stored = rule_label(rule.value) } }
-            lines.push("$marker ${access_label(keys[i])}: $stored → ${rule_label(value)} · ${scope_label(source)}")
+            lines.push("$marker ${access_label(keys[i])}: $stored → ${rule_label(value)} · ${source.label()}")
         }
         if !p.grants.is_empty() {
             let i = p.grant_index % p.grants.len()
@@ -449,15 +445,20 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
             let key = keys[i]
             let (value, source) = p.preview.limit(key)
             let marker = if i == p.index { ">" } else { " " }
-            let field = if i == p.index && p.number is .Some(raw) { "$raw|" } else { "$value" }
-            let stored = "inherit"
+            let field = if i == p.index && p.number is .Some(raw) { "$raw|" } else { budget_text(key, value) }
+            let stored = "Inherit"
             for limit in p.preview.at(p.scope).budgets { if limit.key == key { stored = "${limit.value}" } }
-            lines.push("$marker ${key.label()}: $stored → $field · ${scope_label(source)}")
+            lines.push("$marker ${key.label()}: $stored → $field · ${source.label()}")
         }
         let key = keys[p.index]
-        lines.push("1–${key.maximum()} • default ${key.initial()}")
+        lines.push("1–${key.maximum()} • default ${budget_text(key, key.initial())}")
     }
     lines
+}
+
+priv fn budget_text(key: magi.core.Limit, value: Option<u64>) -> str {
+    if value is .Some(n) { return "$n" }
+    if key == .Approval { "Wait for decision" } else { "No limit" }
 }
 
 priv fn field_text(key: magi.core.ContextKey, value: u64) -> str {
@@ -488,7 +489,7 @@ priv fn context_fields(p: SettingsPanel, mut lines: Vec<str>) {
         let stored = "inherit"
         for entry in p.preview.at(p.scope).context { if entry.key == key { stored = field_text(key, entry.value) } }
         if p.index == i && p.number is .Some(raw) { stored = "$raw|" }
-        lines.push("$marker ${labels[i]}: $stored → ${field_text(key, value)} · ${scope_label(source)}")
+        lines.push("$marker ${labels[i]}: $stored → ${field_text(key, value)} · ${source.label()}")
     }
     lines.push("Right edits • Left inherits • Ctrl-L scope • Ctrl-R reset")
 }
@@ -504,7 +505,7 @@ test "context resets only its scope and rejects malformed or masked edits" {
     p.open(.Context, "")
     assert policy(DEFAULT_MODEL, p.preview).mode == .Local
     p.act(e, .Reset)
-    assert p.preview.session.context.is_empty() && p.preview.limit(.Steps).0 == 8
+    assert p.preview.session.context.is_empty() && p.preview.limit(.Steps).0 == .Some(8)
     assert p.preview.context(.Mode).1 == .Workspace && p.preview.context(.Ceiling).1 == .Global
     p.act(e, .Next)
     for raw in ["0", "-5", "01", "18446744073709551616", "1000001"] {

@@ -92,8 +92,13 @@ test "two legacy reloads skip unsafe and stale points then honor restore" {
 test "synthetic usage counts cached tokens once and keeps measured limits distinct" {
     let rows: Vec<str> = []
     let controls = magi.core.Controls {}
-    usage_rows([.TurnStarted, .Used { input: 100, cached: 80, output: 2 }, .Used { input: 50, cached: 25, output: 3 }], controls, mut rows)
-    assert rows[0].contains("50%") && rows[1].contains("150/") && rows[1].contains("5/")
+    controls.workspace.set_limit(.Input, 99)
+    usage_rows([.TurnStarted, .Used { input: 0, cached: 0, output: 7 },
+        .TurnStarted, .Used { input: 100, cached: 80, output: 2 }, .Used { input: 50, cached: 25, output: 3 }], controls, mut rows)
+    assert rows == ["Last request: 50 in, 25 cached (50%), 3 out", "Last turn: 150 in, 5 out · Session: 12 out",
+        "Next turn: Input tokens · 99 · Workspace", "Next turn: Output tokens · No limit · Default"]
+    assert cache_ratio(0, 0) == "n/a" && cache_ratio(3, 2) == "67%"
+    assert cache_ratio(302_561, 299_535) == "99%"
 }
 
 test "queued settings isolate preview revisions even on the same desk" {

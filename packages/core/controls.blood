@@ -12,6 +12,10 @@ pub enum Scope { Default, Global, Workspace, Session }
 pub fn accesses() -> Vec<Access> { [.Read, .Create, .Modify, .ExternalRead, .ExternalWrite, .Shell, .Sensitive] }
 pub fn limits() -> Vec<Limit> { [.Duration, .Steps, .Requests, .Shell, .Mutations, .Input, .Output, .Approval] }
 
+pub fn Scope.label(scope: Scope) -> str {
+    match scope { .Default => "Default", .Session => "Session", .Workspace => "Workspace", .Global => "Global" }
+}
+
 pub fn Limit.label(k: Limit) -> str {
     match k {
         .Duration => "Turn ms"
@@ -25,16 +29,14 @@ pub fn Limit.label(k: Limit) -> str {
     }
 }
 
-pub fn Limit.initial(k: Limit) -> u64 {
+priv const STEPS: u64 = 200
+priv const REQUESTS: u64 = 100
+
+pub fn Limit.initial(k: Limit) -> Option<u64> {
     match k {
-        .Duration => 900_000
-        .Steps => 200
-        .Requests => 100
-        .Shell => 300_000
-        .Mutations => 100
-        .Input => 2_000_000
-        .Output => 100_000
-        .Approval => 60_000
+        .Steps => .Some(STEPS)
+        .Requests => .Some(REQUESTS)
+        .Duration | .Shell | .Mutations | .Input | .Output | .Approval => .None
     }
 }
 
@@ -135,9 +137,9 @@ pub fn Controls.rule(c: Controls, key: Access) -> (Rule, Scope) {
     (preset("supervised", key), .Default)
 }
 
-pub fn Controls.limit(c: Controls, key: Limit) -> (u64, Scope) {
+pub fn Controls.limit(c: Controls, key: Limit) -> (Option<u64>, Scope) {
     for scope in [Scope.Session, Scope.Workspace, Scope.Global] {
-        for b in c.at(scope).budgets { if b.key == key { return (b.value, scope) } }
+        for b in c.at(scope).budgets { if b.key == key { return (.Some(b.value), scope) } }
     }
     (key.initial(), .Default)
 }
@@ -186,7 +188,7 @@ pub struct Proposal {
 pub struct Meter {
     pub controls: Controls
     pub started: u64
-    pub deadline: u64
+    pub deadline: Option<u64>
     pub input: u64 = 0
     pub output: u64 = 0
     pub shell_ns: u64 = 0
@@ -195,16 +197,40 @@ pub struct Meter {
     pub reason: str = ""
 }
 
+priv fn after_ms(now: u64, ms: Option<u64>) -> Option<u64> {
+    if ms is .Some(n) { return .Some(now.saturating_add(n * 1_000_000)) }
+    .None
+}
+
+pub fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { return .Some(std.num.min(x, y)) }
+    if a.is_some() { a } else { b }
+}
+
+pub fn due(deadline: Option<u64>, now: u64) -> bool {
+    deadline is .Some(end) && now >= end
+}
+
+/// Bound a polling interval without requiring an overall deadline.
+pub fn wait_slice(deadline: Option<u64>, now: u64, interval: u64) -> u64 {
+    if deadline is .Some(end) { return std.num.min(interval, end.saturating_sub(now)) }
+    interval
+}
+
 pub fn Meter.start(c: Controls, now: u64) -> Meter {
-    Meter { controls: c.clone(), started: now, deadline: now.saturating_add(c.limit(.Duration).0 * 1_000_000) }
+    Meter { controls: c.clone(), started: now, deadline: after_ms(now, c.limit(.Duration).0) }
 }
 
 pub fn Meter.stop(mut m: Meter, key: Limit, used: u64) {
-    if m.reason.is_empty() { m.reason = "Budget: ${key.label()} limit ${m.controls.limit(key).0}, observed $used." }
+    if !m.reason.is_empty() { return }
+    let (bound, scope) = m.controls.limit(key)
+    if bound is .Some(n) {
+        m.reason = "Budget: ${key.label()} limit $n, observed $used. Scope: ${scope.label()}. Open /budgets to change or inherit it."
+    }
 }
 
 pub fn Meter.expired(mut m: Meter, now: u64) -> bool {
-    if now >= m.deadline { m.stop(.Duration, now.saturating_sub(m.started) / 1_000_000) }
+    if due(m.deadline, now) { m.stop(.Duration, now.saturating_sub(m.started) / 1_000_000) }
     !m.reason.is_empty()
 }
 
@@ -214,23 +240,35 @@ pub enum Cost { Request, Shell, Mutation }
 /// Count attempts before review. Mutations charge on dispatch, even if opening fails.
 pub fn Meter.attempt(mut m: Meter, cost: Cost) {
     m.requests = m.requests.saturating_add(1)
-    if m.requests > m.controls.limit(.Requests).0 { m.stop(.Requests, m.requests) }
+    if m.requests > m.controls.limit(.Requests).0.unwrap_or(REQUESTS) { m.stop(.Requests, m.requests) }
     if cost == .Shell { m.charge_shell(0) }
-    if cost == .Mutation && m.mutations >= m.controls.limit(.Mutations).0 { m.stop(.Mutations, m.mutations) }
+    if cost == .Mutation && m.controls.limit(.Mutations).0 is .Some(n) && m.mutations >= n { m.stop(.Mutations, m.mutations) }
+}
+
+/// Cleanup may cross both deadlines. Latch the earlier one, but charge all elapsed work.
+pub fn Meter.finish_shell(mut m: Meter, start: u64, now: u64) {
+    if m.shell_until(start) == m.deadline { let _ = m.expired(now) }
+    m.charge_shell(now.saturating_sub(start))
 }
 
 pub fn Meter.charge_shell(mut m: Meter, elapsed: u64) {
     m.shell_ns = m.shell_ns.saturating_add(elapsed)
-    if m.shell_ns >= m.controls.limit(.Shell).0 * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
+    if m.controls.limit(.Shell).0 is .Some(ms) && m.shell_ns >= ms * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
 }
 
-pub fn Meter.review_until(m: Meter, now: u64) -> u64 {
-    std.num.min(m.deadline, now.saturating_add(m.controls.limit(.Approval).0 * 1_000_000))
+pub fn Meter.review_until(m: Meter, now: u64) -> Option<u64> {
+    earlier(m.deadline, after_ms(now, m.controls.limit(.Approval).0))
+}
+
+pub fn Meter.shell_until(m: Meter, now: u64) -> Option<u64> {
+    let .Some(ms) = m.controls.limit(.Shell).0 else { return m.deadline }
+    let left = (ms * 1_000_000).saturating_sub(m.shell_ns)
+    earlier(m.deadline, .Some(now.saturating_add(left)))
 }
 
 pub fn Meter.charge(mut m: Meter, input: u64, output: u64) {
     m.input = m.input.saturating_add(input)
     m.output = m.output.saturating_add(output)
-    if m.input >= m.controls.limit(.Input).0 { m.stop(.Input, m.input) }
-    if m.output >= m.controls.limit(.Output).0 { m.stop(.Output, m.output) }
+    if m.controls.limit(.Input).0 is .Some(n) && m.input >= n { m.stop(.Input, m.input) }
+    if m.controls.limit(.Output).0 is .Some(n) && m.output >= n { m.stop(.Output, m.output) }
 }

@@ -760,6 +760,22 @@ def journey(root, server, trap, mode, case, duration=0):
         elif case in ('trust', 'restart', 'other', 'session', 'expired'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             original = settings.read_bytes()
+            expected = b'budget-workspace:true' if case == 'restart' else b'budget-default:true wait:true'
+            wait('budget source', lambda: expected in buf, b'/budgets \r')
+            require(settings.read_bytes() == original, 'opening budgets rewrote settings')
+            if case in ('trust', 'session', 'restart'):
+                scope = b'' if case == 'session' else b'\x0c'
+                value = b'\x12' if case == 'restart' else b'900000'
+                wait('confirm budget', lambda: b'error:true' in buf, scope + value + b'\x13')
+                wait('save budget', lambda: b'pick:none bytes:0' in buf, b'\x13')
+                effective = {'trust': b'budget-workspace:true', 'session': b'budget-session:true',
+                             'restart': b'budget-default:true wait:true'}[case]
+                wait('saved budget', lambda: effective in buf, b'/budgets \r')
+                if case != 'session':
+                    saved = settings.read_bytes()
+                    require(saved != original, 'missing workspace budget save')
+                    original = saved
+            wait('close budgets', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             if case == 'trust':
                 for key in (b'\x1b', b'\x17'):
                     wait('preview', lambda: b'permissions:true' in buf, b'/permissions workspace\r')
@@ -785,6 +801,13 @@ def journey(root, server, trap, mode, case, duration=0):
                 require(source.read_text() == 'old', 'project authority leaked')
             if case != 'trust':
                 require(settings.read_bytes() == original, 'unexpected settings change')
+            if case == 'other':
+                wait('edit workspace', lambda: b'budget-default:true' in buf, b'/budgets \r\x0c')
+                changed = json.dumps(dict(json.loads(original), effort='high')).encode()
+                settings.write_bytes(changed)
+                wait('budget conflict', lambda: b'error:true' in buf and b'@m:Delivery:' in buf, b'900000\x13\x13')
+                require(settings.read_bytes() == changed, 'budget save overwrote external effort')
+                wait('discard budget', lambda: b'pick:none bytes:0' in buf, b'\x1b')
         elif case == 'defaults':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('ordinary read', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'read\r')

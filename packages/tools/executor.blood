@@ -71,25 +71,21 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
         if trace(.Intent { tool: "bash", detail: "isolated shell", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }
         let start = std.sys.Clock.now()
         let reply = codemode.Reply.error("Isolated shell stopped")
-        let remaining = (m.controls.limit(.Shell).0 * 1_000_000).saturating_sub(m.shell_ns)
-        let left = std.num.min(remaining, m.deadline.saturating_sub(start)) / 1_000_000
-        if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
-        else if left == 0 || cancel.is_cancelled() {
-            if left == 0 { status = .TimedOut; m.stop(if remaining < 1_000_000 { .Shell } else { .Duration }, if remaining < 1_000_000 { m.shell_ns / 1_000_000 } else { start.saturating_sub(m.started) / 1_000_000 }) }
-            else { status = .Cancelled }
-        } else {
+        status = ready(cancel, mut m)
+        if status == .Requested {
             cmd.args.push(command.clone())
-            let timeout = std.num.min(left, number_option(values, 1, "timeout_ms") ?? DEFAULT_TIMEOUT_MS)
-            match (try run_command(cmd, .Some(timeout), cancel)) {
+            let timeout = number_option(values, 1, "timeout_ms")
+            let dispatch = std.sys.Clock.now()
+            match (try run_command(cmd, timeout, cancel, m.shell_until(dispatch))) {
                 .Err(_) => { status = .Unknown; reply = codemode.Reply.error("Isolated shell completion unknown") }
                 .Ok(ran) => {
-                    status = if ran.result.timed_out || std.sys.Clock.now() >= m.deadline { .TimedOut }
+                    status = if ran.result.timed_out || magi.core.due(m.deadline, std.sys.Clock.now()) { .TimedOut }
                         else if cancel.is_cancelled() { Approval.interruption() ?? .Cancelled } else if !ran.ready { .StartupFailed }
                         else if ran.result.code == 0 { .Completed } else { .Failed }
                     reply = if status == .StartupFailed { codemode.Reply.error(status.label()) } else { codemode.Reply.value(std.json.encode(ran.result)) }
                 }
             }
-            m.charge_shell(std.sys.Clock.now().saturating_sub(start))
+            m.finish_shell(dispatch, std.sys.Clock.now())
         }
         let _ = trace(.Finish { status, elapsed_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000 })
         return move reply
@@ -100,7 +96,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     let .Ok(child) = try std.sys.spawn_io(cmd, pipes) else { return rejected(name, .StartupFailed, { t => trace(t) }) }
     defer std.sys.IoChild.abort(move child)
     let job = std.json.encode(Job { name: name.clone(), args: args.clone(), identity: m.controls.identity.clone() })
-    let header: Option<str> = try roundtrip(mut child, job, cancel, std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000)), 32768)
+    let header: Option<str> = try roundtrip(mut child, job, cancel, magi.core.earlier(m.deadline, .Some(std.sys.Clock.now().saturating_add(5_000_000_000))), 32768)
     let .Some(line) = header else {
         let failure = if m.expired(std.sys.Clock.now()) { magi.core.Status.TimedOut } else { Approval.interruption() ?? .StartupFailed }
         return rejected(name, failure, { t => trace(t) })
@@ -123,7 +119,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
         let (decision, inspect) = authorize_inspection(mut proposal, offer.access, offer.access == .Create, rule, cancel, mut m)
         status = decision
         if status == .Requested && inspect {
-            let until = std.num.min(m.deadline, std.sys.Clock.now().saturating_add(5_000_000_000))
+            let until = magi.core.earlier(m.deadline, .Some(std.sys.Clock.now().saturating_add(5_000_000_000)))
             let data: Option<PreviewFrame> = try {
                 std.json.decode<PreviewFrame>(roundtrip(mut child, std.json.encode(Phase.Inspect), cancel, until, PREVIEW_FRAME)?)?
             }
@@ -145,8 +141,11 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
     else if cancel.is_cancelled() { status = .Cancelled }
     else {
-        if offer.access != .Read { m.mutations += 1 }
-        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, m.deadline)?)? }
+        if offer.access != .Read { m.mutations = m.mutations.saturating_add(1) }
+        // Like Inspect, allow five seconds for the bounded local file exchange.
+        // Start after review; partial frames never restart this clock.
+        let until = magi.core.earlier(m.deadline, .Some(std.sys.Clock.now().saturating_add(5_000_000_000)))
+        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, until)?)? }
         if result is .Some(answer) && accepts_answer(name, values, offer.access, answer) && finished(mut child, cancel, m.deadline) {
             reply = answer.reply.clone()
             status = answer.status

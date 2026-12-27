@@ -70,6 +70,11 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     }
     row.push(" offset:${s.review_offset()} cursor:${s.input.caret()} estimate:$estimate unavailable:${status.contains("context ?")}")
     row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()}")
+    if s.scene.picking == .Settings && s.settings.section == .Budgets {
+        let text = std.text.join(s.lines(120), " ")
+        row.push(" budget-default:${text.contains("Turn ms: Inherit → No limit · Default")} wait:${text.contains("Wait for decision")}")
+        row.push(" budget-workspace:${text.contains("900000 · Workspace")} budget-session:${text.contains("900000 · Session")}")
+    }
     if s.scene.state.id.starts_with("zz-recovery") {
         for line in s.scene.book.rows {
             if line.ink == .Step && line.text.contains("[Completed]") { row.push(" known:true") }
