@@ -548,6 +548,19 @@ def journey(root, server, trap, mode, case, duration=0):
         if case == 'trust':
             code = "edit('src','old','new'); edit('second','two','done'); return bash('printf shell-ok')"
         replies += [(REPLY, F['stream'](F['call']('work', code), F['completed']())), (REPLY, F['FINAL'])]
+    if case == 'recovery':
+        key = 'zz-recovery'
+        directory = root/'state/sessions'
+        directory.mkdir(exist_ok=True)
+        recovered = directory/(key+'.jsonl')
+        events = [dict(Opened=dict(id=key, cwd=str(source.parent), at_ms=1)), 'TurnStarted',
+                  dict(Said=dict(role='User', text='prior')),
+                  dict(Called=dict(id='prior', name='code_mode', args='{}')),
+                  dict(ToolStep=dict(call_id='prior', tool='write', detail='first')),
+                  dict(ToolOutcome=dict(call_id='prior', ordinal=1, status='Completed', elapsed_ms=2)),
+                  dict(ToolStep=dict(call_id='prior', tool='edit', detail='second'))]
+        recovered.write_text(''.join(json.dumps(e)+'\n' for e in events))
+        replies.append((REPLY, F['FINAL']))
     previous = set((root/'state/sessions').glob('*.jsonl'))
     if case in ('stale', 'authority', 'stop-review'):
         edit = F['call']('invalidate', "return edit('src','old','new')")
@@ -661,6 +674,18 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('cancel and resume', lambda: server.stopped.is_set() and len(server.seen) == 4, b'\x03')
             require(b'alpha' in server.seen[2][1] and b'beta' not in server.seen[2][1]
                     and b'beta' in server.seen[3][1] and b'streaming' not in server.seen[3][1], 'queue ownership')
+        elif case == 'recovery':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
+            wait('recovery rows', lambda: b'known:true unknown:true hint:true missing:true' in buf, b'\r')
+            require(len(server.seen) == 2, 'recovery requested model work')
+            wait('explicit new turn', lambda: len(server.seen) == 3, b'continue\r')
+            require(b'.magi-recover-' not in server.seen[-1][1], 'local hint escaped')
+            sent = json.loads(server.seen[-1][1])['input']
+            result, = [r for r in sent if r.get('type') == 'function_call_output']
+            require(result['call_id'] == 'prior' and 'Host 1: Completed' in result['output']
+                    and 'Host 2: Completion unknown' in result['output'], 'missing recovery evidence')
+            wait('new turn committed', lambda: recovered.read_bytes().count(b'TurnEnded') == 2)
         elif case == 'switch':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('settings', lambda: b'pick:settings' in buf, b'/settings \r')
@@ -863,6 +888,8 @@ def journey(root, server, trap, mode, case, duration=0):
         time.sleep(.2)
     require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    if case == 'recovery':
+        recovered.unlink()
     if case in ('defaults', 'trust', 'restart', 'other'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
@@ -954,7 +981,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('defaults', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'review', 'stale', 'authority',
+                    for case in ('defaults', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:

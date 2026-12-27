@@ -1344,6 +1344,101 @@ class Integrity(unittest.TestCase):
         self.assertEqual(victim.read_text(), '{}')
         self.assertEqual((self.root/'local').read_text(), 'ok')
 
+    def journal_fault(self, event, phase):
+        lib = self.root/'journal.dylib'
+        if not lib.exists():
+            subprocess.run(['cc', '-dynamiclib', 'tests/journal-barrier.c', '-o', lib], check=True, timeout=15)
+        self.env.update(DYLD_INSERT_LIBRARIES=str(lib), INTEGRITY_EVENT='{"'+event+'":', INTEGRITY_PHASE=phase)
+        try:
+            return self.actor()
+        finally:
+            self.env.pop('DYLD_INSERT_LIBRARIES')
+
+    def kill_at_append(self, actor, message):
+        actor.stdin.write(message+'\n')
+        actor.stdin.flush()
+        def paused():
+            pid, status = os.waitpid(actor.pid, os.WNOHANG | os.WUNTRACED)
+            return pid == actor.pid and os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+        self.until(paused)
+        actor.kill()
+        self.assertEqual(actor.wait(timeout=3), -signal.SIGKILL)
+
+    def test_repair_mismatched_header(self):
+        self.serve([])
+        actor = self.actor()
+        file = self.session('A')
+        header = file.read_bytes()
+        for prefix in (header.replace(b'"A"', b'"B"'), header*2, header+b'bad\n',
+                       header.replace(str(self.root).encode(), b'relative'), b''):
+            data = prefix + b'{\xf0'
+            file.write_bytes(data)
+            self.check_actor(actor, 'open A', 'busy')
+            self.assertEqual(file.read_bytes(), data)
+        self.counts(0)
+
+    def test_repair_failed_intent(self):
+        file = self.session('A')
+        code = "try{write('first','x')}catch(e){};bash('printf x >> counter')"
+        self.serve([self.operation(code)])
+        a = self.journal_fault('ToolStep', 'fail')
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'set session full', 'ok full')
+        self.check_actor(a, 'send', 'unsaved')
+        self.assertFalse((self.root/'first').exists() or (self.root/'counter').exists())
+        self.assertNotIn(b'ToolStep', file.read_bytes())
+        self.counts(1)
+
+    def crash_outcome(self, phase):
+        file = self.session('A')
+        counter = self.root/'counter'
+        self.serve([self.operation("bash('printf x >> counter');write('later','bad')", 'once'), (200, FINAL)])
+        a = self.journal_fault('ToolOutcome', phase)
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'send', 'review bash')
+        self.kill_at_append(a, 'allow')
+        self.assertEqual(counter.read_bytes(), b'x')
+        prefix = file.read_bytes()
+        known = phase == 'full'
+        self.assertEqual(prefix.endswith(b'\n'), known)
+        self.assertEqual(json.loads(prefix.splitlines()[-1])['ToolOutcome']['status'], 'Completed')
+        repair = self.journal_fault('Returned', 'full')
+        self.kill_at_append(repair, 'open A')
+        midway = file.read_bytes()
+        self.assertTrue(midway.startswith(prefix[:prefix.rfind(b'\n')+1]))
+        self.assertIn('Returned', self.events(file)[-1])
+        self.assertNotIn(b'TurnEnded', midway)
+        first = self.actor()
+        self.check_actor(first, 'open A', 'ok')
+        saved = file.read_bytes()
+        self.assertTrue(saved.startswith(midway))
+        first.kill()
+        first.wait(timeout=3)
+        second = self.actor()
+        self.check_actor(second, 'open A', 'ok')
+        self.assertEqual(saved, file.read_bytes())
+        self.counts(1)
+        rows = self.events(file)
+        self.assertEqual(sum('TurnEnded' in e for e in rows), 1)
+        self.assertEqual(sum('ToolOutcome' in e for e in rows), int(known))
+        result, = [r['Returned'] for r in rows if 'Returned' in r]
+        self.assertFalse(result['ok'])
+        self.assertIn('Completed' if known else 'Completion unknown', result['output'])
+        self.assertIn('script', result['output'].lower())
+        self.check_actor(second, 'send', 'done')
+        self.counts(2)
+        output, = [r for r in self.requests[-1][1]['input'] if r.get('type') == 'function_call_output']
+        self.assertEqual((output['call_id'], output['output']), ('once', result['output']))
+        self.assertEqual(counter.read_bytes(), b'x')
+        self.assertFalse((self.root/'later').exists())
+        self.assertEqual(sum('TurnEnded' in e for e in self.events(file)), 2)
+
+    def test_repair_torn_outcome(self):
+        self.crash_outcome('torn')
+
+    def test_repair_committed_outcome(self):
+        self.crash_outcome('full')
+
     def test_control_holder_death_during_command(self):
         file = self.session('A')
         code = "bash('echo $$ > alive; exec sleep 15')"

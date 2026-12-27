@@ -639,6 +639,31 @@ class HTTPS(unittest.TestCase):
         actor.stdin.flush()
         self.assertEqual(actor.wait(timeout=6), 0)
 
+    def test_context_interrupted_publication(self):
+        path = self.history(8)
+        self.serve([(200, FINAL)])
+        for action in ('apply', 'restore'):
+            for phase in ('torn', 'full'):
+                prefix = path.read_bytes()
+                actor = self.case.journal_fault('Checkpoint', phase)
+                self.case.check_actor(actor, 'open long', 'ok')
+                self.case.check_actor(actor, 'preview', 'Wire:')
+                self.case.kill_at_append(actor, action)
+                actual = path.read_bytes()
+                self.assertTrue(actual.startswith(prefix))
+                self.assertEqual(actual.endswith(b'\n'), phase == 'full')
+                self.assertIn('Checkpoint', json.loads(actual[len(prefix):]))
+                for _ in range(2):
+                    actor = self.reopen()
+                    self.assertTrue(path.read_bytes() == (prefix if phase == 'torn' else actual))
+                    self.assertEqual(self.connections, 0)
+                    self.finish_actor(actor)
+        self.assertEqual(path.read_bytes().count(b'"Checkpoint"'), 2)
+        actor = self.reopen()
+        self.case.check_actor(actor, 'send', 'done')
+        self.assertNotIn(b'context_omission', self.requests[-1][1])
+        self.finish_actor(actor)
+
     def test_context_manual(self):
         path = self.history(8)
         prefix = path.read_bytes()

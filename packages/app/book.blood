@@ -166,11 +166,16 @@ priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: b
     } else { .None }
     b.wrap(rail, rail, if script is .Some(_) { "SCRIPT" } else { "ARGUMENTS" }, .CallLabel)
     b.peek(script ?? call.args.clone(), .CallCode)
+    let uncertain_write = false
     for step in call.steps {
         let detail = step.detail.replace("\n", "\\n").replace("\r", "\\r")
         let timing = if b.opened && step.status != .Requested && step.status != .Unknown { " ${step.elapsed_ms}ms" } else { "" }
         let effects = if b.opened && step.tool == "bash" { " (effects unknown)" } else { "" }
         b.wrap(rail, b.inset(), "STEP ${step.tool} $detail [${step.status.label()}$timing]$effects", .Step)
+        if step.status == .Unknown && (step.tool == "write" || step.tool == "edit") { uncertain_write = true }
+    }
+    if uncertain_write {
+        b.wrap(rail, b.inset(), "Inspect the file and any hidden .magi-recover- copy before continuing.", .CallHint)
     }
     if call.result is .Some(done) {
         let body = if done.ok { Ink.Output } else { Ink.Failure }

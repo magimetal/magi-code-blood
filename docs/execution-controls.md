@@ -45,6 +45,30 @@ repairs a torn tail and closes interrupted calls. No PID-based takeover or lock 
 The lock protects cooperative appends, not arbitrary changes to the storage root, rollback
 or power loss. Killing the parent need not terminate shell descendants or undo effects.
 
+### Reopen an interrupted session
+
+Back up the private store with all writers stopped before changing versions.
+Reopen with a compatible reader. Older readers may reject checkpoint events even
+after restoring the original provider view: restoration appends another checkpoint,
+not an old-format export. Keep the original intact. Do not strip unknown lines.
+
+The app checks the committed JSONL, session ID, absolute project path and single
+opening record before trimming an unterminated tail. A malformed committed line
+or conflicting header blocks opening. If a save fails while running, keep the app
+open and use `/save` after correcting the storage problem. It checks the prefix and
+retries storage only. Pending memory does not survive process death.
+
+An intent alone cannot prove completion. A newline-terminated host outcome stays
+recorded even when the script result is missing. Reopening adds only missing
+results and the interrupted turn ending. It never repeats the action. Check the
+workspace before submitting another turn. The next request includes a failed
+script result with the recorded step statuses, not local recovery copies.
+
+Process termination tests on macOS APFS stopped at the outcome newline and during
+repair, compaction and restoration. Normal journal appends still use write and
+checked close, with no additional sync calls. These tests do not establish
+power-loss durability or protection against valid-looking forged records.
+
 The tools package uses the pinned `std.os.Libc` grant for directory traversal via
 `openat` with `o_directory()` and `o_nofollow()`. It checks directory identities and
 uses `Fs.stat_fd` before reading or truncating an existing file. Creation requires
