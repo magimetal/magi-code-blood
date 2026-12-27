@@ -69,6 +69,14 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     }
     row.push(" offset:${s.review_offset()} cursor:${s.input.caret()} estimate:$estimate unavailable:${status.contains("context ?")}")
     row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()}")
+    if s.scene.state.id.starts_with("zz-recovery") {
+        for line in s.scene.book.rows {
+            if line.ink == .Step && line.text.contains("[Completed]") { row.push(" known:true") }
+            if line.ink == .Step && line.text.contains("[Unknown]") { row.push(" unknown:true") }
+            if line.ink == .Failure && line.text.contains("Script result missing") { row.push(" missing:true") }
+            if line.ink == .CallHint && line.text.contains(".magi-recover-") { row.push(" hint:true") }
+        }
+    }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
     if s.input.text() == "from-B" { let _ = release.try_send(true) }
 }

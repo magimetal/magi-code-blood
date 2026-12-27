@@ -7,6 +7,7 @@ import subprocess
 import select
 import resource
 import signal
+import socket
 import shlex
 import shutil
 import tempfile
@@ -103,8 +104,9 @@ class Integrity(unittest.TestCase):
     def events(self, name='session.jsonl'):
         return [json.loads(line) for line in (self.root / name).read_text().splitlines()]
 
-    def actor(self, expected='ok supervised 100', program=EXE):
+    def actor(self, expected='ok supervised 100', program=EXE, pass_fds=()):
         proc = subprocess.Popen([program, 'control', program], cwd=self.root, env=self.env,
+                                pass_fds=pass_fds,
                                 stderr=subprocess.PIPE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def close():
             if proc.poll() is None:
@@ -177,6 +179,125 @@ class Integrity(unittest.TestCase):
     def test_regression_failed_outcome(self):
         self.outcome_history('outcome-empty', "edit('source','absent','b')", 'Failed', 'a', 'a')
 
+    def write_fault(self, mode):
+        lib = self.root/'barrier.dylib'
+        subprocess.run(['cc', '-dynamiclib', 'tests/write-barrier.c', '-o', lib], check=True, timeout=15)
+        self.env.update(DYLD_INSERT_LIBRARIES=str(lib), INTEGRITY_WRITE=mode)
+
+    def interrupt_write(self, original):
+        target = self.root/'source'
+        if original is not None:
+            target.write_bytes(original)
+        self.write_fault('pause')
+        cmd = [EXE, 'script', EXE, "write('source','requested')"]
+        with subprocess.Popen(cmd, env=self.env, cwd=self.root, stdin=subprocess.DEVNULL) as proc:
+            try:
+                self.until(lambda: os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)[0] == proc.pid)
+                self.assertEqual(target.read_bytes(), b'requ' + (original or b'')[4:])
+                self.assertNotEqual(target.read_bytes(), b'requested')
+            finally:
+                proc.kill()
+                self.assertEqual(proc.wait(timeout=3), -signal.SIGKILL)
+        self.env.pop('DYLD_INSERT_LIBRARIES')
+        # Restart without the writer's address space. Never write back into source.
+        result = subprocess.run(['/usr/bin/stat', '-f', '%d-%i', target], env=self.env,
+                                capture_output=True, check=True, timeout=3)
+        identity = result.stdout.decode().strip()
+        copies = list(self.root.glob('.magi-recover-' + identity + '-*'))
+        self.assertEqual(len(copies), 1, 'partial file with no recovery record')
+        copy = copies[0]
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        kind = 'create' if original is None else 'replace'
+        self.assertIn(f'-{kind}-{len(original or b"")}-9-', copy.name)
+        self.assertEqual(subprocess.check_output(['/bin/cat', copy], env=self.env, timeout=3), original or b'')
+        self.assertEqual(copy.read_bytes(), original or b'')
+        target.rename(self.root/'partial')
+        target.write_text('newer work')
+        self.assertNotEqual(identity, f'{target.stat().st_dev}-{target.stat().st_ino}')
+        self.assertEqual(target.read_text(), 'newer work')
+
+    def test_killed_replace(self):
+        self.interrupt_write(b'unsaved work\xff')
+
+    def staged_exit(self, move_directory=False, replacing=False):
+        project, journal = self.project()
+        directory = project/'work'
+        directory.mkdir()
+        target = directory/'source'
+        original = b'original' if replacing else b''
+        if replacing:
+            target.write_bytes(original)
+        self.serve([self.operation("try{write('work/source','requested')}catch(e){write('later','bad')}")])
+        self.write_fault('stage')
+        self.env.pop('INTEGRITY_WRITE')  # Gate close only; never inject a partial write.
+        parent, child = socket.socketpair()
+        with parent, child:
+            parent.settimeout(5)
+            self.env['INTEGRITY_STAGE_FD'] = str(child.fileno())
+            actor = self.actor(pass_fds=(child.fileno(),))
+            self.env.pop('INTEGRITY_STAGE_FD')
+            self.env.pop('DYLD_INSERT_LIBRARIES')
+            self.check_actor(actor, 'open A', 'ok')
+            self.check_actor(actor, 'send', 'review write')
+            self.check_actor(actor, 'start', 'sent')
+            self.assertEqual(parent.recv(1), b'S')
+            self.assertEqual(target.read_bytes(), original)
+            staged, = directory.glob('.magi-recover-*')
+            if move_directory:
+                # Keep target metadata unchanged but make final lstat fail with ENOENT.
+                directory = directory.rename(project/'moved')
+                target, staged = directory/target.name, directory/staged.name
+            else:
+                self.check_actor(actor, 'stop-ack', 'stopped')
+            parent.sendall(b'R')
+            self.check_actor(actor, 'wait', 'cancelled' if replacing else 'Write completion unknown')
+        actor.stdin.write('quit\n')
+        actor.stdin.flush()
+        self.assertEqual(actor.wait(timeout=5), 0)
+        self.check_actor(self.actor(), 'open A', 'ok')
+        outcomes = [r['ToolOutcome']['status'] for r in self.events(journal) if 'ToolOutcome' in r]
+        self.assertEqual(outcomes, ['Cancelled' if replacing else 'Unknown'])
+        self.counts(1)
+        self.assertFalse((project/'later').exists())
+        if replacing:
+            self.assertEqual(target.read_bytes(), original)
+            self.assertFalse(staged.exists())
+            return
+        self.assertEqual(list(directory.glob('.magi-recover-*')), [staged])
+        stats = subprocess.check_output(['/usr/bin/stat', '-f', '%d-%i %Lp %z', target, staged],
+                                        text=True, timeout=3, env=self.env).splitlines()
+        identity, _, size = stats[0].split()
+        self.assertEqual(size, '0')
+        self.assertEqual(stats[1].split()[1:], ['600', '0'])
+        self.assertTrue(staged.name.startswith(f'.magi-recover-{identity}-create-0-9-'))
+
+    def test_create_stop_after_staging(self):
+        self.staged_exit()
+
+    def test_create_validation_error_after_staging(self):
+        self.staged_exit(move_directory=True)
+
+    def test_regression_stop_untouched_replacement(self):
+        self.staged_exit(replacing=True)
+
+    def test_create_success_cleanup(self):
+        self.run_fixture(code="write('source','requested')")
+        self.assertEqual((self.root/'source').read_bytes(), b'requested')
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events() if 'ToolOutcome' in r], ['Completed'])
+
+    def test_killed_create(self):
+        self.interrupt_write(None)
+
+    def test_injected_no_space(self):
+        self.write_fault('space')
+        target = self.root/'source'
+        target.write_bytes(b'unsaved work')
+        self.run_fixture(code="try{write('source','requested')}catch(e){return String(e)}")
+        self.assertIn('original bytes restored', str(self.events()))
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+        self.assertEqual(target.read_bytes(), b'unsaved work')
+
     def test_regression_partial_replace(self):
         target = self.root/'source'
         target.write_text('original')
@@ -196,13 +317,55 @@ class Integrity(unittest.TestCase):
         self.assertEqual(target.read_text(), 'replace')
         self.assertIn('original bytes restored', str(self.events()))
 
-    def test_regression_failed_rollback(self):
+    def test_regression_short_recovery_copy(self):
         target = self.root/'source'
         target.write_bytes(b'a'*16384)
         self.run_fixture(code="try{write('source','x'.repeat(32768))}catch(e){return String(e)}", file_limit=8192)
+        self.assertEqual(target.read_bytes(), b'a'*16384)
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events() if 'ToolOutcome' in r], ['Failed'])
+
+    def test_regression_failed_rollback(self):
+        self.write_fault('persistent')
+        target = self.root/'source'
+        target.write_bytes(b'a'*16384)
+        self.run_fixture(code="try{write('source','requested')}catch(e){write('source','requested')}")
+        copy, = self.root.glob('.magi-recover-*')
+        self.assertEqual(copy.read_bytes(), b'a'*16384)
+        self.assertEqual(target.read_bytes(), b'requ' + b'a'*16380)
         self.assertIn('completion unknown', str(self.events()))
         outcome, = [r['ToolOutcome'] for r in self.events() if 'ToolOutcome' in r]
         self.assertIn('Unknown', str(outcome['status']))
+
+    def test_regression_intervening_edit(self):
+        self.write_fault('edit')
+        target = self.root/'source'
+        target.write_bytes(b'unsaved work')
+        self.run_fixture(code="try{write('source','requested')}catch(e){return String(e)}")
+        self.assertEqual(target.read_bytes(), b'newer work!!')
+        copy, = self.root.glob('.magi-recover-*')
+        self.assertEqual(copy.read_bytes(), b'unsaved work')
+        self.assertNotIn('unsaved work', str(self.events()))
+        self.assertIn('Unknown', str(self.events()))
+
+    def test_regression_recovery_boundary(self):
+        target = self.root/'source'
+        target.write_bytes(b'x' * (16*1024*1024))
+        subprocess.run(['/usr/bin/xattr', '-w', 'org.example.fixture', 'test', target], check=True, timeout=3)
+        self.run_fixture(code="write('source','ok')")
+        self.assertEqual(target.read_bytes(), b'ok')
+        attr = subprocess.check_output(['/usr/bin/xattr', '-p', 'org.example.fixture', target], timeout=3)
+        self.assertEqual(attr.strip(), b'test')
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
+
+    def test_regression_over_boundary(self):
+        target = self.root/'source'
+        body = b'x' * (16*1024*1024+1)
+        target.write_bytes(body)
+        self.run_fixture(code="try{write('source','no')}catch(e){return String(e)}")
+        self.assertTrue(target.read_bytes() == body)
+        self.assertIn('Refused', str(self.events()))
+        self.assertFalse(list(self.root.glob('.magi-recover-*')))
 
     def test_regression_bound_binary_replacement(self):
         target = self.root/'source'
@@ -758,6 +921,36 @@ class Integrity(unittest.TestCase):
         for folder in (old, project):
             self.assertFalse((folder/'never').exists())
 
+    def test_isolation_partial_exit(self):
+        project, _ = self.project()
+        stat = project.stat()
+        identity = f'{stat.st_dev}:0:{stat.st_ino}:{project}'
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8192, 8192))
+
+        for leaf in ('replace', 'create'):
+            target = project/leaf
+            before = b'unsaved work' if leaf == 'replace' else b''
+            if before:
+                target.write_bytes(before)
+            job = dict(name='write', args=json.dumps([leaf, 'x'*32768]), identity=identity)
+            with subprocess.Popen([EXE, '--magi-seatbelt', identity], cwd=project, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=limit) as child:
+                try:
+                    child.stdin.write((json.dumps(job)+'\n').encode())
+                    child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                    self.assertIn(json.loads(child.stdout.readline())['access'], ['Modify', 'Create'])
+                    child.communicate(b'"Dispatch"\n', timeout=5)
+                    self.assertEqual(child.returncode, -signal.SIGXFSZ)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertTrue(target.read_bytes() == b'x'*8192)
+            record, = project.glob(f'.magi-recover-{stat.st_dev}-{target.stat().st_ino}-{leaf}-*')
+            self.assertEqual(subprocess.check_output(['/bin/cat', record], timeout=3), before)
+
     def test_review_private_frames(self):
         project, _ = self.project()
         stat = project.stat()
@@ -835,16 +1028,22 @@ class Integrity(unittest.TestCase):
                   ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused'),
                   ('fixture-disconnect', 'Unknown'), ('fixture-invalid-answer', 'Unknown'),
                   ('fixture-extra-answer', 'Unknown')]
-        turns = [item for n in range(len(faults)+1) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
+        turns = []
+        for n, (_, status) in enumerate(faults + [('', 'Completed')]):
+            turns.append(self.operation("write('target','ok')", str(n)))
+            if status != 'Unknown':
+                turns.append((200, FINAL))
         a, project, file = self.isolated(turns)
         self.check_actor(a, 'set session full', 'ok full')
+        lost = []
         for marker, status in faults:
             (project/marker).touch()
-            self.check_actor(a, 'send', 'done')
+            self.check_actor(a, 'send', 'Write completion unknown' if status == 'Unknown' else 'done')
             (project/marker).unlink()
             target = project/'target'
             if status == 'Unknown':
                 self.assertEqual(target.read_bytes(), b'ok')
+                self.assertFalse(list(project.glob('.magi-recover-*')))
                 target.unlink()
             else:
                 self.assertFalse(target.exists())
@@ -854,8 +1053,19 @@ class Integrity(unittest.TestCase):
             self.assertEqual([(e['call_id'], 1) for e in steps],
                              [(e['call_id'], e['ordinal']) for e in outcomes])
             self.assertEqual(outcomes[-1]['status'], status, marker)
+            if status == 'Unknown':
+                lost.append((len(self.requests), outcomes[-1]['call_id']))
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'target').read_text(), 'ok')
+        self.counts(13)  # Eight submissions; no follow-up request for three unknown writes.
+        for index, key in lost:
+            items = self.requests[index][1]['input']  # First request after explicit send.
+            output, = [r['output'] for r in items if r.get('type') == 'function_call_output'
+                       and r.get('call_id') == key]
+            self.assertIn('Write completion unknown', output)
+            self.assertNotIn('hidden recovery copy', output)
+            self.assertNotIn('.magi-recover-', output)
+            self.assertIn('Do not retry automatically.', output)
         self.assertNotIn('synthetic diagnostic', str(self.requests))
 
     def lifecycle(self, action, status):
@@ -1214,6 +1424,101 @@ class Integrity(unittest.TestCase):
         self.check_actor(a, 'send', 'done')
         self.assertEqual(victim.read_text(), '{}')
         self.assertEqual((self.root/'local').read_text(), 'ok')
+
+    def journal_fault(self, event, phase):
+        lib = self.root/'journal.dylib'
+        if not lib.exists():
+            subprocess.run(['cc', '-dynamiclib', 'tests/journal-barrier.c', '-o', lib], check=True, timeout=15)
+        self.env.update(DYLD_INSERT_LIBRARIES=str(lib), INTEGRITY_EVENT='{"'+event+'":', INTEGRITY_PHASE=phase)
+        try:
+            return self.actor()
+        finally:
+            self.env.pop('DYLD_INSERT_LIBRARIES')
+
+    def kill_at_append(self, actor, message):
+        actor.stdin.write(message+'\n')
+        actor.stdin.flush()
+        def paused():
+            pid, status = os.waitpid(actor.pid, os.WNOHANG | os.WUNTRACED)
+            return pid == actor.pid and os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+        self.until(paused)
+        actor.kill()
+        self.assertEqual(actor.wait(timeout=3), -signal.SIGKILL)
+
+    def test_repair_mismatched_header(self):
+        self.serve([])
+        actor = self.actor()
+        file = self.session('A')
+        header = file.read_bytes()
+        for prefix in (header.replace(b'"A"', b'"B"'), header*2, header+b'bad\n',
+                       header.replace(str(self.root).encode(), b'relative'), b''):
+            data = prefix + b'{\xf0'
+            file.write_bytes(data)
+            self.check_actor(actor, 'open A', 'busy')
+            self.assertEqual(file.read_bytes(), data)
+        self.counts(0)
+
+    def test_repair_failed_intent(self):
+        file = self.session('A')
+        code = "try{write('first','x')}catch(e){};bash('printf x >> counter')"
+        self.serve([self.operation(code)])
+        a = self.journal_fault('ToolStep', 'fail')
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'set session full', 'ok full')
+        self.check_actor(a, 'send', 'unsaved')
+        self.assertFalse((self.root/'first').exists() or (self.root/'counter').exists())
+        self.assertNotIn(b'ToolStep', file.read_bytes())
+        self.counts(1)
+
+    def crash_outcome(self, phase):
+        file = self.session('A')
+        counter = self.root/'counter'
+        self.serve([self.operation("bash('printf x >> counter');write('later','bad')", 'once'), (200, FINAL)])
+        a = self.journal_fault('ToolOutcome', phase)
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'send', 'review bash')
+        self.kill_at_append(a, 'allow')
+        self.assertEqual(counter.read_bytes(), b'x')
+        prefix = file.read_bytes()
+        known = phase == 'full'
+        self.assertEqual(prefix.endswith(b'\n'), known)
+        self.assertEqual(json.loads(prefix.splitlines()[-1])['ToolOutcome']['status'], 'Completed')
+        repair = self.journal_fault('Returned', 'full')
+        self.kill_at_append(repair, 'open A')
+        midway = file.read_bytes()
+        self.assertTrue(midway.startswith(prefix[:prefix.rfind(b'\n')+1]))
+        self.assertIn('Returned', self.events(file)[-1])
+        self.assertNotIn(b'TurnEnded', midway)
+        first = self.actor()
+        self.check_actor(first, 'open A', 'ok')
+        saved = file.read_bytes()
+        self.assertTrue(saved.startswith(midway))
+        first.kill()
+        first.wait(timeout=3)
+        second = self.actor()
+        self.check_actor(second, 'open A', 'ok')
+        self.assertEqual(saved, file.read_bytes())
+        self.counts(1)
+        rows = self.events(file)
+        self.assertEqual(sum('TurnEnded' in e for e in rows), 1)
+        self.assertEqual(sum('ToolOutcome' in e for e in rows), int(known))
+        result, = [r['Returned'] for r in rows if 'Returned' in r]
+        self.assertFalse(result['ok'])
+        self.assertIn('Completed' if known else 'Completion unknown', result['output'])
+        self.assertIn('script', result['output'].lower())
+        self.check_actor(second, 'send', 'done')
+        self.counts(2)
+        output, = [r for r in self.requests[-1][1]['input'] if r.get('type') == 'function_call_output']
+        self.assertEqual((output['call_id'], output['output']), ('once', result['output']))
+        self.assertEqual(counter.read_bytes(), b'x')
+        self.assertFalse((self.root/'later').exists())
+        self.assertEqual(sum('TurnEnded' in e for e in self.events(file)), 2)
+
+    def test_repair_torn_outcome(self):
+        self.crash_outcome('torn')
+
+    def test_repair_committed_outcome(self):
+        self.crash_outcome('full')
 
     def test_control_holder_death_during_command(self):
         file = self.session('A')

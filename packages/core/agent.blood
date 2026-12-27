@@ -33,7 +33,7 @@ pub shareable service Journal {
 }
 
 /// There may have been side effects even when the result is missing.
-pub const INTERRUPTED: str = "Interrupted. Completion unknown; check for changes before repeating."
+pub const INTERRUPTED: str = "Script interrupted. Completion unknown; check for changes before repeating."
 
 
 priv fn record(mut history: Vec<Event>, mut pending: Vec<Event>, move event: Event, out: std.sync.Sink<Signal>) needs { Journal } fails { SaveError } {
@@ -52,10 +52,34 @@ pub fn publish_view(mut history: Vec<Event>, mut pending: Vec<Event>, point: Che
 
 /// Results for calls that have none. Providers refuse a history with an unanswered call.
 pub fn unanswered(history: [Event]) -> Vec<Event> {
-    missing(history, INTERRUPTED)
+    missing(history, .None)
 }
 
-priv fn missing(history: [Event], message: str) -> Vec<Event> {
+// Only recorded host statuses are known. Never invent a script result or
+// reconstruct its output from file contents, arguments or local review data.
+priv fn interruption(history: [Event], id: str) -> str {
+    let steps: Vec<Status> = []
+    for event in history {
+        match event {
+            .Called { id: key, .. } if key == id => steps.clear()
+            .ToolStep { call_id, .. } if call_id == id => steps.push(.Unknown)
+            .ToolOutcome { call_id, ordinal, status, .. } if call_id == id && ordinal > 0 && ordinal <= steps.len() => {
+                steps[ordinal - 1] = status
+            }
+            _ => {}
+        }
+    }
+    if steps.is_empty() { return INTERRUPTED }
+    let note = "Script result missing."
+    for i in 0..steps.len() {
+        let label = if steps[i] == .Unknown { "Completion unknown" } else { steps[i].label() }
+        note.push(" Host ${i + 1}: $label.")
+    }
+    note.push(" Check for changes before repeating.")
+    note
+}
+
+priv fn missing(history: [Event], message: Option<str>) -> Vec<Event> {
     let open: Vec<str> = []
     for event in history {
         match event {
@@ -65,7 +89,10 @@ priv fn missing(history: [Event], message: str) -> Vec<Event> {
         }
     }
     let out: Vec<Event> = []
-    for id in move open { out.push(.Returned { id, output: message.clone(), ok: false }) }
+    for id in move open {
+        let output = if message is .Some(text) { text.clone() } else { interruption(history, id) }
+        out.push(.Returned { id, output, ok: false })
+    }
     out
 }
 
@@ -88,7 +115,7 @@ pub fn run_metered(mut history: Vec<Event>, mut pending: Vec<Event>, prompt: str
     let end = steps(mut history, mut pending, prompt, cancel, out, mut meter)?
     if meter.expired(std.sys.Clock.now()) { end = .Failed { message: meter.reason.clone() } }
     if end != .Done {
-        for event in move missing(history, "Not started.") { record(mut history, mut pending, move event, out)? }
+        for event in move missing(history, .Some("Not started.")) { record(mut history, mut pending, move event, out)? }
     }
     record(mut history, mut pending, .TurnEnded { end: end.clone() }, out)?
     end

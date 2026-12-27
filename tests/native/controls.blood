@@ -91,6 +91,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "deny" { stage.control(engine, .Deny, last) }
             else if msg == "remember" { stage.control(engine, .Remember, last) }
             else if msg == "revoke" { engine.send(.Revoke) }
+            else if msg == "stop-ack" { engine.send(.Stop); report("stopped")?; pending = ""; continue }
             else if msg == "stop" { engine.send(.Stop); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
             else if msg == "wait" {}
