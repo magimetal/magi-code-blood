@@ -1,7 +1,7 @@
 namespace integrity
 
 priv layer AllowFixture: magi.tools.Approval {
-    fn ask(p: magi.core.Proposal, _until: Option<u64>, _cancel: std.tasks.CancelToken) -> magi.core.Decision {
+    fn ask(p: magi.core.Proposal, _until: Option<u64>, _cancel: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision {
         match p.operation { "write" | "edit" | "bash" => .Once, _ => .Deny }
     }
     fn compared() {}

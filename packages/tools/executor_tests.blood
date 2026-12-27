@@ -1,7 +1,7 @@
 namespace magi.tools
 
 priv layer Current: Approval {
-    fn ask(_p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken) -> magi.core.Decision { .Deny }
+    fn ask(_p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision { .Deny }
     fn compared() {}
     fn interruption() -> Option<magi.core.Status> { .None }
 }
@@ -59,7 +59,7 @@ test "isolated attempts never dispatch Direct, unavailable, cancelled or duplica
 }
 
 priv layer Delayed(ms: u64): Approval needs { std.sys.Clock, std.sys.Clock.TestControl } {
-    fn ask(_p: magi.core.Proposal, until: Option<u64>, _token: std.tasks.CancelToken) -> magi.core.Decision {
+    fn ask(_p: magi.core.Proposal, until: Option<u64>, _token: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision {
         std.sys.Clock.TestControl.advance(std.time.millis(ms.to_i64()))
         if ms > 60_000 { assert !magi.core.due(until, std.sys.Clock.now()) }
         .Once

@@ -1,7 +1,7 @@
 namespace magi.tools
 
 pub shareable service Approval {
-    fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken) -> magi.core.Decision;
+    fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken, mut committed: Option<u64>) -> magi.core.Decision;
     fn compared();
     fn interruption() -> Option<magi.core.Status>;
 }
@@ -176,8 +176,11 @@ priv fn decide(rule: magi.core.Rule, proposal: magi.core.Proposal,
     let start = std.sys.Clock.now()
     if m.expired(start) { return .TimedOut }
     let until = m.review_until(start)
-    let decision = Approval.ask(proposal, until, cancel)
-    let now = std.sys.Clock.now()
+    // Publication and dismissal can block after a Remember decision. Check
+    // that decision at its gate commit, not at a later signal delivery.
+    let committed: Option<u64> = .None
+    let decision = Approval.ask(proposal, until, cancel, mut committed)
+    let now = committed ?? std.sys.Clock.now()
     if until != m.deadline && magi.core.due(until, now) {
         m.stop(.Approval, now.saturating_sub(start) / 1_000_000)
         return .TimedOut

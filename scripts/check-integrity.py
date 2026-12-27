@@ -1683,6 +1683,46 @@ class Integrity(unittest.TestCase):
             if a.poll() is None:
                 a.kill()
 
+    def test_control_grant_expired_remember(self):
+        journal = self.session('A')
+        (self.root/'kept').write_text('public')
+        (self.root/'private').write_text('UNGRANTED_CONTENT')
+        released = self.root/'released'
+        released.touch()  # First establish a different, timely grant.
+        self.env['FIXTURE_PHASE'] = 'approved'
+        self.serve([self.operation("return read('kept')", 'first'), (200, FINAL),
+                    self.operation("return read('private')", 'late'),
+                    self.operation("read('kept'); return read('private')", 'again'), (200, FINAL),
+                    self.operation("return read('kept')", 'revoked'), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'set session askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'done')
+        check(a, 'grant-count', 'grants 1')
+        released.unlink()
+        check(a, 'set session 7 500', 'ok')
+        check(a, 'send', 'review read')
+        a.stdin.write('remember\n')
+        a.stdin.flush()
+        self.until(lambda: (self.root/'held').exists())
+        time.sleep(.6)
+        released.touch()
+        check(a, None, 'Budget: Approval ms limit 500')
+        grants = check(a, 'grant-count', 'grants ')
+        next_reply = check(a, 'send', '')
+        if next_reply.startswith('review read'):
+            check(a, 'deny', 'done')
+        outcomes = [e['ToolOutcome']['status'] for e in self.events(journal) if 'ToolOutcome' in e]
+        leaked = 'UNGRANTED_CONTENT' in str(self.requests) or 'UNGRANTED_CONTENT' in journal.read_text()
+        self.assertEqual((grants, next_reply.startswith('review read'), leaked, outcomes),
+                         ('grants 1', True, False, ['Completed', 'TimedOut', 'Completed', 'Denied']))
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review read')
+        check(a, 'deny', 'done')
+        self.counts(7)
+
     def test_control_grants(self):
         (self.root/'one').write_text('ok')
         (self.root/'two').write_text('other')
