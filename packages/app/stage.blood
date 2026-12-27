@@ -25,6 +25,7 @@ pub struct SettingsPanel {
     priv preview: magi.core.Controls = magi.core.Controls {}
     priv index: u64 = 0
     priv scope: magi.core.Scope = .Session
+    priv epoch: u64 = 0
     priv confirm: bool = false
     priv resetting: bool = false
     priv selection: str = ""
@@ -103,12 +104,23 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         .Signal { signal: .Grants { list } } => s.settings.grants = list.clone()
         .Signal { signal: .ControlsChanged { controls, error, ack } } => {
             s.scene.mode = mode(controls)
+            let keep = !ack && s.scene.picking == .Settings && s.settings.section != .Skills && s.settings.edited()
             s.settings.active = controls.clone()
             if ack {
                 s.settings.saving = false
                 s.settings.error = error.clone()
-                if error.is_empty() { s.scene.picking = .Nothing }
+                if error.is_empty() {
+                    s.scene.picking = .Nothing
+                    if s.settings.section == .Permissions {
+                        let duration = match s.settings.scope { .Session => "this session", .Workspace => "this project", _ => "all projects" }
+                        s.scene.state.receive(.Problem { text: "Permissions saved for $duration. Effective: ${mode(controls)}." })
+                    }
+                }
                 else if s.scene.picking != .Settings { s.scene.state.receive(.Problem { text: error.clone() }) }
+            } else if keep {
+                s.settings.epoch += 1
+                s.settings.confirm = false
+                s.settings.error = "Settings changed. Discard edits or cancel before retrying."
             } else if s.scene.picking == .Settings && s.settings.section != .Skills {
                 s.settings.open(s.scene.section, s.scene.profile)
             }
@@ -156,6 +168,10 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             ui.tokens.KEY_LEFT => .Inherit
             ui.tokens.KEY_RIGHT => .Change
             's' if ctrl || (mods & ui.tokens.MOD_SUPER) != 0 => .Apply
+            'w' if ctrl => .Project
+            'u' if ctrl => .Session
+            'k' if ctrl => .Discard
+            'y' if ctrl => .Confirm
             'r' if ctrl => .Reset
             'l' if ctrl => .Scope
             'p' if ctrl => .Preset
@@ -287,12 +303,13 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         s.control(engine, action, id)
         return .Stay
     }
-    if code == ',' && (mods & ui.tokens.MOD_CTRL) != 0 {
+    if code == ',' && (mods & ui.tokens.MOD_CTRL) != 0 && s.scene.picking != .Settings {
         s.scene.picking = .Settings
         s.settings.open(.Skills, "")
         return .Stay
     }
     if s.scene.picking == .Settings {
+        if repeat && (code == 's' || code == 'w' || code == 'u' || code == 'y' || code == 'k') { return .Stay }
         s.press_settings(engine, code, mods)
         return .Stay
     }

@@ -43,7 +43,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
                 presented(s.stage)
             },
             { mut s, move beat =>
-                if beat is .Click { action, id } { s.stage.control(engine, action, id) }
+                if beat is .Click { action, id } { s.stage.click(engine, action, id) }
                 else { s.stage.hear(beat) }
                 s.stage.schedule(engine)
                 .Redraw

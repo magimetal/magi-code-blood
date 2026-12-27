@@ -205,8 +205,8 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                     v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
                         for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
                             // Pointer down belongs to one proposal, never a replacement at the same location.
-                            v.row_ix(d.stage.review_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-                                v.on_click(.Control { action: buttons[i].action, id: d.stage.review_id() })
+                            v.row_ix(d.stage.button_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                                v.on_click(.Control { action: buttons[i].action, id: d.stage.button_id() })
                                 v.text("t", buttons[i].label, label)
                             }
                             // A canceled click leaves this child focused. Intercept

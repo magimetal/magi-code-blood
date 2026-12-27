@@ -118,3 +118,64 @@ test "context shortcut opens scoped edits without applying pasted settings" {
     s.control(e, .Apply, 0)
     assert s.settings.saving && e.commands.try_recv() is .Ok(.Configure { scope: .Session, .. })
 }
+
+test "project and session shortcuts bind to visible preview and wait for acknowledgement" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+    c.session.set_rule(.Modify, .Deny)
+    c.workspace.execution = .Some(.Isolated)
+    s.hear(.Signal { signal: .ControlsChanged { controls: c.clone(), ack: false, error: "" } })
+    s.write("draft")
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.control(e, .Tab, 0)
+    for _ in 0..3 { s.control(e, .Preset, 0) }
+    let stale = s.button_id()
+    assert std.text.join(s.lines(80), " ").contains("/repo")
+    assert std.text.join(s.lines(80), " ").contains("stays Deny")
+    let _ = s.press(e, 'w', ui.tokens.MOD_CTRL, true)
+    s.control(e, .Change, 0)
+    let custom = s.settings.preview.clone()
+    s.control(e, .Scope, 0)
+    s.control(e, .Tab, 0)
+    assert s.settings.scope == .Session && s.settings.section == .Permissions && s.settings.preview == custom
+    s.control(e, .Discard, 0)
+    assert s.settings.preview == c
+    for _ in 0..3 { s.control(e, .Preset, 0) }
+    s.click(e, .Project, stale)
+    assert e.commands.try_recv().is_err()
+    s.click(e, .Project, s.button_id())
+    assert s.settings.active == c && s.settings.saving
+    let .Ok(.Configure { scope: .Workspace, draft, revision: 7, section: .Permissions }) = e.commands.try_recv() else { assert false; return }
+    assert draft.execution == .Some(.Isolated)
+    c.workspace = move draft
+    s.hear(.Signal { signal: .ControlsChanged { controls: c.clone(), error: "", ack: true } })
+    assert s.input.text() == "draft" && s.scene.picking == .Nothing
+    assert s.settings.active.rule(.Modify).0 == .Deny && s.settings.active.rule(.Create).0 == .Allow
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.control(e, .Tab, 0)
+    for _ in 0..3 { s.control(e, .Preset, 0) }
+    let _ = s.press(e, 'u', ui.tokens.MOD_CTRL)
+    assert e.commands.try_recv() is .Ok(.Configure { scope: .Session, section: .Permissions, .. })
+}
+
+test "reset shows inherited full access and repeated save cannot commit" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    for key in magi.core.accesses() {
+        s.settings.active.global.set_rule(key, magi.core.preset("full", key))
+        s.settings.active.workspace.set_rule(key, magi.core.preset("workspace", key))
+    }
+    s.scene.picking = .Settings
+    s.settings.open(.Permissions, "")
+    s.control(e, .Scope, 0)
+    s.control(e, .Reset, 0)
+    assert s.settings.preview.profile() == "full" && s.settings.active.profile() == "workspace"
+    for _ in 0..3 { let _ = s.press(e, 's', ui.tokens.MOD_CTRL) }
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL, true)
+    assert e.commands.try_recv().is_err()
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    assert e.commands.try_recv() is .Ok(.Configure { scope: .Workspace, .. })
+}

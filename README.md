@@ -69,6 +69,8 @@ MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood
 # Or: MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood-desktop
 ```
 
+In a trusted project, preview `/permissions workspace`. Check the project path and press Ctrl-W to allow project edits across restarts, Ctrl-U for this session only, or Esc to cancel. Commands still ask unless a higher rule overrides this choice. See [reset and overrides](docs/usage.md#permissions).
+
 Use `/settings` to review saved Global and Workspace choices. Session overrides expire when you leave. Full Access can remove prompts. The optional [macOS Isolated preview](docs/isolation.md) requires an executable and private state outside the project. It restricts individual operations, not the entire app. No child processes or network in the preview shell. If unavailable, it refuses rather than switching to Direct.
 
 To use Codex, type `/login`, sign in through the browser with your ChatGPT subscription, then send a task. Use `/quit` to leave. See [Security](SECURITY.md) for known limitations and how to report a vulnerability.

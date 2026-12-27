@@ -138,7 +138,7 @@ Open `/settings` to edit **Additional skill directories**. Enter adds a line. En
 
 ## Execution controls
 
-Use Tab in `/settings` to go from skill directories to Permissions, Budgets, Execution, Context and back. Ctrl-, opens settings without replacing a draft. Use `/permissions`, `/budgets`, `/execution` or `/context settings` to go directly there. Esc discards changes. Select scope before editing: Ctrl-L cycles Session (initial), Workspace and Global. Changing sections or scope discards unconfirmed field edits. Ctrl-S previews confirmation. Check scope, workspace and effective values, then press Ctrl-S again to apply. Desktop also accepts Command-S and clicks. Outside settings Ctrl-S still handles journal recovery or destination confirmation.
+Use Tab in `/settings` to move between Skills, Permissions, Budgets, Execution and Context. Ctrl-, opens settings without replacing your prompt. Ctrl-L cycles Session, Workspace (this project) and Global. Before changing section or scope, save custom edits or discard them with Ctrl-K. Esc cancels without changing your prompt. Ctrl-S previews a save. Check scope, project and effective values. Confirm permissions with Ctrl-Y, other controls with Ctrl-S again. Desktop also accepts Command-S and clicks.
 
 Each row shows selected override → effective value and source. Session overrides Workspace, then Global, then built-in defaults. Controls are independent. Left removes one override. Ctrl-R clears this section at this scope only. Review inherited access before confirming a reset. Session changes and grants expire on departure or restart; reopening the current ID keeps them. Global and explicitly trusted Workspace changes go only to application settings. Workspace keys include resolved path, device and file identity. Project files cannot grant permissions. A stale save fails. Reopen settings after restarting to retry. New turns and destination changes refresh saved preferences. A changed permission or execution policy rejects the first stale prompt: check /permissions and /execution, then /restore. Other windows’ budget edits apply next turn. Invalid or unreadable files block turns and saves: correct or restore settings first. Missing fields in legacy settings inherit defaults. Back up settings and journals before upgrading; older binaries do not understand new outcomes or coordinate writers.
 
@@ -151,6 +151,14 @@ Both apps start with Direct + Supervised unless your settings override it. Ordin
 Isolated requires a dedicated local project separate from the installed binary and application data. Full Access removes prompts, not OS restrictions. File tools stay in the project. Shell can write across it, read runtime files and inspect metadata. No network or fork: use builtins or `exec /bin/cat src`, not pipelines. HOME and TMPDIR point into the project. Unavailable means no operations, not Direct. See [limits and troubleshooting](isolation.md).
 
 ### Permissions
+
+In a project you trust, enter `/permissions workspace`. **Workspace** names a preset: allow ordinary project reads and edits, ask before shell commands, deny outside and protected files. Check the resolved project, then choose:
+
+- **Ctrl-W · Use for this project** saves the preset for this directory across restarts.
+- **Ctrl-U · This session** applies it until you leave the session.
+- **Esc** cancels the preview. Neither opening the project nor completing the command grants access.
+
+Session overrides still win. Look at the effective rule and source. To remove the saved project choice, open `/permissions`, press Ctrl-L for Workspace, then Ctrl-R. Check inherited rules (possibly Full Access), Ctrl-S, then Ctrl-Y. This does not change Direct or Isolated execution. Approved Direct commands run with your privileges and can bypass file rules.
 
 Use `/permissions <name>` or Ctrl-P to preview a preset. Custom starts with current values. Up/Down selects a rule, Right cycles values. `/permissions reset` previews removal. Elevated access shows `!` in status. Shell can bypass all file controls, even with just one approval.
 

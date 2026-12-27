@@ -5,7 +5,7 @@ pub enum Section { Skills, Permissions, Budgets, Execution, Context }
 
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
-pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop }
+pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop, Project, Session, Discard, Confirm }
 
 pub struct Button { pub action: Control, pub label: str }
 
@@ -55,6 +55,7 @@ priv fn SettingsPanel.set_profile(mut p: SettingsPanel, name: str) {
 }
 
 fn SettingsPanel.open(mut p: SettingsPanel, section: Section, profile: str) {
+    p.epoch += 1
     p.section = section
     p.scope = .Session
     p.index = 0
@@ -104,8 +105,48 @@ fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
     p.number = .Some("$raw$text")
 }
 
+fn SettingsPanel.edited(p: SettingsPanel) -> bool {
+    p.number.is_some() || (p.preview != p.active && (p.selection == "custom" || p.selection.is_empty()))
+}
+
+priv fn SettingsPanel.shortcut(p: SettingsPanel) -> bool {
+    p.section == .Permissions && p.selection == "workspace" && p.scope == .Session && !p.confirm
+}
+
+priv fn SettingsPanel.submit(mut p: SettingsPanel, engine: Engine) {
+    p.confirm = false
+    p.saving = true
+    engine.send(.Configure { scope: p.scope, draft: p.preview.at(p.scope).to_owned(), revision: p.preview.revision, section: p.section })
+}
+
 fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     if p.saving { return }
+    p.epoch += 1
+    if action == .Project || action == .Session {
+        if !p.shortcut() { return }
+        if p.active.identity.is_empty() { p.error = "Cannot verify project. Reopen settings."; return }
+        if action == .Project {
+            p.scope = .Workspace
+            p.preview = p.active.clone()
+            p.set_profile("workspace")
+        }
+        p.submit(engine)
+        return
+    }
+    if action == .Discard {
+        p.preview = p.active.clone()
+        p.number = .None
+        p.set_profile("")
+        return
+    }
+    if (action == .Tab || action == .Scope || action == .Preset) && p.edited() {
+        p.error = "Unsaved edits. Ctrl-K discards; Esc cancels."
+        return
+    }
+    if action == .Confirm {
+        if p.confirm && p.section == .Permissions { p.submit(engine) }
+        return
+    }
     p.error = ""
     if action != .Apply { p.confirm = false }
     if action == .Tab {
@@ -148,14 +189,13 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
             p.error = "Check target < trigger, local ceiling and reply + safety."
             return
         }
-        if !p.confirm {
+        if permissions {
+            p.confirm = true
+            p.error = "Confirm ${scope_label(p.scope)}: Ctrl-Y to apply"
+        } else if !p.confirm {
             p.confirm = true
             p.error = "Confirm ${scope_label(p.scope)}: Save again to apply"
-            return
-        }
-        p.confirm = false
-        p.saving = true
-        engine.send(.Configure { scope: p.scope, draft: move values, revision: p.preview.revision, section: p.section })
+        } else { p.submit(engine) }
         return
     }
     if action != .Change && action != .Inherit { return }
@@ -200,6 +240,18 @@ pub fn Stage.reviewing(s: Stage) -> bool { s.review.is_some() || s.scene.changes
 pub fn Stage.review_id(s: Stage) -> u64 { if s.review is .Some(r) { r.id } else { 0 } }
 
 pub fn Stage.grant_count(s: Stage) -> u64 { s.settings.grants.len() }
+
+/// Bind clicks to the displayed settings preview, including close/reopen cycles.
+pub fn Stage.button_id(s: Stage) -> u64 {
+    if !s.reviewing() && s.scene.picking == .Settings && s.settings.section != .Skills {
+        return 1_000_000_000 + s.settings.epoch
+    }
+    s.review_id()
+}
+
+pub fn Stage.click(mut s: Stage, engine: Engine, action: Control, id: u64) {
+    if s.button_id() == id { s.control(engine, action, s.review_id()) }
+}
 
 pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
     if id != s.review_id() { return }
@@ -274,6 +326,11 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
         buttons.push(Button { action: .Inherit, label: "← Target" })
         buttons.push(Button { action: .Close, label: "Esc Close" })
     } else {
+        if s.settings.shortcut() {
+            buttons.push(Button { action: .Project, label: "Ctrl-W Use for this project" })
+            buttons.push(Button { action: .Session, label: "Ctrl-U This session" })
+        }
+        if s.settings.edited() { buttons.push(Button { action: .Discard, label: "Ctrl-K Discard" }) }
         buttons.push(Button { action: .Tab, label: "Tab Section" })
         buttons.push(Button { action: .Scope, label: "Ctrl-L Scope" })
         if s.settings.section == .Permissions { buttons.push(Button { action: .Preset, label: "Ctrl-P Preset" }) }
@@ -284,7 +341,11 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
             buttons.push(Button { action: .Grant, label: "Ctrl-N Grants" })
             buttons.push(Button { action: .Revoke, label: "Ctrl-X Revoke" })
         }
-        buttons.push(Button { action: .Apply, label: if s.settings.confirm { "Ctrl-S Confirm" } else { "Ctrl-S Save" } })
+        if s.settings.section == .Permissions && s.settings.confirm {
+            buttons.push(Button { action: .Confirm, label: "Ctrl-Y Confirm" })
+        } else if !s.settings.shortcut() {
+            buttons.push(Button { action: .Apply, label: if s.settings.confirm { "Ctrl-S Confirm" } else { "Ctrl-S Save" } })
+        }
         buttons.push(Button { action: .Close, label: "Esc Close" })
     }
     buttons.push(Button { action: .Previous, label: "↑ Prev" })
@@ -315,7 +376,8 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         context_fields(p, mut lines)
         return lines
     }
-    lines.push("Workspace: ${quoted(s.scene.state.cwd)}")
+    let path = p.active.identity.find("/") ?? p.active.identity.len()
+    lines.push("Project: ${quoted(if path < p.active.identity.len() { p.active.identity[path..] } else { s.scene.state.cwd })}")
     if p.section == .Execution {
         let (requested, source) = p.preview.execution()
         lines.push("Active: ${mode(p.active)}")
@@ -343,6 +405,16 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         if p.resetting { lines.push("Reset can increase host access.") }
         lines.push("Right toggles • Left inherits • Save twice")
     } else if p.section == .Permissions {
+        if p.shortcut() {
+            lines.push("Workspace: edit project files automatically. Ask before commands.")
+            lines.push("Ctrl-W saves for this project. Ctrl-U lasts this session only.")
+            if !p.active.session.permissions.is_empty() {
+                let project = p.active.clone()
+                for key in magi.core.accesses() { project.workspace.set_rule(key, magi.core.preset("workspace", key)) }
+                lines.push("Session overrides project: ${mode(project)}")
+                for r in project.session.permissions { lines.push("${access_label(r.key)} stays ${rule_label(r.value)} · Session") }
+            }
+        }
         lines.push("${p.selection} → effective: ${mode(p.preview)}")
         lines.push(if p.preview.execution().0 == .Direct { "Shell bypasses file controls. No sandbox." } else { "Shell bypasses file rules inside isolation." })
         if p.resetting { lines.push("Reset may increase access.") }
