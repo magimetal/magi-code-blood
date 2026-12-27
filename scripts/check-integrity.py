@@ -853,9 +853,14 @@ class Integrity(unittest.TestCase):
         moved = project/'probe'
         program.rename(moved)
         check(a, 'apply', 'Context changed')
+        check(a, 'send', 'rejected')
+        self.counts(1)
         check(a, 'send', 'done')
         moved.rename(program)
+        check(a, 'send', 'rejected')
+        self.counts(2)
         check(a, 'send', 'done')
+        self.counts(3)
         blocks = [req['instructions'] for _, req in self.requests]
         self.assertIn('Isolated eligible', blocks[0])
         self.assertIn('Isolated unavailable', blocks[1])
@@ -1229,6 +1234,98 @@ class Integrity(unittest.TestCase):
         check(a, 'set global full', 'conflict')
         self.assertFalse((self.root/'never').exists())
 
+    def held_authority(self, phase, change='reset', isolated=False):
+        check = self.check_actor
+        project, journal = self.project()
+        other = self.root/'elsewhere'
+        other.mkdir()
+        self.session('B', other if change == 'unrelated' else project)
+        target = project/'source'
+        target.write_text('old')
+        allowed = change in ('budget', 'unrelated')
+        code = "edit('source','old','new')"
+        if phase == 'approved' and not isolated:
+            code = "bash('printf run >> invoked')"
+        if phase == 'after':
+            code = "write('first','done'); " + code
+        turns = [] if phase == 'plan' else [self.operation(code)]
+        if allowed:
+            turns.append((200, FINAL))
+        turns.append((200, FINAL))
+        self.serve(turns)
+        self.env['FIXTURE_PHASE'] = phase
+        a = self.actor()
+        del self.env['FIXTURE_PHASE']
+        b = self.actor()
+        check(a, 'open A', 'ok')
+        check(b, 'open B', 'ok')
+        if isolated:
+            check(a, 'set session isolated', 'ok supervised 100 Isolated')
+        if phase == 'approved':
+            check(a, 'send', 'review edit' if isolated else 'review bash')
+            check(a, 'start', 'sent')
+        elif phase in ('pending', 'after'):
+            if phase == 'after':
+                check(a, 'send', 'review write')
+                check(a, 'allow', 'review edit')
+            else:
+                check(a, 'send', 'review edit')
+        else:
+            check(a, 'begin', 'sent')
+        if phase in ('plan', 'inspect', 'approved'):
+            self.until(lambda: (self.root/'held').exists())
+        started = time.monotonic()
+        if change == 'budget':
+            check(b, 'set workspace 4 40', 'ok supervised 40')
+        else:
+            check(b, 'set workspace readonly', 'ok readonly')
+            check(b, 'set workspace reset', 'ok supervised')
+        (self.root/'released').touch()
+        check(a, 'allow' if phase in ('pending', 'after') else 'wait', 'done' if allowed else 'cancelled')
+        elapsed = time.monotonic()-started
+        print('authority', phase, change, isolated, 'ms', round(elapsed*1000))
+        self.assertLess(elapsed, 1)
+        self.assertEqual(target.read_text(), 'new' if allowed else 'old')
+        self.assertFalse((project/'invoked').exists())
+        events = self.events(journal)
+        statuses = [r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r]
+        expected = [] if phase == 'plan' else ['Completed' if allowed else 'Invalidated']
+        if phase == 'after':
+            self.assertEqual((project/'first').read_text(), 'done')
+            expected.insert(0, 'Completed')
+        self.assertEqual(statuses, expected)
+        self.assertEqual(sum('ToolStep' in r for r in events), len(expected))
+        initial = 0 if phase == 'plan' else 2 if allowed else 1
+        self.counts(initial)
+        if not allowed:
+            check(a, 'send', 'rejected')  # refresh, never dispatch a stale draft
+        check(a, 'send', 'done')
+        self.counts(initial + 1)
+
+    def test_control_held_plan(self):
+        self.held_authority('plan')
+
+    def test_control_held_inspect(self):
+        self.held_authority('inspect')
+
+    def test_control_held_pending(self):
+        self.held_authority('pending')
+
+    def test_control_held_approved(self):
+        self.held_authority('approved')
+
+    def test_control_held_isolated_commit(self):
+        self.held_authority('approved', isolated=True)
+
+    def test_control_held_after_effect(self):
+        self.held_authority('after')
+
+    def test_control_held_budget(self):
+        self.held_authority('pending', 'budget')
+
+    def test_control_held_unrelated(self):
+        self.held_authority('pending', 'unrelated')
+
     def test_control_short_commands(self):
         code = "for(let i=0;i<20;i++){try{bash('echo ok >> ticks; exec sleep 0.08')}catch(e){}}; write('never','x')"
         self.serve([(200, stream(call('loops', code), completed())), (200, FINAL)])
@@ -1600,6 +1697,26 @@ class Integrity(unittest.TestCase):
         check(a, 'send', 'review read')
         check(a, 'deny', 'done')
         self.counts(4)
+
+    def test_control_revoke_during_review(self):
+        project, journal = self.project()
+        (project/'one').write_text('before')
+        code = "read('one'); bash('printf bad > invoked')"
+        self.serve([self.operation(code), self.operation("read('one')", 'next'), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'set session askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'review bash')
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review read')
+        check(a, 'stale', 'sent')
+        check(a, 'deny', 'done')
+        self.assertFalse((project/'invoked').exists())
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events(journal) if 'ToolOutcome' in r],
+                         ['Completed', 'Invalidated', 'Denied'])
+        self.counts(3)
 
     def test_control_attempts_and_snapshot(self):
         code = "try{write('denied','x')}catch(e){}; write('ran','ok')"

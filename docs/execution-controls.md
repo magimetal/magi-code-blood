@@ -83,6 +83,10 @@ or workspace epoch, even on reset. Empty workspace entries retain this stamp. Th
 checks relevant permission rules, epochs, workspace identity and isolated backend eligibility while running.
 Unrelated saves no longer cancel work. Budgets remain frozen. Refresh happens before
 the next turn and on destination change. A stale save fails instead of overwriting.
+An Isolated backend eligibility change also clears remembered reads and rejects
+the stale submission. Review the refreshed controls before resubmitting. The
+final Direct check follows path validation, and the gate is read after settings
+I/O. These checks do not lock out another writer after dispatch.
 There is no lock across a review. The worker checks for cancellation and stale policy
 at most 40 ms apart while awaiting a decision, then checks again before dispatch.
 Settings cannot retract an action already dispatched. The timer cancels cooperative
@@ -191,7 +195,28 @@ and injects ENOSPC for rollback failures, not a full production disk. Close erro
 status boundary, not by forcing a physical device failure. Loopback requests after
 recovery verify provider output separately from the replayed activity rows.
 
-## Release measurement (macOS, Blood 0.0.22)
+## M10 control checks
+
+Run `scripts/measure-controls.py` with the M9 and candidate release executables.
+The stop and revoke rows time the event through turn end, excluding two seconds
+at review. CPU and RSS still cover the whole process. Medians of three on macOS
+27.0.1 arm64 (ms, M9 → M10):
+
+| Work | Small store | 256 workspaces |
+|---|---:|---:|
+| 100 reads | 73.66 → 65.70 | 131.88 → 131.22 |
+| Stop | 0.91 → 0.87 | 0.88 → 0.83 |
+| Permission change | 4.48 → 4.59 | 16.16 → 17.54 |
+
+These samples don't establish a speedup. The worker still waits up to 40 ms
+between review checks and 200 ms during other active work. In a separate
+five-second watched idle check neither adapter redrew. The private native
+observer holds planning, comparison or acceptance before the final authority
+check. See `test_control_held_*` for reset, unrelated workspace, budget and
+known-effect cases. The interactive session and expired cases use Ctrl-U and
+restart. The trust, restart and other cases use Ctrl-W and a second checkout.
+
+## Historical release measurement (macOS, Blood 0.0.22)
 
 Run `python3 -B scripts/measure-controls.py dist/reviewed-integrity dist/integrity`
 with local release binaries. The baseline is PR #23 at 3145ac2, not main: main lacks

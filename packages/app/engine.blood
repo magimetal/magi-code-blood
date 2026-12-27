@@ -347,8 +347,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let current: Option<Settings> = try checked_settings(setup)
                 let ready = false
                 if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
-                    ready = same_authority(settings, latest, controls)
-                    if latest != settings || (controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend) {
+                    let backend_changed = controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend
+                    ready = !backend_changed && same_authority(settings, latest, controls)
+                    if latest != settings || backend_changed {
                         let next = resolve(setup, latest, desk.cwd, controls.revision + 1)
                         next.session = controls.session.clone()
                         controls = move next

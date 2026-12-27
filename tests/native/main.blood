@@ -128,6 +128,23 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let _ = std.sys.Stdio.read_in(mut bytes)?
 }
 
+// Only the private driver can hold a worker at these existing observation points.
+priv layer Barrier(phase: str): magi.app.Observer needs { std.sys.Fs, std.tasks.Tasks } {
+    fn mark(point: magi.app.Pulse, _value: u64) {
+        if phase.is_empty() { return }
+        if !((phase == "plan" && point is .Job) || (phase == "inspect" && point is .Diff) ||
+            (phase == "approved" && point is .Approved)) { return }
+        if std.sys.Fs.exists("released") ?? false { return }
+        if (try std.sys.write_text("held", phase)) is .Err(_) { return }
+        let delay = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move delay)
+        for _ in 0..600 {
+            if std.sys.Fs.exists("released") ?? false { break }
+            let _ = delay.token().wait_timeout(5_000_000)
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { magi.app.Quiet, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, codex.Verified("fixture-ca.pem") } {
         let mode = std.sys.Env.arg(0) ?? ""
@@ -238,8 +255,9 @@ pub fn main() -> u8 {
             setup.program = program.clone()
             let engine = magi.app.Engine.new()
             defer magi.app.Engine.release(move engine)
+            let phase = std.sys.Env.var("FIXTURE_PHASE") ?? ""
             scope {
-                let worker = fork { engine.serve(setup, out) }
+                let worker = fork { provide { Barrier(phase) } { engine.serve(setup, out) } }
                 let passed = if mode == "control" { drive(engine, signals) ?? false } else { route(engine, signals, mode) }
                 engine.close()
                 let saved = std.tasks.Task.join_ok(move worker)

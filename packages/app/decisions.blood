@@ -24,11 +24,13 @@ priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.co
 priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     fn compared() { Observer.mark(.Diff, 0) }
     fn interruption() -> Option<magi.core.Status> {
-        let cause: Option<magi.core.Status> = gate.with_mutex { mut g =>
-            if g.switching || g.closing || g.source.is_cancelled() { .Some(g.interrupted) } else { .None }
+        // Recheck the gate after the filesystem read. A local revoke or switch
+        // during validation takes precedence over a conflicting settings file.
+        let current = authority_current(setup, cwd, settings, controls)
+        gate.with_mutex { mut g =>
+            if g.switching || g.closing || g.source.is_cancelled() { return .Some(g.interrupted) }
+            if current { .None } else { .Some(.Invalidated) }
         }
-        if cause.is_some() { return cause }
-        if authority_current(setup, cwd, settings, controls) { .None } else { .Some(.Invalidated) }
     }
 
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
@@ -63,6 +65,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
                     }
                     let _ = out.send(.Grants { list })
                 }
+                if choice != .Deny { Observer.mark(.Approved, id) }
                 return choice
             }
             let _ = cancel.wait_timeout(std.num.min(left, 40_000_000u64))

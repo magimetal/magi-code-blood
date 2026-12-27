@@ -244,8 +244,10 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
     let reply = codemode.Reply.error("Action refused")
     let elapsed: u64 = 0
     if request is .Some(r) && status == .Requested {
+        // Path validation can block. Recheck authority after it, not before it.
+        let valid = valid_request(r, cwd, home)
         if Approval.interruption() is .Some(reason) { status = reason; cancel.cancel() }
-        else if !valid_request(r, cwd, home) { status = if recorded { .Invalidated } else { .Refused } }
+        else if !valid { status = if recorded { .Invalidated } else { .Refused } }
         else if cancel.is_cancelled() { status = .Cancelled }
         else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
         else {
