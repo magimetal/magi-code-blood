@@ -142,7 +142,8 @@ test "footer at 120 cells keeps the request and session beside speed, active and
         for hint in ["context ? | ", "~302612 next | "] {
             s.hear(.Signal { signal: .Context { selection: .Some(("gpt-6.3-astra", "high")), revision: s.revision, session: s.state.id.clone(), status: hint.clone(), rows: ["gpt-6.3-astra (high)", "Full original view"], ticket: "" } })
             let hinted = "gpt-6.3-astra high $label${hint}Req 302561 in 99% cached Sess 76551 out"
-            assert s.status_for(120) == (if label.is_empty() && hint == "context ? | " { hinted.clone() } else { expected.clone() })
+            if label.is_empty() && hint == "context ? | " { assert s.status_for(120) == hinted }
+            else { assert s.status_for(120) == expected }
             let full = "gpt-6.3-astra (high) $label${hint}Last request: 302561 in (99% cached) · Session: 76551 out"
             assert s.status_for(200) == full
             let threshold = std.text.str_width(full) + 48
