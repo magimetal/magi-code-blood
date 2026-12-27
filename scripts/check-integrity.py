@@ -1943,6 +1943,36 @@ open('late', 'x').close()
     def test_pipe_turn(self):
         self.direct_interruption('wait', 'TimedOut')
 
+    def test_pipe_final_probe(self):
+        # Bound the last read, not process startup. Release Bash into exit 7
+        # while its silent child still holds the pipe. Observe exit independently.
+        marker = self.root/'leader'
+        os.mkfifo(self.root/'release')
+        gate = os.open(self.root/'release', os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, gate)
+        def release():
+            if not marker.exists() or not marker.stat().st_size:
+                return False
+            watch = select.kqueue()
+            try:
+                event = select.kevent(int(marker.read_text()), filter=select.KQ_FILTER_PROC,
+                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      fflags=select.KQ_NOTE_EXIT)
+                watch.control([event], 0, 0)
+                start = (self.root/'before').stat().st_mtime
+                self.until(lambda: time.time() >= start + .455)
+                os.write(gate, b'exit\n')
+                self.assertTrue(watch.control(None, 1, 1))
+                self.assertLess(time.time() - start, .498)
+            finally:
+                watch.close()
+            return True
+        self.run_fixture(code="""write('before','x'); return bash(
+            'sleep 2 & echo $! > held.pid; echo $$ > leader; read gate < release; exit 7',
+            {timeout_ms:498})""", ready=release)
+        result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
+        self.assertEqual(json.loads(result), dict(code=7, output='', timed_out=False, dropped=0))
+
     def test_pipe_timeout(self):
         command = json.dumps(self.holder(live=True))
         self.run_fixture(code=f'if (bash({command}, {{timeout_ms:600}}).timed_out) write("next","ok")')
