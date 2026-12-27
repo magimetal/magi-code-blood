@@ -530,19 +530,19 @@ def journey(root, server, trap, mode, case, duration=0):
         replies[1] = (MODELS, 'redirect')
     if case == 'run':
         replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop')]
-    project = {'trust': '東京', 'restart': '東京', 'other': 'other'}.get(case, 'work')
+    project = {'trust': '東京', 'restart': '東京', 'other': 'other', 'session': '東京', 'expired': '東京'}.get(case, 'work')
     source = root/project/'src'
     sentinel = 'LOCAL_ONLY_7829'
     prefix = sentinel+'\n' if case in ('review', 'isolated') else ''
     source.write_text(prefix+'old')
     # Extra inspection decision is a test override, not Supervised's default.
-    rules = {} if case in ('defaults', 'trust') else dict(permissions=[dict(key='Read', value='Ask')])
+    rules = {} if case in ('defaults', 'trust', 'session') else dict(permissions=[dict(key='Read', value='Ask')])
     if case == 'isolated':
         rules['execution'] = 'Isolated'
     settings = root/'state/settings.json'
-    if case not in ('restart', 'other'):
+    if case not in ('restart', 'other', 'expired'):
         settings.write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
-    if case in ('trust', 'restart', 'other'):
+    if case in ('trust', 'restart', 'other', 'session', 'expired'):
         (source.parent/'second').write_text('two')
         code = "return edit('src','old','new')"
         if case == 'trust':
@@ -757,7 +757,7 @@ def journey(root, server, trap, mode, case, duration=0):
                                              expires_at_ms=1, account_id='synthetic-account')))
             wait('refresh after restore', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\r')
             require(server.seen[-1][1].count(b'hold-me') == 1, 'restored draft ownership')
-        elif case in ('trust', 'restart', 'other'):
+        elif case in ('trust', 'restart', 'other', 'session', 'expired'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             original = settings.read_bytes()
             if case == 'trust':
@@ -770,6 +770,12 @@ def journey(root, server, trap, mode, case, duration=0):
                 require(source.read_text() == 'new' and (source.parent/'second').read_text() == 'done', 'edit prompt')
                 wait('shell approved', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\x12\x19')
                 require('shell-ok' in call_output(server.seen[3][1], 'work'), 'missing command result')
+            elif case == 'session':
+                wait('preview session', lambda: b'permissions:true' in buf, b'/permissions workspace\r')
+                wait('choose session', lambda: b'pick:none bytes:0' in buf, b'\x15')
+                wait('draft', lambda: b'cursor:4 ' in buf, b'work')
+                wait('session edit', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\r')
+                require(b'review:1 ' not in buf and source.read_text() == 'new', 'session approval')
             elif case == 'restart':
                 wait('remembered', lambda: len(server.seen) == 4 and b'running:false' in buf, b'work\r')
                 require(b'review:1 ' not in buf and source.read_text() == 'new', 'project not remembered')
@@ -890,12 +896,12 @@ def journey(root, server, trap, mode, case, duration=0):
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
     if case == 'recovery':
         recovered.unlink()
-    if case in ('defaults', 'trust', 'restart', 'other'):
+    if case in ('defaults', 'trust', 'restart', 'other', 'session', 'expired'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
         outcomes = [e['ToolOutcome'] for e in events if 'ToolOutcome' in e]
         expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'trust': ['Completed'] * 3,
-                    'restart': ['Completed'], 'other': ['Denied']}[case]
+                    'restart': ['Completed'], 'other': ['Denied'], 'session': ['Completed'], 'expired': ['Denied']}[case]
         require([end['status'] for end in outcomes] == expected, 'unexpected workflow outcome')
     if case in ('review', 'isolated'):
         route = b'Executor: Isolated' if case == 'isolated' else b'Executor: Direct'
@@ -981,7 +987,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('defaults', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
+                    for case in ('defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:

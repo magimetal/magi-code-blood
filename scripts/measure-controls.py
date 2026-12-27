@@ -19,7 +19,8 @@ def run(workload):
     try:
         root = case.root
         (root/'tiny').write_text('ok')
-        if workload == 'many':
+        review = workload.startswith(('stop', 'revoke'))
+        if workload == 'many' or workload.endswith('-many'):
             seed = case.actor()
             case.check_actor(seed, 'set workspace readonly', 'ok readonly')
             case.check_actor(seed, 'set workspace 4 50', 'ok readonly 50')
@@ -31,7 +32,7 @@ def run(workload):
         count = 500 if workload == 'read500' else 100
         action = "write('tiny','ok')" if workload == 'replace' else "read('tiny')"
         code = f'for(let i=0;i<{count};i++){{{action}}}'
-        if workload == 'idle':
+        if review:
             code = "write('never','x')"
         case.serve([(200, watchdog.stream(watchdog.call('measure', code), watchdog.completed())),
                     (200, watchdog.FINAL)])
@@ -39,14 +40,21 @@ def run(workload):
         proc = case.actor()
         check = case.check_actor
         check(proc, 'open A', 'ok')
-        if workload != 'idle':
+        if workload.startswith('revoke'):
+            second = case.actor()
+        if not review:
             check(proc, 'set session workspace', 'ok')
             check(proc, 'set session 2 500', 'ok')
         start = time.monotonic()
-        if workload == 'idle':
+        if review:
             check(proc, 'send', 'review write')
             time.sleep(2)  # measurement window after readiness; not a race barrier
-            check(proc, 'stop', 'cancelled')
+            start = time.monotonic()
+            if workload.startswith('revoke'):
+                check(second, 'set global readonly', 'ok readonly')
+                check(proc, 'wait', 'cancelled')
+            else:
+                check(proc, 'stop', 'cancelled')
         else:
             check(proc, 'send', 'done')
         elapsed = time.monotonic() - start
@@ -61,9 +69,10 @@ def run(workload):
         proc.returncode = os.waitstatus_to_exitcode(status)
         case.assertEqual(proc.returncode, 0)
         rows = [e['ToolOutcome'] for e in case.events(file) if 'ToolOutcome' in e]
-        case.assertEqual(len(rows), 1 if workload == 'idle' else count)
+        case.assertEqual(len(rows), 1 if review else count)
         for r in rows:
-            case.assertIn('Cancelled' if workload == 'idle' else 'Completed', str(r['status']))
+            expected = 'Invalidated' if workload.startswith('revoke') else 'Cancelled' if review else 'Completed'
+            case.assertEqual(r['status'], expected)
         rss = usage.ru_maxrss / (1048576 if sys.platform == 'darwin' else 1024)
         return [elapsed * 1000, (usage.ru_utime + usage.ru_stime) * 1000,
                 rss, file.stat().st_size, usage.ru_inblock, usage.ru_oublock]
@@ -75,6 +84,7 @@ if __name__ == '__main__':
     for binary in sys.argv[1:] or ['dist/integrity']:
         watchdog.EXE = Path(binary).resolve()
         print(binary, 'median of 3: turn_ms cpu_ms peak_MiB journal_bytes block_in block_out', flush=True)
-        for name in ('read100', 'read500', 'replace', 'many', 'idle'):
+        for name in ('read100', 'read500', 'replace', 'many', 'stop', 'stop-many', 'revoke', 'revoke-many'):
             samples = [run(name) for _ in range(3)]
-            print(name, *[round(median(v), 2) for v in zip(*samples)], flush=True)
+            print(name, *[round(median(v), 2) for v in zip(*samples)], 'max_ms',
+                  round(max(row[0] for row in samples), 2), flush=True)

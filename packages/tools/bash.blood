@@ -50,6 +50,18 @@ pub fn run_bash(
 
 priv struct CommandResult { priv ready: bool, priv result: Ran }
 
+// Never schedule the next leader check beyond the last permitted read.
+priv fn next_probe(now: u64, deadline: u64) -> u64 {
+    std.num.min(now.saturating_add(50_000_000), deadline)
+}
+
+test "command probe includes the final short slice" {
+    assert next_probe(0, 40_000_000) == 40_000_000
+    assert next_probe(0, 90_000_000) == 50_000_000
+    assert next_probe(50_000_000, 90_000_000) == 90_000_000
+    assert next_probe(90_000_001, 90_000_000) == 90_000_000
+}
+
 priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken) -> CommandResult
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let start = std.sys.Clock.now()
@@ -62,23 +74,34 @@ priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.t
     let budget_ns = std.num.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) * 1_000_000
     let out = std.bytes.Bytes.new()
     let exit: Option<std.sys.Exit> = .None
+    let deadline = start.saturating_add(budget_ns)
+    let probe = next_probe(start, deadline)
+    let drained: u64 = 0
     let timed_out = false
     let dropped: u64 = 0
     let ready = cmd.env.is_none()
     loop {
         if cancel.is_cancelled() { break }
-        if std.sys.Clock.now() - start >= budget_ns {
-            timed_out = true
-            break
+        // A descendant can keep stdout continuously readable. Probe on elapsed
+        // time too, then drain queued trailing bytes, not an unbounded producer.
+        let now = std.sys.Clock.now()
+        if exit.is_none() && now >= probe {
+            exit = child.try_wait()?
+            if exit.is_none() && now >= deadline {
+                timed_out = true
+                break
+            }
+            probe = next_probe(now, deadline)
         }
-        let remaining = budget_ns.saturating_sub(std.sys.Clock.now() - start)
-        match (try child.read_stdout_within(mut out, std.num.min(remaining, 50_000_000u64))) {
+        let slice = if exit.is_some() { 0 } else { probe.saturating_sub(now) }
+        match (try child.read_stdout_within(mut out, slice)) {
             .Ok(0) => {
-                let wait = budget_ns.saturating_sub(std.sys.Clock.now() - start)
+                if exit.is_some() { break }
+                let wait = deadline.saturating_sub(std.sys.Clock.now())
                 exit = child.wait_within(std.num.min(wait, 50_000_000u64))?
                 if exit is .Some(_) { break }
             }
-            .Ok(_) => {
+            .Ok(n) => {
                 if !ready {
                     if out.view_of()[0] != '!' { break }
                     let body = std.bytes.Bytes.new()
@@ -87,12 +110,14 @@ priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.t
                     ready = true
                 }
                 dropped += keep_tail(mut out, KEEP_BYTES * 2)
+                if exit.is_some() {
+                    drained += n
+                    if drained >= KEEP_BYTES { break }
+                }
             }
             .Err(e) => {
                 if !(e.kind is .TimedOut) { fail e.clone() }
-                // A background process can hold the pipe open after the shell ends.
-                exit = child.try_wait()?
-                if exit is .Some(_) { break }
+                if exit.is_some() { break }
             }
         }
     }

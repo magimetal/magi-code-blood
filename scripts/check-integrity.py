@@ -1,5 +1,6 @@
 """Run after blood build integrity.main -o dist/integrity. No inherited credentials."""
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -219,7 +220,7 @@ class Integrity(unittest.TestCase):
     def test_killed_replace(self):
         self.interrupt_write(b'unsaved work\xff')
 
-    def staged_exit(self, move_directory=False, replacing=False):
+    def staged_exit(self, move_directory=False, replacing=False, deadline=False):
         project, journal = self.project()
         directory = project/'work'
         directory.mkdir()
@@ -238,12 +239,20 @@ class Integrity(unittest.TestCase):
             self.env.pop('INTEGRITY_STAGE_FD')
             self.env.pop('DYLD_INSERT_LIBRARIES')
             self.check_actor(actor, 'open A', 'ok')
+            if deadline:
+                self.check_actor(actor, 'set session 0 1000', 'ok')
+            earliest = time.monotonic() + 1
             self.check_actor(actor, 'send', 'review write')
+            latest = time.monotonic() + 1
             self.check_actor(actor, 'start', 'sent')
             self.assertEqual(parent.recv(1), b'S')
+            if deadline:
+                self.assertLess(time.monotonic(), earliest)
             self.assertEqual(target.read_bytes(), original)
             staged, = directory.glob('.magi-recover-*')
-            if move_directory:
+            if deadline:
+                time.sleep(max(0, latest + .05 - time.monotonic()))
+            elif move_directory:
                 # Keep target metadata unchanged but make final lstat fail with ENOENT.
                 directory = directory.rename(project/'moved')
                 target, staged = directory/target.name, directory/staged.name
@@ -270,6 +279,9 @@ class Integrity(unittest.TestCase):
         self.assertEqual(size, '0')
         self.assertEqual(stats[1].split()[1:], ['600', '0'])
         self.assertTrue(staged.name.startswith(f'.magi-recover-{identity}-create-0-9-'))
+
+    def test_create_deadline_after_staging(self):
+        self.staged_exit(deadline=True)
 
     def test_create_stop_after_staging(self):
         self.staged_exit()
@@ -842,9 +854,14 @@ class Integrity(unittest.TestCase):
         moved = project/'probe'
         program.rename(moved)
         check(a, 'apply', 'Context changed')
+        check(a, 'send', 'rejected')
+        self.counts(1)
         check(a, 'send', 'done')
         moved.rename(program)
+        check(a, 'send', 'rejected')
+        self.counts(2)
         check(a, 'send', 'done')
+        self.counts(3)
         blocks = [req['instructions'] for _, req in self.requests]
         self.assertIn('Isolated eligible', blocks[0])
         self.assertIn('Isolated unavailable', blocks[1])
@@ -989,7 +1006,8 @@ class Integrity(unittest.TestCase):
         identity = f'{stat.st_dev}:0:{stat.st_ino}:{project}'
         target = project/'phase'
         job = dict(name='write', args=json.dumps(['phase', 'ok']), identity=identity)
-        for phase, commit in [(b'"Inspect"'.ljust(32)+b'\n', False),
+        for phase, commit in [(None, False), (b'"Inspect"\n', False),
+                              (b'"Inspect"'.ljust(32)+b'\n', False),
                               (b'"Inspect"\n"Dispatch"\n', False),
                               (b'"Inspect"'.ljust(31)+b'\n', True)]:
             with subprocess.Popen([EXE, '--magi-seatbelt', identity], cwd=project, env={},
@@ -999,6 +1017,19 @@ class Integrity(unittest.TestCase):
                     child.stdin.flush()
                     self.assertTrue(select.select([child.stdout], [], [], 4)[0])
                     self.assertEqual(json.loads(child.stdout.readline())['access'], 'Create')
+                    if phase is None or phase == b'"Inspect"\n':
+                        if phase:
+                            child.stdin.write(phase)
+                            child.stdin.flush()
+                            self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                            self.assertEqual(json.loads(child.stdout.readline())['adds'], 1)
+                        start = time.monotonic()
+                        child.stdin.close()
+                        self.assertEqual(child.wait(timeout=2), 125)
+                        self.assertEqual(child.stdout.read(), b'')
+                        self.assertFalse(target.exists())
+                        print('worker EOF after', 'Inspect' if phase else 'Offer', time.monotonic()-start)
+                        continue
                     if commit:
                         child.stdin.write(phase[:4])
                         child.stdin.flush()
@@ -1203,6 +1234,98 @@ class Integrity(unittest.TestCase):
         check(a, 'allow', 'cancelled')
         check(a, 'set global full', 'conflict')
         self.assertFalse((self.root/'never').exists())
+
+    def held_authority(self, phase, change='reset', isolated=False):
+        check = self.check_actor
+        project, journal = self.project()
+        other = self.root/'elsewhere'
+        other.mkdir()
+        self.session('B', other if change == 'unrelated' else project)
+        target = project/'source'
+        target.write_text('old')
+        allowed = change in ('budget', 'unrelated')
+        code = "edit('source','old','new')"
+        if phase == 'approved' and not isolated:
+            code = "bash('printf run >> invoked')"
+        if phase == 'after':
+            code = "write('first','done'); " + code
+        turns = [] if phase == 'plan' else [self.operation(code)]
+        if allowed:
+            turns.append((200, FINAL))
+        turns.append((200, FINAL))
+        self.serve(turns)
+        self.env['FIXTURE_PHASE'] = phase
+        a = self.actor()
+        del self.env['FIXTURE_PHASE']
+        b = self.actor()
+        check(a, 'open A', 'ok')
+        check(b, 'open B', 'ok')
+        if isolated:
+            check(a, 'set session isolated', 'ok supervised 100 Isolated')
+        if phase == 'approved':
+            check(a, 'send', 'review edit' if isolated else 'review bash')
+            check(a, 'start', 'sent')
+        elif phase in ('pending', 'after'):
+            if phase == 'after':
+                check(a, 'send', 'review write')
+                check(a, 'allow', 'review edit')
+            else:
+                check(a, 'send', 'review edit')
+        else:
+            check(a, 'begin', 'sent')
+        if phase in ('plan', 'inspect', 'approved'):
+            self.until(lambda: (self.root/'held').exists())
+        started = time.monotonic()
+        if change == 'budget':
+            check(b, 'set workspace 4 40', 'ok supervised 40')
+        else:
+            check(b, 'set workspace readonly', 'ok readonly')
+            check(b, 'set workspace reset', 'ok supervised')
+        (self.root/'released').touch()
+        check(a, 'allow' if phase in ('pending', 'after') else 'wait', 'done' if allowed else 'cancelled')
+        elapsed = time.monotonic()-started
+        print('authority', phase, change, isolated, 'ms', round(elapsed*1000))
+        self.assertLess(elapsed, 1)
+        self.assertEqual(target.read_text(), 'new' if allowed else 'old')
+        self.assertFalse((project/'invoked').exists())
+        events = self.events(journal)
+        statuses = [r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r]
+        expected = [] if phase == 'plan' else ['Completed' if allowed else 'Invalidated']
+        if phase == 'after':
+            self.assertEqual((project/'first').read_text(), 'done')
+            expected.insert(0, 'Completed')
+        self.assertEqual(statuses, expected)
+        self.assertEqual(sum('ToolStep' in r for r in events), len(expected))
+        initial = 0 if phase == 'plan' else 2 if allowed else 1
+        self.counts(initial)
+        if not allowed:
+            check(a, 'send', 'rejected')  # refresh, never dispatch a stale draft
+        check(a, 'send', 'done')
+        self.counts(initial + 1)
+
+    def test_control_held_plan(self):
+        self.held_authority('plan')
+
+    def test_control_held_inspect(self):
+        self.held_authority('inspect')
+
+    def test_control_held_pending(self):
+        self.held_authority('pending')
+
+    def test_control_held_approved(self):
+        self.held_authority('approved')
+
+    def test_control_held_isolated_commit(self):
+        self.held_authority('approved', isolated=True)
+
+    def test_control_held_after_effect(self):
+        self.held_authority('after')
+
+    def test_control_held_budget(self):
+        self.held_authority('pending', 'budget')
+
+    def test_control_held_unrelated(self):
+        self.held_authority('pending', 'unrelated')
 
     def test_control_short_commands(self):
         code = "for(let i=0;i<20;i++){try{bash('echo ok >> ticks; exec sleep 0.08')}catch(e){}}; write('never','x')"
@@ -1522,8 +1645,8 @@ class Integrity(unittest.TestCase):
 
     def test_control_holder_death_during_command(self):
         file = self.session('A')
-        code = "bash('echo $$ > alive; exec sleep 15')"
-        self.serve([(200, stream(call('child', code), completed()))])
+        code = "bash('echo $$ > alive; exec sleep 2')"
+        self.serve([self.operation(code, 'child'), (200, FINAL)])
         a, b = self.actor(), self.actor()
         self.check_actor(a, 'open A', 'ok')
         self.check_actor(a, 'send', 'review bash')
@@ -1534,6 +1657,7 @@ class Integrity(unittest.TestCase):
         child = int(marker.read_text())
         try:
             self.check_actor(b, 'open A', 'busy')
+            start = time.monotonic()
             a.kill()
             a.wait(timeout=3)
             os.kill(child, 0)
@@ -1543,11 +1667,20 @@ class Integrity(unittest.TestCase):
             self.assertEqual(sum('Returned' in e for e in events), 1)
             self.assertNotIn('ToolOutcome', str(events))
             self.assertIn('Completion unknown', str(events))
+            self.counts(1)
+            self.check_actor(b, 'send', 'done')
+            self.counts(2)
+            def exited():
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    return True
+            self.until(exited)
+            print('after SIGKILL natural exit s', time.monotonic()-start)
         finally:
-            try:
-                os.kill(child, 9)
-            except ProcessLookupError:
-                pass
+            # The disposable sleep is independently bounded even on assertion failure.
+            if a.poll() is None:
+                a.kill()
 
     def test_control_grants(self):
         (self.root/'one').write_text('ok')
@@ -1565,6 +1698,26 @@ class Integrity(unittest.TestCase):
         check(a, 'send', 'review read')
         check(a, 'deny', 'done')
         self.counts(4)
+
+    def test_control_revoke_during_review(self):
+        project, journal = self.project()
+        (project/'one').write_text('before')
+        code = "read('one'); bash('printf bad > invoked')"
+        self.serve([self.operation(code), self.operation("read('one')", 'next'), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'set session askread', 'ok custom')
+        check(a, 'send', 'review read')
+        check(a, 'remember', 'review bash')
+        check(a, 'revoke', 'revoked')
+        check(a, 'send', 'review read')
+        check(a, 'stale', 'sent')
+        check(a, 'deny', 'done')
+        self.assertFalse((project/'invoked').exists())
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events(journal) if 'ToolOutcome' in r],
+                         ['Completed', 'Invalidated', 'Denied'])
+        self.counts(3)
 
     def test_control_attempts_and_snapshot(self):
         code = "try{write('denied','x')}catch(e){}; write('ran','ok')"
@@ -1669,6 +1822,176 @@ class Integrity(unittest.TestCase):
         self.run_fixture('broken', child='read job; echo invalid')
         self.assertEqual(len([e for e in self.events() if 'Returned' in e]), 2)
 
+    def holder(self, noisy=False, live=False, blocked=False):
+        # The shell cannot exit before the descendant has inherited its pipe.
+        (self.root/'holder.py').write_text('''import os, signal, sys, time
+signal.alarm(4)
+start = time.monotonic()
+if sys.argv[1] == 'blocked':
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    try:
+        while True:
+            os.write(writer, b'x' * 4096)
+    except BlockingIOError:
+        os.set_blocking(writer, True)
+with open('phase', 'w') as f:
+    print(os.getppid(), os.getpid(), os.getpgrp(), time.time(), file=f)
+if sys.argv[1] == 'blocked':
+    os.write(writer, b'x' * 4096)  # full pipe, nobody drains it
+while time.monotonic() - start < 1.2:
+    if sys.argv[1] == 'busy':
+        os.write(1, b'x' * 16384)
+    else:
+        time.sleep(.01)
+open('late', 'x').close()
+''')
+        return ('/usr/bin/python3 holder.py ' + ('blocked' if blocked else 'busy' if noisy else 'quiet') +
+                ' & while ! test -s phase; do sleep .01; done; ' + ('wait' if live else 'exit 7'))
+
+    def assert_group_gone(self):
+        leader, child, group, started = (self.root/'phase').read_text().split()
+        self.assertEqual(leader, group)
+        def gone():
+            try:
+                os.killpg(int(group), 0)
+            except PermissionError:  # Darwin can report EPERM during teardown.
+                return False
+            except ProcessLookupError:
+                return True
+        self.until(gone)
+        print('leader', leader, 'child', child, 'group', group, 'start', started,
+              'gone', time.time(), flush=True)
+        self.assertFalse((self.root/'late').exists())
+
+    def exited_leader(self, noisy):
+        command = json.dumps(self.holder(noisy))
+        self.run_fixture(code=f'let r=bash({command}); return [r.code,r.output.length,r.dropped]', timeout=6)
+        result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
+        print('status, retained, dropped', result[:100], flush=True)
+        self.assertIn('[7,', result)
+        self.assert_group_gone()
+
+    def direct_interruption(self, action, status, blocked=False):
+        journal = self.session('A')
+        self.session('B')
+        command = json.dumps(self.holder(live=True, blocked=blocked))
+        self.serve([self.operation(f"bash({command}); write('later','bad')"), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        if action == 'wait':
+            check(a, 'set session 0 800', 'ok')
+        start = time.monotonic()
+        check(a, 'send', 'review bash')
+        check(a, 'start', 'sent')
+        phase = self.root/'phase'
+        self.until(lambda: phase.exists() and phase.stat().st_size)
+        group = int(phase.read_text().split()[2])
+        gone = []
+        def watch():
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    gone.append(time.monotonic())
+                    return
+                except PermissionError:
+                    pass
+                time.sleep(.005)
+        observer = threading.Thread(target=watch)
+        observer.start()
+        event = start + .8 if action == 'wait' else time.monotonic()
+        try:
+            if action == 'close':
+                a.stdin.close()
+                self.assertEqual(a.wait(timeout=3), 0)
+            else:
+                check(a, action, {'stop':'cancelled', 'open B':'ok', 'wait':'Budget: Turn ms'}[action])
+            ready = time.monotonic()
+        finally:
+            observer.join()
+        self.assert_group_gone()
+        print(action, 'ready/exit ms', round((ready-event)*1000), round((gone[0]-event)*1000))
+        self.assertLess(max(ready, gone[0])-event, 1)
+        self.assertFalse((self.root/'later').exists())
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events(journal) if 'ToolOutcome' in r][0], status)
+        if action == 'close':
+            a = self.actor()
+            check(a, 'open A', 'ok')
+        check(a, 'send', 'done')
+        self.counts(2)
+
+    def test_pipe_stop(self):
+        self.direct_interruption('stop', 'Cancelled')
+
+    def test_pipe_blocked_writer(self):
+        self.direct_interruption('stop', 'Cancelled', blocked=True)
+
+    def test_pipe_build(self):
+        (self.root/'small.c').write_text('int main(void) { return 0; }')
+        self.run_fixture(code="return bash('cc small.c -o small && ./small && printf built')", timeout=15)
+        result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
+        self.assertEqual(json.loads(result), dict(code=0, output='built', timed_out=False, dropped=0))
+
+    def test_pipe_shutdown(self):
+        self.direct_interruption('close', 'Disconnected')
+
+    def test_pipe_switch(self):
+        self.direct_interruption('open B', 'Switched')
+
+    def test_pipe_turn(self):
+        self.direct_interruption('wait', 'TimedOut')
+
+    def test_pipe_final_probe(self):
+        # Bound the last read, not process startup. Release Bash into exit 7
+        # while its silent child still holds the pipe. Observe exit independently.
+        marker = self.root/'leader'
+        os.mkfifo(self.root/'release')
+        gate = os.open(self.root/'release', os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, gate)
+        def release():
+            if not marker.exists() or not marker.stat().st_size:
+                return False
+            watch = select.kqueue()
+            try:
+                event = select.kevent(int(marker.read_text()), filter=select.KQ_FILTER_PROC,
+                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      fflags=select.KQ_NOTE_EXIT)
+                watch.control([event], 0, 0)
+                start = (self.root/'before').stat().st_mtime
+                self.until(lambda: time.time() >= start + .455)
+                os.write(gate, b'exit\n')
+                self.assertTrue(watch.control(None, 1, 1))
+                self.assertLess(time.time() - start, .498)
+            finally:
+                watch.close()
+            return True
+        self.run_fixture(code="""write('before','x'); return bash(
+            'sleep 2 & echo $! > held.pid; echo $$ > leader; read gate < release; exit 7',
+            {timeout_ms:498})""", ready=release)
+        result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
+        self.assertEqual(json.loads(result), dict(code=7, output='', timed_out=False, dropped=0))
+
+    def test_pipe_timeout(self):
+        command = json.dumps(self.holder(live=True))
+        self.run_fixture(code=f'if (bash({command}, {{timeout_ms:600}}).timed_out) write("next","ok")')
+        self.assert_group_gone()
+        self.assertEqual((self.root/'next').read_text(), 'ok')
+        self.assertIn('TimedOut', str(self.events()))
+
+    def test_pipe_tail(self):
+        self.run_fixture(code=r"""let r=bash('head -c 2097152 /dev/zero | tr "\\0" x; printf end; exit 8');
+            return [r.code, r.output.length, r.output.endsWith('end'), r.dropped]""")
+        self.assertIn('[8,1048576,true,1048579]', str(self.events()))
+
+    def test_pipe_silent(self):
+        self.exited_leader(False)
+
+    def test_pipe_continuous(self):
+        self.exited_leader(True)
+
     def test_script(self):
         self.run_fixture(code="""write('x','a'); edit('x','a','b'); console.log(read('x'));
             try { read('absent') } catch(e) { console.log('caught') }
@@ -1703,7 +2026,7 @@ class Integrity(unittest.TestCase):
                          ready=lambda: (self.root/'ready').exists(), timeout=3)
         self.assertIn('Cancelled', str(self.events()))
 
-    def serve(self, replies):
+    def serve(self, replies, hold_catalog=False):
         owner = self
         self.released = 0
         (self.root/'auth.json').write_text(json.dumps(dict(access='synthetic', refresh='fake',
@@ -1714,15 +2037,21 @@ class Integrity(unittest.TestCase):
                 pass
 
             def do_GET(self):
+                names = ['next']
+                if hold_catalog:
+                    names.append('old')
+                    owner.ready.set()
+                    owner.until((owner.root/'selected').exists)
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps(dict(models=[dict(slug='next', visibility='list',
-                    supported_reasoning_levels=[dict(effort='high')])])).encode())
+                self.wfile.write(json.dumps(dict(models=[dict(slug=name, visibility='list',
+                    supported_reasoning_levels=[dict(effort='high')]) for name in names])).encode())
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 owner.requests.append((self.path, json.loads(body) if self.path == '/reply' else None))
-                status, payload = replies.pop(0) if replies else (400, 'unexpected request')
+                reply = replies.pop(0) if replies else (400, 'unexpected request')
+                status, payload = reply(json.loads(body)) if callable(reply) else reply
                 self.send_response(status)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Connection', 'close')
@@ -1901,6 +2230,119 @@ class Integrity(unittest.TestCase):
         sent, = [i for i in self.requests[-1][1]['input'] if i.get('type') == 'function_call_output']
         self.assertEqual(sent['output'], result['output'])
 
+
+    def queued_route(self, kind):
+        b = self.root/'B'
+        b.mkdir()
+        destination = self.session('B', b)
+        (b/'AGENTS.md').write_text('rules-B')
+        def next_reply(request):
+            if 'queued-one' in str(request['input']):
+                return self.operation("bash('touch leaked')", 'leak')
+            return 200, FINAL
+        self.serve([self.operation("bash('echo $$ > running.pid; exec sleep 8')"),
+                    next_reply, (200, FINAL), (200, FINAL), (200, FINAL)])
+        def running():
+            if not (self.root/'running.pid').exists():
+                return False
+            if kind == 'fail':
+                destination.write_text('')
+            return True
+        self.run_fixture('route-queued-'+kind, ready=running)
+        self.counts(2)
+        first, second = [body for _, body in self.requests]
+        original = first['prompt_cache_key']
+        expected = second['prompt_cache_key']
+        if kind == 'new':
+            self.assertNotIn(expected, [original, 'B'])
+        else:
+            self.assertEqual(expected, original if kind == 'fail' else 'B')
+        self.assertEqual('rules-B' in second['instructions'], expected == 'B')
+        users = [i['content'][0]['text'] for i in second['input'] if i.get('role') == 'user']
+        self.assertEqual(users, ['first', 'explicit'] if kind == 'fail' else ['explicit'])
+        self.assertNotIn('queued-', str(self.requests))
+        self.assertFalse((self.root/'leaked').exists() or (b/'leaked').exists())
+        for file in destination.parent.glob('*.jsonl'):
+            self.assertNotIn('queued-', file.read_text())
+
+    def test_route_queued_open(self):
+        self.queued_route('open')
+
+    def test_route_queued_new(self):
+        self.queued_route('new')
+
+    def test_route_queued_fail(self):
+        self.queued_route('fail')
+
+    def test_route_queued_rapid(self):
+        self.queued_route('rapid')
+
+    def fresh_origin(self, kind):
+        b = self.root/'B'
+        b.mkdir()
+        destination = self.session('B', b)
+        before = destination.read_bytes()
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='old')))
+        self.serve([(200, FINAL)] if kind == 'open' else [], hold_catalog=True)
+        self.check_output = lambda log: self.assertNotIn('fresh origin missing from picker', log)
+        def catalog_ready():
+            if not self.ready.is_set():
+                return False
+            if kind == 'busy':
+                origin = (self.root/'origin').read_text()
+                lock = (destination.parent/(origin+'.jsonl.lock')).open('xb')
+                self.addCleanup(lock.close)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        self.run_fixture('route-catalog-'+kind, ready=catalog_ready)
+        origin = (self.root/'origin').read_text()
+        journal = destination.parent/(origin+'.jsonl')
+        if kind == 'busy':
+            self.counts(0)
+            self.assertFalse(journal.exists())
+            self.assertEqual(destination.read_bytes(), before)
+            return
+        self.assertEqual(set(destination.parent.glob('*.jsonl')), {destination, journal})
+        opening, = self.events(journal)
+        self.assertEqual(opening['Opened']['id'], origin)
+        self.assertEqual(opening['Opened']['cwd'], str(self.root))
+        self.assertNotIn('keep-', journal.read_text()+destination.read_text()+str(self.requests))
+        self.counts(1 if kind == 'open' else 0)
+        if kind == 'open':
+            request = self.requests[0][1]
+            self.assertEqual(request['prompt_cache_key'], 'B')
+            self.assertEqual([i['content'][0]['text'] for i in request['input'] if i.get('role') == 'user'], ['healthy'])
+        else:
+            self.assertEqual(destination.read_bytes(), before)
+
+    def test_route_fresh_origin_open(self):
+        self.fresh_origin('open')
+
+    def test_route_fresh_origin_busy(self):
+        self.fresh_origin('busy')
+
+    def test_route_fresh_origin_new(self):
+        self.fresh_origin('new')
+
+    def test_route_held_catalog(self):
+        b = self.root/'B'
+        b.mkdir()
+        self.session('B', b)
+        settings = self.root/'state/settings.json'
+        settings.write_text(json.dumps(dict(model='old')))
+        self.serve([self.operation("bash('pwd > location')"), (200, FINAL)], hold_catalog=True)
+        self.run_fixture('route-catalog', ready=self.ready.is_set)
+        self.counts(2)
+        self.assertEqual([p.stem for p in (self.root/'state/sessions').glob('*.jsonl')], ['B'])
+        saved = json.loads(settings.read_text())
+        first = self.requests[0][1]
+        self.assertEqual((saved['model'], saved['effort'], (self.root/'visible').read_text(),
+                          first['model'], first['reasoning']['effort']),
+                         ('next', 'high', 'next high', 'next', 'high'))
+        self.assertEqual(first['prompt_cache_key'], 'B')
+        self.assertEqual([i['content'][0]['text'] for i in first['input'] if i.get('role') == 'user'], ['second'])
+        self.assertEqual((b/'location').read_text().strip(), str(b))
+        self.assertFalse((self.root/'location').exists())
 
     def routing(self, retry=False, fail=False, close=False):
         b = self.root / 'B'

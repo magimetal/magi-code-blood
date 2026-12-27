@@ -32,6 +32,17 @@ priv fn transport(c: codex.Client, mode: str, source: std.tasks.CancelSource)
         }
         return
     }
+    if mode == "web-stop-upload" {
+        let request = codex.Request { model: "fixture", thread: "test", instructions: "x".repeat(8_388_608), items: [] }
+        scope {
+            let worker = fork { try c.respond(request, source.token(), { _ => () }) }
+            let _ = try wait_key()
+            source.cancel()
+            let result = std.tasks.Task.join_ok(move worker)
+            if result is .Err(e) { fail e.clone() }
+        }
+        return
+    }
     if mode == "web-twice" { let _ = try c.models(source.token()) }
     if mode == "web-models" || mode == "web-twice" {
         let list = c.models(source.token())?

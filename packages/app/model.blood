@@ -108,7 +108,7 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
                     let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
                     if current.model != choice.model || current.effort != choice.effort ||
                         policy(current.model, current_controls(current, controls)) != w ||
-                        !same_rules(setup, current, controls, instructions) || engine.gate.with_mutex({ mut g => g.switching || g.closing }) {
+                        !same_rules(setup, current, controls, instructions) || engine.gate.with_mutex({ mut g => g.destinations != 0 || g.closing }) {
                         fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
                     }
                 }

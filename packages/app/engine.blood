@@ -5,6 +5,9 @@ bundle Machine = { Observer, std.os.Libc, Browser, codex.Secure, http.Tls, std.s
 /// Newest sessions in the list.
 const LISTED: u64 = 50
 
+@derive(Copy)
+priv enum Work { Session, Global }
+
 /// What `Stop` and `close` reach while the engine is busy.
 priv struct Gate {
     priv source: std.tasks.CancelSource
@@ -13,10 +16,10 @@ priv struct Gate {
     priv unbegun: u64 = 0
     /// `Stop` came before the work that it was meant for.
     priv stop_next: bool = false
-    priv busy: bool = false
+    priv active: Option<Work> = .None
     priv awaiting: u64 = 0
-    priv switching: bool = false
-    priv isolated: bool = false
+    /// Count every requested destination until the worker reaches it, even if it fails.
+    priv destinations: u64 = 0
     priv interrupted: magi.core.Status = .Cancelled
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
@@ -54,12 +57,14 @@ pub fn Engine.send(e: Engine, command: Command) {
         e.gate.with_mutex { mut g =>
             if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) {
                 g.grants.clear()
-                if g.busy && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
+                if g.active.is_some() && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
             }
-            if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) {
-                g.switching = true
-                if !g.source.is_cancelled() { g.interrupted = .Switched }
-                if g.isolated { g.source.cancel() }
+            if command is .New || command is .Abandon || command is .Open { .. } {
+                g.destinations += 1
+                if g.active is .Some(.Session) && !g.source.is_cancelled() {
+                    g.interrupted = .Switched
+                    g.source.cancel()
+                }
             }
             if g.awaiting != 0 { g.source.cancel() }
         }
@@ -67,7 +72,7 @@ pub fn Engine.send(e: Engine, command: Command) {
     if command is .Stop {
         e.gate.with_mutex { mut g =>
             g.source.cancel()
-            if !g.busy && g.unbegun > 0 { g.stop_next = true }
+            if g.active.is_none() && g.unbegun > 0 { g.stop_next = true }
         }
         return
     }
@@ -106,24 +111,26 @@ pub fn Engine.release(move e: Engine) {
     })
 }
 
-/// A handle that `Stop` cancels, or `None` when the engine closes.
-priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
+/// Admit work and install its cancellation source under the same lock as a switch.
+priv fn Engine.begin(e: Engine, work: Work = .Session) -> Option<std.tasks.CancelSource> {
     e.gate.with_mutex { mut g =>
         if g.closing { return .None }
+        g.unbegun = g.unbegun.saturating_sub(1)
+        if work is .Session && g.destinations != 0 {
+            g.stop_next = false
+            return .None
+        }
         let old = std.mem.replace(mut g.source, std.tasks.CancelSource.new())
         std.tasks.CancelSource.close(move old)
         if g.stop_next { g.source.cancel() }
         g.stop_next = false
-        g.unbegun = g.unbegun.saturating_sub(1)
-        g.busy = true
-        g.switching = false
-        g.isolated = false
+        g.active = .Some(work)
         g.interrupted = .Cancelled
         .Some(g.source.share())
     }
 }
 
-priv fn Engine.rest(e: Engine) { e.gate.with_mutex { mut g => g.busy = false } }
+priv fn Engine.rest(e: Engine) { e.gate.with_mutex { mut g => g.active = .None } }
 
 test "a stop that comes before the work cancels that work only" {
     let e = Engine.new()
@@ -152,6 +159,35 @@ test "a stop that comes before the work cancels that work only" {
     assert third.is_cancelled()
 }
 
+test "switch before the first send rejects pending session work without consuming a global choice" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    e.send(.Send { text: "first" })
+    e.send(.Use { model: "next", effort: "" })
+    e.send(.New)
+    if e.begin() is .Some(unexpected) {
+        std.tasks.CancelSource.close(move unexpected)
+        assert false
+        return
+    }
+    let .Some(choice) = e.begin(.Global) else { assert false; return }
+    defer std.tasks.CancelSource.close(move choice)
+    assert !choice.is_cancelled()
+    e.send(.Open { id: "B" })
+    assert !choice.is_cancelled()
+    assert e.gate.with_mutex({ mut g => g.destinations == 2 && g.unbegun == 0 })
+    e.send(.Stop)
+    assert choice.is_cancelled()
+    e.rest()
+    e.send(.SignIn)
+    let .Some(login) = e.begin(.Global) else { assert false; return }
+    defer std.tasks.CancelSource.close(move login)
+    e.send(.Abandon)
+    assert !login.is_cancelled()
+    e.close()
+    assert login.is_cancelled()
+}
+
 /// The session on the screen.
 priv struct Desk {
     priv history: Vec<magi.core.Event>
@@ -159,6 +195,8 @@ priv struct Desk {
     priv cwd: str
     /// The first event is on disk. An unused session leaves no file.
     priv saved: bool
+    /// Stage holds rejected prompts under this ID. Make it selectable before leaving.
+    priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
 }
 
@@ -327,7 +365,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 watching = .None
             }
             .Send { text } => {
-                let .Some(source) = e.begin() else { tell(out, .Rejected { prompt: text.clone() }); continue }
+                let .Some(source) = e.begin() else {
+                    if !desk.saved { desk.needs_listing = true }
+                    tell(out, .Rejected { prompt: text.clone() })
+                    continue
+                }
                 defer std.tasks.CancelSource.close(move source)
                 if !desk.pending.is_empty() {
                     e.rest()
@@ -349,8 +391,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let current: Option<Settings> = try checked_settings(setup)
                 let ready = false
                 if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
-                    ready = same_authority(settings, latest, controls)
-                    if latest != settings || (controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend) {
+                    let backend_changed = controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend
+                    ready = !backend_changed && same_authority(settings, latest, controls)
+                    if latest != settings || backend_changed {
                         let next = resolve(setup, latest, desk.cwd, controls.revision + 1)
                         next.session = controls.session.clone()
                         controls = move next
@@ -392,7 +435,27 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
             .New | .Open { .. } | .Save | .Abandon => {
+                if !(command is .Save) { e.gate.with_mutex { mut g => g.destinations -= 1 } }
                 serial += 1
+                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. }) {
+                    if lease.is_none() {
+                        let .Ok(fd) = try claim(setup, desk.id, true) else {
+                            tell(out, .Destination { serial, events: [], storage_only: false,
+                                error: "Cannot save this session. Still in ${desk.cwd}. Use /restore or retry the switch." })
+                            continue
+                        }
+                        release_lease(std.mem.replace(mut lease, .Some(move fd)))
+                    }
+                    match (try desk.list_origin(setup)) {
+                        .Ok(list) => tell(out, .Sessions { list })
+                        .Err(error) => {
+                            if !desk.pending.is_empty() { tell(out, .Unsaved { text: "Unsaved: ${error.message}. Use /save to retry storage." }) }
+                            tell(out, .Destination { serial, events: [], storage_only: false,
+                                error: "Cannot list this session. Still in ${desk.cwd}. Use /restore or retry the switch." })
+                            continue
+                        }
+                    }
+                }
                 let before = desk.id.clone()
                 let candidate: Option<std.os.Fd> = .None
                 if command is .Open { id } && desk.pending.is_empty() && (id != before || lease.is_none()) {
@@ -427,7 +490,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 } else { release_lease(move candidate) }
             }
             .SignIn => {
-                let .Some(source) = e.begin() else { continue }
+                let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 sign_in(setup, source.token(), out)
                 report_account(setup.client, out)
@@ -438,7 +501,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 report_account(setup.client, out)
             }
             .ListModels => {
-                let .Some(source) = e.begin() else { continue }
+                let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 if (try ask_offers(setup, mut offers, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
                 e.rest()
@@ -472,7 +535,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     .SetEffort { effort } => Choice { model: choice.model.clone(), effort }
                     _ => continue
                 }
-                let .Some(source) = e.begin() else { continue }
+                let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 // The default needs no model list, even offline.
                 let offered = if source.is_cancelled() {
@@ -504,6 +567,18 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
 priv fn tell_skills(setup: Setup, cwd: str, settings: Settings, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let skills = discover_skills(cwd, setup.user_home, settings.skill_dirs)
     tell(out, .Skills { catalog: skill_catalog(skills, settings.skill_policy) })
+}
+
+/// Called with the writer lease. Only the opening goes on disk, never the rejected text.
+priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> needs { std.sys.Fs } fails { magi.core.SaveError } {
+    if !d.saved {
+        d.pending = std.mem.take(mut d.history)
+        d.save(setup)?
+    }
+    let list = magi.core.list_sessions(setup.sessions(), LISTED)
+    for entry in list { if entry.id == d.id { d.needs_listing = false; break } }
+    if d.needs_listing { fail magi.core.SaveError { message: "Session missing from picker" } }
+    list
 }
 
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
@@ -562,10 +637,6 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
 }
 
 priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
-    e.gate.with_mutex { mut g =>
-        g.isolated = controls.execution().0 == .Isolated
-        if g.isolated && g.switching { g.source.cancel() }
-    }
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
     let finished = std.tasks.CancelSource.new()
@@ -658,6 +729,22 @@ pub shareable extern service BrowserSys {
     fn authorize(url: [u8]) = "magi_open_authorization"
 }
 
+test "failed fresh origin save keeps the opening pending for storage-only recovery" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        let opening = magi.core.Event.Opened { id: "A", cwd: "/repo", at_ms: 1 }
+        let desk = Desk { history: [opening.clone()], id: "A", cwd: "/repo", saved: false, needs_listing: true }
+        // No sessions directory. Simulate storage being repaired before /save.
+        assert (try desk.list_origin(setup)).is_err()
+        assert desk.needs_listing && !desk.saved && desk.pending == [opening.clone()]
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        desk.save(setup)?
+        assert desk.list_origin(setup)?.len() == 1 && !desk.needs_listing
+        let .Some(reopened) = Desk.load(setup, "A") else { assert false; return }
+        assert reopened.history == [opening]
+    }
+}
+
 test "compact stop and workspace switch invalidate pending publication" {
     let engine = Engine.new()
     defer Engine.release(move engine)
@@ -665,7 +752,7 @@ test "compact stop and workspace switch invalidate pending publication" {
     let .Some(source) = engine.begin() else { assert false; return }
     defer std.tasks.CancelSource.close(move source)
     engine.send(.New)
-    assert engine.gate.with_mutex({ mut g => g.switching })
+    assert engine.gate.with_mutex({ mut g => g.destinations != 0 })
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemProcess } {
         let setup = Setup { home: "/state", cwd: "/repo", client: codex.Client { store: "/state/auth.json" } }
         let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]

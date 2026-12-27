@@ -1,0 +1,110 @@
+namespace codex
+
+priv fn remaining(deadline: u64, cancel: std.tasks.CancelToken) -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+    let left = deadline.saturating_sub(std.sys.Clock.now())
+    if left == 0 { fail Failure.Timeout }
+    left
+}
+
+priv fn writable(fd: std.os.Fd, deadline: u64, cancel: std.tasks.CancelToken)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    defer { let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow()) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let slice = std.num.min(remaining(deadline, cancel)?, 40_000_000u64)
+        if std.sys.Poll.wait(mut poll, mut events, .Some(slice))? > 0 { break }
+    }
+    std.sys.Net.connect_finish(fd)?
+}
+
+priv fn dial(addr: std.sys.SocketAddr, deadline: u64, cancel: std.tasks.CancelToken) -> std.os.Fd
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    let started = std.sys.Net.connect_start(addr)?
+    match move started {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            writable(fd, deadline, cancel)?
+            move fd
+        }
+    }
+}
+
+// Validate the entire batch before opening the first socket, as HttpStream does.
+priv fn candidates(ips: Vec<str>, port: u16, fixture: bool) -> Vec<std.sys.SocketAddr> fails { Failure } {
+    let result: Vec<std.sys.SocketAddr> = []
+    for ip in ips {
+        if fixture && ip != "127.0.0.1" { fail Failure.Destination }
+        if !fixture && http.is_private(ip) { fail Failure.Destination }
+        let .Some(parsed) = http.parse_ip(ip) else { fail Failure.Destination }
+        let .V4 { addr } = parsed else { continue }
+        let endpoint = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr }, port }
+        if !result.contains(endpoint) { result.push(endpoint) }
+    }
+    if result.is_empty() { fail Failure.Destination }
+    result
+}
+
+priv fn connect_verified(host: str, mut req: http.ClientRequest, cancel: std.tasks.CancelToken) -> http.TlsStream
+    needs { Web } fails { Failure } {
+    let start = std.sys.Clock.now()
+    let ms: u64 = 10_000
+    if req.timeout.connect_ms > 0 { ms = std.num.min(ms, req.timeout.connect_ms) }
+    if req.timeout.total_ms > 0 { ms = std.num.min(ms, req.timeout.total_ms) }
+    let deadline = start.saturating_add(ms * 1_000_000)
+    let url = http.parse_url(req.url) ?? fail Failure.Destination
+    let ips = addresses(host, cancel, deadline)?
+    let batch = candidates(ips, url.port, host == "localhost")?
+    for i in 0..batch.len() {
+        let left = remaining(deadline, cancel)?
+        let until = deadline - left + left / (batch.len() - i)
+        let fd = try { dial(batch[i], until, cancel)? } catch {
+            std.sys.IoError { .. } | Failure.Timeout => continue
+            other => fail other
+        }
+        // TLS owns the nonblocking descriptor only after a successful start.
+        let budget = remaining(deadline, cancel) catch {
+            e => { std.sys.Net.close_quiet(move fd); fail e }
+        }
+        let raw = std.os.into_raw(move fd)
+        let config = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: (budget + 999_999) / 1_000_000 }
+        let stream = http.Tls.connect_start(raw.to_u64(), config) catch {
+            e => { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail from_client(e) }
+        }
+        errdefer http.Tls.close(move stream)
+        loop {
+            let slice = std.num.min(remaining(deadline, cancel)?, 40_000_000u64)
+            let step = http.Tls.handshake_within(stream, .Some(slice)) catch { e => fail from_client(e) }
+            if step.is_some() { break }
+        }
+        let _ = remaining(deadline, cancel)?
+        if req.timeout.total_ms > 0 {
+            let elapsed = (std.sys.Clock.now() - start + 999_999) / 1_000_000
+            if elapsed >= req.timeout.total_ms { fail Failure.Timeout }
+            req.timeout.total_ms -= elapsed
+        }
+        return move stream
+    }
+    let _ = remaining(deadline, cancel)?
+    fail Failure.Network { message: "connection interrupted" }
+}
+
+test "dial candidates reject non-global and malformed answers before connecting" {
+    for bad in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "name.invalid", ""] {
+        assert (try candidates(["1.1.1.1", bad.clone()], 443, false)) is .Err(.Destination)
+    }
+    assert (try candidates(["127.0.0.2"], 443, true)) is .Err(.Destination)
+    assert candidates(["127.0.0.1"], 8453, true)?.len() == 1
+}
+
+test "dial candidates keep IPv4 order and reject IPv6-only or empty results" {
+    let v6 = "2606:4700:4700::1111"
+    let ips = candidates([v6.clone(), "1.1.1.1", "1.1.1.1", "8.8.8.8"], 443, false)?
+    assert ips == [std.sys.SocketAddr.parse("1.1.1.1:443")?, std.sys.SocketAddr.parse("8.8.8.8:443")?]
+    assert (try candidates([v6], 443, false)) is .Err(.Destination)
+    assert (try candidates([], 443, false)) is .Err(.Destination)
+}

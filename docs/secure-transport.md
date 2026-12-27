@@ -7,8 +7,12 @@ No live account used. No independent audit of this integration.
 
 Keep [Blood HTTP](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/http).
 The compiled codex.Verified layer implements http.Tls directly. No second request
-stack. HttpStream.open_with_cancel dials a checked IP then calls connect_start(u64,
-TlsConnectConfig) -> TlsStream. TlsIssuer.next, TlsStream.mint/parts/unpack and
+stack. For HTTPS, `connect_verified` resolves the host, dials a checked IPv4 address
+and completes the verified TLS handshake. `HttpStream.open_tls_with_cancel` takes
+the stream for HTTP. Only the plain HTTP loopback fixture uses
+`HttpStream.open_with_cancel`. IPv6-only hosts remain unsupported.
+
+TlsIssuer.next, TlsStream.mint/parts/unpack and
 an issuer-local pool permit an alternative provider. The caller retains the FD
 on failed startup. Otherwise the stream owns it. Handshake, write and read use
 50 ms or shorter cancellation slices. No ALPN offer: HTTP/1.1. The unrelated
@@ -98,11 +102,14 @@ or Direct command can modify local dependencies or state. Isolation is separate.
   URL name, never the dialed IP. No CN fallback, partial wildcard or trust callback.
   No OpenSSL configuration file loading by this adapter. Trust the OS, clock,
   Homebrew and parent launch environment; not designed for hostile loader injection.
-- DNS-SD resolves an absolute name for IPv4 only: Blood 0.0.22 fetch_dial_one
-  rejects IPv6. The first answer goes to a per-request
-  HostLookup that accepts only that host. Blood checks the dialed IPv4
-  literal against its non-global exclusions. No alternate-address racing or second
-  lookup. Private addresses cannot be used to reach a live destination.
+- DNS-SD asks for IPv4 only. Keep up to eight answers from the first batch,
+  reject malformed or non-global addresses using Blood HTTP policy before
+  dialing, and try distinct addresses in order. An IPv6-only host is unsupported;
+  a dual-stack host uses its IPv4 addresses. Local fixtures use 127.0.0.1 only.
+- Each TCP attempt gets a share of the remaining connection time. A failed dial
+  can advance to the next address. Once TCP connects, verify TLS against the
+  original name and hand the stream to HttpStream.open_tls_with_cancel. Neither
+  a TLS failure nor a submitted request triggers address fallback.
 - The root must provide the extern service (a private local provider was refused
   by the compiler). Keep the Handle field private. The C ABI uses 64-bit handle
   values, checked descriptor narrowing, 32-bit results, byte slices with size_t
@@ -132,9 +139,17 @@ idle, 60 s total. Responses: 120 s upload/headers, 300 s idle, total_ms=0
 means no transport total (stream_opt_deadline returns None). App turn timer
 cancels outstanding work including lock waits and backoff. Package users must
 supply their own overall cancellation. Stop and shutdown cancel the active source;
-session switching follows existing execution controls, not blanket cancellation
-of Direct effects. DNS polls in 40 ms slices. TCP dial can block until remaining
-connect timeout. No hard bound on OS resolver IPC, trust file I/O or browser launch.
+switching cancels a running turn too. DNS and nonblocking TCP setup poll in
+40 ms slices. A dial owns its socket until TLS accepts it. The poller unregisters
+before socket teardown, including on connect_finish failure. A shorter caller
+limit caps the shared connection budget. There is no hard bound on resolver IPC,
+trust file I/O or browser launch.
+
+The private setup-barrier tests use a loopback-only Seatbelt profile and an
+interposer. They hold a DNS-SD reply or withhold writable notification after
+a real EINPROGRESS. The latter tests a pending completion, not a lost packet.
+The listener checks EOF before any TLS bytes. The next prompt encounters a
+refused first address, then completes one verified request to the fixture.
 
 Wire head 65,536 bytes including trailing CRLF. Body 16 MiB including SSE,
 refusal 64 KiB, TLS read/write 16 KiB, SSE line 1 MiB and event data 4 MiB.

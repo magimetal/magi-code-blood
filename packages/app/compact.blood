@@ -38,7 +38,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     if settings != current || live_controls(setup, desk.cwd, current, controls).backend != effective.backend ||
         workspace_id(desk.cwd) != controls.identity ||
         instructions(desk.cwd, setup.user_home, current, effective) != rules { return stale }
-    if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.switching || g.closing }) { return "Stopped. View unchanged." }
+    if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.destinations != 0 || g.closing }) { return "Stopped. View unchanged." }
     provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), desk.id)) } {
         if (try magi.core.publish_view(mut desk.history, mut desk.pending, point, out)).is_err() {
             tell(out, .Unsaved { text: "Unsaved context. /save retries storage only." })

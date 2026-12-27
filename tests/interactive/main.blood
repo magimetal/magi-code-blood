@@ -20,6 +20,7 @@ priv layer Events(release: std.sync.Channel<bool>): magi.app.Observer needs { st
             .Job => "Job"
             .Counted => "Counted"
             .Diff => "Diff"
+            .Approved => "Approved"
             .Poll => "Poll"
             .Watch => "Watch"
         }
