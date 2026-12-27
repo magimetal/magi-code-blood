@@ -276,13 +276,172 @@ class HTTPS(unittest.TestCase):
             if tier is None:
                 self.assertNotIn('service_tier', body)
             self.assertEqual(body.get('service_tier'), tier)
-            self.assertEqual(hint, 'model='+model+(';tier='+tier if tier else ''))
+            self.assertEqual(headers.get_all('x-codex-routing-hint'), ['model='+model+(';tier='+tier if tier else '')])
             self.assertEqual(headers['session-id'], body['prompt_cache_key'])
             self.assertEqual(headers['thread-id'], body['prompt_cache_key'])
             self.assertNotIn(b'allowance or credits', data)
             replies.append(data)
         self.assertEqual(len(replies), len(tiers))
         return replies
+
+    def saved_speed(self, scope, mode, speed_first):
+        catalog = self.speed_setup()
+        path = self.root/'state/settings.json'
+        extra = dict(model='fixture', effort='high', skill_dirs=['~/extra'], extension=17, permission_epoch=9)
+        path.write_text(json.dumps(extra))
+        other = self.root/'other'
+        other.mkdir()
+        (other/'settings.json').write_text(json.dumps(dict(speed='Ultrafast')))
+        self.case.session('A')
+        self.case.session('B', other)
+        self.serve([(200, catalog)])
+        check = self.case.check_actor
+        actor = self.case.actor()
+        check(actor, 'open A', 'ok')
+        actions = [(f'set {scope} 5 2000000', 'ok'), ('/'+mode+' on', mode.capitalize())]
+        for cmd, expected in (reversed(actions) if speed_first else actions):
+            check(actor, cmd, expected)
+            saved = json.loads(path.read_text())
+            for key, value in extra.items():
+                self.assertEqual(saved[key], value)
+        self.assertEqual(saved['speed'], mode.capitalize())
+        self.finish_actor(actor)
+        actor = self.case.actor()
+        check(actor, 'open A', 'ok')
+        self.assertIn(mode.capitalize()+' · Checking', check(actor, '/fast status', 'fixture'))
+        inherited = '2000000 '+scope.capitalize()
+        check(actor, 'input', inherited)
+        if scope == 'workspace':
+            check(actor, 'set global 5 1234', 'ok')
+            check(actor, 'input', inherited)
+        original = path.read_bytes()
+        check(actor, 'set session 5 77', 'ok')
+        check(actor, 'input', '77 Session')
+        check(actor, 'set session 5 inherit', 'ok')
+        check(actor, 'input', inherited)
+        check(actor, 'set session 5 78', 'ok')
+        check(actor, 'open B', 'ok')
+        check(actor, 'input', inherited if scope == 'global' else '1234 Global')
+        check(actor, 'open A', 'ok')
+        check(actor, 'input', inherited)
+        self.assertEqual(path.read_bytes(), original)
+        check(actor, '/ultrafast off', 'Standard')
+        check(actor, 'input', inherited)
+        check(actor, f'set {scope} 5 inherit', 'ok')
+        if scope == 'workspace':
+            check(actor, 'input', '1234 Global')
+            check(actor, 'set global 5 inherit', 'ok')
+        check(actor, 'input', 'uncapped Default')
+        self.finish_actor(actor)
+        actor = self.case.actor()
+        check(actor, 'open B', 'ok')
+        check(actor, 'input', 'uncapped Default')
+        check(actor, '/fast status', 'fixture · Standard')
+        self.assertEqual(self.paths(), ['/models'])
+        self.assertEqual(json.loads(path.read_text())['permission_epoch'], 9)
+
+    def test_speed_global_then_fast(self):
+        self.saved_speed('global', 'fast', False)
+
+    def test_speed_fast_then_global(self):
+        self.saved_speed('global', 'fast', True)
+
+    def test_speed_workspace_then_ultrafast(self):
+        self.saved_speed('workspace', 'ultrafast', False)
+
+    def test_speed_ultrafast_then_workspace(self):
+        self.saved_speed('workspace', 'ultrafast', True)
+
+    def test_speed_concurrent_editors(self):
+        catalog = self.speed_setup()
+        path = self.root/'state/settings.json'
+        self.serve([(200, catalog)])
+        check = self.case.check_actor
+        first, stale = self.case.actor(), self.case.actor()
+        check(first, '/fast on', 'Fast')
+        before = path.read_bytes()
+        check(stale, 'set global 5 2000000', 'conflict')
+        self.assertEqual(path.read_bytes(), before)
+        second = self.case.actor()
+        check(second, 'set global 5 2000000', 'ok')
+        before = path.read_bytes()
+        check(first, '/fast off', 'Settings changed')
+        self.assertIn('Request: swift_v2', check(first, '/fast status', 'fixture'))
+        self.assertEqual(path.read_bytes(), before)
+        fresh = self.case.actor()
+        check(fresh, '/fast off', 'Standard')
+        check(fresh, 'input', '2000000 Global')
+        self.assertEqual(self.paths(), ['/models'])
+
+    def cached_speed(self, mode, tier, cap=None):
+        catalog = self.speed_setup()
+        journal = self.case.session('A')
+        marker = self.root/'seventh'
+        (self.root/'fixture').write_text('ok')
+        ids, replies = fixture['cached_turn']()
+        self.serve(([(200, catalog)] if mode else []) + replies)
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, 'open A', 'ok')
+        if cap:
+            check(actor, f'set workspace 5 {cap}', 'ok')
+            check(actor, 'input', f'{cap} Workspace')
+        if mode:
+            check(actor, '/'+mode+' on', mode.capitalize())
+        reply = check(actor, 'send', 'Budget: Input tokens' if cap else 'review bash')
+        if not cap:
+            self.assertFalse(marker.exists())
+            reply = check(actor, 'allow', 'done')
+        count = 7 if cap else 8
+        self.assertEqual(self.paths(), (['/models'] if mode else []) + ['/reply'] * count)
+        requests = [json.loads(b) for b in self.speed_wire([tier] * count)]
+        self.assertEqual({r['prompt_cache_key'] for r in requests}, {'A'})
+        self.case.check_cached_turn(journal, marker, ids, cap, reply, requests)
+        if mode:
+            self.assertIn('unconfirmed', check(actor, '/fast status', 'fixture'))
+
+    def test_speed_cached_standard(self):
+        self.cached_speed('', None)
+
+    def test_speed_cached_standard_capped(self):
+        self.cached_speed('', None, 2000000)
+
+    def test_speed_cached_fast(self):
+        self.cached_speed('fast', 'swift_v2')
+
+    def test_speed_cached_fast_capped(self):
+        self.cached_speed('fast', 'swift_v2', 2000000)
+
+    def test_speed_cached_ultrafast(self):
+        self.cached_speed('ultrafast', 'ultrafast')
+
+    def test_speed_cached_ultrafast_capped(self):
+        self.cached_speed('ultrafast', 'ultrafast', 2000000)
+
+    def test_speed_budget_preserves_grant_and_fast_only_fallback(self):
+        catalog = json.loads(self.speed_setup())
+        catalog['models'][0]['service_tiers'].pop()
+        (self.root/'one').write_text('ok')
+        def read(key):
+            return (200, fixture['stream'](fixture['call'](key, "return read('one')"), fixture['completed']()))
+        self.serve([read('a'), (200, FINAL), (200, json.dumps(catalog)), read('b'), (200, FINAL)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, 'set session askread', 'ok custom')
+        check(actor, 'send', 'review read')
+        check(actor, 'remember', 'done')
+        check(actor, 'settled', 'idle')
+        check(actor, 'set workspace 5 2000000', 'ok custom')
+        check(actor, '/ultrafast', 'Ultrafast unavailable')
+        check(actor, 'grant-count', 'grants 1')
+        check(actor, 'send', 'done')
+        check(actor, 'settled', 'idle')
+        self.assertIn('Using Standard', check(actor, '/fast status', 'fixture · Ultrafast unavailable'))
+        self.assertEqual(json.loads((self.root/'state/settings.json').read_text())['speed'], 'Ultrafast')
+        check(actor, '/ultrafast', 'Standard')
+        check(actor, 'input', '2000000 Workspace')
+        self.assertEqual(self.paths(), ['/reply', '/reply', '/models', '/reply', '/reply'])
+        self.speed_wire([None]*4)
 
     def test_speed_tier_matrix(self):
         catalog = self.speed_setup()
@@ -395,20 +554,44 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(path.read_bytes().count(b'ToolStep'), 1)
         self.assertEqual(path.read_bytes().count(b'Used'), 202)
 
-    def test_speed_stop_catalog_then_healthy(self):
+    def held_speed_catalog(self, action):
         catalog = self.speed_setup()
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='fixture', effort='high', speed='Fast')))
         self.serve([(200, 'stall'), (200, catalog), (200, FINAL)])
         actor = self.case.actor()
         check = self.case.check_actor
+        old = self.case.session('A')
+        self.case.session('B')
+        check(actor, 'open A', 'ok')
+        check(actor, 'draft go', 'cost context ?')
+        self.assertEqual(self.paths(), [])
         check(actor, 'begin', 'sent')
         self.assertTrue(self.ready.wait(3))
-        check(actor, 'stop-ack', 'stopped')
-        check(actor, 'wait', 'cancelled')
+        if action == 'shutdown':
+            self.finish_actor(actor)
+            actor = self.case.actor()
+            check(actor, 'open B', 'ok')
+        elif action == 'switch':
+            check(actor, 'open B', 'ok')
+        else:
+            check(actor, 'stop-ack', 'stopped')
+            check(actor, 'wait', 'cancelled')
         self.assertTrue(self.disconnected.wait(3))
+        self.assertNotIn(b'Used', old.read_bytes())
         check(actor, 'send', 'done')
         self.assertEqual(self.paths(), ['/models','/models','/reply'])
-        self.speed_wire(['swift_v2'])
+        body, = self.speed_wire(['swift_v2'])
+        self.assertEqual(json.loads(body)['prompt_cache_key'], 'A' if action == 'stop' else 'B')
+        self.assertEqual(len(json.loads(body)['input']), 1)
+
+    def test_speed_stop_catalog_then_healthy(self):
+        self.held_speed_catalog('stop')
+
+    def test_speed_switch_held_catalog(self):
+        self.held_speed_catalog('switch')
+
+    def test_speed_shutdown_held_catalog(self):
+        self.held_speed_catalog('shutdown')
 
     def test_speed_identity_changed_while_streaming(self):
         catalog = self.speed_setup()
@@ -462,6 +645,9 @@ class HTTPS(unittest.TestCase):
         self.assertFalse(self.store.exists())
         self.web('paste')
         self.assertEqual(self.paths(), ['/token','/models','/reply','/token'])
+        for path, _, headers in self.requests:
+            if path != '/reply':
+                self.assertNotIn('x-codex-routing-hint', headers)
         for _, data, headers in [self.requests[0], self.requests[-1]]:
             fields = parse_qs(data.decode())
             self.assertTrue(fields['code'] == ['synthetic-code'])

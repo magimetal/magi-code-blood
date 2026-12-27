@@ -41,6 +41,14 @@ FINAL = stream(dict(type='response.output_item.done', item=dict(type='message',
                content=[dict(text='final')])), completed(2))
 
 
+def cached_turn():
+    ids = [f'cached-{i}' for i in range(1, 8)]
+    replies = [(200, stream(call(key, "return read('fixture')" if key != ids[-1] else
+                                 "bash('printf once >> seventh')"),
+                            completed(inputs=302561, cached=299535))) for key in ids]
+    return ids, replies + [(200, FINAL)]
+
+
 class Integrity(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1844,11 +1852,8 @@ class Integrity(unittest.TestCase):
         journal = self.session('A')
         marker = self.root/'seventh'
         (self.root/'fixture').write_text('ok')
-        ids = [f'cached-{i}' for i in range(1, 8)]
-        replies = [(200, stream(call(key, "return read('fixture')" if key != ids[-1] else
-                                     "bash('printf once >> seventh')"),
-                                completed(inputs=302561, cached=299535))) for key in ids]
-        self.serve(replies + [(200, FINAL)])
+        ids, replies = cached_turn()
+        self.serve(replies)
         a = self.actor()
         check = self.check_actor
         check(a, 'open A', 'ok')
@@ -1859,8 +1864,16 @@ class Integrity(unittest.TestCase):
         if reply.startswith('review bash'):
             self.assertTrue(allowed)
             reply = check(a, 'allow', '')
+        self.counts(8 if allowed else 7)
+        self.check_cached_turn(journal, marker, ids, cap, reply, [request for _, request in self.requests])
+
+    def check_cached_turn(self, journal, marker, ids, cap, reply, requests):
+        allowed = cap is None or cap > 2117927
         rows = self.events(journal)
         usage = [r['Used'] for r in rows if 'Used' in r]
+        self.assertEqual(usage[:7], [dict(input=302561, cached=299535, output=3)] * 7)
+        self.assertEqual(sum(u['output'] for u in usage), 23 if allowed else 21)
+        self.assertEqual(sum(u['cached'] for u in usage[:6]), 1797210)
         self.assertEqual(sum(u['input'] for u in usage[:6]), 1815366)
         self.assertEqual(sum(u['input'] for u in usage[:7]), 2117927)
         self.assertEqual(sum(u['cached'] for u in usage[:7]), 2096745)
@@ -1868,11 +1881,12 @@ class Integrity(unittest.TestCase):
         results = [r['Returned'] for r in rows if 'Returned' in r]
         self.assertEqual([r['id'] for r in results], ids)
         self.assertEqual(marker.read_text() if marker.exists() else '', 'once' if allowed else '',
-                         (reply, len(self.requests), results[-1]))
-        self.counts(8 if allowed else 7)
-        for i, (_, request) in enumerate(self.requests):
+                         (reply, len(requests), results[-1]))
+        self.assertEqual(len(requests), 8 if allowed else 7)
+        self.assertTrue(all(r['ok'] and 'ok' in r['output'] for r in results[:6]))
+        for i, request in enumerate(requests):
             self.assertEqual([x['call_id'] for x in request['input'] if x.get('type') == 'function_call_output'], ids[:i])
-        self.assertEqual(len(usage), len(self.requests))
+        self.assertEqual(len(usage), len(requests))
         self.assertEqual(sum(u['input'] for u in usage), 2117927 + (20 if allowed else 0))
         self.assertEqual(sum(u['cached'] for u in usage), 2096745 + (15 if allowed else 0))
         self.assertEqual([r['ToolOutcome']['status'] for r in rows if 'ToolOutcome' in r], ['Completed'] * (7 if allowed else 6))

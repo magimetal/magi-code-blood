@@ -99,6 +99,13 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "start" { stage.control(engine, .Once, last); report("sent")?; pending = ""; continue }
             else if msg == "deny" { stage.control(engine, .Deny, last) }
             else if msg == "remember" { stage.control(engine, .Remember, last) }
+            else if msg == "input" {
+                let (value, scope) = controls.limit(.Input)
+                let cap = if value is .Some(n) { "$n" } else { "uncapped" }
+                report("$cap ${scope.label()}")?
+                pending = ""
+                continue
+            }
             else if msg == "grant-count" { report("grants ${stage.grant_count()}")?; pending = ""; continue }
             else if msg == "revoke" { engine.send(.Revoke) }
             else if msg == "stop-ack" { engine.send(.Stop); report("stopped")?; pending = ""; continue }
@@ -150,7 +157,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 } else {
                     let index = std.num.parse_u64(parts[2]) ?? 8
                     if index >= 8 { return false }
-                    draft.set_limit(magi.core.limits()[index], std.num.parse_u64(parts[3]) ?? 0)
+                    if parts[3] == "inherit" { draft.budgets.retain({ b => b.key != magi.core.limits()[index] }) }
+                    else { draft.set_limit(magi.core.limits()[index], std.num.parse_u64(parts[3]) ?? 0) }
                 }
                 engine.send(.Configure { scope, draft, section: if permissions { .Permissions } else { .Budgets }, revision: controls.revision })
                 if stage.review_id() != 0 && !permissions { pending = ""; report("queued")?; continue }

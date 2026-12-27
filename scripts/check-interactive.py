@@ -526,13 +526,18 @@ def journey(root, server, trap, mode, case, duration=0):
     server.canary = os.urandom(24).hex()
     server.redirect = 'https://localhost:%d/reply' % trap.getsockname()[1]
     replies = [(TOKEN, HTTPS['TOKEN']), (MODELS, HTTPS['MODELS'])]
-    if case == 'speed':
+    if case in ('speed', 'combined', 'combined-restart'):
         def offer(name, tiers):
             return dict(slug=name, visibility='list', additional_speed_tiers=tiers,
                         supported_reasoning_levels=[dict(effort='high')])
         replies[1] = (MODELS, json.dumps(dict(models=[offer('both', ['fast', 'ultrafast']),
-                                                      offer('single', ['fast'])])))
-        replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
+                                                      offer('single', ['fast']),
+                                                      offer('gpt-6.3-astra', ['fast', 'ultrafast'])])))
+        if case == 'combined':
+            measured = F['completed'](76551, inputs=302561, cached=299535)
+            replies.append((REPLY, F['stream'](measured)))
+        if case != 'combined-restart':
+            replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
     if case == 'redirect':
         replies[1] = (MODELS, 'redirect')
     if case == 'run':
@@ -547,7 +552,7 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'isolated':
         rules['execution'] = 'Isolated'
     settings = root/'state/settings.json'
-    if case not in ('restart', 'other', 'expired', 'speed-restart'):
+    if case not in ('restart', 'other', 'expired', 'speed-restart', 'combined-restart'):
         settings.write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
     if case in ('trust', 'restart', 'other', 'session', 'expired'):
         (source.parent/'second').write_text('two')
@@ -607,7 +612,7 @@ def journey(root, server, trap, mode, case, duration=0):
         server.replies = replies.copy()
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
-                                     expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case == 'speed' else '')))
+                                     expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
     exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
     with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
         if case == 'wrong-ca':
@@ -630,7 +635,72 @@ def journey(root, server, trap, mode, case, duration=0):
             return
         wait('discovery', lambda: len(server.seen) >= 2, b'/model \r')
         require([r for r, _ in server.seen] == [TOKEN, MODELS], 'first capture')
-        if case in ('speed', 'speed-restart'):
+        if case in ('combined', 'combined-restart'):
+            enter, esc, save = bytes([13]), bytes([27]), bytes([19])
+            down = esc+b'[B' if mode == 'terminal' else bytes([14])
+            def key(text, marker):
+                wait(text, lambda: marker in buf, text.encode()+enter)
+            def dismiss():
+                wait('close panel', lambda: b'pick:none bytes:0' in buf, esc)
+            def edit_cap(reset):
+                key('/budgets ', b'input:workspace' if reset else b'input:default')
+                value = bytes([18]) if reset else down*5+b'2000000'
+                wait('confirm workspace input', lambda: b'error:true' in buf, bytes([12])+value+save)
+                wait('save workspace input', lambda: b'pick:none bytes:0' in buf, save)
+                key('/budgets ', b'input:default' if reset else b'input:workspace')
+                dismiss()
+            dismiss()
+            if case == 'combined-restart':
+                key('/fast status', b'speed:status')
+                require(b'high:true' in buf and b'speed:ultra' in buf, 'lost route on restart')
+                key('/logout ', b'signed:false')
+                key('/fast off', b'speed:standard')
+                edit_cap(True)
+            else:
+                key('/model gpt-6.3-astra high', b'high:true')
+                edit_cap(False)
+                key('/fast on', b'speed:fast')
+                key('/ultrafast on', b'speed:ultra')
+                key('/model single high', b'speed:unsupported')
+                key('/fast status', b'speed:fallback')
+                key('/model gpt-6.3-astra high', b'speed:ultra')
+                def footer(prompt, phase):
+                    key(prompt, b'footer:'+phase)
+                    if mode == 'terminal':
+                        # A delta need not contain the unchanged model. Request a full
+                        # paint and inspect PTY output separately from observer flags.
+                        def resize(width):
+                            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, width, 0, 0))
+                            os.kill(proc.pid, signal.SIGWINCH)
+                        def painted():
+                            visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', buf).replace(b' ', b'')
+                            return b'gpt-6.3-astrahighUltrafastReq302561in99%cachedSess76551out' in visible
+                        resize(67)
+                        wait('narrow paint', lambda: b'[Direct' in buf)
+                        resize(120)
+                        wait('footer paint '+prompt, painted)
+                footer('sample', b'idle')
+                key('/context ', b'scopes:measured')
+                dismiss()
+                footer('hold', b'active')
+                wait('held stream and queued work', lambda: server.streaming.is_set() and b'waiting:1 running:true' in buf, b'healthy'+enter)
+                key('/ultrafast status', b'speed:status')
+                key('/fast off', b'speed:busy')
+                require(b'waiting:1 running:true' in buf, 'speed command consumed queue')
+                wait('draft caret', lambda: b'cursor:5 ' in buf, b'draft')
+                wait('stop and drain queue', lambda: server.stopped.is_set() and len(server.seen) == 5
+                     and b'footer:healthy' in buf and b'cursor:5 ' in buf, esc)
+                wait('clear preserved draft', lambda: b'cursor:0 ' in buf, bytes([3]))
+                for (_, data), last in zip(server.seen[2:], ['sample', 'hold', 'healthy']):
+                    body = json.loads(data)
+                    require(body['model'] == 'gpt-6.3-astra' and body['reasoning']['effort'] == 'high'
+                            and body['service_tier'] == 'ultrafast' and body['input'][-1]['content'][0]['text'] == last,
+                            'wrong queued speed dispatch')
+            saved = json.loads(settings.read_text())
+            want = 'Ultrafast' if case == 'combined' else 'Standard'
+            require((saved['model'], saved['effort'], saved['speed']) == ('gpt-6.3-astra', 'high', want), 'combined persistence')
+            print(mode, case, 'verified', flush=True)
+        elif case in ('speed', 'speed-restart'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, bytes([27]))
             def command(text, marker):
                 wait(text, lambda: marker in buf, text.encode()+bytes([13]))
@@ -1055,7 +1125,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
+                    for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:
