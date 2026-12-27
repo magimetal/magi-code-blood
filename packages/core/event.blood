@@ -125,6 +125,8 @@ pub enum Signal {
     /// The models that the provider offers.
     Models { list: Vec<Offer> },
     Using { model: str, effort: str },
+    /// Local-only speed summary. Never part of a journal or model input.
+    Speed { label: str, detail: str },
     SkillDirs { dirs: Vec<str>, saved: bool },
     SkillDirsFailed { text: str },
     Skills { catalog: SkillCatalog },

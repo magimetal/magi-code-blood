@@ -15,6 +15,9 @@ pub enum Item {
 
 pub struct Request {
     pub model: str
+    pub tier: Option<Tier> = .None
+    /// When provided, refuse to send under any other login.
+    pub identity: Option<Identity> = .None
     /// `low`, `medium`, `high` and so on. Empty uses the default of the model.
     pub effort: str = ""
     pub instructions: str
@@ -28,7 +31,7 @@ pub struct Request {
 @derive(Copy, Eq, Show)
 pub struct Usage { pub input: u64 = 0, pub cached: u64 = 0, pub output: u64 = 0 }
 
-pub struct Answer { pub items: Vec<Item> = [], pub usage: Usage = Usage {} }
+pub struct Answer { pub reported: Option<Tier> = .None, pub items: Vec<Item> = [], pub usage: Usage = Usage {} }
 
 @derive(Eq, Show)
 pub enum Update {
@@ -74,7 +77,9 @@ pub fn Request.trailer(r: Request) -> str {
     let out = ""
     out.push("],\"tools\":${r.tools},\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":${std.json.encode(r.thread)},\"reasoning\":{\"summary\":\"detailed\"")
     if !r.effort.is_empty() { out.push(",\"effort\":${std.json.encode(r.effort)}") }
-    out.push("}}")
+    out.push("}")
+    if r.tier is .Some(tier) { out.push(",\"service_tier\":${std.json.encode(tier.id())}") }
+    out.push("}")
     out
 }
 
@@ -154,6 +159,11 @@ priv fn too_long(root: std.json.Value) -> bool {
 
 priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }) -> bool fails { Failure } {
     let .Ok(event) = try std.json.Value.parse(data) else { fail Failure.Reply { message: "invalid stream event" } }
+    if event.get_view("service_tier").is_some() {
+        answer.reported = tier_id(text_at(event, "service_tier") ?? "")
+    } else if event.get_view("response") is .Some(response) && response.get_view("service_tier").is_some() {
+        answer.reported = tier_id(text_at(response, "service_tier") ?? "")
+    }
     match required(event, "type")? {
         "response.output_text.delta" => on(.Text { delta: text_at(event, "delta") ?? "" })
         "response.reasoning_summary_text.delta" => on(.Thought { delta: text_at(event, "delta") ?? "" })
@@ -193,12 +203,14 @@ priv fn identified(move r: http.ClientRequest, c: Client, tokens: Tokens) -> htt
 }
 
 priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let hint = "model=${r.model}"
+    if r.tier is .Some(tier) { hint.push(";tier=${tier.id()}") }
     identified(http.ClientRequest.post(c.responses_url), c, tokens)?
         .with_header("openai-beta", "responses=experimental")?
         .with_header("accept", "text/event-stream")?
         .with_header("session-id", r.thread)?
         .with_header("thread-id", r.thread)?
-        .with_header("x-codex-routing-hint", "model=${r.model}")?
+        .with_header("x-codex-routing-hint", hint)?
         .with_json_body(body)
         .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
 }
@@ -254,14 +266,19 @@ priv fn is_passing(f: Failure) -> bool {
 
 /// Streams one reply. It refreshes the sign-in when needed and repeats after passing faults.
 pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web, std.sys.Fs } fails { Failure } {
+    if r.model.contains(";") { fail Failure.Destination }
     let body = r.body()
-    let tokens = select_tokens(c, cancel)?
+    let tokens = if r.identity is .Some(pin) { retry_tokens(c, pin, "", cancel)? } else { select_tokens(c, cancel)? }
     let original = identity_of(tokens)
     let refreshed = false
     let tries: u64 = 1
     loop {
         let failure = match (try attempt(c, tokens, r, body, cancel, { (u: Update) -> () => on(u) })) {
-            .Ok(answer) => return answer
+            .Ok(answer) => {
+                if cancel.is_cancelled() { fail Failure.Cancelled }
+                if c.identity() != .Some(original) { fail Failure.AccountChanged }
+                return answer
+            }
             .Err(e) => e.clone()
         }
         if failure is .Refused { status: 401, .. } && !refreshed {

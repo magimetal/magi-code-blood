@@ -18,6 +18,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             let msg = (raw.to_str() ?? "").trim()
             pending = msg.clone()
             if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
+            else if msg.starts_with("/fast") || msg.starts_with("/ultrafast") {
+                let before = stage.scene.state.blocks.len()
+                let _ = stage.scene.submit(msg, engine)
+                if stage.scene.state.blocks.len() > before && stage.scene.state.blocks[before] is .Notice { text } {
+                    report(text)?
+                    pending = ""
+                    continue
+                }
+            }
             else if msg == "new" { engine.send(.New) }
             else if msg == "draft g" || msg == "draft go" {
                 stage.scene.picking = .Nothing
@@ -94,7 +103,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "stop-ack" { engine.send(.Stop); report("stopped")?; pending = ""; continue }
             else if msg == "stop" { engine.send(.Stop); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
-            else if msg == "wait" {}
+            else if msg == "wait" || msg == "settled" {}
             else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
             else if msg == "model" { engine.send(.Use { model: "next", effort: "high" }) }
             else if msg == "effort" { engine.send(.SetEffort { effort: "" }) }
@@ -164,6 +173,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 if rows.len() < 3 { return false }
                 rows[1].clone()
             }
+            .Sessions { .. } if pending == "settled" => "idle"
+            .Problem { text } if pending.starts_with("/") => text.clone()
             .Problem { text } if pending == "apply" || pending == "restore" => text.clone()
             .ControlsChanged { controls: c, error, ack } => {
                 controls = c.clone()

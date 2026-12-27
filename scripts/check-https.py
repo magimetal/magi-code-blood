@@ -246,6 +246,205 @@ class HTTPS(unittest.TestCase):
     def paths(self):
         return [r[0] for r in self.requests]
 
+    def test_speed_standard(self):
+        self.serve([(200, FINAL)])
+        self.web('standard')
+        self.assertEqual(self.paths(), ['/reply'])
+        _, body, headers = self.requests[0]
+        self.assertEqual(headers['x-codex-routing-hint'], 'model=fixture')
+        # Captured from 3bf514b before changing the serializer.
+        self.assertEqual(body, b'{"model":"fixture","store":false,"stream":true,"instructions":"rules","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},{"type": "reasoning"},{"type":"function_call","call_id":"c","name":"code_mode","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ok"}],"tools":[{"name":"code_mode"}],"tool_choice":"auto","parallel_tool_calls":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"stable","reasoning":{"summary":"detailed","effort":"high"}}')
+
+    def speed_setup(self, fast='swift_v2', model='fixture', login='first'):
+        self.store.write_text(json.dumps(dict(json.loads(self.store.read_text()), login_id=login)))
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model=model, effort='high')))
+        return json.dumps(dict(models=[dict(slug=model, visibility='list', service_tiers=[
+            dict(name='FAST', id=fast), dict(name='Ultra', id='ultrafast')])]))
+
+    def speed_wire(self, tiers, model='fixture'):
+        replies = []
+        for path, data, headers in self.requests:
+            hint = headers.get('x-codex-routing-hint')
+            if path != '/reply':
+                self.assertIsNone(hint)
+                continue
+            body = json.loads(data)
+            tier = tiers[len(replies)]
+            self.assertEqual(body['model'], model)
+            self.assertEqual(body['reasoning']['effort'], 'high')
+            self.assertNotIn('service_tier', body['reasoning'])
+            if tier is None:
+                self.assertNotIn('service_tier', body)
+            self.assertEqual(body.get('service_tier'), tier)
+            self.assertEqual(hint, 'model='+model+(';tier='+tier if tier else ''))
+            self.assertEqual(headers['session-id'], body['prompt_cache_key'])
+            self.assertEqual(headers['thread-id'], body['prompt_cache_key'])
+            self.assertNotIn(b'allowance or credits', data)
+            replies.append(data)
+        self.assertEqual(len(replies), len(tiers))
+        return replies
+
+    def test_speed_tier_matrix(self):
+        catalog = self.speed_setup()
+        final = fixture['completed']()
+        final['response']['service_tier'] = 'ultrafast'
+        self.serve([(200, catalog), (200, FINAL), (200, fixture['stream'](final)), (200, FINAL)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        self.assertIn('credits', check(actor, '/fast', 'Fast'))
+        self.assertNotIn('credits', check(actor, '/fast on', 'Fast'))
+        check(actor, 'send', 'done')
+        self.assertIn('unconfirmed', check(actor, '/fast status', 'fixture'))
+        check(actor, 'settled', 'idle')
+        check(actor, '/ultrafast on', 'Ultrafast')
+        check(actor, 'send', 'done')
+        self.assertIn('ultrafast · confirmed', check(actor, '/fast status', 'fixture'))
+        check(actor, 'settled', 'idle')
+        check(actor, '/fast off', 'Standard')
+        check(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/models']+['/reply']*3)
+        bodies = self.speed_wire(['swift_v2', 'ultrafast', None])
+        self.assertEqual(len({json.loads(b)['prompt_cache_key'] for b in bodies}), 1)
+
+    def test_speed_retry_refresh_only_accepted_observation(self):
+        catalog = self.speed_setup('priority')
+        partial = fixture['stream'](dict(type='response.created', service_tier='priority')) + PARTIAL
+        accepted = fixture['stream'](dict(type='response.created', service_tier='alternate')) + FINAL
+        self.serve([(200, catalog), (200, partial), (401, ECHO), (200, TOKEN), (200, accepted)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, '/fast on', 'Fast')
+        check(actor, 'send', 'done')
+        self.assertIn('Reported: alternate.', check(actor, '/fast status', 'fixture'))
+        self.assertEqual(self.paths(), ['/models','/reply','/reply','/token','/reply'])
+        self.assertEqual(len(set(self.speed_wire(['priority']*3))), 1)
+        journal, = (self.root/'state/sessions').glob('*.jsonl')
+        self.assertEqual(journal.read_bytes().count(b'Used'), 1)
+        self.assertNotIn(b'Called', journal.read_bytes())
+
+    def test_speed_refusal_quota_incomplete_and_healthy(self):
+        catalog = self.speed_setup()
+        incomplete = fixture['stream'](dict(type='response.incomplete', service_tier='ultrafast'))
+        self.serve([(200, catalog), (403, ECHO), (429, 'quota'), (200, incomplete), (200, FINAL)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, '/ultrafast', 'Ultrafast')
+        for n, expected in enumerate(['Codex refused', 'Account usage', 'Invalid or incomplete', 'done']):
+            check(actor, 'send', expected)
+            self.assertEqual(len(self.requests), n+2)
+            self.assertNotIn('· confirmed', check(actor, '/ultrafast status', 'fixture'))
+        self.speed_wire(['ultrafast']*4)
+
+    def test_speed_identity_replacement_during_discovery(self):
+        catalog = self.speed_setup()
+        self.serve([(200, ('pause', catalog)), (200, MODELS), (200, FINAL)])
+        actor = self.case.actor()
+        actor.stdin.write('/ultrafast on\n')
+        actor.stdin.flush()
+        self.assertTrue(self.ready.wait(3))
+        self.store.write_text(json.dumps(dict(json.loads(self.store.read_text()), login_id='replacement')))
+        self.release.set()
+        self.case.check_actor(actor, None, 'No model list')
+        self.case.check_actor(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/models','/models','/reply'])
+        self.speed_wire([None])
+
+    def test_speed_missing_login_never_enables_paid_tier(self):
+        self.speed_setup(login='')
+        self.serve([(200, FINAL)])
+        actor = self.case.actor()
+        self.case.check_actor(actor, '/fast on', 'Fast needs /login')
+        self.case.check_actor(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/reply'])
+        self.speed_wire([None])
+
+    def test_speed_tier_context_preview_and_compaction(self):
+        catalog = self.speed_setup(model='gpt-5.5')
+        self.history(8)
+        self.serve([(200, catalog), (200, FINAL)])
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        check(actor, '/fast on', 'Fast')
+        check(actor, 'apply', 'Context changed')
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        cost = check(actor, 'draft go', 'cost')
+        check(actor, 'send', 'done')
+        body, = self.speed_wire(['swift_v2'], 'gpt-5.5')
+        self.assertIn(str(len(body)), cost)
+
+    def test_speed_restart_auto_checkpoint_and_tool_step(self):
+        catalog = self.speed_setup(model='gpt-5.5')
+        path = self.history(200, 450)
+        effect = fixture['call']('accepted', "return read('auth-free.txt')")
+        (self.root/'auth-free.txt').write_text('read-once')
+        self.serve([(200, catalog), (200, catalog),
+                    (200, fixture['stream'](effect, fixture['completed']())), (200, FINAL)])
+        actor = self.case.actor()
+        self.case.check_actor(actor, '/ultrafast on', 'Ultrafast')
+        self.finish_actor(actor)
+        actor = self.reopen()
+        self.assertEqual(self.paths(), ['/models'])
+        self.case.check_actor(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/models']*2+['/reply']*2)
+        first, second = self.speed_wire(['ultrafast']*2, 'gpt-5.5')
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        self.assertIn(b'context_omission', first)
+        self.assertIn(b'read-once', second)
+        self.assertEqual(path.read_bytes().count(b'ToolStep'), 1)
+        self.assertEqual(path.read_bytes().count(b'Used'), 202)
+
+    def test_speed_stop_catalog_then_healthy(self):
+        catalog = self.speed_setup()
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='fixture', effort='high', speed='Fast')))
+        self.serve([(200, 'stall'), (200, catalog), (200, FINAL)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(3))
+        check(actor, 'stop-ack', 'stopped')
+        check(actor, 'wait', 'cancelled')
+        self.assertTrue(self.disconnected.wait(3))
+        check(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/models','/models','/reply'])
+        self.speed_wire(['swift_v2'])
+
+    def test_speed_identity_changed_while_streaming(self):
+        catalog = self.speed_setup()
+        stale = fixture['stream'](fixture['call']('never'), fixture['completed']())
+        self.serve([(200, catalog), (200, ('pause', stale)), (200, MODELS), (200, FINAL)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, '/ultrafast', 'Ultrafast')
+        self.ready.clear()
+        check(actor, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(3))
+        self.store.write_text(json.dumps(dict(json.loads(self.store.read_text()), login_id='second')))
+        self.release.set()
+        check(actor, 'wait', 'Signed-in account changed')
+        check(actor, 'settled', 'idle')
+        check(actor, 'send', 'done')
+        self.speed_wire(['ultrafast', None])
+        journal, = (self.root/'state/sessions').glob('*.jsonl')
+        self.assertNotIn(b'Called', journal.read_bytes())
+        self.assertEqual(journal.read_bytes().count(b'Used'), 1)
+
+    def test_speed_alias_and_unconfirmed_reports(self):
+        catalog = self.speed_setup(model='sol').replace('"sol"', '"gpt-5.6-sol"')
+        reports = ['auto', 'default', 'sk-synthetic', 'bogus;id']
+        self.serve([(200, catalog)] + [(200, fixture['stream'](dict(fixture['completed'](), service_tier=r)))
+                                      for r in reports])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, '/fast on', 'Fast')
+        for report in reports:
+            check(actor, 'send', 'done')
+            detail = check(actor, '/fast status', 'sol')
+            self.assertIn('unconfirmed', detail)
+            self.assertEqual(report in detail, report in ['auto', 'default'])
+        self.speed_wire(['swift_v2']*4, 'sol')
+
     def test_login(self):
         self.store.unlink()
         self.serve([(200, TOKEN), (200, MODELS), (200, FINAL), (200, TOKEN)])

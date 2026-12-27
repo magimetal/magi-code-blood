@@ -91,6 +91,20 @@ magi-code refuses a name or an effort that is not in the list. If it cannot get 
 
 `/model` waits for a running turn to end. Without a saved choice, the model is `gpt-6.2-sol`.
 
+## Choose Codex speed
+
+Standard is the default. In either app, type `/fast on` or `/ultrafast on` while idle. Faster processing may use more allowance or credits. The choice applies across projects and sessions and survives restart. It doesn't change the model, reasoning effort, conversation or tools.
+
+- `/fast` and `/ultrafast` toggle the named mode. Choosing one replaces the other. Repeating on keeps the same setting.
+- `/fast off` or `/ultrafast off` restores Standard, even offline.
+- `/fast status` and `/ultrafast status` show the preference, the tier this model will request and the last relevant accepted report. Status works during a turn. A change requested while busy won't run later.
+
+Fast uses the account's advertised Fast ID. If the catalog omits tier information, GPT versions from 5.4 can request `priority`. Ultrafast requires the exact advertised ID `ultrafast`. For example, “Ultrafast→Std” means this model will use Standard. Switch back to an eligible model to use Ultrafast again.
+
+A question mark means the app still needs the model list. Open `/model` or send a prompt to check. Typing, status and local compaction don't fetch the list. If an old sign-in lacks a login ID, use `/login` again. If Codex refuses a tier, check account access or turn speed off and resend manually. The app won't silently retry on another tier.
+
+A matching report confirms the requested ID. A different explicit ID appears as reported. A missing report, `default` or `auto` leaves routing unconfirmed. Only the provider controls access, billing and actual speed.
+
 ## Change reasoning effort
 
 `/effort` opens a picker for the current model's supported reasoning levels. The current setting is highlighted. Choose with Up, Down and Enter, or click a level in the desktop app. Choose `default` to let the model use its own default.

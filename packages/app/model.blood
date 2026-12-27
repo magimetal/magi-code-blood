@@ -3,8 +3,15 @@ namespace magi.app
 priv const DEFAULT_MODEL: str = "gpt-6.2-sol"
 
 /// Which model answers. `effort` is empty for the default of the model.
-@derive(Eq, Show, std.Json)
-pub struct Choice { pub model: str = DEFAULT_MODEL, pub effort: str = "" }
+@derive(Eq)
+pub struct Choice {
+    pub model: str = DEFAULT_MODEL
+    pub effort: str = ""
+    pub tier: Option<codex.Tier> = .None
+    pub owner: Option<codex.Identity> = .None
+    pub pending: bool = false
+    pub revision: u64 = 0
+}
 
 /// Why the server would refuse this choice, or `None` when it offers the model with that effort.
 priv fn refusal(offers: [magi.core.Offer], wanted: Choice) -> Option<str> {
@@ -84,11 +91,26 @@ priv fn projection(choice: Choice, rules: str, thread: str, history: [magi.core.
     let items = selected_items(history, selected)
     if !draft.is_empty() { items.push(.User { text: draft.clone() }) }
     codex.Request { model: choice.model.clone(), effort: choice.effort.clone(), instructions: rules.clone(),
-        thread: thread.clone(), items, tools: tool_list() }
+        thread: thread.clone(), items, tools: tool_list(), tier: choice.tier.clone(), identity: choice.owner.clone() }
 }
 
-pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<(Setup, Settings)>, controls: magi.core.Controls): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<(Setup, Settings)>, controls: magi.core.Controls): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
+        // Core has journalled the prompt. Resolve before planning, once per login.
+        let choice = initial.clone()
+        if source is .Some(snapshot) {
+            if client.identity() != initial.owner { fail magi.core.ModelError.Failed { message: codex.Failure.AccountChanged.text() } }
+            choice = engine.selection(snapshot.1)
+            if choice.pending {
+                match (try engine.ask_offers(snapshot.0, cancel, out)) {
+                    .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
+                    .Err(err) => fail magi.core.ModelError.Failed { message: "Cannot verify speed. ${err.text()} Use /fast off for Standard." }
+                    .Ok(_) => {}
+                }
+                choice = engine.selection(snapshot.1)
+                engine.speed_status(choice, snapshot.1.speed, "", out)
+            }
+        }
         let w = policy(choice.model, controls)
         if !valid_policy(w) { fail magi.core.ModelError.Failed { message: "Invalid context policy. Review /context settings." } }
         let decision = mandatory_plan(counter, choice, instructions, thread, history, "", false, w, cancel)
@@ -106,7 +128,7 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
                 if source is .Some(snapshot) {
                     let setup = snapshot.0
                     let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
-                    if current.model != choice.model || current.effort != choice.effort ||
+                    if current.speed != snapshot.1.speed || engine.selection(current) != choice || client.identity() != choice.owner ||
                         policy(current.model, current_controls(current, controls)) != w ||
                         !same_rules(setup, current, controls, instructions) || engine.gate.with_mutex({ mut g => g.destinations != 0 || g.closing }) {
                         fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
@@ -118,6 +140,10 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
             .Original => {}
         }
         let request = projection(choice, instructions, thread, history, "", decision.selected)
+        if source is .Some(snapshot) {
+            if initial.owner.is_none() { fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." } }
+            if choice.tier.is_some() { engine.speed_status(choice, snapshot.1.speed, " No accepted report for this request.", out) }
+        }
         let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
             let flow: magi.core.Flow = match update {
                 .Text { delta } => .Text { delta: delta.clone() }
@@ -127,7 +153,14 @@ pub layer Codex(client: codex.Client, choice: Choice, instructions: str, thread:
             let _ = out.send(.Stream { flow })
         })
         match got {
-            .Ok(answer) => to_events(answer)
+            .Ok(answer) => {
+                if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+                if source is .Some(snapshot) && choice.tier.is_some() { engine.speed_status(choice, snapshot.1.speed, observed(choice, answer), out) }
+                to_events(answer)
+            }
+            .Err(.Refused { status, .. }) if choice.tier.is_some() && (status == 400 || status == 403 || status == 422) => {
+                fail magi.core.ModelError.Failed { message: "Codex refused this request ($status). Check tier access or use /fast off and resend manually." }
+            }
             .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
             .Err(.ContextFull) => fail magi.core.ModelError.ContextFull
             .Err(.SignedOut) => fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." }

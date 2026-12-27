@@ -1,0 +1,77 @@
+namespace magi.app
+
+test "speed commands toggle replace disable and reject extra arguments locally" {
+    assert read_entry("/fast") == .Run { command: .Speed { speed: .Fast, toggle: true } }
+    assert read_entry("/ultrafast on") == .Run { command: .Speed { speed: .Ultrafast, toggle: false } }
+    for name in ["/fast", "/ultrafast"] {
+        assert read_entry("$name off") == .Run { command: .Speed { speed: .Standard, toggle: false } }
+        assert read_entry("$name status") == .SpeedStatus
+        assert read_entry("$name nope") is .Wrong { .. }
+        assert read_entry("$name status extra") is .Wrong { .. }
+    }
+}
+
+test "speed saves preserve unknown keys and fence stale editors both ways" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.write_text(setup.settings(), "{\"other\":42,\"effort\":\"high\",\"permission_epoch\":7}")?
+        let original = checked_settings(setup)?
+        assert original.speed == .Standard
+        let fast = original.clone()
+        fast.speed = .Fast
+        save_settings(setup, original, mut fast)?
+        let editor = original.clone()
+        editor.skill_dirs.push("more")
+        assert (try save_settings(setup, original, mut editor)).is_err()
+        assert checked_settings(setup)? == fast && fast.permission_epoch == 7 && fast.effort == "high"
+        editor = fast.clone()
+        editor.skill_dirs.push("more")
+        save_settings(setup, fast, mut editor)?
+        let off = fast.clone()
+        off.speed = .Standard
+        assert (try save_settings(setup, fast, mut off)).is_err()
+        assert checked_settings(setup)? == editor
+        assert std.sys.Fs.read_text(setup.settings())?.contains("\"other\":42")
+        for damaged in ["{\"speed\":true}", "{\"speed\":\"Unknown\"}", "{\"speed\":null}"] {
+            std.sys.write_text(setup.settings(), damaged)?
+            assert (try checked_settings(setup)).is_err()
+            assert (try save_settings(setup, editor, mut off)).is_err()
+            assert std.sys.Fs.read_text(setup.settings())? == damaged
+        }
+    }
+}
+
+test "speed busy guard covers unbegun active and unacknowledged work" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.write("draft 🩸")
+    let caret = stage.input.caret()
+    engine.send(.Send { text: "waiting" })
+    let _ = stage.scene.submit("/fast on", engine)
+    assert engine.commands.try_recv().is_ok() && engine.commands.try_recv().is_err()
+    let .Some(active) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move active)
+    let _ = stage.scene.submit("/ultrafast", engine)
+    let _ = stage.scene.submit("/fast status", engine)
+    assert engine.commands.try_recv().is_err() && !active.is_cancelled()
+    engine.rest()
+    stage.scene.requested += 1
+    let _ = stage.scene.submit("/fast off", engine)
+    assert stage.input.text() == "draft 🩸" && stage.input.caret() == caret
+    assert engine.commands.try_recv().is_err()
+}
+
+test "speed changes retire stale count tickets and keep narrow footers compact" {
+    let s = Stage.new(1, 4)
+    let prior = s.scene.revision
+    s.scene.ticket = "previous"
+    s.scene.context = ["old estimate"]
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast→Std ", detail: "Ultrafast unavailable for this model · Using Standard." } })
+    assert s.scene.ticket.is_empty() && s.scene.context.is_empty()
+    s.hear(.Signal { signal: .Context { revision: prior, session: s.scene.state.id.clone(), status: "old", rows: ["stale"], ticket: "stale" } })
+    assert s.scene.ticket.is_empty() && s.scene.context.is_empty()
+    assert s.scene.status_for(52) == "Ultrafast→Std"
+    assert s.scene.status_for(20).is_empty()
+}

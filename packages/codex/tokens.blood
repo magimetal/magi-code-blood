@@ -12,7 +12,19 @@ pub struct Tokens {
 }
 
 @derive(Eq, std.Json)
-priv struct Identity { pub account: str, pub login: str }
+pub struct Identity { priv account: str, priv login: str }
+
+/// Legacy tokens do not identify a particular login. Never reuse paid offers for them.
+pub fn Identity.bound(i: Identity) -> bool { !i.account.trim_view().is_empty() && !i.login.trim_view().is_empty() }
+
+/// Opaque comparison key, including while a same-login refresh is in progress.
+pub fn Client.identity(c: Client) -> Option<Identity> needs { std.sys.Fs } {
+    match (try read_store(c)) {
+        .Ok(.Ready { tokens }) => .Some(identity_of(tokens))
+        .Ok(.Pending { original }) => .Some(original)
+        .Err(_) => .None
+    }
+}
 
 priv fn identity_of(t: Tokens) -> Identity {
     Identity { account: t.account_id.clone(), login: t.login_id.clone() }

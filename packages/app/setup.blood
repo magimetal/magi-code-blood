@@ -42,6 +42,7 @@ priv struct Settings {
     priv permission_epoch: u64 = 0
     priv model: str = DEFAULT_MODEL
     priv effort: str = ""
+    priv speed: codex.Speed = .Standard
     priv skill_dirs: Vec<str> = []
     priv skill_policy: SkillPolicy = SkillPolicy {}
     priv global: magi.core.Overrides = magi.core.Overrides {}
@@ -86,7 +87,20 @@ priv fn save_settings(setup: Setup, previous: Settings, mut settings: Settings) 
     if text.len() > 1_048_576 { fail std.sys.io(.Invalid, setup.settings()) }
     std.sys.Fs.with_lock("${setup.settings()}.lock", .ExclusiveNonBlocking) {
         if checked_settings(setup)? != previous { fail std.sys.io(.Invalid, setup.settings()) }
-        std.sys.Fs.write_atomic(setup.settings(), text)?
+        // Preserve extensions unknown to this version, inside the same generation lock.
+        let merged = text[0..text.len()-1].clone()
+        let path = setup.settings()
+        if std.sys.Fs.exists(path)? {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)?
+            let .Ok(.Object { keys, values }) = try std.json.Value.parse_bytes(raw) else { fail std.sys.io(.Invalid, path) }
+            let .Ok(known) = try std.json.Value.parse(text) else { fail std.sys.io(.Invalid, path) }
+            for i in 0..keys.len() {
+                if known.get_view(keys[i]).is_none() { merged.push(",${std.json.encode(keys[i])}:${values[i].encode()}") }
+            }
+        }
+        merged.push("}")
+        if merged.len() > 1_048_576 { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.write_atomic(path, merged)?
     }?
 }
 

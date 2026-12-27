@@ -526,6 +526,13 @@ def journey(root, server, trap, mode, case, duration=0):
     server.canary = os.urandom(24).hex()
     server.redirect = 'https://localhost:%d/reply' % trap.getsockname()[1]
     replies = [(TOKEN, HTTPS['TOKEN']), (MODELS, HTTPS['MODELS'])]
+    if case == 'speed':
+        def offer(name, tiers):
+            return dict(slug=name, visibility='list', additional_speed_tiers=tiers,
+                        supported_reasoning_levels=[dict(effort='high')])
+        replies[1] = (MODELS, json.dumps(dict(models=[offer('both', ['fast', 'ultrafast']),
+                                                      offer('single', ['fast'])])))
+        replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
     if case == 'redirect':
         replies[1] = (MODELS, 'redirect')
     if case == 'run':
@@ -540,7 +547,7 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'isolated':
         rules['execution'] = 'Isolated'
     settings = root/'state/settings.json'
-    if case not in ('restart', 'other', 'expired'):
+    if case not in ('restart', 'other', 'expired', 'speed-restart'):
         settings.write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
     if case in ('trust', 'restart', 'other', 'session', 'expired'):
         (source.parent/'second').write_text('two')
@@ -600,7 +607,7 @@ def journey(root, server, trap, mode, case, duration=0):
         server.replies = replies.copy()
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
-                                     expires_at_ms=1, account_id='synthetic-account')))
+                                     expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case == 'speed' else '')))
     exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
     with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
         if case == 'wrong-ca':
@@ -623,7 +630,45 @@ def journey(root, server, trap, mode, case, duration=0):
             return
         wait('discovery', lambda: len(server.seen) >= 2, b'/model \r')
         require([r for r, _ in server.seen] == [TOKEN, MODELS], 'first capture')
-        if case == 'unicode':
+        if case in ('speed', 'speed-restart'):
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, bytes([27]))
+            def command(text, marker):
+                wait(text, lambda: marker in buf, text.encode()+bytes([13]))
+            if case == 'speed-restart':
+                command('/fast status', b'speed:standard')
+                require(b'high:true' in buf, 'lost reasoning effort')
+            else:
+                command('/model both high', b'high:true')
+                command('/fast', b'speed:fast')
+                command('/ultrafast on', b'speed:ultra')
+                command('/model single high', b'speed:unsupported')
+                command('/fast status', b'speed:fallback')
+                command('/model both high', b'speed:ultra')
+                wait('held speed stream', server.streaming.is_set, b'go'+bytes([13]))
+                command('/ultrafast status', b'speed:status')
+                command('/fast off', b'speed:busy')
+                wait('preserve speed draft', lambda: b'cursor:5 ' in buf, b'draft')
+                wait('stop preserving draft', lambda: server.stopped.is_set() and b'running:false' in buf and b'cursor:5 ' in buf, bytes([27]))
+                def accepted():
+                    fresh = set((root/'state/sessions').glob('*.jsonl')) - previous
+                    return (len(fresh) == 1 and next(iter(fresh)).read_bytes().count(b'TurnEnded') == 2
+                            and b'bytes:0 open:false waiting:0 running:false' in buf)
+                wait('healthy speed turn', accepted, bytes([13]))
+                for _, data in server.seen[2:]:
+                    body = json.loads(data)
+                    require(body['model'] == 'both' and body['reasoning']['effort'] == 'high' and
+                            body['service_tier'] == 'ultrafast', 'wrong speed request')
+                original = settings.read_bytes()
+                settings.write_bytes(b'{')
+                command('/fast off', b'speed:conflict')
+                require(settings.read_bytes() == b'{', 'overwrote damaged settings')
+                settings.write_bytes(original)
+                command('/logout ', b'signed:false')
+                command('/fast off', b'speed:standard')
+            saved = json.loads(settings.read_text())
+            require((saved['model'], saved['effort'], saved['speed']) == ('both', 'high', 'Standard'), 'speed persistence')
+            print(mode, case, 'verified', flush=True)
+        elif case == 'unicode':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             draft = b''
             for i in (1, 2, 3):
@@ -987,7 +1032,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
+                    for case in ('speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:

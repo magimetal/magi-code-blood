@@ -1,0 +1,53 @@
+namespace codex
+
+test "speed catalog precedence aliases exact IDs and hidden models" {
+    let models = parse_models("""
+        {"models":[
+          {"slug":"gpt-5.6-sol","visibility":"list","service_tiers":[{"name":"Fast","id":"bad id"},{"name":" fAsT ","id":"swift_v2"},{"name":"other","id":"ultrafast"}]},
+          {"slug":"gpt-5.6-terra","visibility":"list","additional_speed_tiers":[false," FAST ","ultrafast"]},
+          {"slug":"gpt-5.6-luna","visibility":"list","service_tiers":[{"name":"Ultrafast","id":"UltraFast"},{"name":" ","id":"ultrafast"}],"additional_speed_tiers":["fast","ultrafast"]},
+          {"slug":"secret","visibility":"hide","additional_speed_tiers":["fast"]},
+          {"slug":"gpt-5.4","visibility":"list"},
+          {"slug":"fixture","visibility":"list","service_tiers":[{"name":"Fast","id":"priority"}]}
+        ]}
+        """)?
+    assert models.len() == 5
+    for name in ["sol", "gpt-5.6", "gpt-5.6-sol", "terra"] {
+        assert resolve_tier(.Standard, name, models).is_none()
+        let .Some(fast) = resolve_tier(.Fast, name, models) else { assert false; return }
+        assert fast.id() == (if name == "terra" { "priority" } else { "swift_v2" })
+        let .Some(ultra) = resolve_tier(.Ultrafast, name, models) else { assert false; return }
+        assert ultra.id() == "ultrafast"
+    }
+    assert resolve_tier(.Ultrafast, "fixture", models).is_none()
+    assert resolve_tier(.Fast, "fixture", models).is_some()
+    assert resolve_tier(.Fast, "gpt-5.4", models).is_some()
+    for speed in [Speed.Fast, .Ultrafast] {
+        assert resolve_tier(speed, "luna", models).is_none()
+        assert resolve_tier(speed, "secret", models).is_none()
+    }
+}
+
+test "speed absent metadata alone permits numeric Fast fallback" {
+    for field in ["service_tiers", "additional_speed_tiers"] {
+        for value in ["null", "false", "[]", "{}", "[1]"] {
+            let models = parse_models("{\"models\":[{\"slug\":\"gpt-5.4\",\"visibility\":\"list\",\"$field\":$value}]}")?
+            assert resolve_tier(.Fast, "gpt-5.4", models).is_none()
+        }
+    }
+    for name in ["gpt-5.4", "gpt-5.10", "gpt-6.0", "gpt-5.4_1", "gpt-5.4-x", "gpt-5.4.x", "sol"] {
+        assert resolve_tier(.Fast, name, []).is_some()
+        assert resolve_tier(.Ultrafast, name, []).is_none()
+    }
+    for name in ["gpt-5.3", "gpt-.4", "gpt-6.", "gpt-5.4x", "gpt-18446744073709551616.0", "gpt-6.18446744073709551616"] {
+        assert resolve_tier(.Fast, name, []).is_none()
+    }
+}
+
+test "tier IDs are bounded opaque and safe to display" {
+    for value in ["", " x", "x y", "x;tier=y", "x\r", "🩸", "SK-x", "eyJx", "api_key", "Secret", "token", "Bearer", "authorization", "x".repeat(65)] {
+        assert tier_id(value).is_none()
+    }
+    assert tier_id("x".repeat(64)).is_some()
+    assert tier_id("A.1-_z").is_some()
+}

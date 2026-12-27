@@ -20,6 +20,8 @@ pub struct Scene {
     priv compact: bool = false
     priv ticket: str = ""
     priv status: str = ""
+    priv speed: str = ""
+    priv speed_detail: str = "Standard · No service tier requested."
     priv context: Vec<str> = []
     pub pool: gore.Pool
     /// The list that is open.
@@ -66,6 +68,11 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
+                .Speed { label, detail } => {
+                    s.speed = label.clone()
+                    s.speed_detail = detail.clone()
+                    return
+                }
                 .Context { revision, session, status, rows, ticket } => {
                     if revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
                         s.context = rows.clone()
@@ -163,7 +170,14 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
     if line.trim().is_empty() { return .Stay }
     s.back = 0
     match read_entry(line) {
+        .SpeedStatus => s.state.receive(.Problem { text: s.speed_detail.clone() })
         .Run { command } => {
+            if command is .Speed { .. } {
+                if s.state.running || s.waiting > 0 || s.requested != s.acknowledged || s.confirm || !engine.admit_speed(command) {
+                    s.state.receive(.Problem { text: "Speed can change when idle. Try again after work finishes." })
+                }
+                return .Stay
+            }
             if command is .Send { .. } {
                 if s.requested != s.acknowledged || s.unsaved || s.confirm {
                     s.held = true
@@ -414,13 +428,14 @@ pub fn Scene.prompt_status(s: Scene) -> str {
         let cached = std.num.min<u64>(t.cached_tokens, t.input_tokens)
         (100.0 * cached.to_f64() / t.input_tokens.to_f64() + 0.5).to_u64()
     }
-    "${model}${s.status}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
+    "${model}${s.speed}${s.status}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
 }
 
 /// Keep space for the mode and any notice; details remain in /context.
 pub fn Scene.status_for(s: Scene, cells: u64) -> str {
     let detail = s.prompt_status()
     if std.text.str_width(detail) + 48 <= cells { return detail }
+    if !s.speed.is_empty() && cells >= 42 { return s.speed.trim() }
     if cells >= 68 { return s.status.trim() }
     ""
 }

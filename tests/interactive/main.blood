@@ -70,6 +70,17 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     }
     row.push(" offset:${s.review_offset()} cursor:${s.input.caret()} estimate:$estimate unavailable:${status.contains("context ?")}")
     row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()}")
+    if status.contains("(high)") { row.push(" high:true") }
+    if status.contains("Fast ") { row.push(" speed:fast") }
+    if status.contains("Ultrafast ") { row.push(" speed:ultra") }
+    if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
+    if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.contains("Speed can change when idle") { row.push(" speed:busy") }
+        if text.contains("Request: ultrafast") { row.push(" speed:status") }
+        if text.contains("Using Standard") { row.push(" speed:fallback") }
+        if text.contains("No service tier requested") { row.push(" speed:standard") }
+        if text.contains("Check settings.json") { row.push(" speed:conflict") }
+    }
     if s.scene.state.id.starts_with("zz-recovery") {
         for line in s.scene.book.rows {
             if line.ink == .Step && line.text.contains("[Completed]") { row.push(" known:true") }
