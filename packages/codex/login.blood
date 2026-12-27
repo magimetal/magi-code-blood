@@ -34,7 +34,7 @@ pub fn Client.start_login(c: Client) -> Login needs { Secure, std.sys.Fs, std.sy
     // Serialize from challenge creation through exchange, including the browser wait.
     let lock = open_lock(c)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { fail Failure.Store { message: "sign-in busy" } }
+    if !try_lock(lock)? { fail Failure.Storage { stage: .Busy } }
     Login { url, verifier, state, login_id, client: c.clone(), lock: move lock }
 }
 

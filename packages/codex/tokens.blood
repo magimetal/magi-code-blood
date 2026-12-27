@@ -68,14 +68,16 @@ priv fn encoded(value: str) -> str {
     out
 }
 
-priv fn post_form(c: Client, form: str, old_refresh: str, cancel: std.tasks.CancelToken) -> Tokens needs { Web } fails { Failure } {
+priv fn post_form(c: Client, form: str, old_refresh: str, cancel: std.tasks.CancelToken, kind: Submission = .Login) -> Tokens needs { Web, std.sys.Fs } fails { Failure } {
     let built = try http.ClientRequest.post(c.token_url).with_header("content-type", "application/x-www-form-urlencoded")
     let .Ok(plain) = move built else { fail Failure.Destination }
-    let stream = open(c, plain.with_text_body(form), cancel)?
+    let stream = open(c, plain.with_text_body(form), cancel, kind)?
     defer http.HttpStream.close(move stream)
-    let body = body_text(mut stream, cancel)?
-    if !stream.is_ok() { fail Failure.Refused { status: stream.status(), message: "" } }
-    parse_tokens(body, old_refresh, now_ms())?
+    try {
+        let body = body_text(mut stream, cancel)?
+        if !stream.is_ok() { fail Failure.Refused { status: stream.status(), message: "" } }
+        parse_tokens(body, old_refresh, now_ms())?
+    } catch { e => fail submitted(kind, e) }
 }
 
 /// An identity alone is a fence, never an authorization. A reader may have
@@ -88,8 +90,8 @@ priv fn read_store(c: Client) -> Stored needs { std.sys.Fs } fails { Failure } {
         _ => fail Failure.Store { message: "cannot read sign-in" }
     }
     if (try std.json.decode<Identity>(text)) is .Ok(original) { return .Pending { original } }
-    let .Ok(tokens) = try std.json.decode<Tokens>(text) else { fail Failure.SignedOut }
-    if tokens.account_id.is_empty() || tokens.access.is_empty() { fail Failure.SignedOut }
+    let .Ok(tokens) = try std.json.decode<Tokens>(text) else { fail Failure.Storage { stage: .Invalid } }
+    if tokens.account_id.trim_view().is_empty() || tokens.access.is_empty() { fail Failure.Storage { stage: .Invalid } }
     .Ready { tokens }
 }
 
@@ -117,43 +119,101 @@ pub fn Client.is_signed_in(c: Client) -> bool needs { std.sys.Fs } { c.sign_in_s
 
 /// Fs.write preserves old mode bits. Use a private exclusive sibling even
 /// when upgrading a legacy file, and never truncate the published store.
-priv fn publish(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv service Commit {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError }
+    fn remove(path: str) fails { std.sys.IoError }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError }
+}
+
+priv layer Disk: Commit needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+}
+
+priv fn publish(c: Client, text: str) needs { std.sys.Fs, Commit } fails { Failure } {
+    let path = c.store
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
     let temp = "$path.$pid.$nonce.tmp"
-    let parent = std.path.parent(path) ?? ""
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
-    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)
+    let .Ok(fd) = move opened else { fail Failure.Storage { stage: .Create } }
     {
-        defer std.sys.Fs.close(move fd)?
-        std.sys.Fs.write_all(fd, text)?
-        std.sys.Fs.sync(fd, .Stable)?
+        errdefer { let _ = try std.sys.Fs.remove(temp) }
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            if (try Commit.write_all(fd, text)).is_err() { fail Failure.Storage { stage: .Write } }
+            if (try Commit.sync(fd, .Stable)).is_err() { fail Failure.Storage { stage: .Sync } }
+        }
+        if (try Commit.close(move fd)).is_err() { fail Failure.Storage { stage: .Close } }
+        if (try Commit.rename(temp, path)).is_err() { fail Failure.Storage { stage: .Rename } }
     }
-    std.sys.Fs.rename(temp, path)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    sync_change(c)?
+}
+
+priv fn sync_change(c: Client) needs { std.sys.Fs, Commit } fails { Failure } {
+    let parent = std.path.parent(c.store) ?? ""
+    let dir = std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent })
+    if (try Commit.sync_dir_os(dir)).is_err() {
+        // Already published. Observe under the writer lock, never roll back.
+        let _ = try read_store(c)
+        fail Failure.Storage { stage: .Directory }
+    }
 }
 
 priv fn save_tokens(c: Client, tokens: Tokens) needs { std.sys.Fs } fails { Failure } {
-    if (try publish(c.store, std.json.encode(tokens))).is_err() { fail Failure.Store { message: "cannot save sign-in" } }
+    provide { Disk } { publish(c, std.json.encode(tokens))? }
 }
 
 priv fn fence(c: Client, original: Identity) needs { std.sys.Fs } fails { Failure } {
-    if (try publish(c.store, std.json.encode(original))).is_err() { fail Failure.Store { message: "cannot secure refresh" } }
+    provide { Disk } { publish(c, std.json.encode(original))? }
 }
 
 pub fn Client.sign_out(c: Client) needs { std.sys.Fs } fails { Failure } {
-    let result = try { std.sys.Fs.with_lock("${c.store}.lock", .ExclusiveNonBlocking) {
-        std.sys.Fs.remove(c.store)?
-    }? }
-    if result is .Err(e) && !(e.kind is .NotFound) { fail Failure.Store { message: "cannot remove sign-in" } }
+    let lock = open_lock(c)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !try_lock(lock)? { fail Failure.Storage { stage: .Busy } }
+    provide { Disk } { remove_store(c)? }
+}
+
+priv fn remove_store(c: Client) needs { std.sys.Fs, Commit } fails { Failure } {
+    if (try Commit.remove(c.store)) is .Err(e) && !(e.kind is .NotFound) { fail Failure.Storage { stage: .Remove } }
+    sync_change(c)?
 }
 
 priv fn open_lock(c: Client) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
-    let opened = try std.sys.Fs.open("${c.store}.lock", .ReadWriteCreateNoFollow)
-    let .Ok(lock) = move opened else { fail Failure.Store { message: "cannot lock sign-in" } }
+    let path = std.path.OsPath.from_str("${c.store}.lock")
+    let opened = try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600)
+    let .Ok(lock) = move opened else { fail Failure.Storage { stage: .Lock } }
     errdefer std.sys.Fs.close_quiet(move lock)
-    let .Ok(info) = try std.sys.Fs.stat_fd(lock) else { fail Failure.Store { message: "cannot check lock" } }
-    if !(info.kind is .File) { fail Failure.Store { message: "invalid lock" } }
+    let .Ok(info) = try std.sys.Fs.stat_fd(lock) else { fail Failure.Storage { stage: .Lock } }
+    if !(info.kind is .File) || info.nlink > 1 || (info.mode & 0o077) != 0 { fail Failure.Storage { stage: .Lock } }
     move lock
+}
+
+priv fn try_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } fails { Failure } {
+    match (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) {
+        .Ok(_) => true
+        .Err(e) if e.kind is .WouldBlock => false
+        .Err(_) => fail Failure.Storage { stage: .Lock }
+    }
 }
 
 priv fn acquire(c: Client, cancel: std.tasks.CancelToken) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
@@ -162,12 +222,24 @@ priv fn acquire(c: Client, cancel: std.tasks.CancelToken) -> std.os.Fd needs { s
     let deadline = std.sys.Clock.now().saturating_add(60_000_000_000)
     loop {
         if cancel.is_cancelled() { fail Failure.Cancelled }
-        match (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) {
-            .Ok(_) => return move lock
-            .Err(e) => if !(e.kind is .WouldBlock) { fail Failure.Store { message: "cannot lock sign-in" } }
-        }
-        if std.sys.Clock.now() >= deadline { fail Failure.Timeout }
+        if try_lock(lock)? { return move lock }
+        if std.sys.Clock.now() >= deadline { fail Failure.Storage { stage: .Busy } }
         let _ = cancel.wait_timeout(20_000_000)
+    }
+}
+
+/// Check a previously observed login without performing a renewal. Pending
+/// only proves continuity after its writer finishes and we read Ready again.
+pub fn Client.confirm(c: Client, original: Identity, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+    match read_store(c)? {
+        .Ready { tokens } => if identity_of(tokens) != original { fail Failure.AccountChanged }
+        .Pending { original: pending } => {
+            if pending != original { fail Failure.AccountChanged }
+            let lock = acquire(c, cancel)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let _ = checked_tokens(c, original)?
+        }
     }
 }
 
@@ -206,15 +278,7 @@ priv fn locked_tokens(c: Client, original: Identity, rejected: str, cancel: std.
     if usable(latest, rejected, now_ms()) { return latest }
     if latest.refresh.is_empty() { fail Failure.SignedOut }
     let form = "grant_type=refresh_token&client_id=${encoded(c.client_id)}&refresh_token=${encoded(latest.refresh)}"
-    if cancel.is_cancelled() { fail Failure.Cancelled }
-    fence(c, original)?
-    let tokens = post_form(c, form, latest.refresh, cancel) catch {
-        Failure.Cancelled => fail Failure.Cancelled
-        Failure.Trust { kind } => fail Failure.Trust { kind }
-        Failure.Unavailable => fail Failure.Unavailable
-        Failure.Destination => fail Failure.Destination
-        _ => fail Failure.Reauthenticate
-    }
+    let tokens = post_form(c, form, latest.refresh, cancel, .Refresh { original: original.clone() })?
     if tokens.account_id != original.account { fail Failure.AccountChanged }
     tokens.login_id = original.login.clone()
     save_tokens(c, tokens)?

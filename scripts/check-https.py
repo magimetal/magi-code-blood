@@ -904,6 +904,63 @@ class HTTPS(unittest.TestCase):
         self.web('models', 'sign in again')
         self.assertEqual(self.traffic(), ['/models-original', 'refresh-original'])
 
+    def test_recovery_before_submit(self):
+        self.expire()
+        before = self.store.read_bytes()
+        self.serve([], 'wrong')
+        self.web('models', 'identity mismatch')
+        self.assertEqual(len(self.requests), 0)
+        preserved = self.store.read_bytes() == before
+        self.serve([(200, TOKEN), (200, MODELS)])
+        self.web('models', 'success' if preserved else 'sign in again')
+        self.assertEqual((preserved, len(self.requests)), (True, 2))
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def test_recovery_private_files(self):
+        self.expire()
+        # A crashed writer's name alone proves nothing. Even a sibling
+        # containing a parseable record is neither adopted nor deleted.
+        sibling = Path(str(self.store)+'.42.7.tmp')
+        sibling.touch(mode=0o600)
+        sibling.write_bytes(self.store.read_bytes())
+        decoy = Path(str(self.store)+'.unrelated.tmp')
+        decoy.write_text('other')
+        self.serve([(200, TOKEN), (200, MODELS)])
+        self.web('models')
+        for path in (self.store, Path(str(self.store)+'.lock'), sibling):
+            self.assertTrue(path.is_file() and not path.is_symlink())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.root.stat().st_mode & 0o077, 0)
+        self.web('out')
+        self.web('models', 'Not signed in')
+        self.assertFalse(self.store.exists())
+        self.assertTrue(sibling.exists() and decoy.read_text() == 'other')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def test_recovery_redirect_after_submit(self):
+        self.expire()
+        self.location = 'https://localhost:1/other'
+        self.serve([(307, ECHO)])
+        self.web('models', 'sign in again')
+        self.assert_fenced()
+        self.web('models', 'sign in again')
+        self.assertEqual(self.traffic(), ['refresh-original'])
+
+    def test_recovery_cancel_waiter(self):
+        self.expire()
+        self.serve([(200, 'hold-token'), (200, MODELS), (200, MODELS)])
+        with self.child('web-models') as winner:
+            self.assertTrue(self.ready.wait(3))
+            with self.child('web-stop-models') as waiter:
+                self.waiting(waiter)
+                _, err = waiter.communicate(b'stop\n', timeout=3)
+                self.assertTrue(err.strip() == b'Stopped.')
+            self.web('out', 'writer busy')
+            self.release.set()
+            self.assertTrue('success' in self.finish(winner))
+        self.web('models')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated', '/models-rotated'])
+
     def test_recovery_restart(self):
         self.expire()
         self.serve([(200, 'abort')]*3)
