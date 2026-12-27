@@ -869,6 +869,11 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('wake', lambda: len(server.seen) == 4, b'\r')
             require(b'watched draft' in server.seen[3][1], 'draft lost on wake')
             print(json.dumps(dict(mode=mode, scenario='wake', capture_ms=round((time.monotonic()-start)*1000, 2))))
+            # HTTP capture and PTY delivery are independent. Keep timing the
+            # capture, then require the final observer marker before shutdown.
+            if b'fixture-connect' not in buf:
+                prefix = bytes(buf[-14:])
+                wait('wake connection observer', lambda: b'fixture-connect' in prefix + buf)
         elif case == 'isolated' and not server.nested:
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('nested Seatbelt refusal', lambda: len(server.seen) == 4, b'first\r')
