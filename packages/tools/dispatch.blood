@@ -1,7 +1,7 @@
 namespace magi.tools
 
 pub shareable service Approval {
-    fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision;
+    fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken) -> magi.core.Decision;
     fn compared();
     fn interruption() -> Option<magi.core.Status>;
 }
@@ -109,14 +109,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
         let start = std.sys.Clock.now()
-        let shell = (m.controls.limit(.Shell).0 * 1_000_000).saturating_sub(m.shell_ns)
-        let left = std.num.min(m.deadline.saturating_sub(start), shell) / 1_000_000
-        if left == 0 {
-            if shell < 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }
-            else { m.stop(.Duration, start.saturating_sub(m.started) / 1_000_000) }
-            fail Refused { message: "no time remaining" }
-        }
-        let ran = run_bash(cwd, r.path, .Some(std.num.min(left, timeout ?? DEFAULT_TIMEOUT_MS)), cancel)?
+        let ran = run_bash(cwd, r.path, timeout, cancel, m.shell_until(start))?
         let status: magi.core.Status = if ran.timed_out { .TimedOut } else if ran.code != 0 { .Failed } else { .Completed }
         return (codemode.Reply.value(std.json.encode(ran)), status)
     }
@@ -124,7 +117,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     let writing = !(r.action is .Read { .. })
     if cancel.is_cancelled() { return (codemode.Reply.error("Interrupted"), .Cancelled) }
     if m.expired(std.sys.Clock.now()) { return (codemode.Reply.error("Timed out"), .TimedOut) }
-    if writing { m.mutations += 1 }
+    if writing { m.mutations = m.mutations.saturating_add(1) }
     let fd = bound(t, r.root, r.data, writing)?
     errdefer std.sys.Fs.close_quiet(move fd)
     if r.action is .Read { offset, limit } {
@@ -181,13 +174,15 @@ priv fn decide(rule: magi.core.Rule, proposal: magi.core.Proposal,
     if rule == .Deny { return .Refused }
     if rule == .Allow { return .Requested }
     let start = std.sys.Clock.now()
+    if m.expired(start) { return .TimedOut }
     let until = m.review_until(start)
     let decision = Approval.ask(proposal, until, cancel)
     let now = std.sys.Clock.now()
-    if m.expired(now) || now >= until {
+    if until != m.deadline && magi.core.due(until, now) {
         m.stop(.Approval, now.saturating_sub(start) / 1_000_000)
         return .TimedOut
     }
+    if m.expired(now) { return .TimedOut }
     match decision {
         .Deny => .Denied
         .Once | .Remember => .Requested
@@ -261,7 +256,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             status = pair.1
             if r.access == .Shell {
                 m.charge_shell(elapsed)
-                if cancel.is_cancelled() { status = if std.sys.Clock.now() >= m.deadline { .TimedOut } else { Approval.interruption() ?? .Cancelled } }
+                if cancel.is_cancelled() { status = if magi.core.due(m.deadline, std.sys.Clock.now()) { .TimedOut } else { Approval.interruption() ?? .Cancelled } }
             }
         }
     }

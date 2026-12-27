@@ -90,7 +90,7 @@ test "simultaneous Stop and deadline report the exhausted budget without dispatc
         let end = provide { Scripted(shared), Echo, Journal.File("/tie") } {
             run_metered(mut history, mut pending, "go", source.token(), out, mut meter)?
         }
-        assert end == TurnEnd.Failed { message: "Budget: Turn ms limit 1, observed 1." }
+        assert end == TurnEnd.Failed { message: "Budget: Turn ms limit 1, observed 1. Scope: Session. Open /budgets to change or inherit it." }
         assert !history.contains(say("never")) && history == load_session("/tie")?.events
     }
 }
@@ -98,4 +98,15 @@ test "simultaneous Stop and deadline report the exhausted budget without dispatc
 test "only calls without a result are answered" {
     let history = [call("a"), call("b"), Event.Returned { id: "a", output: "x", ok: true }]
     assert unanswered(history) == [Event.Returned { id: "b", output: INTERRUPTED, ok: false }]
+}
+
+test "default stops after 200 logical steps, not before the last tool" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let replies: Vec<Vec<Event>> = []
+        for i in 1..=201 { replies.push([call("step-$i")]) }
+        let (end, history, saved) = play(move replies, false)?
+        assert end is .Failed { message } && message.contains("Model steps limit 200, observed 200")
+        assert history.contains(call("step-200")) && !history.contains(call("step-201"))
+        assert unanswered(history).is_empty() && history == saved.events
+    }
 }

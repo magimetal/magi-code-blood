@@ -93,14 +93,14 @@ pub fn file_worker() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std
     if outcome.is_some() { 0 } else { 125 }
 }
 
-priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.CancelToken, deadline: u64, limit: u64 = MAX_FRAME) -> str
+priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.CancelToken, deadline: Option<u64>, limit: u64 = MAX_FRAME) -> str
     needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     if text.len() >= MAX_FRAME { fail std.sys.io(.Invalid, "frame") }
     let line = "$text\n"
     let data: [u8] = line
     let at: u64 = 0
     while at < line.len() {
-        if cancel.is_cancelled() || std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "worker") }
+        if cancel.is_cancelled() || magi.core.due(deadline, std.sys.Clock.now()) { fail std.sys.io(.TimedOut, "worker") }
         match (try child.write_some(data[at..])) {
             .Ok(n) => at += n
             .Err(e) => {
@@ -111,9 +111,9 @@ priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.Cance
     }
     let bytes = std.bytes.Bytes.new()
     loop {
-        let left = deadline.saturating_sub(std.sys.Clock.now())
+        let left = magi.core.wait_slice(deadline, std.sys.Clock.now(), 30_000_000)
         if cancel.is_cancelled() || left == 0 { fail std.sys.io(.TimedOut, "worker") }
-        match (try child.read_stdout_within(mut bytes, std.num.min(left, 30_000_000u64))) {
+        match (try child.read_stdout_within(mut bytes, left)) {
             .Err(e) => { if e.kind is .TimedOut { continue }; fail e.clone() }
             .Ok(0) => fail std.sys.io(.Invalid, "worker")
             .Ok(_) => {}
@@ -125,10 +125,11 @@ priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.Cance
 
 // The reply is terminal. Even a separately buffered second frame, a nonzero
 // exit or a pipe held open after the deadline makes the result uncertain.
-priv fn finished(mut child: std.sys.IoChild, cancel: std.tasks.CancelToken, deadline: u64) -> bool
+priv fn finished(mut child: std.sys.IoChild, cancel: std.tasks.CancelToken, deadline: Option<u64>) -> bool
     needs { std.sys.Clock, std.tasks.Tasks } {
     let tail = std.bytes.Bytes.new()
-    let end = std.num.min(deadline, std.sys.Clock.now().saturating_add(1_000_000_000))
+    let now = std.sys.Clock.now()
+    let end = now.saturating_add(magi.core.wait_slice(deadline, now, 1_000_000_000))
     while !cancel.is_cancelled() {
         let left = end.saturating_sub(std.sys.Clock.now())
         if left == 0 { return false }

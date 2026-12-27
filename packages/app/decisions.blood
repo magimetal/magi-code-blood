@@ -33,7 +33,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         }
     }
 
-    fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
+    fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken) -> magi.core.Decision {
         let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
             if g.destinations != 0 { g.source.cancel() }
@@ -53,7 +53,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
             if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             Observer.mark(.Poll, 0)
             if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
-            let left = until.saturating_sub(std.sys.Clock.now())
+            let left = magi.core.wait_slice(until, std.sys.Clock.now(), 40_000_000)
             if left == 0 { return .Interrupted { status: .TimedOut } }
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
@@ -68,7 +68,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
                 if choice != .Deny { Observer.mark(.Approved, id) }
                 return choice
             }
-            let _ = cancel.wait_timeout(std.num.min(left, 40_000_000u64))
+            let _ = cancel.wait_timeout(left)
         }
     }
 }

@@ -645,9 +645,9 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         let cwd = desk.cwd.clone()
         let timer = fork {
             loop {
-                let left = deadline.saturating_sub(std.sys.Clock.now())
-                if finished.token().wait_timeout(std.num.min(left, 200_000_000u64)) { break }
-                if std.sys.Clock.now() >= deadline { cancel.cancel(); break }
+                let left = magi.core.wait_slice(deadline, std.sys.Clock.now(), 200_000_000)
+                if finished.token().wait_timeout(left) { break }
+                if magi.core.due(deadline, std.sys.Clock.now()) { cancel.cancel(); break }
                 if !authority_current(setup, cwd, settings, controls) {
                     e.gate.with_mutex { mut g =>
                         if !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }

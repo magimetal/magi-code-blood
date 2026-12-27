@@ -31,8 +31,8 @@ priv fn inspect_change(r: Request, computed: |bool| -> ()) -> Inspection needs {
 
 priv fn ready(cancel: std.tasks.CancelToken, mut m: magi.core.Meter) -> magi.core.Status needs { Approval, std.sys.Clock, std.tasks.Tasks } {
     if Approval.interruption() is .Some(reason) { cancel.cancel(); return reason }
-    if cancel.is_cancelled() { return .Cancelled }
     if m.expired(std.sys.Clock.now()) { return .TimedOut }
+    if cancel.is_cancelled() { return .Cancelled }
     .Requested
 }
 

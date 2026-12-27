@@ -40,11 +40,12 @@ pub fn run_bash(
     command: str,
     timeout_ms: Option<u64>,
     cancel: std.tasks.CancelToken,
+    until: Option<u64> = .None,
 ) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let cmd = std.sys.command("/bin/bash")
     cmd.args = ["-c", command.clone()]
     cmd.cwd = cwd.clone()
-    let ran = run_command(cmd, timeout_ms, cancel)?
+    let ran = run_command(cmd, timeout_ms, cancel, until)?
     move ran.result
 }
 
@@ -62,19 +63,26 @@ test "command probe includes the final short slice" {
     assert next_probe(90_000_001, 90_000_000) == 90_000_000
 }
 
-priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken) -> CommandResult
+priv fn command_deadline(start: u64, timeout_ms: Option<u64>, until: Option<u64>) -> u64 {
+    let command_ns = std.num.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) * 1_000_000
+    start.saturating_add(magi.core.wait_slice(until, start, command_ns))
+}
+
+priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken, until: Option<u64>) -> CommandResult
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let start = std.sys.Clock.now()
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stdin = .Null
     pipes.stderr = if cmd.env.is_some() { .Null } else { .MergeStdout }
+    let start = std.sys.Clock.now()
+    let deadline = command_deadline(start, timeout_ms, until)
+    if deadline == start || cancel.is_cancelled() {
+        return CommandResult { ready: false, result: Ran { code: -1, output: "", timed_out: deadline == start, dropped: 0 } }
+    }
     let child = std.sys.spawn_io(cmd, pipes)?
     defer std.sys.IoChild.abort(move child)
 
-    let budget_ns = std.num.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) * 1_000_000
     let out = std.bytes.Bytes.new()
     let exit: Option<std.sys.Exit> = .None
-    let deadline = start.saturating_add(budget_ns)
     let probe = next_probe(start, deadline)
     let drained: u64 = 0
     let timed_out = false

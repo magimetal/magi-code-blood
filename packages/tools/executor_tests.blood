@@ -1,7 +1,7 @@
 namespace magi.tools
 
 priv layer Current: Approval {
-    fn ask(_p: magi.core.Proposal, _until: u64, _token: std.tasks.CancelToken) -> magi.core.Decision { .Deny }
+    fn ask(_p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken) -> magi.core.Decision { .Deny }
     fn compared() {}
     fn interruption() -> Option<magi.core.Status> { .None }
 }
@@ -56,4 +56,50 @@ test "isolated attempts never dispatch Direct, unavailable, cancelled or duplica
     assert meter.requests == 6 && meter.mutations == 0
     assert calls.with_mutex({ mut seen => seen.clone() }) == ["/project:write:[]", "/project:write:[]"]
     assert results == [.Invalidated, .Unavailable, .Refused, .Invalidated, .Unavailable, .StartupFailed]
+}
+
+priv layer Delayed(ms: u64): Approval needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn ask(_p: magi.core.Proposal, until: Option<u64>, _token: std.tasks.CancelToken) -> magi.core.Decision {
+        std.sys.Clock.TestControl.advance(std.time.millis(ms.to_i64()))
+        if ms > 60_000 { assert !magi.core.due(until, std.sys.Clock.now()) }
+        .Once
+    }
+    fn compared() {}
+    fn interruption() -> Option<magi.core.Status> { .None }
+}
+
+test "late approval never grants; earlier deadline wins with turn first on ties" {
+    let p = magi.core.Proposal { id: 1, operation: "bash", cwd: "/", target: "true", summary: "", remember: false }
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    for (turn, review, delay, reason) in [
+        (0u64, 0u64, 60_001u64, ""), (2u64, 0u64, 2u64, "Turn ms"), (0u64, 2u64, 1u64, ""),
+        (0u64, 2u64, 2u64, "Approval ms"), (2u64, 3u64, 4u64, "Turn ms"),
+        (3u64, 2u64, 4u64, "Approval ms"), (2u64, 2u64, 2u64, "Turn ms")] {
+        provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic, Delayed(delay) } {
+            let c = magi.core.Controls {}
+            if turn > 0 { c.session.set_limit(.Duration, turn) }
+            if review > 0 { c.session.set_limit(.Approval, review) }
+            let m = magi.core.Meter.start(c, std.sys.Clock.now())
+            let status = decide(.Ask, p, source.token(), mut m)
+            if reason.is_empty() { assert status == .Requested && m.reason.is_empty() }
+            else { assert status == .TimedOut && m.reason.contains(reason) }
+            assert m.shell_ns == 0
+        }
+    }
+}
+
+test "commands keep independent bounds down to the last nanosecond" {
+    let c = magi.core.Controls {}
+    let m = magi.core.Meter.start(c, 0)
+    assert command_deadline(0, .None, m.shell_until(0)) == 120_000_000_000
+    assert command_deadline(0, .Some(std.u64.MAX), .None) == 3_600_000_000_000
+    c.global.set_limit(.Duration, 5)
+    c.session.set_limit(.Shell, 4)
+    m = magi.core.Meter.start(c, 0)
+    assert command_deadline(0, .Some(1), m.shell_until(0)) == 1_000_000
+    assert command_deadline(2_000_000, .None, m.shell_until(2_000_000)) == 5_000_000
+    m.charge_shell(3_999_999)
+    assert command_deadline(4_500_000, .None, m.shell_until(4_500_000)) == 4_500_001
+    assert command_deadline(5_000_001, .None, m.shell_until(5_000_001)) == 5_000_001
 }
