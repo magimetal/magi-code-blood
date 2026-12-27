@@ -144,7 +144,7 @@ Each row shows selected override → effective value and source. Session overrid
 
 ### Execution
 
-Both apps show current authority before submission. `Direct!` (legacy default) uses host privileges. Open `/execution` or `/execution status` to check workspace, source and effective mode. `/execution isolated` previews the macOS restriction. Right toggles; Left or `/execution reset` inherits. Confirm twice with Save. Check the selected scope even if a higher override masks it. Reset can restore host access. To leave isolation explicitly, preview `/execution direct` and confirm.
+Both apps start with Direct + Supervised unless your settings override it. Ordinary project reads need no prompt. Writes and shell commands ask. `Direct!` uses host privileges. Check the workspace and effective mode with `/execution status`. Preview `/execution isolated` or `/execution direct`, check scope and confirm twice with Save. Right toggles. Left or `/execution reset` inherits and can restore host access.
 
 **Isolated is a preview, not a build environment.** There is no guest or import step. An approved preview shell can change the checkout immediately, including files that influence the next prompt. Do not switch to Direct to work around missing isolation. Check the effective mode after installation or rollback. The current default still gives host access.
 

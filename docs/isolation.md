@@ -8,36 +8,13 @@ No installation, daemon, privilege or redistribution. Apple deprecates this util
 (see local sandbox-exec(1)); policy language and imported system.sb are not stable
 interfaces. No production claim. Unsupported or failed setup → refuse, never Direct.
 
-Alternatives:
+## Scope
 
-* [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox)
-  is maintained and entitlements-based. A signed helper with user-selected file
-  grants and lifecycle integration does not fit unsigned CLI distribution today.
-* [Virtualization](https://developer.apple.com/documentation/virtualization) and
-  [Apple container](https://github.com/apple/container) offer a stronger VM boundary.
-  Container (Apache-2.0, macOS 26+, Apple silicon) is absent locally and outside
-  macOS 15 CI. Both need guest provisioning, controlled mounts, guest tools, network
-  configuration, VM teardown and extra memory/startup cost. Lima (Apache-2.0) and
-  Docker CLI are installed locally but no dedicated offline image or trusted VM
-  is provisioned in CI. Do not mount projects in a user's existing daemon or VM.
-* Linux namespaces are not a Darwin backend. No new cross-platform framework.
+Both frontends start natively. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Direct commands run as the current user. Keep this mode for trusted projects only.
 
-## Production gate
+Isolated restricts individual host operations, not the app or JavaScript interpreter. Its file worker cannot launch a shell. The shell worker can write project files without requesting individual file approvals. Neither supports multi-process builds. [Optional native investigation #5](https://github.com/magimetal/magi-code-blood/issues/5) remains separate from frontend verification.
 
-Decision: keep the maintained file and build backends unavailable. Neither probe supplies an execution capability. Keep the draft blocked. Do not infer a workspace grant from a path, a team identity from an ad hoc seal or a usable guest from host support.
-
-| Role | Verified on macOS 27.0.1 arm64 | Missing or residual authority |
-|---|---|---|
-| Engine | Holds policy, decisions, journal, transport and identity. Validates worker frames without reading review targets. | Still reads bounded context. Text sent to a provider leaves local control. A fabricated but consistent worker report can pass checks. |
-| Interpreter | Empty environment, Darwin stdio-only exec. Isolated starts at /. | No independent OS sandbox or private scratch. Engine crash isolation does not protect against interpreter compromise. |
-| File preview | Separate profile, same executable, no shell exec rule, no HOME or TMPDIR. Device changes below project refused. No network or fork. | System runtime and metadata reads, whole-project filesystem access. Same-device aliases and concurrent writers remain risks. No user-selected OS grant or bookmark. |
-| XPC experiment | Ad hoc signed bundle outside checkout. Verification passed after move. Missing, corrupt and separately signed same-identifier substitutes refused. | No distribution identity. App Sandbox grants, live peer checks, container, expiry, revocation and both UI compositions not proved. Replacing both ad hoc signatures defeats this trust model. |
-| Shell preview | Single process, workspace writes, no network or fork. | Not a snapshot. No descendant build support or kernel resource quota. Stop does not reverse writes. |
-| Virtualization experiment | Host support and rejection of incomplete platform and invalid restore input. | No approved local restore image. No boot, guest channel, lifetime supervisor, import, resource or teardown proof. |
-
-Production requires an independently confined helper with authenticated peers and verified user-selected directory identity. A future build job must receive only a bounded approved copy, never the checkout. Treat filenames, output and proposed changes as untrusted. Even an allowlist cannot detect every embedded secret. Require separate per-file confirmation against the unchanged staged original even in Full Access. Do not import Git administration, private state or instruction changes through generic replacement. These are requirements, not current protections.
-
-The nested profile failure concerns the test topology. It does not establish a production denial. The old single-process preview remains explicitly selectable; new default and consent migration have not shipped. No settings or journal migration is required to roll back. Recheck execution mode after rollback.
+The private UI test applies an additional OS network restriction. Some macOS versions reject a second profile. Only the known installation refusal qualifies for the non-mutating recovery scenario. A valid worker offer requires successful editing. Native worker tests run separately. See [verification procedure](development.md#interactive-frontend-verification).
 
 ## Contract
 
@@ -71,7 +48,7 @@ Install both binaries **outside** the project. Keep MAGI_CODE_BLOOD_HOME in a pr
 local directory separate from both. Use dedicated, canonical project directories,
 not /, your home directory or a checkout containing the running executable. Verify
 on your OS build before use. Other operating systems have no isolated executor.
-See [commands and scopes](usage.md#execution). Direct is the legacy default and
+See [commands and scopes](usage.md#execution). Direct is the default and
 uses host authority. Isolated is opt-in. Full Access can skip review, never isolation.
 Workspace and global choices survive restart. Session choices do not.
 

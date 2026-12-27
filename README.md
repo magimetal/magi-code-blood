@@ -28,8 +28,8 @@ The [original](https://magi-code.app) is written in Rust and has many features. 
 | --- | --- |
 | Code mode, now the only tool | Separate file, search, web and image tools |
 | Codex sign-in with a ChatGPT subscription | Claude, Antigravity and other providers |
-| Saved sessions | Compaction and rewind |
-| `AGENTS.md` project rules | Skills, hooks, MCP servers and themes |
+| Saved sessions and context compaction | File rewind |
+| `AGENTS.md` project rules, skill discovery and visibility | Hooks, MCP servers and themes |
 | Terminal app and local file review | Subagents |
 
 The desktop app and the blood are new. Both editions can be installed together, because Blood Edition keeps its files in `~/.magi-code-blood`.
@@ -46,24 +46,29 @@ The desktop app and the blood are new. Both editions can be installed together, 
 ## Quick start
 
 > [!WARNING]
-> **Experimental preview. Not for production.** Supervised asks before direct writes and shell commands. In Direct (default), shell commands run with your privileges and can bypass file controls. The JavaScript child is not a sandbox. Use a disposable VM without unrelated credentials or a host home mount. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited. Sign in at your own risk. The opt-in [macOS Isolated preview](docs/isolation.md) restricts host operations. It is not a VM.
+> **Experimental preview. Not for production.** Work only in trusted projects. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Commands run with your privileges and can bypass file controls. JavaScript runs in a separate process, not a sandbox. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited.
 
-You need [Blood](https://blood-lang.org) 0.0.22. For live transport on Apple silicon macOS, install Homebrew OpenSSL before building. See [setup and limitations](docs/secure-transport.md). To try the agent without an account, run the offline tests. They use a stand-in for the model:
+On Apple silicon macOS, install [Blood](https://blood-lang.org) 0.0.22 and Homebrew OpenSSL (`brew install openssl`) before building for live use. See [supported versions and paths](docs/secure-transport.md). From the repository root, fetch pinned dependencies and run offline checks. No account required:
 
 ```sh
+export BLOOD_TOOLCHAIN_AUTO=0
+blood pkg fetch
+blood check
 blood test packages
 ```
 
-Build the apps and launch one inside the VM with a fresh state directory:
+Build both apps natively. Launch one with fresh private state outside the project. No guest, signing setup or daemon required.
 
 ```sh
 mkdir -p dist
-blood build magi.tui.main --release -o dist/magi-code-blood
-blood build magi.desktop.main --release -o dist/magi-code-blood-desktop
+blood build magi.tui.main --release --frozen -o dist/magi-code-blood
+blood build magi.desktop.main --release --frozen -o dist/magi-code-blood-desktop
 preview_home=$(mktemp -d)
 MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood
-# Use ./dist/magi-code-blood-desktop instead for the desktop app.
+# Or: MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood-desktop
 ```
+
+Use `/settings` to review saved Global and Workspace choices. Session overrides expire when you leave. Full Access can remove prompts. The optional [macOS Isolated preview](docs/isolation.md) requires an executable and private state outside the project. It restricts individual operations, not the entire app. No child processes or network in the preview shell. If unavailable, it refuses rather than switching to Direct.
 
 To use Codex, type `/login`, sign in through the browser with your ChatGPT subscription, then send a task. Use `/quit` to leave. See [Security](SECURITY.md) for known limitations and how to report a vulnerability.
 
@@ -81,15 +86,16 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | `/sessions` | Open an old session |
 | `/context`, Ctrl-K | Inspect next request; Ctrl-K keeps your draft |
 | `/context settings` | Choose automatic policy, input limits and protected history |
-| `/compact` | Preview reduction, apply it or restore originals |
-| `/diff` or Ctrl-D | Inspect latest completed turn's writes and edits locally |
+| `/compact` | Preview and apply a smaller conversation view or restore originals. Files stay unchanged. |
+| `/restore` | Recover a rejected prompt for editing, not a file or prior session state |
+| `/diff` or Ctrl-D | Review the latest completed turn's writes and edits locally. No rollback. |
 | `/login`, `/logout` | Sign in or out |
 | `/model` | List the models and choose one |
 | `/model name [effort]` | Choose a model by name |
 | `/effort` | Choose a reasoning level for the current model |
 | `/effort level` | Set a level directly, or use `default` to reset |
-| `/skills` | Set the default and toggle which [skills](docs/usage.md#skills-and-settings) the agent sees |
-| `/settings` | Skill directories, permissions and budgets (Tab switches sections) |
+| `/skills` | Choose which [discovered skills](docs/usage.md#skills-and-settings) the agent sees. Visibility does not run a skill. |
+| `/settings` | Skill directories, permissions, budgets, execution and context (Tab switches sections) |
 | `/permissions`, `/budgets`, `/execution` | Preview or edit [execution controls](docs/usage.md#execution-controls) |
 | `/quit` | Leave |
 

@@ -43,7 +43,7 @@ The executor owns the exact original and immutable operation. The engine seriali
 
 The time limit counts only the time that a script computes. Time in a tool call does not count, because `bash` has its own limit.
 
-Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Magi uses `magi.app.worker()` first. On Darwin it replaces the trusted bootstrap with the same executable, keeping only standard I/O and no inherited environment. The interpreter starts in / for Isolated jobs. This removes inherited handles, not host system call authority. The separate [XPC and VM probes](isolation.md#production-gate) do not run in either app.
+Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Magi uses `magi.app.worker()` first. On Darwin it replaces the trusted bootstrap with the same executable, keeping only standard I/O and no inherited environment. The interpreter starts in / for Isolated jobs. This removes inherited handles, not host system call authority. Neither app needs a privileged service.
 
 ### PsychoScript is vendored
 

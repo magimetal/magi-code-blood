@@ -1,5 +1,25 @@
 # Frontend measurements and limits
 
+## Frontend reset: 745ff7b against c1be328
+
+G3: terminal PTY and headless desktop passed Direct review. Refresh and discovery → 2 HTTP requests. Inspect and deny → 4, unchanged bytes. Fresh Inspect and Allow once → 6, one edit. Completed navigation and healthy follow-up → 7. Each run had one separate guard connection. Journal checks matched outcomes to turns, calls and operation ordinals. No saved grant or private comparison sentinel in requests. A separate run without permission overrides took six requests per adapter: ordinary read, then one mutation approval.
+
+The nested Seatbelt probe returned exit 71 and sandbox_apply: Operation not permitted on this host. Both adapters passed refusal and recovery (five requests plus guard, StartupFailed, no mutation or Direct fallback). Positive Isolated UI editing remains unverified here. Native worker and launcher checks passed independently. This satisfies refusal coverage, not positive editing. Physical interaction and public sign-in are separate work.
+
+Apple M5 Pro, macOS 27.0.1 arm64, Blood 0.0.22. Build integrity and terminal in dist in both checkouts using the same frozen release commands. Run `python3 -B scripts/probe-frontend.py --processes 10 "$parent" .`. Ten alternating pairs, seven iterations per size, 42 series each. Local UI checks overlapped. Timings in milliseconds except RSS. Compare medians and maxima, not individual requests.
+
+| Metric | n per side | c1be328 median / max | 745ff7b median / max |
+|---|---:|---:|---:|
+| Warm planning, 2 turns | 60 | 0.4093 / 0.4647 | 0.4052 / 0.6729 |
+| Warm planning, 40 turns | 60 | 0.8706 / 1.0140 | 0.8550 / 1.0463 |
+| Warm planning, 200 turns | 60 | 11.8699 / 12.4652 | 11.6527 / 12.5638 |
+| First planning, 200 turns | 10 | 20.8076 / 21.6431 | 20.5678 / 21.1484 |
+| PTY render | 10 | 6.955 / 153.17 | 7.270 / 8.31 |
+| PTY count | 10 | 41.035 / 188.70 | 42.375 / 49.69 |
+| Peak PTY child RSS, bytes | 10 | 44515328 / 44613632 | 44498944 / 44744704 |
+
+Small differences in planning and PTY medians point in opposite directions. No typing or network speedup claim. Hosted CI checks completeness, not timing thresholds. Results below are historical. Earlier production gates and sandbox experiments no longer define M7.
+
 ## Sandbox review: dc74ca9 against c1be328
 
 Apple M5 Pro, macOS 27.0.1 (26A434), SDK 27.0, Blood 0.0.22. Frozen release binaries from detached checkouts. Ten alternating pairs using the same probe sample and aggregation functions with external terminal paths, seven iterations per size, 42 series per side. Other native checks overlapped measurement. No speedup claim.
@@ -16,7 +36,7 @@ The old outer policy allowed both 127.0.0.1 and ::1 on the fixture port. A local
 
 ### Local decision and verification map
 
-Do not merge. Base 1fb9d0c69e662caa0d7ba64501e20344a2f907fa. Reviewed c1be3282eb04b9125c5df8e46793a8607554c7ea, tree 392c7ae89439e66d9534d6be575b20274ed9ad24. Tested code dc74ca93721fd9723d8693e82ed8c08b3230dda6, tree c04404da126dec3793c96bcf655c60b0fb9b91d4. No new synthetic merge or hosted run. Subsequent changes: standalone XPC probe, workflow, native phase test and documentation, not shipping sources.
+Historical decision: hold for review. Base 1fb9d0c, reviewed c1be328, measured dc74ca9. No new synthetic merge or hosted run at that point. Later packaging experiments did not verify an installed worker and were removed from this milestone.
 
 | Ticket | Local evidence | Missing |
 |---|---|---|
@@ -32,7 +52,7 @@ Corrections during verification: the first fault assertion assumed a stored Tool
 
 ## Review rerun: 96f8970 against 1fb9d0c
 
-**Draft: G3 blocked on both adapters.** macOS refused installation of the worker profile under the independent destination restriction. No supported disposable guest with externally enforced, independently verified exact-destination filtering was available. Disconnecting a guest would not prove that the second loopback port was denied. Neither policy was relaxed. Direct success and native Isolated worker success do not establish Isolated UI success.
+At this revision the previous G3 criterion required successful nested editing. The host refused installation under the test restriction. Direct success and independent native Isolated success did not prove nested editing. Neither policy was relaxed.
 
 ### Final paired series
 
@@ -164,7 +184,7 @@ The 1,000-edit test without consumption measures 998 pending replacements + one 
 | G7 | Full vs optimized plans near trigger, target and capacity; every eligible cut in 11-turn fixture checked against unsegmented count. Native recovery, guidance, retry and 12-body comparison remain required. | Local counts do not certify provider occupancy. |
 | G8 | Matched probes above. CI checks deterministic invariants, bounded waits and complete series. | No calibrated timing gate, separate engine/render queue attribution or physical measurement. |
 
-## Safety and known blocker
+## Safety and historical limits
 
 Shipping roots use LiveSession → serve_live. Only the private target selects Local → serve with fixture CA, fixed local routes and no browser. Worker re-entry precedes UI construction. The harness starts a numeric loopback listener and requires a denied second port and successful listener connection under inherited Seatbelt before exec. One uncredentialed probe accept is separate from HTTP counts. Browser launcher and /Users access denied. Temporary project, skill paths, HOME, app state, certificates and credentials are private. No trust installation. No public provider test.
 

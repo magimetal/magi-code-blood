@@ -1,5 +1,7 @@
 # Execution controls: design before implementation
 
+Current defaults: Direct + Supervised. Saved and session overrides take precedence. Single-device checks apply to Isolated workspace walks, not ordinary Direct access. Both modes retain target identity, private-state and reviewed-write freshness checks. See [current controls](usage.md#execution-controls).
+
 Baseline 18d2f29, Blood 0.0.22. Baseline passed 81 package and 41 native tests,
 check, lint, diff and all three release builds. Guard ran 77 and refused four VM fiber tests.
 
