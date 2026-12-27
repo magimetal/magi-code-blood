@@ -85,7 +85,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
                     reply = if status == .StartupFailed { codemode.Reply.error(status.label()) } else { codemode.Reply.value(std.json.encode(ran.result)) }
                 }
             }
-            m.charge_shell(std.sys.Clock.now().saturating_sub(dispatch))
+            m.finish_shell(dispatch, std.sys.Clock.now())
         }
         let _ = trace(.Finish { status, elapsed_ms: std.sys.Clock.now().saturating_sub(start) / 1_000_000 })
         return move reply

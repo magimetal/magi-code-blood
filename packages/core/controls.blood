@@ -245,6 +245,12 @@ pub fn Meter.attempt(mut m: Meter, cost: Cost) {
     if cost == .Mutation && m.controls.limit(.Mutations).0 is .Some(n) && m.mutations >= n { m.stop(.Mutations, m.mutations) }
 }
 
+/// Cleanup may cross both deadlines. Latch the earlier one, but charge all elapsed work.
+pub fn Meter.finish_shell(mut m: Meter, start: u64, now: u64) {
+    if m.shell_until(start) == m.deadline { let _ = m.expired(now) }
+    m.charge_shell(now.saturating_sub(start))
+}
+
 pub fn Meter.charge_shell(mut m: Meter, elapsed: u64) {
     m.shell_ns = m.shell_ns.saturating_add(elapsed)
     if m.controls.limit(.Shell).0 is .Some(ms) && m.shell_ns >= ms * 1_000_000 { m.stop(.Shell, m.shell_ns / 1_000_000) }

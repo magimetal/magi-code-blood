@@ -134,3 +134,21 @@ test "old numbers remain explicit at every scope; sparse reset reveals the next 
         assert c.limit(key).0.is_none()
     }
 }
+
+test "shell cleanup past both deadlines reports the earlier bound and charges all work" {
+    provide { std.sys.Clock.Test } {
+        for turn in [1u64, 2u64] {
+            let c = Controls {}
+            c.session.set_limit(.Duration, turn)
+            c.workspace.set_limit(.Shell, 1)
+            let m = Meter.start(c, std.sys.Clock.now())
+            std.sys.Clock.TestControl.advance(std.time.nanos(500_000))
+            let start = std.sys.Clock.now()
+            let elapsed = if turn == 1 { 1_100_000u64 } else { 1_600_000u64 }
+            std.sys.Clock.TestControl.advance(std.time.nanos(elapsed))
+            m.finish_shell(start, std.sys.Clock.now())
+            assert m.expired(std.sys.Clock.now()) && m.shell_ns == elapsed
+            assert m.reason.contains(if turn == 1 { "Turn ms" } else { "Shell ms" })
+        }
+    }
+}

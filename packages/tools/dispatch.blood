@@ -109,6 +109,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
         let start = std.sys.Clock.now()
+        defer { m.finish_shell(start, std.sys.Clock.now()) }
         let ran = run_bash(cwd, r.path, timeout, cancel, m.shell_until(start))?
         let status: magi.core.Status = if ran.timed_out { .TimedOut } else if ran.code != 0 { .Failed } else { .Completed }
         return (codemode.Reply.value(std.json.encode(ran)), status)
@@ -257,9 +258,8 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
             elapsed = std.sys.Clock.now().saturating_sub(start)
             reply = move pair.0
             status = pair.1
-            if r.access == .Shell {
-                m.charge_shell(elapsed)
-                if cancel.is_cancelled() { status = if magi.core.due(m.deadline, std.sys.Clock.now()) { .TimedOut } else { Approval.interruption() ?? .Cancelled } }
+            if r.access == .Shell && cancel.is_cancelled() {
+                status = if magi.core.due(m.deadline, std.sys.Clock.now()) { .TimedOut } else { Approval.interruption() ?? .Cancelled }
             }
         }
     }
