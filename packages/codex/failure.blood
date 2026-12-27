@@ -1,7 +1,7 @@
 namespace codex
 
-@derive(Eq, Show)
-pub enum StoreStage { Create, Write, Sync, Close, Rename, Directory, Remove, Busy, Invalid, Lock }
+@derive(Copy, Eq, Show)
+pub enum StoreStage { Create, Write, Sync, Close, Rename, Directory, DirectoryUnreadable, Remove, Busy, Invalid, Lock }
 
 @derive(Eq, Show)
 pub enum Failure {
@@ -29,7 +29,7 @@ pub enum Failure {
 pub fn Failure.text(f: Failure) -> str {
     match f {
         .Cancelled => "Stopped."
-        .SignedOut => "Not signed in to ChatGPT."
+        .SignedOut => "Not signed in to ChatGPT. Use /login."
         .AccountChanged => "Signed-in account changed. Review active account before sending again."
         .Reauthenticate => "Refresh incomplete. Please sign in again with /login before sending."
         .Unavailable => "Secure transport unavailable. Check OpenSSL and system roots. Local history remains available."
@@ -56,6 +56,7 @@ pub fn Failure.text(f: Failure) -> str {
                 .Close => "close failed"
                 .Rename => "rename failed"
                 .Directory => "directory sync failed; change visible but durability uncertain"
+                .DirectoryUnreadable => "directory sync failed; cannot verify visible state"
                 .Remove => "cannot remove sign-in"
                 .Busy => "writer busy; wait for sign-in or refresh and retry"
                 .Invalid => "invalid record; use /login"

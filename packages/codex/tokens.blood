@@ -89,7 +89,10 @@ priv fn read_store(c: Client) -> Stored needs { std.sys.Fs } fails { Failure } {
         std.sys.IoError { kind: .NotFound, .. } => fail Failure.SignedOut
         _ => fail Failure.Store { message: "cannot read sign-in" }
     }
-    if (try std.json.decode<Identity>(text)) is .Ok(original) { return .Pending { original } }
+    if (try std.json.decode<Identity>(text)) is .Ok(original) {
+        if original.account.trim_view().is_empty() { fail Failure.Storage { stage: .Invalid } }
+        return .Pending { original }
+    }
     let .Ok(tokens) = try std.json.decode<Tokens>(text) else { fail Failure.Storage { stage: .Invalid } }
     if tokens.account_id.trim_view().is_empty() || tokens.access.is_empty() { fail Failure.Storage { stage: .Invalid } }
     .Ready { tokens }
@@ -105,13 +108,14 @@ priv fn load_tokens(c: Client) -> Tokens needs { std.sys.Fs } fails { Failure } 
 /// Snapshot only. A refresh in progress and an interrupted refresh both
 /// have no usable credentials until a writer publishes a replacement.
 @derive(Copy)
-pub enum SignIn { Ready, Pending, Missing }
+pub enum SignIn { Ready, Pending, Missing, Unavailable }
 
 pub fn Client.sign_in_state(c: Client) -> SignIn needs { std.sys.Fs } {
     match (try read_store(c)) {
         .Ok(.Ready { .. }) => .Ready
         .Ok(.Pending { .. }) => .Pending
-        .Err(_) => .Missing
+        .Err(.SignedOut) => .Missing
+        .Err(_) => .Unavailable
     }
 }
 
@@ -173,7 +177,8 @@ priv fn sync_change(c: Client) needs { std.sys.Fs, Commit } fails { Failure } {
     let dir = std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent })
     if (try Commit.sync_dir_os(dir)).is_err() {
         // Already published. Observe under the writer lock, never roll back.
-        let _ = try read_store(c)
+        let visible = c.sign_in_state()
+        if visible is .Unavailable { fail Failure.Storage { stage: .DirectoryUnreadable } }
         fail Failure.Storage { stage: .Directory }
     }
 }
