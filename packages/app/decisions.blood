@@ -33,7 +33,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         }
     }
 
-    fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
+    fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken, mut committed: Option<u64>) -> magi.core.Decision {
         let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
             if g.destinations != 0 { g.source.cancel() }
@@ -53,22 +53,33 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
             if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             Observer.mark(.Poll, 0)
             if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
-            let left = until.saturating_sub(std.sys.Clock.now())
+            let left = magi.core.wait_slice(until, std.sys.Clock.now(), 40_000_000)
             if left == 0 { return .Interrupted { status: .TimedOut } }
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
                 if choice == .Remember && !grantable { return .Deny }
-                if choice == .Remember {
-                    let list = gate.with_mutex { mut g =>
-                        if g.grants.len() < 16 && !g.source.is_cancelled() { g.grants.push(proposal.target.clone()) }
-                        g.grants.clone()
-                    }
-                    let _ = out.send(.Grants { list })
-                }
                 if choice != .Deny { Observer.mark(.Approved, id) }
+                if choice == .Remember {
+                    if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
+                    let result: Result<(u64, Vec<str>), magi.core.Status> = gate.with_mutex { mut g =>
+                        if g.destinations != 0 || g.closing || g.source.is_cancelled() || cancel.is_cancelled() { return .Err(g.interrupted) }
+                        if g.awaiting != id || g.answer != .Some(.Remember) { return .Err(.Invalidated) }
+                        let now = std.sys.Clock.now()
+                        if magi.core.due(until, now) { return .Err(.TimedOut) }
+                        if g.grants.len() < 16 { g.grants.push(proposal.target.clone()) }
+                        .Ok((now, g.grants.clone()))
+                    }
+                    match move result {
+                        .Err(status) => return .Interrupted { status }
+                        .Ok((stamp, list)) => {
+                            committed = .Some(stamp)
+                            let _ = out.send(.Grants { list: move list })
+                        }
+                    }
+                }
                 return choice
             }
-            let _ = cancel.wait_timeout(std.num.min(left, 40_000_000u64))
+            let _ = cancel.wait_timeout(left)
         }
     }
 }

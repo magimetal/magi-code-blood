@@ -80,18 +80,23 @@ priv fn Stage.admit(mut s: Stage, e: Engine, enqueue: |u64| -> ()) {
 priv fn usage_rows(history: [magi.core.Event], controls: magi.core.Controls, mut rows: Vec<str>) {
     let input: u64 = 0
     let output: u64 = 0
+    let session: u64 = 0
     let last = "No measured usage"
     for event in history {
         if event is .TurnStarted { input = 0; output = 0 }
         if event is .Used { input: n, cached, output: m } {
             input = input.saturating_add(n)
             output = output.saturating_add(m)
-            let ratio = if n == 0 { "n/a" } else { "${cached.saturating_mul(100) / n}%" }
-            last = "Actual: $n in, $cached cached ($ratio), $m out"
+            session = session.saturating_add(m)
+            last = "Last request: $n in, $cached cached (${cache_ratio(n, cached)}), $m out"
         }
     }
     rows.push(last)
-    rows.push("Last turn: $input/${controls.limit(.Input).0} in, $output/${controls.limit(.Output).0} out")
+    rows.push("Last turn: $input in, $output out · Session: $session out")
+    for key in [magi.core.Limit.Input, magi.core.Limit.Output] {
+        let (value, scope) = controls.limit(key)
+        rows.push("Next turn: ${key.label()} · ${budget_text(key, value)} · ${scope.label()}")
+    }
 }
 
 priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {

@@ -424,11 +424,15 @@ pub fn Scene.prompt_status(s: Scene) -> str {
     let effort = if t.effort.is_empty() { "default" } else { t.effort.clone() }
     let model = if t.model.is_empty() { "" } else { "${t.model} ($effort) " }
     if !s.context.is_empty() && s.context[0] != "Cannot read settings" { model = "${s.context[0]} " }
-    let cache = if t.input_tokens == 0 { 0 } else {
-        let cached = std.num.min<u64>(t.cached_tokens, t.input_tokens)
-        (100.0 * cached.to_f64() / t.input_tokens.to_f64() + 0.5).to_u64()
-    }
-    "${model}${s.speed}${s.status}${cache}% cache, ${t.input_tokens} in, ${t.output_tokens} out"
+    let cache = cache_ratio(t.input_tokens, t.cached_tokens)
+    "${model}${s.speed}${s.status}Last request: ${t.input_tokens} in ($cache cached) · Session: ${t.output_tokens} out"
+}
+
+priv fn cache_ratio(input: u64, cached: u64) -> str {
+    if input == 0 { return "n/a" }
+    let subset = std.num.min(cached, input)
+    let percent = (100.0 * subset.to_f64() / input.to_f64() + 0.5).to_u64()
+    "$percent%"
 }
 
 /// Keep space for the mode and any notice; details remain in /context.

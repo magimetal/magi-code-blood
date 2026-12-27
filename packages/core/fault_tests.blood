@@ -42,6 +42,7 @@ test "middle step failure stops later host actions and writes" {
         }
         assert effects.with_mutex({ mut n => n }) == 1
         assert attempts.with_mutex({ mut n => n }) == 5
+        assert pending[1] is .ToolOutcome { status: .Refused, ordinal: 2, .. }
         assert history == load_session("/s")?.events
     }
 }
@@ -257,5 +258,39 @@ test "a full display cannot delay a known outcome or its storage failure" {
             for event in history { if event is .ToolOutcome { status: .Completed, .. } { outcomes += 1 } }
             assert outcomes == 1 && effects.with_mutex({ mut n => n }) == 1
         }
+    }
+}
+
+priv layer SlowIntent: Journal needs { Journal, std.sys.Clock.TestControl } {
+    fn append(event: Event) fails { SaveError } {
+        Journal.append(event)?
+        if event is .ToolStep { .. } { std.sys.Clock.TestControl.advance(std.time.millis(1)) }
+    }
+}
+
+test "expiry during intent append closes that ordinal before dispatch" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Test } {
+        let effects = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move effects)
+        let replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>> = std.sync.Shared.new_mutex([[call("a")]])
+        defer std.sync.Shared.release_mutex(move replies)
+        let ch: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let history: Vec<Event> = []
+        let pending: Vec<Event> = []
+        let c = Controls {}
+        c.session.set_limit(.Duration, 1)
+        let m = Meter.start(c, std.sys.Clock.now())
+        provide { Scripted(replies), Three(effects), Journal.File("/intent"), SlowIntent } {
+            let end = run_metered(mut history, mut pending, "go", source.token(), out, mut m)?
+            assert end is .Failed { message } && message.contains("Turn ms")
+        }
+        assert effects.with_mutex({ mut n => n }) == 0
+        assert history[4] is .ToolOutcome { status: .TimedOut, ordinal: 1, .. }
+        assert unanswered(history).is_empty() && history == load_session("/intent")?.events
     }
 }

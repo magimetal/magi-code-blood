@@ -34,7 +34,7 @@ def sample(mode, name):
         check = case.check_actor
         check(proc, 'open A', 'ok')
         if mode == 'isolated':
-            check(proc, 'set session isolated', 'ok supervised 100 Isolated supervised')
+            check(proc, 'set session isolated', 'ok supervised uncapped Isolated supervised')
         if name not in ('idle', 'stop'):
             check(proc, 'set session full', 'ok full')
         start = time.monotonic()

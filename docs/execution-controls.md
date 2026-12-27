@@ -18,7 +18,11 @@ check, lint, diff and all three release builds. Guard ran 77 and refused four VM
   paths. No Direct shell containment. Keep transport warnings.
 * Snapshot limits per turn. Count logical model replies separately from retries. Charge reported
   input once (cached subset), output separately, script attempts before permission, mutation
-  starts including failures and measured shell time. Use monotonic deadline and cancellation.
+  starts including failures and measured shell time. Only model steps (200 per turn) and host
+  requests (100 per script) have built-in turn controls. The [other six](usage.md#budgets)
+  require explicit positive overrides. Absence at one scope exposes the next scope.
+  Keep metering even when no cap applies. Reaching a token cap blocks the next dispatch,
+  including calls in the reply that reached the cap. Persist one result per call.
 * Retain ToolStep as intent. Append a separate typed outcome by call and ordinal. No command
   text in new trace records. A missing outcome means unknown, never success. Use the same
   journal failure latch for intent and completion; recovery only saves, never executes.
@@ -89,7 +93,10 @@ final Direct check follows path validation, and the gate is read after settings
 I/O. These checks do not lock out another writer after dispatch.
 There is no lock across a review. The worker checks for cancellation and stale policy
 at most 40 ms apart while awaiting a decision, then checks again before dispatch.
-Settings cannot retract an action already dispatched. The timer cancels cooperative
+Without a turn deadline the authority monitor still wakes every 200 ms or on completion.
+A review waits until a decision, interruption or the earlier configured monotonic deadline
+(approval or turn, turn first on ties). Both executors bound commands by the remaining
+turn and shell time when configured. Approval waits do not use shell time. Settings cannot retract an action already dispatched. The timer cancels cooperative
 waits, not a blocked filesystem syscall. Journal errors retain unsaved work first;
 otherwise the first budget reason wins over cancellation at the terminal check.
 

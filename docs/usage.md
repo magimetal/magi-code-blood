@@ -29,7 +29,7 @@ If the switch interrupts your first queued prompt, the original session appears 
 
 Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
 
-When space permits, status shows model, effort, next input and measured usage. `75% cache, 4906 in, 20 out` means 75% of the last completed request's input was cached, not 75% of the context window. Output here is cumulative for the session. Before the first reply these counters start at zero.
+When space permits, the footer shows the model, effort, next input estimate and measured usage. In `Last request: 4906 in (75% cached) · Session: 20 out`, the percentage is the cached share of the last completed request’s input, rounded to the nearest percent. It says nothing about the session’s cache rate or remaining context. With zero input the percentage reads `n/a`. Open `/context` for the cached count, last turn’s totals and next turn’s limits.
 
 In the desktop app, Command-V pastes. Command-C copies the last answer, or the sign-in address during a sign-in.
 
@@ -194,20 +194,28 @@ At a review, Up/Down pages through the quoted directory and complete target or c
 
 ### Budgets
 
+Open `/budgets` or the Budgets tab in Settings. By default a turn can keep working without a token, time or file mutation cap. Reviews wait for you. Stop still interrupts a turn, including a pending review.
+
+`Inherit` means this scope has no override. The value on the right shows what will apply next turn. For example, if Session inherits a Workspace limit of 2,000,000 input tokens, select Workspace with Ctrl-L and press Left to remove it. Check the new source before saving twice with Ctrl-S. A Global limit may still apply. Saved numbers still count, even if they match a former default.
+
 Up/Down selects a field. Type digits to replace its value; Right starts an empty field. Use Backspace to correct input. Only positive decimal integers in range are valid. Blank input, zero, leading zeros, overflow and invalid text do not apply. Edits take effect next turn, not during the current one.
 
 | Limit | Default | Maximum |
 |---|---:|---:|
-| Turn ms | 900,000 | 86,400,000 |
+| Turn ms | No limit | 86,400,000 |
 | Model steps | 200 | 10,000 |
 | Requests per script | 100 | 10,000 |
-| Shell ms | 300,000 | 86,400,000 |
-| Direct file mutations | 100 | 10,000 |
-| Input tokens | 2,000,000 | 1,000,000,000 |
-| Output tokens | 100,000 | 1,000,000,000 |
-| Approval ms | 60,000 | 86,400,000 |
+| Shell ms | No limit | 86,400,000 |
+| File mutations | No limit | 10,000 |
+| Input tokens | No limit | 1,000,000,000 |
+| Output tokens | No limit | 1,000,000,000 |
+| Approval ms | Wait for decision | 86,400,000 |
 
-Monotonic turn time includes retries, backoff, approvals and operations. Retries share one model step. Each decision has its own timeout, capped by time left. Requests include denied and malformed attempts. Mutations charge on dispatch, including failures. Shell time includes command failures and timeouts, not approval waits. Shell mutations cannot be counted. Existing script, heap, message and command ceilings still apply. Reported usage stops further work at or above threshold. Cached tokens are part of input, not added again. A reply can overshoot. Unreported usage, including failed attempts, cannot be charged. Session totals remain separate.
+Input and output add up over all accepted replies in a turn. Seven requests at 302,561 input tokens each use 2,117,927 tokens, even if most came from cache. Cached input already counts once. At or above an explicit limit, the app records the reply but skips its tools. A reply can overshoot. Failed attempts without accepted usage do not count. Context checks still apply to every request.
+
+Retries share a model step. Each script starts a new request count, including denied and malformed attempts. File mutations count on dispatch, even when they fail. The app cannot count changes made by shell commands.
+
+A turn deadline includes retries, backoff, reviews and operations. An approval timeout starts afresh for each decision. Whichever expires first stops work without granting access. Shell time includes failed and timed-out commands but excludes approval waits. Each command still has its own timeout (120 seconds by default, at most 3,600 seconds). A script can handle a command timeout and continue if the turn and shell budgets allow it.
 
 ## Files
 

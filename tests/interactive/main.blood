@@ -81,6 +81,11 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
         if text.contains("No service tier requested") { row.push(" speed:standard") }
         if text.contains("Check settings.json") { row.push(" speed:conflict") }
     }
+    if s.scene.picking == .Settings && s.settings.section == .Budgets {
+        let text = std.text.join(s.lines(120), " ")
+        row.push(" budget-default:${text.contains("Turn ms: Inherit → No limit · Default")} wait:${text.contains("Wait for decision")}")
+        row.push(" budget-workspace:${text.contains("900000 · Workspace")} budget-session:${text.contains("900000 · Session")}")
+    }
     if s.scene.state.id.starts_with("zz-recovery") {
         for line in s.scene.book.rows {
             if line.ink == .Step && line.text.contains("[Completed]") { row.push(" known:true") }

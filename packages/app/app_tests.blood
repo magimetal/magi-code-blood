@@ -106,20 +106,20 @@ test "provider output survives the way into a session and back" {
 test "the prompt status keeps its format in new, active, and reopened sessions" {
     let scene = Scene.new(1, 0)
     scene.hear(.Signal { signal: .Using { model: "test-model", effort: "" } })
-    assert scene.prompt_status() == "test-model (default) 0% cache, 0 in, 0 out"
+    assert scene.prompt_status() == "test-model (default) Last request: 0 in (n/a cached) · Session: 0 out"
     scene.hear(.Signal { signal: .Using { model: "test-model", effort: "high" } })
     scene.hear(.Signal { signal: .Fact { event: .TurnStarted } })
-    assert scene.prompt_status() == "test-model (high) 0% cache, 0 in, 0 out"
+    assert scene.prompt_status() == "test-model (high) Last request: 0 in (n/a cached) · Session: 0 out"
     let first = magi.core.Event.Used { input: 4096, cached: 3072, output: 20 }
     let second = magi.core.Event.Used { input: 5120, cached: 0, output: 15 }
     scene.hear(.Signal { signal: .Fact { event: first.clone() } })
-    assert scene.prompt_status() == "test-model (high) 75% cache, 4096 in, 20 out"
+    assert scene.prompt_status() == "test-model (high) Last request: 4096 in (75% cached) · Session: 20 out"
     scene.hear(.Signal { signal: .Fact { event: second.clone() } })
-    assert scene.prompt_status() == "test-model (high) 0% cache, 5120 in, 35 out"
+    assert scene.prompt_status() == "test-model (high) Last request: 5120 in (0% cached) · Session: 35 out"
     scene.hear(.Signal { signal: .Switched { events: [first, second] } })
-    assert scene.prompt_status() == "test-model (high) 0% cache, 5120 in, 35 out"
+    assert scene.prompt_status() == "test-model (high) Last request: 5120 in (0% cached) · Session: 35 out"
     scene.hear(.Signal { signal: .Switched { events: [] } })
-    assert scene.prompt_status() == "test-model (high) 0% cache, 0 in, 0 out"
+    assert scene.prompt_status() == "test-model (high) Last request: 0 in (n/a cached) · Session: 0 out"
 }
 
 test "the book wraps finished blocks once and hides long results" {
