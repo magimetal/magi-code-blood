@@ -1055,6 +1055,67 @@ class Integrity(unittest.TestCase):
                     if child.poll() is None:
                         child.kill()
 
+    def silent_file_worker(self, mode):
+        code = "try{write('target','ok')}catch(e){};write('later','bad')"
+        a, project, journal = self.isolated([self.operation(code, 'silent'), (200, FINAL)])
+        self.session('B', project)
+        (project/'fixture-silent').touch()
+        check = self.check_actor
+        if mode == 'turn':
+            check(a, 'set session 0 1200', 'ok')
+        check(a, 'send', 'review write')
+        if mode == 'reply':
+            time.sleep(5.1)  # Waiting for the user must not use the reply interval.
+        start = time.monotonic()
+        check(a, 'start', 'sent')
+        self.until(lambda: list(project.glob('committed-*')))
+        marker, = project.glob('committed-*')
+        pid = int(marker.name.split('-')[1])
+        self.assertEqual((project/'target').read_text(), 'ok')
+        watch = select.kqueue()
+        try:
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                  fflags=select.KQ_NOTE_EXIT)
+            watch.control([event], 0, 0)
+            if mode == 'stop':
+                check(a, 'stop-ack', 'stopped')
+            # Independent watchdog, shorter than the fixture's own 15 s hold.
+            if not watch.control(None, 1, 7 if mode == 'reply' else 3):
+                os.kill(pid, 0)
+                check(a, 'stop', 'Write completion unknown')
+                self.fail('worker alive after commit; no bounded parent result')
+        finally:
+            watch.close()
+        check(a, 'wait', 'Write completion unknown')
+        elapsed = time.monotonic() - start
+        if mode == 'reply':
+            self.assertGreaterEqual(elapsed, 5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        saved = self.events(journal)
+        self.assertEqual([(r['ToolOutcome']['call_id'], r['ToolOutcome']['status']) for r in saved if 'ToolOutcome' in r],
+                         [('silent', 'Unknown')])
+        result, = [r['Returned'] for r in saved if 'Returned' in r]
+        self.assertEqual((result['id'], result['ok']), ('silent', False))
+        self.assertIn('Do not retry automatically.', result['output'])
+        self.counts(1)
+        check(a, 'open B', 'ok')
+        check(a, 'open A', 'ok')
+        self.assertEqual(self.events(journal), saved)
+        check(a, 'send', 'done')
+        self.counts(2)
+        self.assertEqual(list(project.glob('committed-*')), [marker])
+        self.assertFalse((project/'later').exists())
+
+    def test_isolation_faults_silent_reply(self):
+        self.silent_file_worker('reply')
+
+    def test_isolation_faults_silent_turn(self):
+        self.silent_file_worker('turn')
+
+    def test_isolation_faults_silent_stop(self):
+        self.silent_file_worker('stop')
+
     def test_isolation_faults(self):
         faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-contradiction', 'Refused'),
                   ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused'),

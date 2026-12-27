@@ -142,7 +142,10 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     else if cancel.is_cancelled() { status = .Cancelled }
     else {
         if offer.access != .Read { m.mutations = m.mutations.saturating_add(1) }
-        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, m.deadline)?)? }
+        // Like Inspect, allow five seconds for the bounded local file exchange.
+        // Start after review; partial frames never restart this clock.
+        let until = magi.core.earlier(m.deadline, .Some(std.sys.Clock.now().saturating_add(5_000_000_000)))
+        let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, until)?)? }
         if result is .Some(answer) && accepts_answer(name, values, offer.access, answer) && finished(mut child, cancel, m.deadline) {
             reply = answer.reply.clone()
             status = answer.status
