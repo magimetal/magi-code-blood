@@ -301,8 +301,76 @@ pub fn main() -> u8 {
     }
 }
 
+// Exercise Stage's actual waiting counts, confirmation and per-session restore queue.
+priv fn queued_route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>, mode: str) -> bool
+    needs { std.sys.Stdio } {
+    let stage = magi.app.Stage.new(1, 0)
+    let origin = ""
+    let serial: u64 = 0
+    let rapid = mode == "route-queued-rapid"
+    let failed = mode == "route-queued-fail"
+    let last = if rapid { 2u64 } else { 1u64 }
+    loop {
+        let .Ok(signal) = signals.recv_timeout(5_000_000_000) else { return false }
+        stage.hear(.Signal { signal: signal.clone() })
+        if signal is .Review { proposal } { engine.send(.Decide { id: proposal.id, answer: .Once }) }
+        if origin.is_empty() && signal is .Sessions { .. } {
+            origin = stage.scene.state.id.clone()
+            let _ = stage.scene.submit("first", engine)
+        }
+        if signal is .Fact { event: .ToolStep { .. } } && stage.input.is_empty() && serial == 0 {
+            if (try wait_key()).is_err() { return false }
+            let _ = stage.scene.submit("queued-one", engine)
+            let _ = stage.scene.submit("queued-two", engine)
+            if stage.scene.waiting != 2 { return false }
+            if rapid || mode == "route-queued-new" { let _ = stage.scene.submit("/new", engine) }
+            if mode != "route-queued-new" {
+                let _ = stage.scene.submit("/sessions", engine)
+                stage.scene.choose(engine)
+            }
+            stage.write("explicit")
+        }
+        if signal is .Destination { serial: ack, error, .. } {
+            serial += 1
+            if ack != serial || stage.scene.waiting != 0 || stage.scene.state.running { return false }
+            if serial > last { break }
+            if stage.input.text() != "explicit" || stage.input.caret() != 8 { return false }
+            if serial < last || failed {
+                let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                if stage.input.text() != "explicit" || stage.scene.waiting != 0 { return false }
+                if !failed { continue }
+                if error.is_empty() || stage.scene.state.id != origin { return false }
+                let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            } else if !error.is_empty() || stage.scene.state.id == origin { return false }
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            if stage.scene.waiting != 1 { return false }
+        }
+        if serial == last && signal is .Fact { event: .TurnEnded { end: .Done } } {
+            if stage.scene.waiting != 0 || !stage.input.is_empty() { return false }
+            if failed { break }
+            stage.write("/restore ")
+            let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            if !stage.input.is_empty() { return false }
+            let _ = stage.scene.submit("/sessions", engine)
+            for i in 0..stage.scene.state.sessions.len() {
+                if stage.scene.state.sessions[i].id == origin { stage.scene.picked = i; break }
+            }
+            stage.scene.choose(engine)
+        }
+    }
+    if stage.scene.state.id != origin { return false }
+    for prompt in ["queued-one", "queued-two"] {
+        stage.write("/restore ")
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        if stage.input.text() != prompt { return false }
+        stage.input.clear()
+    }
+    stage.scene.waiting == 0
+}
+
 /// Queue the switch while A is still in a real read, host function or retry.
 priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>, mode: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if mode.starts_with("route-queued") { return queued_route(engine, signals, mode) }
     let stage = magi.app.Stage.new(1, 0)
     let selected = false
     let sent = false
@@ -312,7 +380,18 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
         if signal is .Review { proposal } && proposal.operation == "bash" { engine.send(.Decide { id: proposal.id, answer: .Once }) }
         if !sent && signal is .Sessions { .. } {
             if stage.scene.state.sessions.len() != 1 { return false }
-            let _ = stage.scene.submit("first", engine)
+            if mode == "route-catalog" {
+                if stage.scene.state.model != "old" || !stage.scene.state.models.is_empty() { return false }
+                let _ = stage.scene.submit("/model next", engine)
+                // The fixture acknowledges the outstanding GET, not just command admission.
+                if (try wait_key()).is_err() { return false }
+                let _ = stage.scene.submit("/effort high", engine)
+                let _ = stage.scene.submit("/sessions", engine)
+                stage.scene.choose(engine)
+                stage.write("second")
+                if (try std.sys.write_text("selected", "yes")).is_err() { return false }
+                selected = true
+            } else { let _ = stage.scene.submit("first", engine) }
             sent = true
         }
         if mode == "route-step" && signal is .Fact { event: .ToolStep { .. } } { let _ = stage.scene.submit("queued", engine) }
@@ -358,6 +437,13 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
             if stage.scene.waiting != 0 || stage.scene.state.running || stage.input.text() != "second" { return false }
             if mode == "route-fail" { return !error.is_empty() && stage.scene.state.id != "B" }
             if !error.is_empty() || stage.scene.state.id != "B" { return false }
+            if mode == "route-catalog" {
+                let state = stage.scene.state
+                if (try std.sys.write_text("visible", "${state.model} ${state.effort}")).is_err() { return false }
+                let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                if stage.scene.waiting != 1 { return false }
+                continue
+            }
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             let _ = stage.scene.submit("third", engine)
             if stage.scene.waiting != 2 { return false }

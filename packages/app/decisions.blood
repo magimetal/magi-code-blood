@@ -28,7 +28,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         // during validation takes precedence over a conflicting settings file.
         let current = authority_current(setup, cwd, settings, controls)
         gate.with_mutex { mut g =>
-            if g.switching || g.closing || g.source.is_cancelled() { return .Some(g.interrupted) }
+            if g.destinations != 0 || g.closing || g.source.is_cancelled() { return .Some(g.interrupted) }
             if current { .None } else { .Some(.Invalidated) }
         }
     }
@@ -36,7 +36,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
     fn ask(proposal: magi.core.Proposal, until: u64, cancel: std.tasks.CancelToken) -> magi.core.Decision {
         let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
-            if g.switching { g.source.cancel() }
+            if g.destinations != 0 { g.source.cancel() }
             if grantable && g.grants.contains(proposal.target) { return 0u64 }
             g.next += 1
             g.awaiting = g.next

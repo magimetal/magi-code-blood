@@ -21,7 +21,9 @@ Type a task and press Enter. Press Shift-Enter for a new line. Some terminals do
 
 Type `/` to see all slash commands above the prompt. Keep typing to filter by prefix, and use Up or Down to move the highlight. Enter or Tab fills in the highlighted command without running it. Press Enter again to run it, or add arguments first. Esc closes the picker without changing your text.
 
-You can send more prompts while a turn runs. They wait in order. Esc stops the running turn.
+You can send more prompts while a turn runs. They wait in order. Esc stops the running turn without dropping queued prompts.
+
+Switching sessions or starting a new one stops the running turn and keeps unstarted prompts with the original session. Return to that session and use `/restore` to edit them one at a time, oldest first. They are not sent automatically. Model and effort changes stay in order across a switch.
 
 Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
 

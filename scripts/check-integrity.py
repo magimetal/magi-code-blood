@@ -2025,7 +2025,7 @@ open('late', 'x').close()
                          ready=lambda: (self.root/'ready').exists(), timeout=3)
         self.assertIn('Cancelled', str(self.events()))
 
-    def serve(self, replies):
+    def serve(self, replies, hold_catalog=False):
         owner = self
         self.released = 0
         (self.root/'auth.json').write_text(json.dumps(dict(access='synthetic', refresh='fake',
@@ -2036,15 +2036,21 @@ open('late', 'x').close()
                 pass
 
             def do_GET(self):
+                names = ['next']
+                if hold_catalog:
+                    names.append('old')
+                    owner.ready.set()
+                    owner.until((owner.root/'selected').exists)
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps(dict(models=[dict(slug='next', visibility='list',
-                    supported_reasoning_levels=[dict(effort='high')])])).encode())
+                self.wfile.write(json.dumps(dict(models=[dict(slug=name, visibility='list',
+                    supported_reasoning_levels=[dict(effort='high')]) for name in names])).encode())
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 owner.requests.append((self.path, json.loads(body) if self.path == '/reply' else None))
-                status, payload = replies.pop(0) if replies else (400, 'unexpected request')
+                reply = replies.pop(0) if replies else (400, 'unexpected request')
+                status, payload = reply(json.loads(body)) if callable(reply) else reply
                 self.send_response(status)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Connection', 'close')
@@ -2223,6 +2229,71 @@ open('late', 'x').close()
         sent, = [i for i in self.requests[-1][1]['input'] if i.get('type') == 'function_call_output']
         self.assertEqual(sent['output'], result['output'])
 
+
+    def queued_route(self, kind):
+        b = self.root/'B'
+        b.mkdir()
+        destination = self.session('B', b)
+        (b/'AGENTS.md').write_text('rules-B')
+        def next_reply(request):
+            if 'queued-one' in str(request['input']):
+                return self.operation("bash('touch leaked')", 'leak')
+            return 200, FINAL
+        self.serve([self.operation("bash('echo $$ > running.pid; exec sleep 8')"),
+                    next_reply, (200, FINAL), (200, FINAL), (200, FINAL)])
+        def running():
+            if not (self.root/'running.pid').exists():
+                return False
+            if kind == 'fail':
+                destination.write_text('')
+            return True
+        self.run_fixture('route-queued-'+kind, ready=running)
+        self.counts(2)
+        first, second = [body for _, body in self.requests]
+        original = first['prompt_cache_key']
+        expected = second['prompt_cache_key']
+        if kind == 'new':
+            self.assertNotIn(expected, [original, 'B'])
+        else:
+            self.assertEqual(expected, original if kind == 'fail' else 'B')
+        self.assertEqual('rules-B' in second['instructions'], expected == 'B')
+        users = [i['content'][0]['text'] for i in second['input'] if i.get('role') == 'user']
+        self.assertEqual(users, ['first', 'explicit'] if kind == 'fail' else ['explicit'])
+        self.assertNotIn('queued-', str(self.requests))
+        self.assertFalse((self.root/'leaked').exists() or (b/'leaked').exists())
+        for file in destination.parent.glob('*.jsonl'):
+            self.assertNotIn('queued-', file.read_text())
+
+    def test_route_queued_open(self):
+        self.queued_route('open')
+
+    def test_route_queued_new(self):
+        self.queued_route('new')
+
+    def test_route_queued_fail(self):
+        self.queued_route('fail')
+
+    def test_route_queued_rapid(self):
+        self.queued_route('rapid')
+
+    def test_route_held_catalog(self):
+        b = self.root/'B'
+        b.mkdir()
+        self.session('B', b)
+        settings = self.root/'state/settings.json'
+        settings.write_text(json.dumps(dict(model='old')))
+        self.serve([self.operation("bash('pwd > location')"), (200, FINAL)], hold_catalog=True)
+        self.run_fixture('route-catalog', ready=self.ready.is_set)
+        self.counts(2)
+        saved = json.loads(settings.read_text())
+        first = self.requests[0][1]
+        self.assertEqual((saved['model'], saved['effort'], (self.root/'visible').read_text(),
+                          first['model'], first['reasoning']['effort']),
+                         ('next', 'high', 'next high', 'next', 'high'))
+        self.assertEqual(first['prompt_cache_key'], 'B')
+        self.assertEqual([i['content'][0]['text'] for i in first['input'] if i.get('role') == 'user'], ['second'])
+        self.assertEqual((b/'location').read_text().strip(), str(b))
+        self.assertFalse((self.root/'location').exists())
 
     def routing(self, retry=False, fail=False, close=False):
         b = self.root / 'B'
