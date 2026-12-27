@@ -7,8 +7,12 @@ No live account used. No independent audit of this integration.
 
 Keep [Blood HTTP](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/http).
 The compiled codex.Verified layer implements http.Tls directly. No second request
-stack. HttpStream.open_with_cancel dials a checked IP then calls connect_start(u64,
-TlsConnectConfig) -> TlsStream. TlsIssuer.next, TlsStream.mint/parts/unpack and
+stack. For HTTPS, `connect_verified` resolves the host, dials a checked IPv4 address
+and completes the verified TLS handshake. `HttpStream.open_tls_with_cancel` takes
+the stream for HTTP. Only the plain HTTP loopback fixture uses
+`HttpStream.open_with_cancel`. IPv6-only hosts remain unsupported.
+
+TlsIssuer.next, TlsStream.mint/parts/unpack and
 an issuer-local pool permit an alternative provider. The caller retains the FD
 on failed startup. Otherwise the stream owns it. Handshake, write and read use
 50 ms or shorter cancellation slices. No ALPN offer: HTTP/1.1. The unrelated
