@@ -522,7 +522,8 @@ def journey(root, server, trap, mode, case, duration=0):
     sentinel = 'LOCAL_ONLY_7829'
     prefix = sentinel+'\n' if case in ('review', 'isolated') else ''
     source.write_text(prefix+'old')
-    rules = dict(permissions=[dict(key='Read', value='Ask')])
+    # Extra inspection decision is a test override, not Supervised's default.
+    rules = {} if case == 'defaults' else dict(permissions=[dict(key='Read', value='Ask')])
     if case == 'isolated':
         rules['execution'] = 'Isolated'
     (root/'state/settings.json').write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
@@ -548,6 +549,9 @@ def journey(root, server, trap, mode, case, duration=0):
         skill.mkdir(parents=True, exist_ok=True)
         (skill/'SKILL.md').write_text('---\nname: example\ndescription: SKILL_FIXTURE\n---\nNO_BODY')
         replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
+    if case == 'defaults':
+        for key, code in [('read', "return read('src')"), ('change', "return edit('src','old','new')")]:
+            replies += [(REPLY, F['stream'](F['call'](key, code), F['completed']())), (REPLY, F['FINAL'])]
     if case == 'grant':
         read = F['call']('remember', "return read('src')")
         replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
@@ -704,6 +708,15 @@ def journey(root, server, trap, mode, case, duration=0):
                                              expires_at_ms=1, account_id='synthetic-account')))
             wait('refresh after restore', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\r')
             require(server.seen[-1][1].count(b'hold-me') == 1, 'restored draft ownership')
+        elif case == 'defaults':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('ordinary read', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'read\r')
+            require(b'old' in server.seen[3][1] and b'review:1 ' not in buf, 'unexpected read approval')
+            wait('default mutation', lambda: b'review:1 ' in buf, b'change\r')
+            require(source.read_text() == 'old' and len(server.seen) == 5, 'mutation without permission')
+            wait('allow once', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x12\x19')
+            require(source.read_text() == 'new' and b'grants:0' in buf, 'default mutation not approved once')
+            require(all(b'Executor: Direct' in body for _, body in server.seen[2:]), 'default execution')
         elif case == 'grant':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('read proposal', lambda: b'review:1 ' in buf, b'read\r')
@@ -881,7 +894,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('isolated', 'queue', 'switch', 'review', 'stale', 'authority',
+                    for case in ('defaults', 'isolated', 'queue', 'switch', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:
