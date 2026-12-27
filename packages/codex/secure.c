@@ -146,19 +146,27 @@ int32_t codex_ssl_write(uint64_t h, const uint8_t *data, size_t len, int32_t ms)
 #include <stdlib.h>
 struct lookup {
     DNSServiceRef service;
-    char address[INET_ADDRSTRLEN];
+    char answers[8 * INET_ADDRSTRLEN];
+    size_t used;
+    unsigned count;
     int done;
 };
 static void found(DNSServiceRef ref, DNSServiceFlags flags, uint32_t interface,
                   DNSServiceErrorType err, const char *name, const struct sockaddr *address,
                   uint32_t ttl, void *context) {
     struct lookup *query = context;
-    if (!err && address && (flags & kDNSServiceFlagsAdd) && !query->address[0]) {
-        if (address->sa_family == AF_INET)
-            inet_ntop(AF_INET, &((const struct sockaddr_in *)address)->sin_addr, query->address, sizeof query->address);
+    if (query->done) return;
+    if (!err && address && (flags & kDNSServiceFlagsAdd) && address->sa_family == AF_INET) {
+        char ip[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &((const struct sockaddr_in *)address)->sin_addr, ip, sizeof ip)) {
+            if (query->used) query->answers[query->used++] = ',';
+            size_t len = strlen(ip);
+            memcpy(query->answers + query->used, ip, len);
+            query->used += len;
+            query->count++;
+        }
     }
-    // Blood 0.0.22 fetch_dial_one accepts IPv4 only. Do not race an unusable AAAA.
-    query->done = 1;
+    query->done = err || query->count == 8 || !(flags & kDNSServiceFlagsMoreComing);
 }
 uint64_t codex_ssl_lookup(const char *host, size_t n) {
     if (!n || n > 253 || memchr(host, 0, n)) return 0;
@@ -181,10 +189,9 @@ int32_t codex_ssl_resolve(uint64_t h, uint8_t *buf, size_t n) {
     if (!ready) return 0;
     if (ready < 0 || DNSServiceProcessResult(query->service)) return -1;
     if (!query->done) return 0;
-    size_t len = strlen(query->address);
-    if (!len || len > n) return -1;
-    memcpy(buf, query->address, len);
-    return (int32_t)len;
+    if (!query->used || query->used > n) return -1;
+    memcpy(buf, query->answers, query->used);
+    return (int32_t)query->used;
 }
 void codex_ssl_release(uint64_t h) {
     struct lookup *query = (struct lookup *)(uintptr_t)h;

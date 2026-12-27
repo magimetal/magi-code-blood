@@ -55,13 +55,12 @@ priv fn open(c: Client, move req: http.ClientRequest, cancel: std.tasks.CancelTo
     let host = destination(c, req)?
     if cancel.is_cancelled() { fail Failure.Cancelled }
     if !c.allow_loopback && !live_ready() { fail Failure.Unavailable }
-    let began = std.sys.Clock.now()
-    let ip = address(host, cancel, began.saturating_add(10_000_000_000))?
-    let elapsed = (std.sys.Clock.now() - began) / 1_000_000
-    if elapsed >= req.timeout.connect_ms { fail Failure.Timeout }
-    req.timeout.connect_ms -= elapsed
-    if req.timeout.total_ms > 0 { req.timeout.total_ms -= elapsed }
-    let opened = provide { Resolved(host, ip) } { try http.HttpStream.open_with_cancel(req, c.stream_config(), cancel) }
+    let opened = if host == "127.0.0.1" {
+        provide { Resolved(host, host) } { try http.HttpStream.open_with_cancel(req, c.stream_config(), cancel) }
+    } else {
+        let stream = connect_verified(host, mut req, cancel)?
+        try http.HttpStream.open_tls_with_cancel(move stream, req, c.stream_config(), cancel)
+    }
     match move opened {
         .Ok(stream) => {
             if stream.status() >= 300 && stream.status() < 400 { http.HttpStream.close(move stream); fail Failure.Destination }

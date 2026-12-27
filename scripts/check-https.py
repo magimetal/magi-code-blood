@@ -50,9 +50,9 @@ def certificates(root):
               '-addext', 'basicConstraints=critical,CA:true')
     issue('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
           '-subj', '/CN=fixture', '-keyout', 'server.key', '-out', 'req')
-    for kind in ('trusted', 'unknown', 'wrong', 'expired'):
+    for kind in ('trusted', 'unknown', 'wrong', 'expired', 'setup'):
         ca = 'other' if kind == 'unknown' else 'fixture-ca'
-        host = 'wrong.invalid' if kind == 'wrong' else 'localhost'
+        host = {'wrong': 'wrong.invalid', 'setup': 'chatgpt.com'}.get(kind, 'localhost')
         (root/'ext').write_text('subjectAltName=DNS:'+host+'\nextendedKeyUsage=serverAuth\n')
         issue('x509', '-req', '-in', 'req', '-CA', ca+'.pem', '-CAkey', ca+'.key', '-CAcreateserial',
               '-out', kind+'.pem', '-extfile', 'ext',
@@ -104,7 +104,7 @@ class HTTPS(unittest.TestCase):
         self.release = threading.Event()
         self.disconnected = threading.Event()
 
-    def serve(self, replies, kind='trusted'):
+    def serve(self, replies, kind='trusted', hold_tcp=False):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(self.certs/(('trusted' if kind == 'handshake' else kind)+'.pem'), self.certs/'server.key')
         owner = self
@@ -125,6 +125,11 @@ class HTTPS(unittest.TestCase):
                 sock, addr = super().get_request()
                 owner.connections += 1
                 sock.settimeout(4)
+                if hold_tcp and owner.connections == 1:
+                    with sock:
+                        if sock.recv(1) == b'':
+                            owner.disconnected.set()
+                    raise OSError('closed before TLS')
                 if kind == 'handshake':
                     owner.ready.set()
                     while sock.recv(8192):
@@ -197,6 +202,7 @@ class HTTPS(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, args=(.02,), daemon=True).start()
+        return server.server_port
 
     @contextlib.contextmanager
     def child(self, mode):
@@ -1183,6 +1189,84 @@ class HTTPS(unittest.TestCase):
         self.case.check_actor(a, 'set session readonly', 'ok readonly')
         (self.root/'fixture-ca.pem').write_bytes((self.certs/'fixture-ca.pem').read_bytes())
         self.case.check_actor(a, 'send', 'done')
+
+    def setup_hold(self, phase, action):
+        port = self.serve([(200, FINAL)], 'setup', hold_tcp=phase == 'dial')
+        lib = self.root/'barrier.dylib'
+        subprocess.run(['cc', '-dynamiclib', '-Wno-deprecated-declarations', 'tests/setup-barrier.c',
+                        '-o', lib], check=True, timeout=10)
+        with contextlib.ExitStack() as stack:
+            parent, child = map(stack.enter_context, socket.socketpair())
+            parent.settimeout(2)
+            self.env.update(DYLD_INSERT_LIBRARIES=str(lib), SETUP_CASE=phase,
+                            SETUP_PORT=str(port), SETUP_EVENTS=str(child.fileno()))
+            def expect(data):
+                for byte in data:
+                    self.assertEqual(parent.recv(1), bytes([byte]))
+            check = self.case.check_actor
+            journal = self.case.session('A')
+            def launch():
+                a = self.case.actor(pass_fds=(child.fileno(),))
+                expect(b'G')
+                check(a, 'open A', 'ok')
+                return a
+            a = launch()
+            if action == 'wait':
+                check(a, 'set session 0 800', 'ok')
+            start = time.monotonic()
+            check(a, 'begin', 'sent')
+            expect({'resolve': b'D', 'dial': b'R12T', 'exhaust': b'R12'}[phase])
+            entered = time.monotonic()
+            self.assertFalse(select.select([parent, a.stdout], [], [], .1)[0])
+            event = start+.8 if action == 'wait' else time.monotonic()
+            self.assertLess(entered, event)
+            if action == 'close':
+                a.stdin.close()
+            elif action == 'stop':
+                check(a, 'stop-ack', 'stopped')
+            if phase != 'exhaust':
+                expect(b'R' if phase == 'resolve' else b'C')
+            released = time.monotonic()
+            if action == 'close':
+                self.assertEqual(a.wait(timeout=2), 0)
+            else:
+                check(a, 'wait', 'Budget: Turn ms' if action == 'wait' else 'cancelled')
+            ready = time.monotonic()
+            print(phase, action, 'entry/event/release/ready ms',
+                  [round(1000*(t-start)) for t in (entered, event, released, ready)])
+            self.assertLess(ready-event, .6)
+            self.assertEqual(self.requests, [])
+            if phase == 'dial':
+                self.assertTrue(self.disconnected.wait(1))
+            self.assertEqual(self.connections, int(phase == 'dial'))
+            self.assertEqual(sum('TurnEnded' in row for row in self.case.events(journal)), 1)
+            if action == 'close':
+                self.env['SETUP_CASE'] = 'healthy'
+                a = launch()
+            check(a, 'send', 'done')
+            expect(b'R12')  # one failed address, then verified TLS; only one POST
+            self.assertEqual(len(self.requests), 1)
+
+    def test_resolve_stop(self):
+        self.setup_hold('resolve', 'stop')
+
+    def test_resolve_shutdown(self):
+        self.setup_hold('resolve', 'close')
+
+    def test_resolve_deadline(self):
+        self.setup_hold('resolve', 'wait')
+
+    def test_dial_exhaustion_stop_in_backoff(self):
+        self.setup_hold('exhaust', 'stop')
+
+    def test_dial_stop(self):
+        self.setup_hold('dial', 'stop')
+
+    def test_dial_shutdown(self):
+        self.setup_hold('dial', 'close')
+
+    def test_dial_deadline(self):
+        self.setup_hold('dial', 'wait')
 
     def test_handshake_stop(self):
         self.serve([], 'handshake')
