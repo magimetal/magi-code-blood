@@ -149,7 +149,8 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     let kind = if t.file.is_none() { "create" } else { "replace" }
     let name = ".magi-recover-${info.dev}-${info.inode}-$kind-${original.len()}-${next.body.len()}-${std.sys.Clock.now()}"
     let saved = stage(dir, name, original.view_of())?
-    let retain = false
+    // Exclusive creation already changed the workspace. Keep its marker on every early exit.
+    let retain = t.file.is_none()
     defer { if !retain { let _: Option<()> = try discard(dir, name, saved) } }
     let current = std.sys.Fs.stat_fd(fd)?
     if info != current || current.nlink != 1 || (t.file.is_some() && t.file != .Some(current)) ||
