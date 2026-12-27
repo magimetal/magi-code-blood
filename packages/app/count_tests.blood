@@ -11,6 +11,7 @@ test "warm edits match full ordinary encoding and evict without stale counts" {
     assert counts.hits > 0
     for i in 0..2050 { let _ = ordinary(mut counts, t, "item$i") }
     assert counts.evictions > 0 && counts.values.len() <= 2048
+    assert counts.high_bytes == 147_456
     assert ordinary(mut counts, t, base) == t.count_ordinary(base)
 }
 
@@ -64,4 +65,13 @@ test "explicit local ceilings never enlarge effective Codex constraints" {
     c.session.set_context(.Reserve, 250000)
     c.session.set_context(.Safety, 20000)
     assert !valid_policy(policy("gpt-5.5", c))
+}
+
+test "reduction needs fewer bytes and strictly more than 32 saved tokens" {
+    let before = Cost { bytes: 1000, next: 100, quality: .Estimate }
+    for n in [31u64, 32u64, 33u64] {
+        assert saves_enough(before, Cost { bytes: 999, next: 100-n, quality: .Estimate }) == (n > 32)
+        assert !saves_enough(before, Cost { bytes: 1000, next: 100-n, quality: .Estimate })
+        assert !saves_enough(before, Cost { bytes: 999, next: 100-n })
+    }
 }

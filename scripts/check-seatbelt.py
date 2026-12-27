@@ -5,6 +5,7 @@ import socket
 import subprocess
 import tempfile
 import sys
+import time
 
 exe = Path(sys.argv[1] if len(sys.argv) > 1 else 'dist/integrity').resolve()
 with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
@@ -20,6 +21,28 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
     listener.listen()
     with external.open() as source:
         identity = f'{ws.stat().st_dev}:0:{ws.stat().st_ino}:{ws}'
+        # Hold the interpreter on its first read after the trusted exec. A
+        # handle passed deliberately across the first exec must not survive.
+        with subprocess.Popen([exe, '__codemode-child'], cwd='/', env={}, pass_fds=(source.fileno(),),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as script:
+            try:
+                deadline = time.monotonic()+5
+                while time.monotonic() < deadline:
+                    args = subprocess.check_output(['/bin/ps', '-ww', '-p', str(script.pid), '-o', 'command='],
+                                                   text=True, timeout=2).strip()
+                    if args == str(exe)+' --magi-interpreter':
+                        break
+                    time.sleep(.01)
+                else:
+                    raise AssertionError('interpreter startup')
+                handles = subprocess.check_output(['/usr/sbin/lsof', '-nP', '-p', str(script.pid), '-Fn'],
+                                                  text=True, timeout=4).splitlines()
+                assert 'n/' in handles and 'n'+str(external) not in handles
+            finally:
+                script.stdin.close()
+                if script.poll() is None:
+                    script.kill()
+                script.wait(timeout=3)
         def run(cmd, success):
             result = subprocess.run([exe, '--magi-seatbelt', identity, cmd], cwd=ws, timeout=5,
                                     pass_fds=(source.fileno(),), stdin=subprocess.DEVNULL,

@@ -1,5 +1,7 @@
 # Execution controls: design before implementation
 
+Current defaults: Direct + Supervised. Saved and session overrides take precedence. Single-device checks apply to Isolated workspace walks, not ordinary Direct access. Both modes retain target identity, private-state and reviewed-write freshness checks. See [current controls](usage.md#execution-controls).
+
 Baseline 18d2f29, Blood 0.0.22. Baseline passed 81 package and 41 native tests,
 check, lint, diff and all three release builds. Guard ran 77 and refused four VM fiber tests.
 
@@ -64,6 +66,10 @@ waits, not a blocked filesystem syscall. Journal errors retain unsaved work firs
 otherwise the first budget reason wins over cancellation at the terminal check.
 
 ## Local file review
+
+The Isolated parent derives target and summary from the request. A creation has no identity markers. It must match the comparison against absent content, including empty creation. Existing files require canonical device, inode and digest markers. Same content has no patch. Complete changes require bounded unified hunks with matching counts. Metadata-only coverage has neither rows nor counts. An invalid inspection cannot authorize a write. The parent cannot verify undisclosed original bytes. The worker retains those bytes and compares them on the final descriptor.
+
+One answer, EOF and normal worker exit are required after dispatch. A contradictory reply, trailing frame, loss or teardown timeout leaves Unknown. Only failed replacement of an existing file can report restoration. Do not replay an uncertain operation. Check the workspace and journal before issuing a new request. This does not make publication atomic or crash-safe.
 
 First validate the target and mutation policy. For an eligible write or edit, acknowledge one host intent **before** optional content access. This records a request, not authorization. Inspection uses a verified read-only descriptor. For an existing file it requires Read or ExternalRead. With both decisions set to Ask, inspection precedes a separate mutation prompt. Denial ends that attempt. Automatic mutation never prompts just to collect history. No authorized read → metadata only, no baseline, hash or counts. Execution still uses its private rollback snapshot. A new file has no original to disclose.
 

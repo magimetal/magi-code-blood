@@ -3,6 +3,8 @@ namespace codemode
 pub struct Options {
     /// Program that calls `child_main` when its first argument is `CHILD_ARG`. Empty means this program.
     pub program: str = ""
+    /// Optional starting directory for the child. Not a filesystem boundary.
+    pub cwd: str = ""
     /// Names that the script can call.
     pub functions: Vec<str> = []
     /// Time that the script itself may use. Time inside function calls is free.
@@ -45,6 +47,7 @@ priv fn run_child(
     let program = if options.program.is_empty() { std.sys.Process.self_path()? } else { options.program.clone() }
     let cmd = std.sys.command(program)
     cmd.args = [CHILD_ARG]
+    cmd.cwd = options.cwd.clone()
     // The script must not see secrets in the user's environment.
     cmd.env = .Some([])
     let pipes = std.sys.SpawnOptions.piped()

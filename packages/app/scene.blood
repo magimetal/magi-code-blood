@@ -137,9 +137,12 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
 /// Wraps the transcript and keeps the scroll anchor while new rows arrive.
 pub fn Scene.lay_book(mut s: Scene, width: u64, header_width: u64) {
     let before = s.book.rows.len()
+    let same = s.book.width == width && s.book.header_width == header_width && s.book.opened == s.opened
     s.book.lay_widths(s.state, width, header_width, s.opened)
     let count = s.book.rows.len()
-    if s.back > 0 && count > before && before > 0 { s.back += count - before }
+    // Preserve the exclusive end while the suffix grows or restarts. Reflow
+    // changes row identity; retain distance from bottom instead.
+    if same && s.back > 0 && before > 0 { s.back = count.saturating_sub(before.saturating_sub(s.back)) }
 }
 
 /// Lays out the transcript and returns the rows from first to last that fit a screen of `width` by `height` cells.
@@ -272,26 +275,27 @@ pub fn Scene.move_pick(mut s: Scene, down: bool) {
     s.picked = if down { std.num.min<u64>(s.picked + 1, last) } else { s.picked.saturating_sub(1) }
 }
 
-fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) {
-    if s.skills_pending > 0 || s.picked >= s.pick_count() { return }
-    let .Some(catalog) = s.skills else { return }
+fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) -> bool {
+    if s.skills_pending > 0 || s.picked >= s.pick_count() { return false }
+    let .Some(catalog) = s.skills else { return false }
     let change: SkillChange = if s.picked == 0 {
-        if reset { return }
+        if reset { return false }
         .Default { enabled: !catalog.enabled_by_default }
     } else {
         let skill = catalog.list[s.picked - 1]
-        if reset && skill.enabled.is_none() { return }
+        if reset && skill.enabled.is_none() { return false }
         .Override { name: skill.name.clone(), enabled: if reset { .None } else { .Some(!(skill.enabled ?? catalog.enabled_by_default)) } }
     }
     s.skills_error = ""
     s.skills_pending += 1
     engine.send(.ConfigureSkills { change })
+    true
 }
 
 /// Acts on the marked row. Only the skills list stays open after a choice.
 pub fn Scene.choose(mut s: Scene, engine: Engine) {
     let kind = s.picking
-    if kind == .Skills { s.change_skill(engine, false); return }
+    if kind == .Skills { let _ = s.change_skill(engine, false); return }
     let exists = s.picked < s.pick_count()
     s.picking = .Nothing
     if !exists { return }
@@ -416,7 +420,7 @@ pub fn Scene.prompt_status(s: Scene) -> str {
 /// Keep space for the mode and any notice; details remain in /context.
 pub fn Scene.status_for(s: Scene, cells: u64) -> str {
     let detail = s.prompt_status()
-    if detail.len() + 48 <= cells { return detail }
+    if std.text.str_width(detail) + 48 <= cells { return detail }
     if cells >= 68 { return s.status.trim() }
     ""
 }

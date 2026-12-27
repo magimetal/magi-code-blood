@@ -72,6 +72,35 @@ Blood 0.0.22 resolves one `magi_tokenizer` dependency from `packages/app`. Use `
 
 Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY for scoped Local confirmation, reset, Ctrl-K, paste, deletion and external settings. Check desktop separately with disposable HOME, project and MAGI_CODE_BLOOD_HOME: save a Session Local ceiling, reopen, check the source, reset and confirm. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.
 
+## Guard checks
+
+CI checks the workspace before frozen builds. One job runs the default driver on both adapters. Its test-only guard denies wrong-port IPv4 and same-port IPv6 in both parent and descendant. Preflight reports startup, denials, child exit and the final TCP attempt. Only connection refusal or a two-second socket timeout on the reserved, non-listening port counts. Missing evidence or the 18-second harness timeout fails. The live fixture then requires a successful guard connection before the actor starts. Count it separately from HTTP.
+
+Use `--isolated refusal` or `--isolated positive` only for local diagnosis. They require opposite host capabilities. The ordinary suite also tests default project reads and one mutation prompt. The review fixture uses Read = Ask to exercise Inspect before mutation. It checks turn and call identity, derived ordinal, outcomes and private comparison data.
+
+## Interactive frontend verification
+
+Use macOS with sandbox-exec. Fetch packages first. From a checked workspace with frozen release binaries and dist/integrity, run:
+
+```sh
+blood check
+blood test tests/interactive
+blood lint tests/interactive
+blood build interactive.main --release -o dist/interactive --frozen
+python3 -B scripts/check-interactive.py
+python3 -B scripts/check-interactive.py --idle 5
+INTEGRITY_FIXTURE=isolated dist/integrity paste-probe
+python3 -B scripts/probe-frontend.py /absolute/path/to/built-parent .
+```
+
+Never run dist/interactive directly or give a shipping app fixture state. The harness checks binary identity before writing synthetic credentials. Each UI process inherits a restricted network profile and must pass both connection probes before startup. Missing restrictions, wrong routes, failed assertions and timeouts are failures. Do not relax containment to make a worker start. See [scope and limits](frontend-measurements.md).
+
+Before installing synthetic state, the harness probes the real worker under the inherited restriction. Exit 71 with the specific sandbox installation error selects the refusal case. A valid worker offer selects the positive case. An unknown failure stops the run. Do not treat a refusal pass as a successful Isolated edit.
+
+The private observer emits numeric event markers only on existing work. Shipping roots provide a no-op layer. Timing arrays contain sample count, median and maximum in milliseconds. Idle checks exclude observer bytes, require a live process, and reject a redundant draw even when the displayed fields do not change. The desktop pipe polls for shutdown every 50 ms without posting idle UI events. The second destination acknowledgement in the switch case waits for draft presentation, with a three-second watchdog.
+
+For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
+
 ## File review verification
 
 Blood 0.0.22 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.

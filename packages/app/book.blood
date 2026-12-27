@@ -40,6 +40,8 @@ pub struct Book {
     /// Blocks that can no longer change, and the rows that they take.
     priv done_blocks: u64 = 0
     priv done_rows: u64 = 0
+    /// Count block wraps (not streamed suffixes), including reflows.
+    priv wrapped: u64 = 0
 }
 
 /// Makes the next layout start from nothing.
@@ -65,6 +67,7 @@ pub fn Book.lay_widths(mut b: Book, state: magi.core.State, width: u64, header_w
     b.rows.truncate(b.done_rows)
     let settled = true
     for i in b.done_blocks..state.blocks.len() {
+        b.wrapped += 1
         b.add_block(state, state.blocks[i])
         if state.blocks[i] is .Call { index } && state.calls[index].result is .None && state.running { settled = false }
         if settled {

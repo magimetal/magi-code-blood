@@ -13,6 +13,12 @@ priv struct Target {
     priv sensitive: bool
 }
 
+// Direct walks from filesystem root. Only the isolated worker starts at a
+// verified, non-root workspace and must refuse crossing a mount below it.
+priv fn crosses_mount(base: str, inside: bool, root: std.sys.FileId, dev: u64) -> bool {
+    base != "/" && inside && dev != root.dev
+}
+
 priv fn directory(path: str, base: str, root: std.sys.FileId, data: std.sys.FileId) -> (std.os.Fd, bool, bool)
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
     let flags = std.os.o_directory() | std.os.o_nofollow() | std.os.O_RDONLY
@@ -28,7 +34,9 @@ priv fn directory(path: str, base: str, root: std.sys.FileId, data: std.sys.File
             let child = std.os.openat(fd, name, flags, 0)?
             std.sys.Fs.close_quiet(std.mem.replace(mut fd, move child))
         }
-        let id = std.sys.Fs.stat_fd(fd)?.file_id()
+        let stat = std.sys.Fs.stat_fd(fd)?
+        let id = stat.file_id()
+        if crosses_mount(base, inside, root, stat.dev) { fail std.sys.io(.Invalid, path) }
         if id == .Some(root) { inside = true }
         if id == .Some(data) { sensitive = true }
     }
@@ -47,6 +55,7 @@ priv fn inspect(path: str, base: str, root: std.sys.FileId, data: std.sys.FileId
     let file: Option<std.sys.Stat> = match (try std.sys.Fs.lstat(path)) {
         .Ok(info) => {
             if !(info.kind is .File) || info.nlink != 1 || info.file_id().is_none() { fail std.sys.io(.Invalid, path) }
+            if crosses_mount(base, inside, root, info.dev) { fail std.sys.io(.Invalid, path) }
             .Some(info)
         }
         .Err(e) => if e.kind is .NotFound { .None } else { fail e.clone() }
@@ -70,6 +79,7 @@ priv fn bound(t: Target, root: std.sys.FileId, data: std.sys.FileId, writing: bo
     errdefer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd)?
     if !(st.kind is .File) || st.nlink != 1 || (t.file.is_some() && t.file != .Some(st)) { fail std.sys.io(.Invalid, t.leaf) }
+    if crosses_mount(t.base, inside, root, st.dev) { fail std.sys.io(.Invalid, t.leaf) }
     move fd
 }
 
@@ -122,4 +132,11 @@ test "reported close failure leaves both replacement and rollback uncertain" {
         assert checked_status(status, true) == status
         assert checked_status(status, false) == .Unknown
     }
+}
+
+test "only isolated workspace walks impose a single device" {
+    let root = std.sys.FileId { dev: 1, low: 12 }
+    assert !crosses_mount("/", true, root, 2)
+    assert !crosses_mount("/project", true, root, 1)
+    assert crosses_mount("/project", true, root, 2)
 }

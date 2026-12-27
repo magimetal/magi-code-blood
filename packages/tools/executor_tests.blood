@@ -2,6 +2,7 @@ namespace magi.tools
 
 priv layer Current: Approval {
     fn ask(_p: magi.core.Proposal, _until: u64, _token: std.tasks.CancelToken) -> magi.core.Decision { .Deny }
+    fn compared() {}
     fn interruption() -> Option<magi.core.Status> { .None }
 }
 

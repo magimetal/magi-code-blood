@@ -1,0 +1,188 @@
+namespace magi.tools
+
+// The worker can report facts, never choose the target or the operation.
+priv fn accepts_offer(name: str, cwd: str, requested: str, offer: Offer) -> bool {
+    if offer.path.len() > 4096 || !offer.path.starts_with("$cwd/") || offer.path.contains("\0") ||
+        offer.path != std.path.join(cwd, requested) { return false }
+    let relative = offer.path[cwd.len()+1..].clone()
+    for part in relative.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    match name {
+        "read" => offer.access == .Read
+        "edit" => offer.access == .Modify
+        "write" => offer.access == .Create || offer.access == .Modify
+        _ => false
+    }
+}
+
+priv fn marker(text: str) -> bool {
+    if text.len() > 160 { return false }
+    let parts = text.split(":")
+    if parts.len() != 4 || parts[3].len() != 64 { return false }
+    for i in 0..3 {
+        let .Ok(n) = try std.json.decode<u64>(parts[i]) else { return false }
+        if parts[i] != "$n" { return false }
+    }
+    let hex: [u8] = parts[3]
+    for byte in hex {
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    true
+}
+
+// patch_rows is a display parser. Also require two fixed labels, bounded,
+// complete hunks and exactly the reported edits. No preamble or trailer.
+priv fn legal_rows(v: PreviewFrame) -> bool {
+    if !v.patch.starts_with("--- before\n+++ after\n") || !v.patch.ends_with("\n") || v.patch.contains("\0") { return false }
+    let rows = diff.patch_rows(v.patch)
+    let adds = 0u64
+    let deletes = 0u64
+    let count = 0u64
+    let hunks = 0u64
+    let old = 0u64
+    let new = 0u64
+    let changed = false
+    let body = false
+    while rows.next() is .Some(row) {
+        count += 1
+        if count > ROWS { return false }
+        match row {
+            .OldFile { .. } => if count != 1 { return false }
+            .NewFile { .. } => if count != 2 { return false }
+            .HunkHeader { header, .. } => {
+                if old != 0 || new != 0 || (hunks > 0 && !changed) || hunks >= 128 { return false }
+                if header.a_start > ROWS || header.b_start > ROWS || header.a_count > ROWS || header.b_count > ROWS { return false }
+                old = header.a_count
+                new = header.b_count
+                hunks += 1
+                changed = false
+                body = false
+            }
+            .Add { .. } => { if new == 0 { return false }; new -= 1; adds += 1; changed = true; body = true }
+            .Delete { .. } => { if old == 0 { return false }; old -= 1; deletes += 1; changed = true; body = true }
+            .Context { .. } => { if old == 0 || new == 0 { return false }; old -= 1; new -= 1; body = true }
+            .NoNewline { .. } => { if !body { return false }; body = false }
+            .Meta { .. } => return false
+        }
+    }
+    changed && old == 0 && new == 0 && adds == v.adds && deletes == v.deletes
+}
+
+priv fn accepts_preview(name: str, args: std.json.Value, access: magi.core.Access, v: PreviewFrame) -> bool {
+    if v.patch.len() > DETAIL || v.adds > ROWS || v.deletes > ROWS { return false }
+    let blank = v.patch.is_empty() && v.adds == 0 && v.deletes == 0
+    if access == .Create {
+        if name != "write" || v.kind != .Create || !v.before.is_empty() || !v.after.is_empty() { return false }
+        let .Ok(content) = try text_arg(args, 1, "content") else { return false }
+        // No original exists. All bytes needed to check this comparison are authorized.
+        let expected = magi.core.Change { path: "", kind: .Create }
+        comparison(mut expected, std.bytes.Bytes.new(), content)
+        return v.coverage == expected.coverage && v.patch == expected.patch && v.adds == expected.adds && v.deletes == expected.deletes
+    }
+    if access != .Modify || !marker(v.before) || !marker(v.after) { return false }
+    if v.before[..v.before.len()-64] != v.after[..v.after.len()-64] { return false }
+    let same = v.before == v.after
+    if v.kind != (if same { magi.core.ChangeKind.Same } else { magi.core.ChangeKind.Modify }) { return false }
+    if name == "write" {
+        let .Ok(content) = try text_arg(args, 1, "content") else { return false }
+        if !v.after.ends_with(std.enc.hex_str(std.hash.blake3(content))) { return false }
+        if same && v.coverage != supported(content) { return false }
+        if v.coverage == .Complete && supported(content) != .Complete { return false }
+    } else if name == "edit" {
+        let .Ok(old) = try text_arg(args, 1, "old") else { return false }
+        let .Ok(new) = try text_arg(args, 2, "new") else { return false }
+        if old.is_empty() || same != (old == new) { return false }
+    } else { return false }
+    match v.coverage {
+        .Complete => if same { blank } else { legal_rows(v) }
+        .Limited => !same && blank
+        .Large | .Binary | .LongLine | .ManyLines => blank
+        .Invalid | .NoRead => false
+    }
+}
+
+priv fn accepts_answer(name: str, args: std.json.Value, access: magi.core.Access, answer: Answer) -> bool {
+    let text = answer.reply.json
+    if answer.reply.ok != (answer.status == .Completed) { return false }
+    if answer.restored { return access == .Modify && answer.status == .Failed && text == "Replacement failed; original bytes restored" }
+    match answer.status {
+        .Completed => match name {
+            "read" => (try std.json.decode<str>(text)).is_ok()
+            "write" => text == "null"
+            "edit" => {
+                let .Ok(n) = try std.json.decode<u64>(text) else { return false }
+                let .Ok(old) = try text_arg(args, 1, "old") else { return false }
+                text == "$n" && n > 0 && !old.is_empty() && n <= MAX_FILE_BYTES / old.len() && (n == 1 || flag_option(args, 3, "all"))
+            }
+            _ => false
+        }
+        .Failed => match text {
+            "I/O failure" | "short read" | "file too large" => access != .Create
+            "not UTF-8 text" => name != "write"
+            "empty match" | "expected a unique match" | "edit too large" => name == "edit"
+            _ => false
+        }
+        .Invalidated => text == stale_target().0.json
+        .TimedOut => text == "Timed out"
+        .Cancelled => text == "Interrupted"
+        .Unknown => (access == .Create && text == "Creation uncertain; inspect before retrying") ||
+            (access != .Read && text == "Write completion unknown; inspect file before retrying")
+        _ => false
+    }
+}
+
+test "worker preview binds creation, marker identity, coverage and exact hunk counts" {
+    let v = PreviewFrame { kind: .Create, coverage: .Complete, before: "", after: "", patch: "", adds: 0, deletes: 0 }
+    let empty = std.json.Value.parse("[\"src\",\"\"]")?
+    let args = std.json.Value.parse("[\"src\",\"new\"]")?
+    assert accepts_preview("write", empty, .Create, v)
+    assert !accepts_preview("write", args, .Create, v)
+    v.kind = .Same
+    v.before = "1:0:2:${std.enc.hex_str(std.hash.blake3("new"))}"
+    v.after = v.before.clone()
+    assert accepts_preview("write", args, .Modify, v)
+    assert !accepts_preview("write", empty, .Modify, v)
+    v.kind = .Modify
+    v.before = "1:0:2:${std.enc.hex_str(std.hash.blake3("old"))}"
+    assert !accepts_preview("write", args, .Modify, v)
+    v.coverage = .Large
+    assert accepts_preview("write", args, .Modify, v)
+    v.adds = 1
+    assert !accepts_preview("write", args, .Modify, v)
+    v.coverage = .Complete
+    v.deletes = 1
+    v.patch = diff.format_unified("old", "new", "before", "after", 3).to_str()?
+    assert accepts_preview("write", args, .Modify, v)
+    let seed = 19u64
+    for _ in 0..48 {
+        seed = (seed * 48271) % 2147483647
+        v.deletes = seed % ROWS + 2
+        assert !accepts_preview("write", args, .Modify, v)
+    }
+    v.deletes = 1
+    v.before = "2:0:2:${std.enc.hex_str(std.hash.blake3("old"))}"
+    assert !accepts_preview("write", args, .Modify, v)
+    v.patch.push("unexpected\n")
+    assert !legal_rows(v)
+    v.patch = "--- before\n+++ after\n@@ -1,2 +1 @@\n-old\n+new\n"
+    assert !legal_rows(v)
+}
+
+test "worker answer cannot turn errors, reads or creations into restorations" {
+    let args = std.json.Value.parse("[\"src\",\"old\",\"new\"]")?
+    let a = Answer { status: .Completed, reply: codemode.Reply.value("1"), restored: false }
+    assert accepts_answer("edit", args, .Modify, a)
+    assert !accepts_answer("write", args, .Modify, a)
+    assert !accepts_answer("read", args, .Read, a)
+    a.reply = codemode.Reply.value("2")
+    assert !accepts_answer("edit", args, .Modify, a)
+    a.reply = codemode.Reply.error("Replacement failed; original bytes restored")
+    assert !accepts_answer("edit", args, .Modify, a)
+    a.status = .Failed
+    assert !accepts_answer("edit", args, .Modify, a)
+    a.restored = true
+    assert accepts_answer("edit", args, .Modify, a)
+    assert !accepts_answer("write", args, .Create, a)
+    assert !accepts_answer("read", args, .Read, a)
+}

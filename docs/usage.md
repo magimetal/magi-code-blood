@@ -43,6 +43,8 @@ Both apps use the same keys. Open `/diff` for the latest completed turn, even wh
 
 Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without submitting it. Use Up/Down to scroll, Esc to close. If a completion list is open, Enter first completes the command. Queued or running requests must settle before a new estimate appears.
 
+Moving the cursor does not start another estimate. Typing replaces any waiting estimate. Drafts larger than 1 MiB show an unavailable preview. This does not truncate the draft or bypass checks on submission. Wait for the current estimate before relying on the panel. An estimate grants no permission.
+
 - `~… next` estimates input, not cost. The panel separates wire bytes and ordinary tokens from provider usage. Component counts use separate boundaries; do not add them. Cached tokens still occupy space. Last-turn totals count all accepted steps against turn budgets, not the context limit.
 - `context ?` on default `gpt-6.2-sol` means no verified encoding. Unknown encoding or capacity → no automatic reduction under Verified only. Manual preview still works. Opaque records add uncertainty. Tokenizer unavailable → no reduction; dispatch stops if an input limit needs checking. [Model evidence and limits](context.md).
 - Verified only reserves 16,384 reply tokens and 8,192 safety tokens from known effective capacity. At 90% of remaining input, try to reach 75%. The app checks each model step. Off stops automatic reduction, not verified size checks. Execution budgets do not increase capacity.
@@ -142,7 +144,9 @@ Each row shows selected override → effective value and source. Session overrid
 
 ### Execution
 
-Both apps show current authority before submission. `Direct!` (legacy default) uses host privileges. Open `/execution` or `/execution status` to check workspace, source and effective mode. `/execution isolated` previews the macOS restriction. Right toggles; Left or `/execution reset` inherits. Confirm twice with Save. Check the selected scope even if a higher override masks it. Reset can restore host access. To leave isolation explicitly, preview `/execution direct` and confirm.
+Both apps start with Direct + Supervised unless your settings override it. Ordinary project reads need no prompt. Writes and shell commands ask. `Direct!` uses host privileges. Check the workspace and effective mode with `/execution status`. Preview `/execution isolated` or `/execution direct`, check scope and confirm twice with Save. Right toggles. Left or `/execution reset` inherits and can restore host access.
+
+**Isolated is a preview, not a build environment.** There is no guest or import step. An approved preview shell can change the checkout immediately, including files that influence the next prompt. Do not switch to Direct to work around missing isolation. Check the effective mode after installation or rollback. The current default still gives host access.
 
 Isolated requires a dedicated local project separate from the installed binary and application data. Full Access removes prompts, not OS restrictions. File tools stay in the project. Shell can write across it, read runtime files and inspect metadata. No network or fork: use builtins or `exec /bin/cat src`, not pipelines. HOME and TMPDIR point into the project. Unavailable means no operations, not Direct. See [limits and troubleshooting](isolation.md).
 

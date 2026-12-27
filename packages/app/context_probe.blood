@@ -13,6 +13,49 @@ pub fn context_probe() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     0
 }
 
+/// Time text ownership separately from one non-interruptible worker reply.
+pub fn paste_probe() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    let choice = Choice { model: "gpt-5.5" }
+    let text = "word ".repeat(209714)
+    text.push("words")
+    scope {
+        let worker = fork { counter.run() }
+        let _ = draft_tail(counter, choice, "test", "warm")
+        for i in 0..6 {
+            let e = Engine.new()
+            defer Engine.release(move e)
+            let s = Stage.new(42, 0)
+            s.hear(.Signal { signal: .Switched { events: [.Opened { id: "test", cwd: "/repo", at_ms: 1 }] } })
+            for n in 0..3 {
+                let a = std.perf.now_ns()
+                s.write(if n == 0 { text } else { "x" })
+                let b = std.perf.now_ns()
+                s.update_context(e)
+                let c = std.perf.now_ns()
+                let .Ok(.Preview { epoch }) = e.commands.try_recv() else { assert false; break }
+                let .Some(p) = take_preview(e, epoch) else { assert false; break }
+                let bytes = p.draft.len()
+                assert p.oversized == (n == 2)
+                assert bytes == (if n == 2 { 0 } else { text.len()+n })
+                let start = std.perf.now_ns()
+                if !p.oversized {
+                    let body = project(choice, "rules", "test", [], p.draft)
+                    let cost = estimate(counter, move body, p.draft, Window { mapped: true, capacity: 400000, reserve: 0, safety: 0 })
+                    assert cost.quality == .Estimate
+                }
+                let end = std.perf.now_ns()
+                std.sys.Stdio.eprintln("paste $i $n queued=$bytes write=${b-a} admit=${c-b} full=${end-start}")
+            }
+            e.close()
+        }
+        counter.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    0
+}
+
 priv fn sample_context(counter: Counter, turns: u64) needs { std.sys.Stdio } {
     let events: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
     for i in 0..turns {

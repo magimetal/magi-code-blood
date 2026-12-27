@@ -790,9 +790,51 @@ class Integrity(unittest.TestCase):
                         child.kill()
             self.assertEqual(src.read_text(), original)
 
+    def test_review_phase_boundaries(self):
+        project, _ = self.project()
+        stat = project.stat()
+        identity = f'{stat.st_dev}:0:{stat.st_ino}:{project}'
+        target = project/'phase'
+        job = dict(name='write', args=json.dumps(['phase', 'ok']), identity=identity)
+        for phase, commit in [(b'"Inspect"'.ljust(32)+b'\n', False),
+                              (b'"Inspect"\n"Dispatch"\n', False),
+                              (b'"Inspect"'.ljust(31)+b'\n', True)]:
+            with subprocess.Popen([EXE, '--magi-seatbelt', identity], cwd=project, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                try:
+                    child.stdin.write((json.dumps(job)+'\n').encode())
+                    child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                    self.assertEqual(json.loads(child.stdout.readline())['access'], 'Create')
+                    if commit:
+                        child.stdin.write(phase[:4])
+                        child.stdin.flush()
+                        self.assertFalse(select.select([child.stdout], [], [], .05)[0])
+                        phase = phase[4:]
+                    child.stdin.write(phase)
+                    child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                    preview = child.stdout.readline()
+                    self.assertFalse(target.exists())
+                    if commit:
+                        self.assertEqual(json.loads(preview)['adds'], 1)
+                        rest, _ = child.communicate(b'"CommitReviewed"\n', timeout=4)
+                        self.assertEqual(json.loads(rest)['status'], 'Completed')
+                        self.assertEqual(child.returncode, 0)
+                        self.assertEqual(target.read_bytes(), b'ok')
+                    else:
+                        self.assertEqual(preview, b'')
+                        self.assertEqual(child.wait(timeout=3), 125)
+                        self.assertFalse(target.exists())
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
     def test_isolation_faults(self):
-        faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-disconnect', 'Unknown'),
-                  ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused')]
+        faults = [('fixture-start-failure', 'StartupFailed'), ('fixture-contradiction', 'Refused'),
+                  ('fixture-order', 'Refused'), ('fixture-oversized', 'Refused'),
+                  ('fixture-disconnect', 'Unknown'), ('fixture-invalid-answer', 'Unknown'),
+                  ('fixture-extra-answer', 'Unknown')]
         turns = [item for n in range(len(faults)+1) for item in (self.operation("write('target','ok')",str(n)), (200, FINAL))]
         a, project, file = self.isolated(turns)
         self.check_actor(a, 'set session full', 'ok full')
@@ -800,8 +842,18 @@ class Integrity(unittest.TestCase):
             (project/marker).touch()
             self.check_actor(a, 'send', 'done')
             (project/marker).unlink()
-            self.assertFalse((project/'target').exists())
-            self.assertEqual([e['ToolOutcome']['status'] for e in self.events(file) if 'ToolOutcome' in e][-1], status)
+            target = project/'target'
+            if status == 'Unknown':
+                self.assertEqual(target.read_bytes(), b'ok')
+                target.unlink()
+            else:
+                self.assertFalse(target.exists())
+            steps = [e['ToolStep'] for e in self.events(file) if 'ToolStep' in e]
+            outcomes = [e['ToolOutcome'] for e in self.events(file) if 'ToolOutcome' in e]
+            self.assertEqual(len(steps), faults.index((marker, status))+1)
+            self.assertEqual([(e['call_id'], 1) for e in steps],
+                             [(e['call_id'], e['ordinal']) for e in outcomes])
+            self.assertEqual(outcomes[-1]['status'], status, marker)
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'target').read_text(), 'ok')
         self.assertNotIn('synthetic diagnostic', str(self.requests))

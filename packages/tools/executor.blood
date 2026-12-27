@@ -109,11 +109,9 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Restricted, { t => trace(t) }) }
     let .Ok(requested) = try text_arg(values, 0, "path") else { return rejected(name, .Restricted, { t => trace(t) }) }
     let .Ok(summary) = try file_summary(name, values, offer.access == .Create) else { return rejected(name, .Restricted, { t => trace(t) }) }
-    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary, remember: offer.access == .Read }
+    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: std.path.join(cwd, requested), summary, remember: name == "read" }
     let mutation = name != "read"
-    if (mutation && offer.access != .Create && offer.access != .Modify) || (!mutation && offer.access != .Read) ||
-        offer.path != std.path.join(cwd, requested) ||
-        (name == "edit" && offer.access != .Modify) || offer.path.len() > 4096 || !offer.path.starts_with("$cwd/") {
+    if !accepts_offer(name, cwd, requested, offer) {
         return rejected(name, .Restricted, { t => trace(t) })
     }
     let rule = m.controls.rule(offer.access).0
@@ -129,8 +127,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
             let data: Option<PreviewFrame> = try {
                 std.json.decode<PreviewFrame>(roundtrip(mut child, std.json.encode(Phase.Inspect), cancel, until, PREVIEW_FRAME)?)?
             }
-            if data is .Some(v) && v.patch.len() <= DETAIL && v.before.len() <= 160 && v.after.len() <= 160 &&
-                v.adds <= ROWS && v.deletes <= ROWS && ((v.kind == .Create) == (offer.access == .Create)) {
+            if data is .Some(v) && accepts_preview(name, values, offer.access, v) {
                 proposal.change = .Some(magi.core.Change { path: offer.path.clone(), kind: v.kind, coverage: v.coverage,
                     patch: v.patch.clone(), adds: v.adds, deletes: v.deletes, before: v.before.clone(), after: v.after.clone() })
                 phase = .CommitReviewed
@@ -150,7 +147,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     else {
         if offer.access != .Read { m.mutations += 1 }
         let result: Option<Answer> = try { std.json.decode<Answer>(roundtrip(mut child, std.json.encode(phase), cancel, m.deadline)?)? }
-        if result is .Some(answer) && (answer.status == .Completed || answer.status == .Failed || answer.status == .Invalidated || answer.status == .Unknown || answer.status == .TimedOut || answer.status == .Cancelled) {
+        if result is .Some(answer) && accepts_answer(name, values, offer.access, answer) && finished(mut child, cancel, m.deadline) {
             reply = answer.reply.clone()
             status = answer.status
             if answer.restored && status == .Failed && proposal.change is .Some(view) {

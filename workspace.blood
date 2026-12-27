@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.22"
-    members: ["packages/*", "vendor/psychoscript", "tests/native"]
+    members: ["packages/*", "vendor/psychoscript", "tests/native", "tests/interactive"]
     grants: [
         // The first-party HTTP client reads the clock, the system certificates and the network.
         Grant { via: ["http", "schedule"], caps: [.Clock] }

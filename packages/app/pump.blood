@@ -18,34 +18,45 @@ pub enum Beat {
     Click { action: Control, id: u64 },
 }
 
+@derive(Copy)
+priv struct Motion {
+    running: bool = false
+    reviewing: bool = false
+    rest_at: u64
+    tick_at: u64 = 0
+}
+
+priv fn motion_step(mut m: Motion, now: u64) -> (bool, u64) {
+    if m.reviewing || (!m.running && now >= m.rest_at) { return (false, REST_NS) }
+    let tick = now >= m.tick_at
+    if tick { m.tick_at = now.saturating_add(TICK_MS * 1_000_000) }
+    (tick, m.tick_at.saturating_sub(now))
+}
+
+priv fn motion_event(mut m: Motion, signal: magi.core.Signal, now: u64) {
+    match signal {
+        .Review { .. } => m.reviewing = true
+        .Dismiss { .. } => m.reviewing = false
+        .Fact { event: .TurnStarted } => m.running = true
+        .Unsaved { .. } | .Fact { event: .TurnEnded { .. } } => {
+            m.running = false
+            m.rest_at = now.saturating_add(AFTERGLOW_NS)
+        }
+        .Destination { .. } | .Switched { .. } => m.rest_at = now.saturating_add(AFTERGLOW_NS)
+        _ => {}
+    }
+}
+
 /// Passes signals to `show`, with ticks between them, until `signals` closes.
 /// Run it in its own task. `show` puts the beat in the queue of the window and wakes it.
 pub fn pump(signals: std.sync.Channel<magi.core.Signal>, show: |Beat| -> ()) needs { std.sys.Clock } {
-    let running = false
-    let reviewing = false
-    let rest_at = std.sys.Clock.now() + AFTERGLOW_NS
-    let tick_at = std.sys.Clock.now()
+    let motion = Motion { rest_at: std.sys.Clock.now().saturating_add(AFTERGLOW_NS) }
     loop {
-        let now = std.sys.Clock.now()
-        let moving = !reviewing && (running || now < rest_at)
-        if moving && now >= tick_at {
-            show(.Tick)
-            tick_at = now + TICK_MS * 1_000_000
-        }
-        let wait = if moving { tick_at.saturating_sub(now) } else { REST_NS }
+        let (tick, wait) = motion_step(mut motion, std.sys.Clock.now())
+        if tick { show(.Tick) }
         match signals.recv_timeout(wait) {
             .Ok(signal) => {
-                match signal {
-                    .Review { .. } => reviewing = true
-                    .Dismiss { .. } => reviewing = false
-                    .Fact { event: .TurnStarted } => running = true
-                    .Unsaved { .. } | .Fact { event: .TurnEnded { .. } } => {
-                        running = false
-                        rest_at = std.sys.Clock.now() + AFTERGLOW_NS
-                    }
-                    .Destination { .. } | .Switched { .. } => rest_at = std.sys.Clock.now() + AFTERGLOW_NS
-                    _ => {}
-                }
+                motion_event(mut motion, signal, std.sys.Clock.now())
                 show(.Signal { signal: signal.clone() })
             }
             .Err(.Timeout) => {}

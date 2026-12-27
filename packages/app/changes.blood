@@ -277,12 +277,29 @@ test "turn review caps attempts and never treats absent outcomes as success" {
     let t = TurnReview {}
     for i in 0..70 {
         t.observe(.ToolStep { call_id: "call", tool: "write", detail: "" })
+        if i == 62 || i == 63 { assert t.entries.len() == i+1 && t.omitted == 0 }
+        if i == 64 { assert t.entries.len() == 64 && t.omitted == 1 }
         if i != 63 { t.observe(.ToolOutcome { call_id: "call", ordinal: i+1, status: .Completed, elapsed_ms: 1 }) }
     }
     assert t.entries.len() == 64 && t.omitted == 6
     assert disposition(t.entries[63]).contains("unknown") && !t.zero_net()
 }
 
+
+test "review permits exact 1 MiB charge but not the next byte" {
+    let c = magi.core.Change { path: "file", patch: "+line", before: "old", after: "new" }
+    let seed = TurnReview {}
+    seed.observe(.ToolStep { call_id: "a", tool: "edit", detail: "" })
+    seed.attach("a", 1, c)
+    assert seed.used > 0
+    for extra in 0..3 {
+        let t = TurnReview { used: 1_048_575 - seed.used + extra }
+        t.observe(.ToolStep { call_id: "a", tool: "edit", detail: "" })
+        t.attach("a", 1, c)
+        assert t.entries[0].info.contains("evicted") == (extra == 2)
+        if extra < 2 { assert t.used == 1_048_575 + extra }
+    }
+}
 
 test "revocation blocks late detail; review budget evicts without hiding outcomes" {
     let t = TurnReview {}

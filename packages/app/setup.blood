@@ -1,6 +1,7 @@
 namespace magi.app
 
 pub fn worker() -> Option<u8> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    if magi.tools.script_child() is .Some(status) { return .Some(status) }
     let arg = std.sys.Env.arg(0) ?? ""
     if arg == magi.tools.LAUNCH { return .Some(magi.tools.launch()) }
     if arg == magi.tools.FILE_WORKER { return .Some(magi.tools.file_worker()) }

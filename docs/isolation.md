@@ -8,19 +8,13 @@ No installation, daemon, privilege or redistribution. Apple deprecates this util
 (see local sandbox-exec(1)); policy language and imported system.sb are not stable
 interfaces. No production claim. Unsupported or failed setup → refuse, never Direct.
 
-Alternatives:
+## Scope
 
-* [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox)
-  is maintained and entitlements-based. A signed helper with user-selected file
-  grants and lifecycle integration does not fit unsigned CLI distribution today.
-* [Virtualization](https://developer.apple.com/documentation/virtualization) and
-  [Apple container](https://github.com/apple/container) offer a stronger VM boundary.
-  Container (Apache-2.0, macOS 26+, Apple silicon) is absent locally and outside
-  macOS 15 CI. Both need guest provisioning, controlled mounts, guest tools, network
-  configuration, VM teardown and extra memory/startup cost. Lima (Apache-2.0) and
-  Docker CLI are installed locally but no dedicated offline image or trusted VM
-  is provisioned in CI. Do not mount projects in a user's existing daemon or VM.
-* Linux namespaces are not a Darwin backend. No new cross-platform framework.
+Both frontends start natively. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Direct commands run as the current user. Keep this mode for trusted projects only.
+
+Isolated restricts individual host operations, not the app or JavaScript interpreter. Its file worker cannot launch a shell. The shell worker can write project files without requesting individual file approvals. Neither supports multi-process builds. [Optional native investigation #5](https://github.com/magimetal/magi-code-blood/issues/5) remains separate from frontend verification.
+
+The private UI test applies an additional OS network restriction. Some macOS versions reject a second profile. Only the known installation refusal qualifies for the non-mutating recovery scenario. A valid worker offer requires successful editing. Native worker tests run separately. See [verification procedure](development.md#interactive-frontend-verification).
 
 ## Contract
 
@@ -54,7 +48,7 @@ Install both binaries **outside** the project. Keep MAGI_CODE_BLOOD_HOME in a pr
 local directory separate from both. Use dedicated, canonical project directories,
 not /, your home directory or a checkout containing the running executable. Verify
 on your OS build before use. Other operating systems have no isolated executor.
-See [commands and scopes](usage.md#execution). Direct is the legacy default and
+See [commands and scopes](usage.md#execution). Direct is the default and
 uses host authority. Isolated is opt-in. Full Access can skip review, never isolation.
 Workspace and global choices survive restart. Session choices do not.
 
