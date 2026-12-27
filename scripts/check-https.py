@@ -443,6 +443,77 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.paths(), ['/reply', '/reply', '/models', '/reply', '/reply'])
         self.speed_wire([None]*4)
 
+    def test_speed_discarded_reply_never_reports_tier(self):
+        catalog = self.speed_setup()
+        journal = self.case.session('A')
+        (self.root/'source').write_text('first-ok')
+        marker = self.root/'unexpected'
+        call, stream, completed = fixture['call'], fixture['stream'], fixture['completed']
+
+        def report(tier, inputs):
+            event = completed(inputs=inputs)
+            event['response']['service_tier'] = tier
+            return event
+
+        def discarded(tier):
+            return stream(call('fresh', "write('unexpected','bad')"),
+                          call('same', "return read('source')"), report(tier, 999))
+
+        first = stream(call('same', "return read('source')"), completed(inputs=21))
+        healthy = stream(report('swift_v2', 22))
+        self.serve([(200, catalog), (200, first), (200, discarded('swift_v2')), (200, healthy),
+                    (200, first), (200, discarded('other_tier')), (200, healthy), (403, ECHO)])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, 'open A', 'ok')
+        check(actor, '/fast on', 'Fast')
+        requested = 'fixture · Fast · Request: swift_v2.'
+        no_report = requested+' No accepted report for this request.'
+        for i in range(2):
+            check(actor, 'send', 'Invalid or repeated tool call ID. Reply discarded')
+            count = 2 + i*3
+            self.assertEqual(self.paths(), ['/models']+['/reply']*count)
+            bodies = self.speed_wire(['swift_v2']*count)
+            outputs = [item for item in json.loads(bodies[-1])['input'] if item['type'] == 'function_call_output']
+            self.assertEqual([item['call_id'] for item in outputs], ['same']*(i+1))
+            self.assertEqual(outputs[-1]['output'].count('first-ok'), 1)
+            events = self.case.events(journal)
+            self.assertEqual([r['Used']['input'] for r in events if 'Used' in r], [21, 22]*i+[21])
+            for key in ('Called', 'Returned'):
+                self.assertEqual([r[key]['id'] for r in events if key in r], ['same']*(i+1))
+            self.assertEqual([r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r], ['Completed']*(i+1))
+            self.assertFalse(marker.exists())
+            for cmd in ('/fast status', '/ultrafast status'):
+                self.assertEqual(check(actor, cmd, requested), no_report)
+            check(actor, 'send', 'done')
+            self.assertEqual(check(actor, '/fast status', requested), requested+' Reported: swift_v2 · confirmed.')
+        check(actor, 'send', 'Codex refused')
+        self.assertEqual(check(actor, '/fast status', requested), no_report)
+        self.assertEqual(self.paths(), ['/models']+['/reply']*7)
+        for raw in [journal.read_bytes(), *self.speed_wire(['swift_v2']*7)]:
+            self.assertNotIn(b'Reported:', raw)
+            self.assertNotIn(b'other_tier', raw)
+
+    def test_speed_accepted_report_survives_budget_stop(self):
+        catalog = self.speed_setup()
+        journal = self.case.session('A')
+        event = fixture['completed']()
+        event['response']['service_tier'] = 'swift_v2'
+        call = fixture['call']('budget', "write('unexpected','bad')")
+        self.serve([(200, catalog), (200, fixture['stream'](call, event))])
+        actor = self.case.actor()
+        check = self.case.check_actor
+        check(actor, 'open A', 'ok')
+        check(actor, 'set workspace 5 20', 'ok')
+        check(actor, '/fast on', 'Fast')
+        check(actor, 'send', 'Budget: Input tokens limit 20, observed 20')
+        self.assertIn('Reported: swift_v2 · confirmed.', check(actor, '/fast status', 'fixture'))
+        events = self.case.events(journal)
+        self.assertEqual([r['Used']['input'] for r in events if 'Used' in r], [20])
+        self.assertEqual([r['Returned']['output'] for r in events if 'Returned' in r], ['Not started.'])
+        self.assertFalse((self.root/'unexpected').exists())
+        self.assertEqual(self.paths(), ['/models', '/reply'])
+
     def test_speed_tier_matrix(self):
         catalog = self.speed_setup()
         final = fixture['completed']()

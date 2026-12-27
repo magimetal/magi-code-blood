@@ -173,7 +173,7 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Co
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
     }
     let choice = e.selection(settings)
-    e.speed_status(choice, settings.speed, "", out)
+    e.speed_status(choice, settings.speed, out)
     if choice.pending {
         if previous == "!tier" { return true }
         previous = "!tier"; warm = .None

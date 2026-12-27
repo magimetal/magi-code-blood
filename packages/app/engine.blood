@@ -315,7 +315,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let controls = resolve(setup, settings, setup.cwd, 1)
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
     let _ = e.sync_login(setup.client, false, out)
-    e.speed_status(e.selection(settings), settings.speed, "", out)
+    e.speed_status(e.selection(settings), settings.speed, out)
     let desk = Desk.fresh(setup.cwd)
     let lease: Option<std.os.Fd> = .None
     defer release_lease(move lease)
@@ -345,7 +345,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             continue
         }
         if e.sync_login(setup.client, false, out) {
-            e.speed_status(e.selection(settings), settings.speed, "", out)
+            e.speed_status(e.selection(settings), settings.speed, out)
             report_account(setup.client, out)
         }
         // Check retained local material off the render thread, including while idle.
@@ -417,7 +417,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         controls = move next
                         settings = latest.clone()
                         choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-                        e.speed_status(e.selection(settings), settings.speed, "", out)
+                        e.speed_status(e.selection(settings), settings.speed, out)
                         tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
@@ -437,7 +437,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     continue
                 }
                 e.turn(setup, e.selection(settings), settings, controls, counter, mut desk, text, source.token(), out)
-                if e.sync_login(setup.client, false, out) { e.speed_status(e.selection(settings), settings.speed, "", out) }
+                if e.sync_login(setup.client, false, out) { e.speed_status(e.selection(settings), settings.speed, out) }
                 monitor = authority_current(setup, desk.cwd, settings, controls)
                 if !monitor {
                     e.gate.with_mutex { mut g => g.grants.clear() }
@@ -494,7 +494,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         if latest != settings {
                             settings = latest.clone()
                             choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-                            e.speed_status(e.selection(settings), settings.speed, "", out)
+                            e.speed_status(e.selection(settings), settings.speed, out)
                             tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
                             tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         }
@@ -521,17 +521,17 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 let _ = e.sync_login(setup.client, true, out)
-                e.speed_status(e.selection(settings), settings.speed, "", out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 sign_in(setup, source.token(), out)
                 let _ = e.sync_login(setup.client, false, out)
-                e.speed_status(e.selection(settings), settings.speed, "", out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 report_account(setup.client, out)
                 e.rest()
             }
             .SignOut => {
                 if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
                 let _ = e.sync_login(setup.client, true, out)
-                e.speed_status(e.selection(settings), settings.speed, "", out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 report_account(setup.client, out)
             }
             .ListModels => {
@@ -539,7 +539,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 defer std.tasks.CancelSource.close(move source)
                 if (try e.ask_offers(setup, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
                 let _ = e.sync_login(setup.client, false, out)
-                e.speed_status(e.selection(settings), settings.speed, "", out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 e.rest()
             }
             .ListSkills => tell_skills(setup, desk.cwd, settings, out)
@@ -580,7 +580,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 } else { reset || e.is_offered(setup, wanted, source.token(), out) }
                 e.rest()
                 let _ = e.sync_login(setup.client, false, out)
-                if !offered { e.speed_status(e.selection(settings), settings.speed, "", out); continue }
+                if !offered { e.speed_status(e.selection(settings), settings.speed, out); continue }
                 let next = settings.clone()
                 next.model = wanted.model.clone()
                 next.effort = wanted.effort.clone()
@@ -594,7 +594,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 }
                 settings = move next
                 choice = move wanted
-                e.speed_status(e.selection(settings), settings.speed, "", out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
             }
         }

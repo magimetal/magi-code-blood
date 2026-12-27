@@ -14,9 +14,16 @@ pub enum ModelError {
 @derive(Eq, Show)
 pub struct SaveError { pub message: str }
 
+/// Only events are durable. The optional local notice belongs to this batch
+/// alone, and is published only after validation and successful recording.
+pub struct Reply {
+    pub events: Vec<Event>
+    pub on_accept: Option<Signal> = .None
+}
+
 /// Turns the history into the next reply. Progress goes to `out`; the reply holds the finished events.
 pub service Model {
-    fn reply(history: [Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Vec<Event> fails { ModelError };
+    fn reply(history: [Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Reply fails { ModelError };
 }
 
 /// A refusal is final for this execution, even if the script catches the error.
@@ -148,7 +155,7 @@ priv fn steps(
             answer = try Model.reply(history, cancel, out)
         }
         let refused = answer is .Err(.ContextFull)
-        let reply = match move answer {
+        let Reply { events, on_accept } = match move answer {
             .Err(.Oversized) | .Err(.ContextFull) => {
                 if step == 0 {
                     if history[0] is .Opened { id, .. } {
@@ -161,13 +168,13 @@ priv fn steps(
                 return .Failed { message: "Input too large after tool work. Check completed effects before continuing with /new." }
             }
             .Err(.Prepare { .. }) => return .Failed { message: "Context changed. Review /context before retrying." }
-            .Ok(events) => events
+            .Ok(reply) => reply
             .Err(.Cancelled) => return .Cancelled
             .Err(.Failed { message }) => return .Failed { message }
         }
         // The decoder checks one reply. Validate the whole batch against this
         // turn before publishing even its first event or dispatching any call.
-        for event in reply {
+        for event in events {
             if event is .Called { id, .. } {
                 if id.is_empty() || called.get_cloned(id).is_some() {
                     return .Failed { message: "Invalid or repeated tool call ID. Reply discarded; check prior effects." }
@@ -177,12 +184,13 @@ priv fn steps(
         }
         let first = history.len()
         let reply_error: Option<SaveError> = .None
-        for event in move reply {
+        for event in move events {
             if event is .Used { input, output, .. } { meter.charge(input, output) }
             if reply_error.is_some() { pending.push(move event) }
             else if (try record(mut history, mut pending, move event, out)) is .Err(error) { reply_error = .Some(error.clone()) }
         }
         if reply_error is .Some(error) { fail error.clone() }
+        if on_accept is .Some(notice) { let _ = out.send(notice) }
         if meter.expired(std.sys.Clock.now()) { return .Failed { message: meter.reason.clone() } }
         let calls: Vec<(str, str, str)> = []
         for i in first..history.len() {

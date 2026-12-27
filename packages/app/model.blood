@@ -95,7 +95,7 @@ priv fn projection(choice: Choice, rules: str, thread: str, history: [magi.core.
 }
 
 pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread: str, counter: Counter, engine: Engine, source: Option<(Setup, Settings)>, controls: magi.core.Controls): magi.core.Model needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
-    fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> fails { magi.core.ModelError } {
+    fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
         // Core has journalled the prompt. Resolve before planning, once per login.
         let choice = initial.clone()
         if source is .Some(snapshot) {
@@ -108,7 +108,7 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
                     .Ok(_) => {}
                 }
                 choice = engine.selection(snapshot.1)
-                engine.speed_status(choice, snapshot.1.speed, "", out)
+                engine.speed_status(choice, snapshot.1.speed, out)
             }
         }
         let w = policy(choice.model, controls)
@@ -142,7 +142,7 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
         let request = projection(choice, instructions, thread, history, "", decision.selected)
         if source is .Some(snapshot) {
             if initial.owner.is_none() { fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." } }
-            if choice.tier.is_some() { engine.speed_status(choice, snapshot.1.speed, " No accepted report for this request.", out) }
+            if choice.tier.is_some() { tell(out, speed_notice(choice, snapshot.1.speed, " No accepted report for this request.")) }
         }
         let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
             let flow: magi.core.Flow = match update {
@@ -155,8 +155,10 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
         match got {
             .Ok(answer) => {
                 if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
-                if source is .Some(snapshot) && choice.tier.is_some() { engine.speed_status(choice, snapshot.1.speed, observed(choice, answer), out) }
-                to_events(answer)
+                let on_accept: Option<magi.core.Signal> = if source is .Some(snapshot) && choice.tier.is_some() {
+                    .Some(speed_notice(choice, snapshot.1.speed, observed(choice, answer)))
+                } else { .None }
+                magi.core.Reply { events: to_events(answer), on_accept }
             }
             .Err(.Refused { status, .. }) if choice.tier.is_some() && (status == 400 || status == 403 || status == 422) => {
                 fail magi.core.ModelError.Failed { message: "Codex refused this request ($status). Check tier access or use /fast off and resend manually." }

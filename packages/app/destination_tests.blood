@@ -67,9 +67,9 @@ test "rapid session, new and stale acknowledgements do not release a draft" {
 }
 
 priv layer NoModel: magi.core.Model {
-    fn reply(_h: [magi.core.Event], _c: std.tasks.CancelToken, _s: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> {
+    fn reply(_h: [magi.core.Event], _c: std.tasks.CancelToken, _s: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply {
         assert false
-        []
+        magi.core.Reply { events: [] }
     }
 }
 

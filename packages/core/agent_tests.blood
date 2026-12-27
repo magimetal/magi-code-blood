@@ -2,10 +2,10 @@ namespace magi.core
 
 /// Replies in order. It fails when the script runs out.
 priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<Vec<Event>>>>): Model {
-    fn reply(_history: [Event], _cancel: std.tasks.CancelToken, _out: std.sync.Sink<Signal>) -> Vec<Event> fails { ModelError } {
+    fn reply(_history: [Event], _cancel: std.tasks.CancelToken, _out: std.sync.Sink<Signal>) -> Reply fails { ModelError } {
         let next: Option<Vec<Event>> = std.sync.Shared.with_mutex(replies) { mut r => r.try_remove(0) }
         let .Some(events) = move next else { fail ModelError.Failed { message: "no reply left" } }
-        events
+        Reply { events }
     }
 }
 

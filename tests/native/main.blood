@@ -9,9 +9,13 @@ priv layer AllowFixture: magi.tools.Approval {
 }
 
 priv layer Script(code: str): magi.core.Model {
-    fn reply(history: [magi.core.Event], _cancel: std.tasks.CancelToken, _out: std.sync.Sink<magi.core.Signal>) -> Vec<magi.core.Event> {
-        if history[history.len() - 1] is .Returned { .. } { return [.Said { role: .Assistant, text: "done" }] }
-        [.Called { id: "script", name: "code_mode", args: "{\"code\":${std.json.encode(code)}}" }]
+    fn reply(history: [magi.core.Event], _cancel: std.tasks.CancelToken, _out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply {
+        let events: Vec<magi.core.Event> = if history[history.len() - 1] is .Returned { .. } {
+            [.Said { role: .Assistant, text: "done" }]
+        } else {
+            [.Called { id: "script", name: "code_mode", args: "{\"code\":${std.json.encode(code)}}" }]
+        }
+        magi.core.Reply { events }
     }
 }
 
