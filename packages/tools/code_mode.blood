@@ -55,7 +55,7 @@ pub layer CodeMode(cwd: str, program: str, home: str): magi.core.Tools needs { s
             })
             if uncertain {
                 blocked = true
-                meter.reason = "Write completion unknown. Inspect the file and its hidden recovery copy before continuing."
+                meter.reason = "Write completion unknown. Do not retry automatically."
             }
             if !meter.reason.is_empty() { cancel.cancel() }
             move reply

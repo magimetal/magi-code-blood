@@ -1035,6 +1035,7 @@ class Integrity(unittest.TestCase):
                 turns.append((200, FINAL))
         a, project, file = self.isolated(turns)
         self.check_actor(a, 'set session full', 'ok full')
+        lost = []
         for marker, status in faults:
             (project/marker).touch()
             self.check_actor(a, 'send', 'Write completion unknown' if status == 'Unknown' else 'done')
@@ -1042,6 +1043,7 @@ class Integrity(unittest.TestCase):
             target = project/'target'
             if status == 'Unknown':
                 self.assertEqual(target.read_bytes(), b'ok')
+                self.assertFalse(list(project.glob('.magi-recover-*')))
                 target.unlink()
             else:
                 self.assertFalse(target.exists())
@@ -1051,9 +1053,19 @@ class Integrity(unittest.TestCase):
             self.assertEqual([(e['call_id'], 1) for e in steps],
                              [(e['call_id'], e['ordinal']) for e in outcomes])
             self.assertEqual(outcomes[-1]['status'], status, marker)
+            if status == 'Unknown':
+                lost.append((len(self.requests), outcomes[-1]['call_id']))
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'target').read_text(), 'ok')
         self.counts(13)  # Eight submissions; no follow-up request for three unknown writes.
+        for index, key in lost:
+            items = self.requests[index][1]['input']  # First request after explicit send.
+            output, = [r['output'] for r in items if r.get('type') == 'function_call_output'
+                       and r.get('call_id') == key]
+            self.assertIn('Write completion unknown', output)
+            self.assertNotIn('hidden recovery copy', output)
+            self.assertNotIn('.magi-recover-', output)
+            self.assertIn('Do not retry automatically.', output)
         self.assertNotIn('synthetic diagnostic', str(self.requests))
 
     def lifecycle(self, action, status):
