@@ -1821,13 +1821,23 @@ class Integrity(unittest.TestCase):
         self.run_fixture('broken', child='read job; echo invalid')
         self.assertEqual(len([e for e in self.events() if 'Returned' in e]), 2)
 
-    def holder(self, noisy=False, live=False):
+    def holder(self, noisy=False, live=False, blocked=False):
         # The shell cannot exit before the descendant has inherited its pipe.
         (self.root/'holder.py').write_text('''import os, signal, sys, time
 signal.alarm(4)
 start = time.monotonic()
+if sys.argv[1] == 'blocked':
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    try:
+        while True:
+            os.write(writer, b'x' * 4096)
+    except BlockingIOError:
+        os.set_blocking(writer, True)
 with open('phase', 'w') as f:
     print(os.getppid(), os.getpid(), os.getpgrp(), time.time(), file=f)
+if sys.argv[1] == 'blocked':
+    os.write(writer, b'x' * 4096)  # full pipe, nobody drains it
 while time.monotonic() - start < 1.2:
     if sys.argv[1] == 'busy':
         os.write(1, b'x' * 16384)
@@ -1835,7 +1845,7 @@ while time.monotonic() - start < 1.2:
         time.sleep(.01)
 open('late', 'x').close()
 ''')
-        return ('/usr/bin/python3 holder.py ' + ('busy' if noisy else 'quiet') +
+        return ('/usr/bin/python3 holder.py ' + ('blocked' if blocked else 'busy' if noisy else 'quiet') +
                 ' & while ! test -s phase; do sleep .01; done; ' + ('wait' if live else 'exit 7'))
 
     def assert_group_gone(self):
@@ -1861,10 +1871,10 @@ open('late', 'x').close()
         self.assertIn('[7,', result)
         self.assert_group_gone()
 
-    def direct_interruption(self, action, status):
+    def direct_interruption(self, action, status, blocked=False):
         journal = self.session('A')
         self.session('B')
-        command = json.dumps(self.holder(live=True))
+        command = json.dumps(self.holder(live=True, blocked=blocked))
         self.serve([self.operation(f"bash({command}); write('later','bad')"), (200, FINAL)])
         a = self.actor()
         check = self.check_actor
@@ -1914,6 +1924,15 @@ open('late', 'x').close()
 
     def test_pipe_stop(self):
         self.direct_interruption('stop', 'Cancelled')
+
+    def test_pipe_blocked_writer(self):
+        self.direct_interruption('stop', 'Cancelled', blocked=True)
+
+    def test_pipe_build(self):
+        (self.root/'small.c').write_text('int main(void) { return 0; }')
+        self.run_fixture(code="return bash('cc small.c -o small && ./small && printf built')", timeout=15)
+        result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
+        self.assertEqual(json.loads(result), dict(code=0, output='built', timed_out=False, dropped=0))
 
     def test_pipe_shutdown(self):
         self.direct_interruption('close', 'Disconnected')
