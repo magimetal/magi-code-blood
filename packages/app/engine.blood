@@ -195,6 +195,8 @@ priv struct Desk {
     priv cwd: str
     /// The first event is on disk. An unused session leaves no file.
     priv saved: bool
+    /// Stage holds rejected prompts under this ID. Make it selectable before leaving.
+    priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
 }
 
@@ -363,7 +365,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 watching = .None
             }
             .Send { text } => {
-                let .Some(source) = e.begin() else { tell(out, .Rejected { prompt: text.clone() }); continue }
+                let .Some(source) = e.begin() else {
+                    if !desk.saved { desk.needs_listing = true }
+                    tell(out, .Rejected { prompt: text.clone() })
+                    continue
+                }
                 defer std.tasks.CancelSource.close(move source)
                 if !desk.pending.is_empty() {
                     e.rest()
@@ -431,6 +437,25 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .New | .Open { .. } | .Save | .Abandon => {
                 if !(command is .Save) { e.gate.with_mutex { mut g => g.destinations -= 1 } }
                 serial += 1
+                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. }) {
+                    if lease.is_none() {
+                        let .Ok(fd) = try claim(setup, desk.id, true) else {
+                            tell(out, .Destination { serial, events: [], storage_only: false,
+                                error: "Cannot save this session. Still in ${desk.cwd}. Use /restore or retry the switch." })
+                            continue
+                        }
+                        release_lease(std.mem.replace(mut lease, .Some(move fd)))
+                    }
+                    match (try desk.list_origin(setup)) {
+                        .Ok(list) => tell(out, .Sessions { list })
+                        .Err(error) => {
+                            if !desk.pending.is_empty() { tell(out, .Unsaved { text: "Unsaved: ${error.message}. Use /save to retry storage." }) }
+                            tell(out, .Destination { serial, events: [], storage_only: false,
+                                error: "Cannot list this session. Still in ${desk.cwd}. Use /restore or retry the switch." })
+                            continue
+                        }
+                    }
+                }
                 let before = desk.id.clone()
                 let candidate: Option<std.os.Fd> = .None
                 if command is .Open { id } && desk.pending.is_empty() && (id != before || lease.is_none()) {
@@ -542,6 +567,18 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
 priv fn tell_skills(setup: Setup, cwd: str, settings: Settings, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let skills = discover_skills(cwd, setup.user_home, settings.skill_dirs)
     tell(out, .Skills { catalog: skill_catalog(skills, settings.skill_policy) })
+}
+
+/// Called with the writer lease. Only the opening goes on disk, never the rejected text.
+priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> needs { std.sys.Fs } fails { magi.core.SaveError } {
+    if !d.saved {
+        d.pending = std.mem.take(mut d.history)
+        d.save(setup)?
+    }
+    let list = magi.core.list_sessions(setup.sessions(), LISTED)
+    for entry in list { if entry.id == d.id { d.needs_listing = false; break } }
+    if d.needs_listing { fail magi.core.SaveError { message: "Session missing from picker" } }
+    list
 }
 
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
@@ -690,6 +727,22 @@ pub layer NativeBrowser: Browser needs { BrowserSys } {
 
 pub shareable extern service BrowserSys {
     fn authorize(url: [u8]) = "magi_open_authorization"
+}
+
+test "failed fresh origin save keeps the opening pending for storage-only recovery" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        let opening = magi.core.Event.Opened { id: "A", cwd: "/repo", at_ms: 1 }
+        let desk = Desk { history: [opening.clone()], id: "A", cwd: "/repo", saved: false, needs_listing: true }
+        // No sessions directory. Simulate storage being repaired before /save.
+        assert (try desk.list_origin(setup)).is_err()
+        assert desk.needs_listing && !desk.saved && desk.pending == [opening.clone()]
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        desk.save(setup)?
+        assert desk.list_origin(setup)?.len() == 1 && !desk.needs_listing
+        let .Some(reopened) = Desk.load(setup, "A") else { assert false; return }
+        assert reopened.history == [opening]
+    }
 }
 
 test "compact stop and workspace switch invalidate pending publication" {

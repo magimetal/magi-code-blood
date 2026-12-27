@@ -25,6 +25,8 @@ You can send more prompts while a turn runs. They wait in order. Esc stops the r
 
 Switching sessions or starting a new one stops the running turn and keeps unstarted prompts with the original session. Return to that session and use `/restore` to edit them one at a time, oldest first. They are not sent automatically. Model and effort changes stay in order across a switch.
 
+If the switch interrupts your first queued prompt, the original session appears as `(no words)` in the picker. Only the session opening is saved. Restore the prompts before quitting: their text stays in memory.
+
 Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
 
 When space permits, status shows model, effort, next input and measured usage. `75% cache, 4906 in, 20 out` means 75% of the last completed request's input was cached, not 75% of the context window. Output here is cumulative for the session. Before the first reply these counters start at zero.

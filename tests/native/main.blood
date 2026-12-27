@@ -351,11 +351,7 @@ priv fn queued_route(engine: magi.app.Engine, signals: std.sync.Channel<magi.cor
             stage.write("/restore ")
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             if !stage.input.is_empty() { return false }
-            let _ = stage.scene.submit("/sessions", engine)
-            for i in 0..stage.scene.state.sessions.len() {
-                if stage.scene.state.sessions[i].id == origin { stage.scene.picked = i; break }
-            }
-            stage.scene.choose(engine)
+            if !pick_session(mut stage, engine, origin) { return false }
         }
     }
     if stage.scene.state.id != origin { return false }
@@ -368,11 +364,25 @@ priv fn queued_route(engine: magi.app.Engine, signals: std.sync.Channel<magi.cor
     stage.scene.waiting == 0
 }
 
+priv fn pick_session(mut stage: magi.app.Stage, engine: magi.app.Engine, id: str) -> bool {
+    let _ = stage.scene.submit("/sessions", engine)
+    for i in 0..stage.scene.state.sessions.len() {
+        if stage.scene.state.sessions[i].id == id {
+            stage.scene.picked = i
+            stage.scene.choose(engine)
+            return true
+        }
+    }
+    false
+}
+
 /// Queue the switch while A is still in a real read, host function or retry.
 priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>, mode: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     if mode.starts_with("route-queued") { return queued_route(engine, signals, mode) }
     let stage = magi.app.Stage.new(1, 0)
     let selected = false
+    let fresh = mode.starts_with("route-catalog-")
+    let origin = ""
     let sent = false
     loop {
         let .Ok(signal) = signals.recv_timeout(5_000_000_000) else { return false }
@@ -380,14 +390,24 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
         if signal is .Review { proposal } && proposal.operation == "bash" { engine.send(.Decide { id: proposal.id, answer: .Once }) }
         if !sent && signal is .Sessions { .. } {
             if stage.scene.state.sessions.len() != 1 { return false }
-            if mode == "route-catalog" {
+            if mode == "route-catalog" || fresh {
+                origin = stage.scene.state.id.clone()
+                if origin.is_empty() || (try std.sys.write_text("origin", origin)).is_err() { return false }
                 if stage.scene.state.model != "old" || !stage.scene.state.models.is_empty() { return false }
                 let _ = stage.scene.submit("/model next", engine)
                 // The fixture acknowledges the outstanding GET, not just command admission.
                 if (try wait_key()).is_err() { return false }
                 let _ = stage.scene.submit("/effort high", engine)
-                let _ = stage.scene.submit("/sessions", engine)
-                stage.scene.choose(engine)
+                if fresh {
+                    let _ = stage.scene.submit("keep-one", engine)
+                    let _ = stage.scene.submit("keep-two", engine)
+                    if stage.scene.waiting != 2 { return false }
+                }
+                if mode == "route-catalog-new" { let _ = stage.scene.submit("/new", engine) }
+                else {
+                    let _ = stage.scene.submit("/sessions", engine)
+                    stage.scene.choose(engine)
+                }
                 stage.write("second")
                 if (try std.sys.write_text("selected", "yes")).is_err() { return false }
                 selected = true
@@ -433,8 +453,43 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
             if signal is .Fact { event: .TurnEnded { end: .Done } } { return stage.scene.waiting == 0 }
             continue
         }
-        if signal is .Destination { error, .. } {
-            if stage.scene.waiting != 0 || stage.scene.state.running || stage.input.text() != "second" { return false }
+        if fresh && (signal is .Review { .. } || signal is .Fact { event: .ToolStep { .. } }) { return false }
+        if signal is .Destination { serial, error, .. } {
+            if stage.scene.waiting != 0 || stage.scene.state.running { return false }
+            if fresh {
+                if stage.scene.state.model != "next" || stage.scene.state.effort != "high" { return false }
+                let busy = mode == "route-catalog-busy"
+                if serial == 1 {
+                    if stage.input.text() != "second" || stage.input.caret() != 6 { return false }
+                    stage.input.clear()
+                }
+                if serial == 1 && !busy {
+                    if !error.is_empty() || stage.scene.state.id == origin { return false }
+                    if (stage.scene.state.id == "B") != (mode == "route-catalog-open") { return false }
+                    stage.write("/restore ")
+                    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                    if !stage.input.is_empty() { return false }
+                    if !pick_session(mut stage, engine, origin) {
+                        std.sys.Stdio.eprintln("fresh origin missing from picker")
+                        return false
+                    }
+                } else if serial == 2 || busy {
+                    if error.is_empty() == busy || stage.scene.state.id != origin { return false }
+                    for prompt in ["keep-one", "keep-two", ""] {
+                        stage.write("/restore ")
+                        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                        if stage.input.text() != prompt || stage.scene.waiting != 0 { return false }
+                        stage.input.clear()
+                    }
+                    if busy || mode == "route-catalog-new" { return true }
+                    if !pick_session(mut stage, engine, "B") { return false }
+                } else {
+                    if serial != 3 || !error.is_empty() || stage.scene.state.id != "B" { return false }
+                    let _ = stage.scene.submit("healthy", engine)
+                }
+                continue
+            }
+            if stage.input.text() != "second" { return false }
             if mode == "route-fail" { return !error.is_empty() && stage.scene.state.id != "B" }
             if !error.is_empty() || stage.scene.state.id != "B" { return false }
             if mode == "route-catalog" {
@@ -449,7 +504,7 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
             if stage.scene.waiting != 2 { return false }
         }
         if signal is .Fact { event: .TurnEnded { end: .Done } } && stage.scene.state.id == "B" && stage.scene.waiting == 0 {
-            return stage.input.is_empty() && !stage.scene.state.running && stage.scene.state.calls.len() == 1
+            return stage.input.is_empty() && !stage.scene.state.running && stage.scene.state.calls.len() == (if fresh { 0 } else { 1 })
         }
     }
 }

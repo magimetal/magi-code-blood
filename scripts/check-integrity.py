@@ -1,5 +1,6 @@
 """Run after blood build integrity.main -o dist/integrity. No inherited credentials."""
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -2276,6 +2277,53 @@ open('late', 'x').close()
     def test_route_queued_rapid(self):
         self.queued_route('rapid')
 
+    def fresh_origin(self, kind):
+        b = self.root/'B'
+        b.mkdir()
+        destination = self.session('B', b)
+        before = destination.read_bytes()
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='old')))
+        self.serve([(200, FINAL)] if kind == 'open' else [], hold_catalog=True)
+        self.check_output = lambda log: self.assertNotIn('fresh origin missing from picker', log)
+        def catalog_ready():
+            if not self.ready.is_set():
+                return False
+            if kind == 'busy':
+                origin = (self.root/'origin').read_text()
+                lock = (destination.parent/(origin+'.jsonl.lock')).open('xb')
+                self.addCleanup(lock.close)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        self.run_fixture('route-catalog-'+kind, ready=catalog_ready)
+        origin = (self.root/'origin').read_text()
+        journal = destination.parent/(origin+'.jsonl')
+        if kind == 'busy':
+            self.counts(0)
+            self.assertFalse(journal.exists())
+            self.assertEqual(destination.read_bytes(), before)
+            return
+        self.assertEqual(set(destination.parent.glob('*.jsonl')), {destination, journal})
+        opening, = self.events(journal)
+        self.assertEqual(opening['Opened']['id'], origin)
+        self.assertEqual(opening['Opened']['cwd'], str(self.root))
+        self.assertNotIn('keep-', journal.read_text()+destination.read_text()+str(self.requests))
+        self.counts(1 if kind == 'open' else 0)
+        if kind == 'open':
+            request = self.requests[0][1]
+            self.assertEqual(request['prompt_cache_key'], 'B')
+            self.assertEqual([i['content'][0]['text'] for i in request['input'] if i.get('role') == 'user'], ['healthy'])
+        else:
+            self.assertEqual(destination.read_bytes(), before)
+
+    def test_route_fresh_origin_open(self):
+        self.fresh_origin('open')
+
+    def test_route_fresh_origin_busy(self):
+        self.fresh_origin('busy')
+
+    def test_route_fresh_origin_new(self):
+        self.fresh_origin('new')
+
     def test_route_held_catalog(self):
         b = self.root/'B'
         b.mkdir()
@@ -2285,6 +2333,7 @@ open('late', 'x').close()
         self.serve([self.operation("bash('pwd > location')"), (200, FINAL)], hold_catalog=True)
         self.run_fixture('route-catalog', ready=self.ready.is_set)
         self.counts(2)
+        self.assertEqual([p.stem for p in (self.root/'state/sessions').glob('*.jsonl')], ['B'])
         saved = json.loads(settings.read_text())
         first = self.requests[0][1]
         self.assertEqual((saved['model'], saved['effort'], (self.root/'visible').read_text(),
