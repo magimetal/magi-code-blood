@@ -179,3 +179,150 @@ test "reset shows inherited full access and repeated save cannot commit" {
     let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
     assert e.commands.try_recv() is .Ok(.Configure { scope: .Workspace, .. })
 }
+
+test "held switch cannot transfer Workspace shortcuts from A to B" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/B", client: codex.Client { store: "/data/auth.json" } }
+        for dir in ["/data", "/A", "/B"] { std.sys.Fs.make_dir_all(dir)? }
+        let a = magi.core.Controls { identity: workspace_id("/A"), revision: 1 }
+        let b = magi.core.Controls { identity: workspace_id("/B"), revision: 2 }
+        let settings = checked_settings(setup)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.hear(.Signal { signal: .Switched { events: [.Opened { id: "A", cwd: "/A", at_ms: 1 }] } })
+        s.hear(.Signal { signal: .ControlsChanged { controls: a.clone(), ack: false, error: "" } })
+        s.scene.state.sessions = [magi.core.Saved { id: "B", title: "b", cwd: "/B", at_ms: 2 }]
+        assert s.scene.submit("/sessions", e) == .Stay
+        s.scene.choose(e)
+        assert e.commands.try_recv() is .Ok(.Open { id: "B" })
+        s.write("/permissions workspace")
+        let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+        let old = s.button_id()
+        assert s.scene.state.cwd == "/A" && s.settings.selection == "workspace" && s.scene.picking == .Settings
+        let _ = s.press(e, 'w', ui.tokens.MOD_CTRL)
+        let _ = s.press(e, 'u', ui.tokens.MOD_CTRL)
+        assert e.commands.try_recv().is_err()
+        s.hear(.Signal { signal: .Destination { serial: 1, events: [.Opened { id: "B", cwd: "/B", at_ms: 2 }], error: "", storage_only: false } })
+        s.click(e, .Project, old)
+        assert s.scene.picking == .Nothing && e.commands.try_recv().is_err()
+        s.hear(.Signal { signal: .ControlsChanged { controls: b.clone(), ack: false, error: "" } })
+        s.click(e, .Project, old)
+        let _ = s.press(e, 'w', ui.tokens.MOD_CTRL)
+        let _ = s.press(e, 'u', ui.tokens.MOD_CTRL)
+        assert e.commands.try_recv().is_err() && checked_settings(setup)? == settings
+        s.write("/permissions workspace")
+        let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+        s.click(e, .Project, old)
+        assert e.commands.try_recv().is_err()
+        let _ = s.press(e, 'w', ui.tokens.MOD_CTRL)
+        let .Ok(save) = e.commands.try_recv() else { assert false; return }
+        assert save is .Configure { scope: .Workspace, revision: 2, section: .Permissions, .. }
+        assert e.commands.try_recv().is_err()
+        assert configure(setup, "/B", mut settings, mut b, save).is_empty()
+        let saved = checked_settings(setup)?
+        assert saved.workspaces.len() == 1 && saved.workspaces[0].identity == b.identity
+        assert b.profile() == "workspace" && b.identity != a.identity
+    }
+}
+
+test "identity refresh dismisses permission preview without clearing unrelated prompt" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.settings.active.identity = "1:0:1:/same"
+    s.write("prompt draft")
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.control(e, .Tab, 0)
+    for _ in 0..3 { s.control(e, .Preset, 0) }
+    let old = s.button_id()
+    let b = magi.core.Controls { identity: "1:0:2:/same", revision: 2 }
+    s.hear(.Signal { signal: .ControlsChanged { controls: b, ack: false, error: "" } })
+    assert s.scene.picking == .Nothing && s.input.text() == "prompt draft"
+    s.click(e, .Project, old)
+    assert e.commands.try_recv().is_err()
+}
+
+test "permission clicks submit exactly one scoped command only after intentional activation" {
+    for action in [Control.Project, Control.Session, Control.Confirm] {
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.settings.active.identity = "1:0:2:/repo"
+        s.write("/permissions workspace")
+        let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+        if action == .Confirm { s.control(e, .Apply, 0) }
+        for key in [ui.tokens.KEY_ENTER, 32u32] {
+            for repeat in [false, true] { let _ = s.press(e, key, 0, repeat) }
+        }
+        assert e.commands.try_recv().is_err()
+        let id = s.button_id()
+        s.click(e, action, id)
+        s.click(e, action, id)
+        if action == .Project {
+            assert e.commands.try_recv() is .Ok(.Configure { scope: .Workspace, section: .Permissions, .. })
+        } else {
+            assert e.commands.try_recv() is .Ok(.Configure { scope: .Session, section: .Permissions, .. })
+        }
+        assert e.commands.try_recv().is_err() && s.settings.active.profile() == "supervised"
+    }
+}
+
+test "budget and context numbers typed after reset survive scope and section navigation" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    for section in [Section.Budgets, Section.Context] {
+        let s = Stage.new(1, 0)
+        s.scene.picking = .Settings
+        s.settings.open(section, "")
+        let _ = s.press(e, 'r', ui.tokens.MOD_CTRL)
+        if section == .Context { let _ = s.press(e, ui.tokens.KEY_DOWN, 0) }
+        s.write("90")
+        let _ = s.press(e, ui.tokens.KEY_DOWN, 0)
+        let draft = s.settings.preview.clone()
+        if section == .Context { assert draft.context(.Ceiling) == (90, magi.core.Scope.Session) }
+        else { assert draft.limit(.Duration) == (90, magi.core.Scope.Session) }
+        let _ = s.press(e, 'l', ui.tokens.MOD_CTRL)
+        assert s.settings.scope == .Session && s.settings.preview == draft
+        let _ = s.press(e, ui.tokens.KEY_TAB, 0)
+        assert s.settings.section == section && s.settings.preview == draft
+        let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+        let _ = s.press(e, 'l', ui.tokens.MOD_CTRL)
+        assert s.settings.scope == .Workspace && s.settings.preview == s.settings.active
+        assert e.commands.try_recv().is_err()
+    }
+}
+
+test "refresh never replays an abandoned Workspace shortcut after changing section" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.settings.active.identity = "1:0:1:/A"
+    s.write("/permissions workspace")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    let _ = s.press(e, ui.tokens.KEY_TAB, 0)
+    assert s.settings.section == .Budgets
+    let b = magi.core.Controls { identity: "1:0:2:/B", revision: 2 }
+    s.hear(.Signal { signal: .ControlsChanged { controls: b, ack: false, error: "" } })
+    let _ = s.press(e, 'w', ui.tokens.MOD_CTRL)
+    assert e.commands.try_recv().is_err()
+}
+
+test "same project refresh preserves scoped preset preview without confirming" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 3 }
+    s.settings.active = controls.clone()
+    s.write("/permissions workspace")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    s.control(e, .Scope, 0)
+    s.control(e, .Apply, 0)
+    controls.revision += 1
+    s.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+    assert s.settings.preview.profile() == "workspace" && s.settings.scope == .Workspace
+    assert !s.settings.confirm && e.commands.try_recv().is_err()
+    s.control(e, .Apply, 0)
+    s.control(e, .Confirm, 0)
+    assert e.commands.try_recv() is .Ok(.Configure { scope: .Workspace, revision: 4, .. })
+}

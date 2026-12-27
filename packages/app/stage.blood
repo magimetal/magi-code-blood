@@ -82,8 +82,12 @@ pub fn Stage.new(seed: u64, drips: u64) -> Stage {
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
     if beat is .Signal { signal } {
-        if signal is .Destination { serial, .. } {
+        if signal is .Destination { serial, storage_only, .. } {
             if serial <= s.scene.acknowledged || serial > s.scene.requested { return }
+            // Destination arrives before its controls. Never carry preview across that gap.
+            if !storage_only && s.scene.picking == .Settings && s.settings.section == .Permissions {
+                s.scene.picking = .Nothing
+            }
         }
         receive_changes(mut s.scene.changes, signal)
         match signal {
@@ -104,6 +108,9 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         .Signal { signal: .Grants { list } } => s.settings.grants = list.clone()
         .Signal { signal: .ControlsChanged { controls, error, ack } } => {
             s.scene.mode = mode(controls)
+            if s.scene.picking == .Settings && s.settings.section == .Permissions && controls.identity != s.settings.active.identity {
+                s.scene.picking = .Nothing
+            }
             let keep = !ack && s.scene.picking == .Settings && s.settings.section != .Skills && s.settings.edited()
             s.settings.active = controls.clone()
             if ack {
@@ -122,7 +129,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
                 s.settings.confirm = false
                 s.settings.error = "Settings changed. Discard edits or cancel before retrying."
             } else if s.scene.picking == .Settings && s.settings.section != .Skills {
-                s.settings.open(s.scene.section, s.scene.profile)
+                s.settings.refresh()
             }
         }
         .Signal { signal: .Recover { session, turn, prompt } } => {

@@ -65,6 +65,15 @@ fn SettingsPanel.open(mut p: SettingsPanel, section: Section, profile: str) {
     if section == .Skills { p.reset() }
 }
 
+/// Refresh current section and scope, never replay original slash command.
+fn SettingsPanel.refresh(mut p: SettingsPanel) {
+    p.epoch += 1
+    p.preview = p.active.clone()
+    p.number = .None
+    let profile = p.selection.clone()
+    p.set_profile(profile)
+}
+
 priv fn SettingsPanel.commit_number(mut p: SettingsPanel) -> bool {
     let .Some(raw) = p.number else { return true }
     if p.section == .Context {
@@ -100,6 +109,7 @@ fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
     p.error = ""
     p.confirm = false
     p.resetting = false
+    p.selection = ""
     if text.len() > 20 || raw.len() + text.len() > 20 { p.number = .Some(""); p.error = "Number too long"; return }
     for ch in text.chars() { if ch < '0' || ch > '9' { p.number = .Some(""); p.error = "Digits only"; return } }
     p.number = .Some("$raw$text")
@@ -155,10 +165,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     }
     if action == .Scope {
         p.scope = match p.scope { .Session => .Workspace, .Workspace => .Global, _ => .Session }
-        p.preview = p.active.clone()
-        p.number = .None
-        let profile = p.selection.clone()
-        p.set_profile(profile)
+        p.refresh()
         return
     }
     if action == .Reset { p.number = .None; p.set_profile("reset"); return }
@@ -200,6 +207,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     }
     if action != .Change && action != .Inherit { return }
     p.resetting = false
+    p.selection = if permissions { "custom" } else { "" }
     if p.section == .Context {
         let key = magi.core.context_keys()[p.index]
         if action == .Inherit { values.context.retain({ entry => entry.key != key }) }
@@ -209,7 +217,6 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
             values.set_context(key, (v + 1) % (key.maximum() + 1))
         } else { p.number = .Some("") }
     } else if permissions {
-        p.selection = "custom"
         let key = magi.core.accesses()[p.index]
         if action == .Inherit { values.permissions.retain({ r => r.key != key }) } else {
             let current = p.preview.rule(key).0
@@ -306,6 +313,11 @@ pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
     }
     if s.scene.picking != .Settings { return }
     if action == .Close { s.scene.picking = .Nothing; return }
+    if s.settings.section == .Permissions && s.scene.requested != s.scene.acknowledged &&
+        (action == .Project || action == .Session || action == .Confirm) {
+        s.settings.error = "Switch pending. Select permissions after switching."
+        return
+    }
     if action == .Apply && s.settings.section == .Skills { s.press_settings(engine, 's', ui.tokens.MOD_CTRL); return }
     // Revoke returns Grants, which also arrives unsolicited. Rearm only here.
     if action == .Revoke { s.invalidate_context() }
