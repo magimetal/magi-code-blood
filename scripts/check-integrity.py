@@ -219,7 +219,7 @@ class Integrity(unittest.TestCase):
     def test_killed_replace(self):
         self.interrupt_write(b'unsaved work\xff')
 
-    def staged_exit(self, move_directory=False, replacing=False):
+    def staged_exit(self, move_directory=False, replacing=False, deadline=False):
         project, journal = self.project()
         directory = project/'work'
         directory.mkdir()
@@ -238,12 +238,20 @@ class Integrity(unittest.TestCase):
             self.env.pop('INTEGRITY_STAGE_FD')
             self.env.pop('DYLD_INSERT_LIBRARIES')
             self.check_actor(actor, 'open A', 'ok')
+            if deadline:
+                self.check_actor(actor, 'set session 0 1000', 'ok')
+            earliest = time.monotonic() + 1
             self.check_actor(actor, 'send', 'review write')
+            latest = time.monotonic() + 1
             self.check_actor(actor, 'start', 'sent')
             self.assertEqual(parent.recv(1), b'S')
+            if deadline:
+                self.assertLess(time.monotonic(), earliest)
             self.assertEqual(target.read_bytes(), original)
             staged, = directory.glob('.magi-recover-*')
-            if move_directory:
+            if deadline:
+                time.sleep(max(0, latest + .05 - time.monotonic()))
+            elif move_directory:
                 # Keep target metadata unchanged but make final lstat fail with ENOENT.
                 directory = directory.rename(project/'moved')
                 target, staged = directory/target.name, directory/staged.name
@@ -270,6 +278,9 @@ class Integrity(unittest.TestCase):
         self.assertEqual(size, '0')
         self.assertEqual(stats[1].split()[1:], ['600', '0'])
         self.assertTrue(staged.name.startswith(f'.magi-recover-{identity}-create-0-9-'))
+
+    def test_create_deadline_after_staging(self):
+        self.staged_exit(deadline=True)
 
     def test_create_stop_after_staging(self):
         self.staged_exit()
@@ -989,7 +1000,8 @@ class Integrity(unittest.TestCase):
         identity = f'{stat.st_dev}:0:{stat.st_ino}:{project}'
         target = project/'phase'
         job = dict(name='write', args=json.dumps(['phase', 'ok']), identity=identity)
-        for phase, commit in [(b'"Inspect"'.ljust(32)+b'\n', False),
+        for phase, commit in [(None, False), (b'"Inspect"\n', False),
+                              (b'"Inspect"'.ljust(32)+b'\n', False),
                               (b'"Inspect"\n"Dispatch"\n', False),
                               (b'"Inspect"'.ljust(31)+b'\n', True)]:
             with subprocess.Popen([EXE, '--magi-seatbelt', identity], cwd=project, env={},
@@ -999,6 +1011,19 @@ class Integrity(unittest.TestCase):
                     child.stdin.flush()
                     self.assertTrue(select.select([child.stdout], [], [], 4)[0])
                     self.assertEqual(json.loads(child.stdout.readline())['access'], 'Create')
+                    if phase is None or phase == b'"Inspect"\n':
+                        if phase:
+                            child.stdin.write(phase)
+                            child.stdin.flush()
+                            self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                            self.assertEqual(json.loads(child.stdout.readline())['adds'], 1)
+                        start = time.monotonic()
+                        child.stdin.close()
+                        self.assertEqual(child.wait(timeout=2), 125)
+                        self.assertEqual(child.stdout.read(), b'')
+                        self.assertFalse(target.exists())
+                        print('worker EOF after', 'Inspect' if phase else 'Offer', time.monotonic()-start)
+                        continue
                     if commit:
                         child.stdin.write(phase[:4])
                         child.stdin.flush()
@@ -1522,8 +1547,8 @@ class Integrity(unittest.TestCase):
 
     def test_control_holder_death_during_command(self):
         file = self.session('A')
-        code = "bash('echo $$ > alive; exec sleep 15')"
-        self.serve([(200, stream(call('child', code), completed()))])
+        code = "bash('echo $$ > alive; exec sleep 2')"
+        self.serve([self.operation(code, 'child'), (200, FINAL)])
         a, b = self.actor(), self.actor()
         self.check_actor(a, 'open A', 'ok')
         self.check_actor(a, 'send', 'review bash')
@@ -1534,6 +1559,7 @@ class Integrity(unittest.TestCase):
         child = int(marker.read_text())
         try:
             self.check_actor(b, 'open A', 'busy')
+            start = time.monotonic()
             a.kill()
             a.wait(timeout=3)
             os.kill(child, 0)
@@ -1543,11 +1569,20 @@ class Integrity(unittest.TestCase):
             self.assertEqual(sum('Returned' in e for e in events), 1)
             self.assertNotIn('ToolOutcome', str(events))
             self.assertIn('Completion unknown', str(events))
+            self.counts(1)
+            self.check_actor(b, 'send', 'done')
+            self.counts(2)
+            def exited():
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    return True
+            self.until(exited)
+            print('after SIGKILL natural exit s', time.monotonic()-start)
         finally:
-            try:
-                os.kill(child, 9)
-            except ProcessLookupError:
-                pass
+            # The disposable sleep is independently bounded even on assertion failure.
+            if a.poll() is None:
+                a.kill()
 
     def test_control_grants(self):
         (self.root/'one').write_text('ok')
@@ -1668,6 +1703,127 @@ class Integrity(unittest.TestCase):
     def test_broken(self):
         self.run_fixture('broken', child='read job; echo invalid')
         self.assertEqual(len([e for e in self.events() if 'Returned' in e]), 2)
+
+    def holder(self, noisy=False, live=False):
+        # The shell cannot exit before the descendant has inherited its pipe.
+        (self.root/'holder.py').write_text('''import os, signal, sys, time
+signal.alarm(4)
+start = time.monotonic()
+with open('phase', 'w') as f:
+    print(os.getppid(), os.getpid(), os.getpgrp(), time.time(), file=f)
+while time.monotonic() - start < 1.2:
+    if sys.argv[1] == 'busy':
+        os.write(1, b'x' * 16384)
+    else:
+        time.sleep(.01)
+open('late', 'x').close()
+''')
+        return ('/usr/bin/python3 holder.py ' + ('busy' if noisy else 'quiet') +
+                ' & while ! test -s phase; do sleep .01; done; ' + ('wait' if live else 'exit 7'))
+
+    def assert_group_gone(self):
+        leader, child, group, started = (self.root/'phase').read_text().split()
+        self.assertEqual(leader, group)
+        def gone():
+            try:
+                os.killpg(int(group), 0)
+            except PermissionError:  # Darwin can report EPERM during teardown.
+                return False
+            except ProcessLookupError:
+                return True
+        self.until(gone)
+        print('leader', leader, 'child', child, 'group', group, 'start', started,
+              'gone', time.time(), flush=True)
+        self.assertFalse((self.root/'late').exists())
+
+    def exited_leader(self, noisy):
+        command = json.dumps(self.holder(noisy))
+        self.run_fixture(code=f'let r=bash({command}); return [r.code,r.output.length,r.dropped]', timeout=6)
+        result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
+        print('status, retained, dropped', result[:100], flush=True)
+        self.assertIn('[7,', result)
+        self.assert_group_gone()
+
+    def direct_interruption(self, action, status):
+        journal = self.session('A')
+        self.session('B')
+        command = json.dumps(self.holder(live=True))
+        self.serve([self.operation(f"bash({command}); write('later','bad')"), (200, FINAL)])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        if action == 'wait':
+            check(a, 'set session 0 800', 'ok')
+        start = time.monotonic()
+        check(a, 'send', 'review bash')
+        check(a, 'start', 'sent')
+        phase = self.root/'phase'
+        self.until(lambda: phase.exists() and phase.stat().st_size)
+        group = int(phase.read_text().split()[2])
+        gone = []
+        def watch():
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    gone.append(time.monotonic())
+                    return
+                except PermissionError:
+                    pass
+                time.sleep(.005)
+        observer = threading.Thread(target=watch)
+        observer.start()
+        event = start + .8 if action == 'wait' else time.monotonic()
+        try:
+            if action == 'close':
+                a.stdin.close()
+                self.assertEqual(a.wait(timeout=3), 0)
+            else:
+                check(a, action, {'stop':'cancelled', 'open B':'ok', 'wait':'Budget: Turn ms'}[action])
+            ready = time.monotonic()
+        finally:
+            observer.join()
+        self.assert_group_gone()
+        print(action, 'ready/exit ms', round((ready-event)*1000), round((gone[0]-event)*1000))
+        self.assertLess(max(ready, gone[0])-event, 1)
+        self.assertFalse((self.root/'later').exists())
+        self.assertEqual([r['ToolOutcome']['status'] for r in self.events(journal) if 'ToolOutcome' in r][0], status)
+        if action == 'close':
+            a = self.actor()
+            check(a, 'open A', 'ok')
+        check(a, 'send', 'done')
+        self.counts(2)
+
+    def test_pipe_stop(self):
+        self.direct_interruption('stop', 'Cancelled')
+
+    def test_pipe_shutdown(self):
+        self.direct_interruption('close', 'Disconnected')
+
+    def test_pipe_switch(self):
+        self.direct_interruption('open B', 'Switched')
+
+    def test_pipe_turn(self):
+        self.direct_interruption('wait', 'TimedOut')
+
+    def test_pipe_timeout(self):
+        command = json.dumps(self.holder(live=True))
+        self.run_fixture(code=f'if (bash({command}, {{timeout_ms:600}}).timed_out) write("next","ok")')
+        self.assert_group_gone()
+        self.assertEqual((self.root/'next').read_text(), 'ok')
+        self.assertIn('TimedOut', str(self.events()))
+
+    def test_pipe_tail(self):
+        self.run_fixture(code=r"""let r=bash('head -c 2097152 /dev/zero | tr "\\0" x; printf end; exit 8');
+            return [r.code, r.output.length, r.output.endsWith('end'), r.dropped]""")
+        self.assertIn('[8,1048576,true,1048579]', str(self.events()))
+
+    def test_pipe_silent(self):
+        self.exited_leader(False)
+
+    def test_pipe_continuous(self):
+        self.exited_leader(True)
 
     def test_script(self):
         self.run_fixture(code="""write('x','a'); edit('x','a','b'); console.log(read('x'));

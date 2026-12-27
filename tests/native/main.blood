@@ -293,8 +293,12 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
             let _ = stage.scene.submit("first", engine)
             sent = true
         }
-        if !selected && (signal is .Fact { event: .ToolStep { .. } } || signal is .Stream { .. }) {
-            if mode == "route-step" { let _ = stage.scene.submit("queued", engine) }
+        if mode == "route-step" && signal is .Fact { event: .ToolStep { .. } } { let _ = stage.scene.submit("queued", engine) }
+        let ready = if mode == "route-step" { signal is .Unsaved { .. } } else { signal is .Fact { event: .ToolStep { .. } } || signal is .Stream { .. } }
+        if !selected && ready {
+            // Wait for the actual command or backoff before switching, not just intent.
+            if mode != "route-step" { let _ = try wait_key() }
+            if mode == "route-close" { return true }
             if mode == "route" {
                 let _ = stage.scene.submit("/model next", engine)
                 let _ = stage.scene.submit("/effort high", engine)
@@ -306,9 +310,7 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             if stage.input.text() != "second" || stage.scene.waiting != 0 { return false }
             selected = true
-            let _ = try wait_key()
-            if mode == "route-close" { return true }
-            stage.scene.escape(engine)
+
         }
         if mode == "route-step" {
             if signal is .Destination { serial, error, .. } {

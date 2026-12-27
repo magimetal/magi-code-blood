@@ -16,7 +16,6 @@ priv struct Gate {
     priv busy: bool = false
     priv awaiting: u64 = 0
     priv switching: bool = false
-    priv isolated: bool = false
     priv interrupted: magi.core.Status = .Cancelled
     priv next: u64 = 0
     priv answer: Option<magi.core.Decision> = .None
@@ -59,7 +58,7 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.busy && (command is .New || command is .Abandon || command is .Open { .. }) {
                 g.switching = true
                 if !g.source.is_cancelled() { g.interrupted = .Switched }
-                if g.isolated { g.source.cancel() }
+                g.source.cancel()
             }
             if g.awaiting != 0 { g.source.cancel() }
         }
@@ -117,7 +116,6 @@ priv fn Engine.begin(e: Engine) -> Option<std.tasks.CancelSource> {
         g.unbegun = g.unbegun.saturating_sub(1)
         g.busy = true
         g.switching = false
-        g.isolated = false
         g.interrupted = .Cancelled
         .Some(g.source.share())
     }
@@ -562,10 +560,6 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
 }
 
 priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
-    e.gate.with_mutex { mut g =>
-        g.isolated = controls.execution().0 == .Isolated
-        if g.isolated && g.switching { g.source.cancel() }
-    }
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
     let finished = std.tasks.CancelSource.new()

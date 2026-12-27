@@ -107,6 +107,20 @@ One pending decision, one active and one latest completed turn. Each turn tracks
 
 Revocation, departure and reload discard local detail. While idle after work, the engine checks authority at two-second intervals. On replay, only existing journal facts remain. No historical file reads. This is not secure erasure: scripts, ordinary read results, prompts and responses can already contain source in plaintext.
 
+## Stopping a command
+
+Stop, a destination change and orderly shutdown cancel the active turn in both
+execution modes. Direct runs Bash in its own process group. The worker checks
+for leader exit at roughly 50 ms intervals even with a busy pipe, drains at most
+1 MiB of immediately available output after detecting exit and aborts the group.
+The output count covers bytes read, not bytes a stopped process might have written.
+A command timeout alone returns `timed_out: true` to the script. A turn timeout
+also blocks later operations.
+
+A process that leaves the group can survive. Killing the app with SIGKILL can
+leave even an ordinary child running. Check the project and running work before
+retrying. Reopening repairs history, not processes, and does not replay commands.
+
 ## Verification map
 
 Run [development checks](development.md) with synthetic fixtures only.
