@@ -38,14 +38,24 @@ Alternatives:
 
 ## Setup and supported paths
 
-Build with Blood 0.0.22 and Apple command line tools. On Apple silicon macOS,
-install Homebrew OpenSSL before compiling. Use a supported, patched OpenSSL 3
-or 4 release. Check /opt/homebrew/include/openssl/ssl.h and
-/opt/homebrew/opt/openssl/lib/libssl.dylib. Keep the prefix trusted and
-outside projects. Update with Homebrew, rebuild after a major upgrade and
-repeat the HTTPS lane. No library is bundled. Missing headers compile a stub;
-missing runtime, symbols, mismatched major or unusable system roots disable
-live use. Do not fix failures by disabling verification or installing test CAs.
+On Apple silicon macOS use Blood 0.0.22, Apple command line tools and a patched
+OpenSSL 3 or 4. Run `brew install openssl`. From the repository root, export
+`BLOOD_CC="$PWD/scripts/openssl-cc"` before running Blood. Blood removes CPATH
+from native compiler jobs. This compiler wrapper calls Apple Clang and supplies
+the include directory and absolute libssl.dylib path only for secure.c.
+It uses `brew --prefix openssl`, or an explicit absolute `OPENSSL_PREFIX`
+for a trusted installation outside projects. Do not use paths from project files.
+The application neither consults those variables nor runs Homebrew. No library
+is bundled. Homebrew users run `brew upgrade openssl` for security fixes;
+other installations need equivalent updates from their maintainer.
+
+- Without the compiler setting or headers the adapter compiles a local-only stub.
+  With explicit configuration the wrapper rejects an incomplete installation.
+- Missing libraries, missing symbols or a different major version disable sign-in.
+  Restore matching libraries or rebuild in a fresh checkout after changing prefixes
+  or upgrading major versions. Repeat the offline HTTPS checks.
+- If system roots cannot load, repair macOS /etc/ssl/cert.pem. Never disable
+  verification or install test CAs. History, drafts and settings remain local.
 
 | Consumer | Composition | Evidence / limit |
 |---|---|---|

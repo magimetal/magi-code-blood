@@ -27,7 +27,9 @@ Package {
 }
 ```
 
-The grants cover Blood's first-party HTTP stack. `codex` itself starts no processes. It passes the `.Process` capability through because Blood 0.0.22's `http` manifest declares it. Native code uses narrowly scoped codex_ssl_* symbols for OpenSSL and DNS-SD. On Apple silicon macOS build with Homebrew openssl installed and linked under /opt/homebrew. Use current OpenSSL 3 or 4. System trust uses /etc/ssl/cert.pem, not personal Keychain certificates.
+The grants cover Blood's first-party HTTP stack. Only Blood's HTTP manifest requires `.Process`. Codex starts no process. The native `codex_ssl_*` bindings use OpenSSL and DNS-SD. System trust uses /etc/ssl/cert.pem, not personal Keychain certificates.
+
+On Apple silicon macOS install Apple command line tools and run `brew install openssl`. Set `export BLOOD_CC="/absolute/path/to/trusted/checkout/scripts/openssl-cc"` before building the consumer. Use the executable script from the same commit. It gets the installation prefix from Homebrew at build time. For a separate trusted OpenSSL 3 or 4 installation, also set `OPENSSL_PREFIX` to its absolute prefix. Without configuration, local builds use an unavailable stub and this example exits 2.
 
 ## Example
 

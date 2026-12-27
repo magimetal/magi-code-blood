@@ -134,6 +134,7 @@ pub fn main() -> u8 {
         if mode == "backend" {
             let version = codex.backend_version()
             std.sys.Stdio.eprintln("OpenSSL: $version")
+            if !codex.live_ready() { std.sys.Stdio.eprintln(codex.live_notice()); return 1 }
             let digest = Vec.filled(32u64, 0u8)
             if version == 0 || codex.Secure.digest("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", mut digest) != 1 { return 1 }
             return if std.enc.base64_str(digest, .UrlNoPad) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" { 0 } else { 1 }

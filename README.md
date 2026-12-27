@@ -48,13 +48,14 @@ The desktop app and the blood are new. Both editions can be installed together, 
 > [!WARNING]
 > **Experimental preview. Not for production.** Work only in trusted projects. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Commands run with your privileges and can bypass file controls. JavaScript runs in a separate process, not a sandbox. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited.
 
-On Apple silicon macOS, install [Blood](https://blood-lang.org) 0.0.22 and Homebrew OpenSSL (`brew install openssl`) before building for live use. See [supported versions and paths](docs/secure-transport.md). From the repository root, fetch pinned dependencies and run offline checks. No account required:
+On Apple silicon macOS, install Apple command line tools, [Blood](https://blood-lang.org) 0.0.22 and Homebrew. From repository root:
 
 ```sh
+brew install openssl
+export BLOOD_CC="$PWD/scripts/openssl-cc"
 export BLOOD_TOOLCHAIN_AUTO=0
 blood pkg fetch
 blood check
-blood test packages
 ```
 
 Build both apps natively. Launch one with fresh private state outside the project. No guest, signing setup or daemon required.

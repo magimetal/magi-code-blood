@@ -274,7 +274,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
     report_account(setup.client, out)
-    if !setup.client.allow_loopback && !codex.live_ready() { tell(out, .Problem { text: codex.Failure.Unavailable.text() }) }
+    if !setup.client.allow_loopback {
+        let notice = codex.live_notice()
+        if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
+    }
     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
     tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
     let watching: Option<Preview> = .None

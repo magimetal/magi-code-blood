@@ -10,6 +10,5 @@ Package {
     ffi: Ffi {
         symbols: ["codex_ssl_*"]
         common: Link { c_sources: ["secure.c"] }
-        macos: Link { c_flags: ["-I/opt/homebrew/include"] }
     }
 }

@@ -49,7 +49,10 @@ The check installs each package from a local Git clone into a separate temporary
 
 Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.22 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
 
+Use the Quick start compiler setting for every build, including standalone consumers. The offline certificate fixture needs a recent OpenSSL CLI with both `x509 -not_before` and `-not_after`. It checks support before creating certificates. Neither app runs this command.
+
 ~~~sh
+export BLOOD_CC="$PWD/scripts/openssl-cc"
 mkdir -p dist
 blood build integrity.main --release -o dist/integrity
 python3 -B scripts/check-https.py -v
