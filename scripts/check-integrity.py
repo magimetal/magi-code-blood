@@ -2102,8 +2102,8 @@ open('late', 'x').close()
         self.direct_interruption('wait', 'TimedOut')
 
     def test_pipe_final_probe(self):
-        # Bound the last read, not process startup. Release Bash into exit 7
-        # while its silent child still holds the pipe. Observe exit independently.
+        # Release as soon as the exit watch is armed. Observer scheduling is
+        # independent of the command clock; Blood tests the last short slice.
         marker = self.root/'leader'
         os.mkfifo(self.root/'release')
         gate = os.open(self.root/'release', os.O_RDWR | os.O_NONBLOCK)
@@ -2117,15 +2117,13 @@ open('late', 'x').close()
                                       flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                                       fflags=select.KQ_NOTE_EXIT)
                 watch.control([event], 0, 0)
-                start = (self.root/'before').stat().st_mtime
-                self.until(lambda: time.time() >= start + .455)
+                os.kill(int((self.root/'held.pid').read_text()), 0)
                 os.write(gate, b'exit\n')
                 self.assertTrue(watch.control(None, 1, 1))
-                self.assertLess(time.time() - start, .498)
             finally:
                 watch.close()
             return True
-        self.run_fixture(code="""write('before','x'); return bash(
+        self.run_fixture(code="""return bash(
             'sleep 2 & echo $! > held.pid; echo $$ > leader; read gate < release; exit 7',
             {timeout_ms:498})""", ready=release)
         result, = [e['Returned']['output'] for e in self.events() if 'Returned' in e]
