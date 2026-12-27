@@ -191,7 +191,7 @@ uint64_t codex_ssl_lookup(const char *name, size_t n) { return 0; }
 int32_t codex_ssl_resolve(uint64_t h, uint8_t *buf, size_t n) { return -1; }
 void codex_ssl_release(uint64_t h) {}
 uint64_t codex_ssl_version(void) { return 0; }
-int32_t codex_ssl_ready(void) { return 0;
+int32_t codex_ssl_ready(void) { return 0; }
 int32_t codex_ssl_digest(const uint8_t *p, size_t n, uint8_t *o, size_t m) { return 0; }
 uint64_t codex_ssl_open(uint64_t f, const char *h, size_t n, const char *c, size_t m) { return 0; }
 void codex_ssl_close(uint64_t h) {}
