@@ -29,7 +29,9 @@ Package {
 
 The grants cover Blood's first-party HTTP stack. Only Blood's HTTP manifest requires `.Process`. Codex starts no process. The native `codex_ssl_*` bindings use OpenSSL and DNS-SD. System trust uses /etc/ssl/cert.pem, not personal Keychain certificates.
 
-On Apple silicon macOS install Apple command line tools and run `brew install openssl`. Set `export BLOOD_CC="/absolute/path/to/trusted/checkout/scripts/openssl-cc"` before building the consumer. Use the executable script from the same commit. It gets the installation prefix from Homebrew at build time. For a separate trusted OpenSSL 3 or 4 installation, also set `OPENSSL_PREFIX` to its absolute prefix. Without configuration, local builds use an unavailable stub and this example exits 2.
+On Apple silicon macOS install Apple command line tools and run `brew install openssl`. Set `export BLOOD_CC="/absolute/path/to/trusted/checkout/scripts/openssl-cc"` before building the consumer. Use the executable script from the same commit. It gets the installation prefix from Homebrew at build time. Use OpenSSL 3 or 4. Without configuration, local builds use an unavailable stub and this example exits 2.
+
+Use an installed SDK for Git dependencies. Blood checks native header locations for external packages. It rejected OpenSSL headers copied under a temporary directory even though they worked for local workspace builds.
 
 ## Example
 

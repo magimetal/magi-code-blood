@@ -48,6 +48,9 @@ for a trusted installation outside projects. Do not use paths from project files
 The application neither consults those variables nor runs Homebrew. No library
 is bundled. Homebrew users run `brew upgrade openssl` for security fixes;
 other installations need equivalent updates from their maintainer.
+For standalone consumers use the installed Homebrew SDK. Blood 0.0.22 rejected
+headers under a temporary prefix for an external Git dependency. This is a
+compiler restriction, not a TLS readiness failure.
 
 - Without the compiler setting or headers the adapter compiles a local-only stub.
   With explicit configuration the wrapper rejects an incomplete installation.
