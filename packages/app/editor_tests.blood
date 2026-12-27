@@ -68,14 +68,14 @@ test "budget draft validates, previews scope reset and waits for acknowledgement
     for key in magi.core.limits() {
         s.write("17")
         s.control(e, .Next, 0)
-        assert s.settings.preview.limit(key).0 == 17
+        assert s.settings.preview.limit(key).0 == .Some(17)
     }
     s.control(e, .Reset, 0)
     assert s.settings.preview == s.settings.active
     s.write("90")
     s.control(e, .Apply, 0)
     s.control(e, .Apply, 0)
-    assert s.settings.saving && s.settings.active.limit(.Duration).0 != 90
+    assert s.settings.saving && s.settings.active.limit(.Duration).0 != .Some(90)
     s.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls {}, ack: true, error: "conflict" } })
     assert s.settings.error == "conflict" && !s.settings.saving
 }
@@ -281,7 +281,7 @@ test "budget and context numbers typed after reset survive scope and section nav
         let _ = s.press(e, ui.tokens.KEY_DOWN, 0)
         let draft = s.settings.preview.clone()
         if section == .Context { assert draft.context(.Ceiling) == (90, magi.core.Scope.Session) }
-        else { assert draft.limit(.Duration) == (90, magi.core.Scope.Session) }
+        else { assert draft.limit(.Duration) == (.Some(90), magi.core.Scope.Session) }
         let _ = s.press(e, 'l', ui.tokens.MOD_CTRL)
         assert s.settings.scope == .Session && s.settings.preview == draft
         let _ = s.press(e, ui.tokens.KEY_TAB, 0)
