@@ -34,10 +34,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.write(msg[6..])
                 stage.update_context(engine)
             }
-            else if msg == "preview" {
+            else if msg == "watch-context" {}
+            else if msg == "catalog" {
+                let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+                let _ = stage.scene.submit("/model", engine)
+            }
+            else if msg == "preview" || msg == "pending-compact" || msg == "context" {
                 stage.input.clear()
                 stage.scene.picking = .Nothing
-                stage.write("/compact ")
+                stage.write(if msg == "context" { "/context " } else { "/compact " })
                 let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
                 stage.update_context(engine)
             }
@@ -172,6 +177,18 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         }
         stage.hear(.Signal { signal: signal.clone() })
         let response = match signal {
+            .Speed { .. } if pending == "catalog" => "resolved"
+            .Context { ticket: key, rows, .. } if pending == "context" || pending == "watch-context" || pending == "pending-compact" => {
+                if stage.scene.picking != .Context || stage.scene.listing().rows != rows { continue }
+                if pending == "pending-compact" {
+                    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                    let _ = stage.press(engine, 'r', 0)
+                    if stage.scene.picking != .Context { return false }
+                }
+                let panel: Vec<str> = [stage.scene.status_for(120), stage.scene.prompt_status(), if key.is_empty() { "empty" } else { "ticket" }]
+                for row in rows { panel.push(row.clone()) }
+                std.json.encode(panel)
+            }
             .Context { status, rows, .. } if pending.starts_with("draft ") => {
                 let wire = ""
                 for line in rows { if line.contains("ordinary o200k_base") { wire = line.clone() } }

@@ -105,7 +105,7 @@ Standard is the default. In either app, type `/fast on` or `/ultrafast on` while
 
 Fast uses the account's advertised Fast ID. If the catalog omits tier information, GPT versions from 5.4 can request `priority`. Ultrafast requires the exact advertised ID `ultrafast`. For example, “Ultrafast→Std” means this model will use Standard. Switch back to an eligible model to use Ultrafast again.
 
-A question mark means the app still needs the model list. Open `/model` or send a prompt to check. Typing, status and local compaction don't fetch the list. If an old sign-in lacks a login ID, use `/login` again. If Codex refuses a tier, check account access or turn speed off and resend manually. The app won't silently retry on another tier.
+A question mark means the app still needs the model list. While speed is pending, `/context` shows measured usage and effective limits with their sources. The next input estimate stays unknown and compaction is unavailable until the app checks the route. Open `/model` or send a prompt to check. Typing, status and local compaction don't fetch the list. If an old sign-in lacks a login ID, use `/login` again. If Codex refuses a tier, check account access or turn speed off and resend manually. The app won't silently retry on another tier.
 
 A matching report confirms the requested ID. A different explicit ID appears as reported. A missing report, `default` or `auto` leaves routing unconfirmed. Only the provider controls access, billing and actual speed.
 

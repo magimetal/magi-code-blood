@@ -588,6 +588,67 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.paths(), ['/reply'])
         self.speed_wire([None])
 
+    def test_speed_pending_context_after_restart(self):
+        catalog = self.speed_setup()
+        journal = self.history(2, size=1)
+        self.serve([(200, catalog), (200, catalog)])
+        actor = self.reopen()
+        check = self.case.check_actor
+        check(actor, 'set workspace 5 2000000', 'ok')
+        check(actor, '/fast on', 'Fast')
+        self.finish_actor(actor)
+        actor = self.reopen()
+        paths = self.paths()
+        self.assertEqual(paths, ['/models'])
+        original = journal.read_bytes()
+        pending = 'Speed pending. Check /model before compacting.'
+        measured = ['Last request: 10 in, 6 cached (60%), 2 out',
+                    'Last turn: 10 in, 2 out · Session: 4 out']
+        limits = ['Next turn: Input tokens · 2000000 · Workspace',
+                  'Next turn: Output tokens · No limit · Default']
+
+        def panel(command, expected):
+            data = json.loads(check(actor, command, '['))
+            footer, full, ticket, *rows = data
+            self.assertEqual(ticket, 'empty')
+            self.assertIn('fixture high Fast?', footer)
+            self.assertIn('fixture (high) Fast? context ? |', full)
+            self.assertEqual(rows, [pending]+expected)
+            self.assertEqual(self.paths(), paths)
+
+        panel('context', measured+limits)
+        panel('context', measured+limits)
+        panel('pending-compact', measured+limits)
+        for command in ['apply', 'restore']:
+            check(actor, command, 'Context changed')
+        self.assertEqual(journal.read_bytes(), original)
+        check(actor, 'new', 'ok')
+        panel('context', ['No measured usage', 'Last turn: 0 in, 0 out · Session: 0 out']+limits)
+        check(actor, 'open long', 'ok')
+        panel('context', measured+limits)
+
+        # Change the source without changing the value, then the value under
+        # the same source. Neither refresh is triggered by a new panel command.
+        writer = self.case.actor()
+        check(writer, 'set global 5 2000000', 'ok')
+        check(writer, 'set workspace 5 inherit', 'ok')
+        limits[0] = 'Next turn: Input tokens · 2000000 · Global'
+        panel('watch-context', measured+limits)
+        check(writer, 'set global 5 123456', 'ok')
+        limits[0] = 'Next turn: Input tokens · 123456 · Global'
+        panel('watch-context', measured+limits)
+        self.finish_actor(writer)
+        check(actor, 'catalog', 'resolved')
+        footer, full, ticket, *rows = json.loads(check(actor, 'context', '['))
+        self.assertEqual(rows[0], 'fixture (high)')
+        self.assertNotIn(pending, rows)
+        self.assertIn('fixture (high) Fast ', full)
+        self.assertTrue(any('ordinary o200k_base' in row for row in rows))
+        for expected in measured+limits:
+            self.assertEqual(rows.count(expected), 1)
+        self.assertEqual(self.paths(), ['/models', '/models'])
+        self.assertEqual(journal.read_bytes(), original)
+
     def test_speed_tier_context_preview_and_compaction(self):
         catalog = self.speed_setup(model='gpt-5.5')
         self.history(8)

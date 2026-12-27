@@ -4,7 +4,7 @@ namespace magi.app
 const PREVIEW_BYTES: u64 = 1_048_576
 priv struct Preview {
     revision: u64, session: str, draft: str, watch: bool, manual: bool,
-    epoch: u64 = 0, generation: u64 = 0, oversized: bool = false
+    epoch: u64 = 0, generation: u64 = 0, oversized: bool = false, panel: bool = false
 }
 
 priv struct PreviewStats {
@@ -62,8 +62,9 @@ priv fn Stage.admit(mut s: Stage, e: Engine, enqueue: |u64| -> ()) {
     let text = s.input.text()
     let oversized = text.len() > PREVIEW_BYTES
     let draft = if oversized { "" } else { match read_entry(text) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
-    let watch = !draft.is_empty() || s.scene.picking == .Context
-    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, oversized, manual: s.scene.picking == .Context && s.scene.compact }
+    let panel = s.scene.picking == .Context
+    let watch = !draft.is_empty() || panel
+    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, oversized, panel, manual: panel && s.scene.compact }
     enqueue(update.revision)
     let epoch = e.gate.with_mutex { mut g =>
         g.stats.submitted += 1
@@ -175,9 +176,16 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Co
     let choice = e.selection(settings)
     e.speed_status(choice, settings.speed, out)
     if choice.pending {
-        if previous == "!tier" { return true }
-        previous = "!tier"; warm = .None
-        return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Speed pending. Check /model before compacting."], ticket: "" })
+        // A watched panel keeps the same history until the next worker command.
+        // Include both values and sources, but never scan history for draft edits.
+        warm = .None
+        let effective = current_controls(settings, controls)
+        let key = "!tier:${effective.limit(.Input)}:${effective.limit(.Output)}"
+        if previous == key { return true }
+        previous = move key
+        let rows: Vec<str> = ["Speed pending. Check /model before compacting."]
+        if work.panel { usage_rows(desk.history, effective, mut rows) }
+        return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows, ticket: "" })
     }
     let effective = live_controls(setup, desk.cwd, settings, controls)
     let rules = instructions(desk.cwd, setup.user_home, settings, effective)
