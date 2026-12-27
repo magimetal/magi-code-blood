@@ -200,7 +200,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                     v.row(tui.Box { gap: 1, width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
                         for i in row * per..std.num.min(row * per + per, buttons.len()) {
                             v.text(buttons[i].label, .{ foreground: ink(magi.app.BONE), background: ink(magi.app.SCAB) })
-                            v.on_click(.Click { action: buttons[i].action, id: s.review_id() })
+                            v.on_click(.Click { action: buttons[i].action, id: s.button_id() })
                         }
                     }
                 }

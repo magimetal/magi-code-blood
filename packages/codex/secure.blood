@@ -23,6 +23,16 @@ pub shareable extern service Secure {
 pub fn backend_version() -> u64 needs { Secure } { Secure.version() }
 pub fn live_ready() -> bool needs { Secure } { Secure.ready() == 1 }
 
+/// Startup checks run on the engine task, not during rendering.
+pub fn live_notice() -> str needs { Secure } {
+    match Secure.ready() {
+        1 => ""
+        0 => "Sign-in unavailable. Rebuild with OpenSSL headers and scripts/openssl-cc."
+        -2 => "Sign-in unavailable. Repair macOS certificate roots at $SYSTEM_CA."
+        _ => "Sign-in unavailable. Restore matching OpenSSL libraries or rebuild with scripts/openssl-cc."
+    }
+}
+
 pub const SYSTEM_CA: str = "/etc/ssl/cert.pem"
 
 priv fn address(host: str, cancel: std.tasks.CancelToken, deadline: u64) -> str needs { Secure, std.sys.Clock, std.tasks.Tasks } fails { Failure } {

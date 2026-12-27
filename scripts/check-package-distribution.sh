@@ -2,6 +2,7 @@
 set -eu
 
 root=$(git rev-parse --show-toplevel)
+export BLOOD_CC="${BLOOD_CC:-$root/scripts/openssl-cc}"
 rev=$(git -C "$root" rev-parse --verify "${1:-HEAD}^{commit}")
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' 0

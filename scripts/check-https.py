@@ -21,7 +21,6 @@ fixture = runpy.run_path(str(Path(__file__).with_name('check-integrity.py')))
 EXE = fixture['EXE']
 FINAL = fixture['FINAL']
 PARTIAL = fixture['PARTIAL']
-OPENSSL = '/opt/homebrew/opt/openssl/bin/openssl'
 MODELS = json.dumps({'models': [{'slug': 'fixture', 'visibility': 'list'}]})
 CLAIMS = {'https://api.openai.com/auth': {'chatgpt_account_id': 'synthetic-account'}}
 JWT = 'h.' + base64.urlsafe_b64encode(json.dumps(CLAIMS).encode()).decode().rstrip('=') + '.s'
@@ -32,8 +31,18 @@ ECHO = ' '.join(MARKERS)
 
 
 def certificates(root):
+    # Developer CLI only. The client never runs brew or a certificate tool.
+    prefix = os.environ.get('OPENSSL_PREFIX') or subprocess.check_output(
+        ['brew', '--prefix', 'openssl'], text=True, timeout=15).strip()
+    cli = Path(prefix) / 'bin/openssl'
+    if not cli.is_absolute():
+        raise RuntimeError('Expected absolute OpenSSL installation prefix')
+    help_text = subprocess.check_output([cli, 'x509', '-help'], stderr=subprocess.STDOUT, timeout=5)
+    if not all(flag in help_text for flag in (b'-not_before', b'-not_after')):
+        raise RuntimeError('Install recent OpenSSL CLI with x509 -not_before and -not_after')
+
     def issue(*args):
-        subprocess.run([OPENSSL, *args], cwd=root, env={'HOME': str(root)}, check=True,
+        subprocess.run([cli, *args], cwd=root, env={'HOME': str(root)}, check=True,
                        timeout=10, capture_output=True)
     for ca in ('fixture-ca', 'other'):
         issue('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',

@@ -58,3 +58,24 @@ test "execution completion previews authority, reset and Direct require confirma
     stage.control(engine, .Apply, 0)
     assert engine.commands.try_recv() is .Ok(.Configure { section: .Execution, scope: .Session, .. })
 }
+
+test "project permission save checks identity and revision and preserves independent execution" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/東京", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.Fs.make_dir_all(setup.cwd)?
+        std.sys.Fs.make_dir_all("/other")?
+        let current = checked_settings(setup)?
+        let c = magi.core.Controls { identity: workspace_id(setup.cwd), revision: 9 }
+        let draft = magi.core.Overrides { execution: .Some(.Isolated) }
+        for key in magi.core.accesses() { draft.set_rule(key, magi.core.preset("workspace", key)) }
+        let save = Command.Configure { scope: .Workspace, revision: 9, draft, section: .Permissions }
+        assert !configure(setup, "/other", mut current, mut c, save).is_empty()
+        assert configure(setup, setup.cwd, mut current, mut c, save).is_empty()
+        assert c.profile() == "workspace" && c.execution().0 == .Direct
+        let saved = checked_settings(setup)?
+        assert saved == current && saved.workspaces.len() == 1 && saved.global.permissions.is_empty()
+        assert !configure(setup, setup.cwd, mut current, mut c, save).is_empty()
+        assert checked_settings(setup)? == saved && c.revision == 10
+    }
+}

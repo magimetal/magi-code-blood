@@ -1,10 +1,13 @@
 // SSL and DNS-SD ABI only. No HTTP, credentials, retries or callbacks into Blood.
 #include <stdint.h>
 #include <stddef.h>
-#if defined(__APPLE__) && __has_include(<openssl/ssl.h>)
+#if defined(__APPLE__) && defined(CODEX_SSL_LIBRARY) && __has_include(<openssl/ssl.h>)
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
+#if OPENSSL_VERSION_MAJOR != 3 && OPENSSL_VERSION_MAJOR != 4
+#error Expected OpenSSL 3 or 4
+#endif
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -32,7 +35,9 @@ API(DECLARE)
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static uint64_t version;
 static void load_ssl(void) {
-    void *lib = dlopen("/opt/homebrew/opt/openssl/lib/libssl.dylib", RTLD_NOW | RTLD_LOCAL);
+    static const char library[] = CODEX_SSL_LIBRARY;
+    if (library[0] != '/') return;
+    void *lib = dlopen(library, RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
 #define LOAD(name) if (!(p_##name = dlsym(lib, #name))) return;
     API(LOAD)
@@ -48,12 +53,12 @@ int32_t codex_ssl_digest(const uint8_t *data, size_t n, uint8_t *out, size_t siz
     return size == 32 && codex_ssl_version() && p_SHA256(data, n, out) != NULL;
 }
 int32_t codex_ssl_ready(void) {
-    if (!codex_ssl_version()) return 0;
+    if (!codex_ssl_version()) return -1;
     SSL_CTX *ctx = p_SSL_CTX_new(p_TLS_client_method());
-    if (!ctx) return 0;
+    if (!ctx) return -1;
     int ok = p_SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL);
     p_SSL_CTX_free(ctx);
-    return ok;
+    return ok ? 1 : -2;
 }
 uint64_t codex_ssl_open(uint64_t socket, const char *host, size_t n, const char *ca, size_t m) {
     if (!codex_ssl_version() || socket > INT32_MAX || !n || n > 253 || !m || m > 4095 ||
@@ -191,7 +196,7 @@ uint64_t codex_ssl_lookup(const char *name, size_t n) { return 0; }
 int32_t codex_ssl_resolve(uint64_t h, uint8_t *buf, size_t n) { return -1; }
 void codex_ssl_release(uint64_t h) {}
 uint64_t codex_ssl_version(void) { return 0; }
-int32_t codex_ssl_ready(void) { return 0;
+int32_t codex_ssl_ready(void) { return 0; }
 int32_t codex_ssl_digest(const uint8_t *p, size_t n, uint8_t *o, size_t m) { return 0; }
 uint64_t codex_ssl_open(uint64_t f, const char *h, size_t n, const char *c, size_t m) { return 0; }
 void codex_ssl_close(uint64_t h) {}

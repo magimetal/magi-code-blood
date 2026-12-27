@@ -202,7 +202,7 @@ pub fn main() -> u8 {
         if n < 1024 || n > 65535 || port != "$n" || !root.starts_with("/private/tmp/m7-ui-") || root.contains("..") { return 64 }
         let origin = "https://localhost:$port"
         let .Ok(setup) = try magi.app.Setup.from_env() else { return 64 }
-        if setup.cwd != "$root/work" || setup.home != "$root/state" || setup.user_home != "$root/home" { return 64 }
+        if (setup.cwd != "$root/work" && setup.cwd != "$root/東京" && setup.cwd != "$root/other") || setup.home != "$root/state" || setup.user_home != "$root/home" { return 64 }
         setup.open_browser = false
         setup.client = codex.Client { store: "$root/state/auth.json", allow_loopback: true, retry_ns: 50_000_000,
             authorize_url: "", token_url: "$origin/token", models_url: "$origin/models", responses_url: "$origin/reply" }

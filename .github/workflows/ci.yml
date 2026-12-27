@@ -35,10 +35,18 @@ jobs:
           tar -xzf "$archive" -C "$install_dir"
           "$install_dir/blood" --version
           printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
+          printf 'BLOOD_CC=%s/scripts/openssl-cc\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - name: Test, check, and lint
         run: |
           python3 -B scripts/check-markdown.py
+          cc -std=c11 tests/secure-unavailable.c -o "$RUNNER_TEMP/secure-unavailable"
+          "$RUNNER_TEMP/secure-unavailable"
+          prefix=$(brew --prefix openssl)
+          for lib in "$prefix/lib/libssl.dylib" "$RUNNER_TEMP/missing.dylib" /usr/lib/libSystem.B.dylib; do
+            cc -std=c11 -I"$prefix/include" '-DCODEX_SSL_LIBRARY="'"$lib"'"' tests/secure-readiness.c -o "$RUNNER_TEMP/readiness"
+            "$RUNNER_TEMP/readiness" "$prefix/lib/libssl.dylib"
+          done
           blood pkg fetch
           blood test packages
           blood check
@@ -54,7 +62,7 @@ jobs:
         run: |
           mkdir -p dist
           blood build integrity.main --release -o dist/integrity --frozen
-          /opt/homebrew/opt/openssl/bin/openssl version
+          "$(brew --prefix openssl)/bin/openssl" version
           python3 -B scripts/check-https.py -v
           python3 -B scripts/check-seatbelt.py
           python3 -B scripts/check-integrity.py -v

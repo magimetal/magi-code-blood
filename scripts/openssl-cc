@@ -1,0 +1,22 @@
+#!/bin/sh
+# Blood 0.0.22 strips CPATH. Only configure the Codex adapter, not other packages.
+set -eu
+for arg do
+    case "$arg" in
+        */secure.c|secure.c)
+            prefix=${OPENSSL_PREFIX:-$(brew --prefix openssl)}
+            case "$prefix" in
+                /*) ;;
+                *) echo 'Expected absolute OpenSSL installation prefix' >&2; exit 1 ;;
+            esac
+            case "$prefix" in
+                *[!A-Za-z0-9_./@+-]*) echo 'Unsupported character in OpenSSL prefix' >&2; exit 1 ;;
+            esac
+            if ! test -r "$prefix/include/openssl/ssl.h" || ! test -r "$prefix/lib/libssl.dylib"; then
+                echo 'Install OpenSSL with brew install openssl or set OPENSSL_PREFIX before building' >&2
+                exit 1
+            fi
+            exec /usr/bin/clang -I"$prefix/include" '-DCODEX_SSL_LIBRARY="'"$prefix"'/lib/libssl.dylib"' "$@" ;;
+    esac
+done
+exec /usr/bin/clang "$@"

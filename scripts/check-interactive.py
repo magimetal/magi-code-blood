@@ -223,7 +223,7 @@ def refusal(root, server, trap, fault):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case=''):
+def launch(root, server, trap, mode, exit_case='', project='work'):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = restriction(port)
@@ -237,7 +237,7 @@ def launch(root, server, trap, mode, exit_case=''):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
         terminal = mode == 'terminal'
         io = slave if terminal else subprocess.PIPE
-        proc = subprocess.Popen(cmd, cwd=root/'work', env=env, stdin=io, stdout=io,
+        proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=io, stdout=io,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         try:
             source = master if terminal else proc.stdout.fileno()
@@ -511,6 +511,12 @@ def review_history(journal, expected):
     require(not active and turns == len(expected)+1 and records == expected, 'review turn ownership')
 
 
+def call_output(body, key):
+    result, = [item['output'] for item in json.loads(body)['input']
+               if item.get('type') == 'function_call_output' and item['call_id'] == key]
+    return result
+
+
 def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
@@ -524,15 +530,24 @@ def journey(root, server, trap, mode, case, duration=0):
         replies[1] = (MODELS, 'redirect')
     if case == 'run':
         replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop')]
-    source = root/'work/src'
+    project = {'trust': '東京', 'restart': '東京', 'other': 'other'}.get(case, 'work')
+    source = root/project/'src'
     sentinel = 'LOCAL_ONLY_7829'
     prefix = sentinel+'\n' if case in ('review', 'isolated') else ''
     source.write_text(prefix+'old')
     # Extra inspection decision is a test override, not Supervised's default.
-    rules = {} if case == 'defaults' else dict(permissions=[dict(key='Read', value='Ask')])
+    rules = {} if case in ('defaults', 'trust') else dict(permissions=[dict(key='Read', value='Ask')])
     if case == 'isolated':
         rules['execution'] = 'Isolated'
-    (root/'state/settings.json').write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
+    settings = root/'state/settings.json'
+    if case not in ('restart', 'other'):
+        settings.write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
+    if case in ('trust', 'restart', 'other'):
+        (source.parent/'second').write_text('two')
+        code = "return edit('src','old','new')"
+        if case == 'trust':
+            code = "edit('src','old','new'); edit('second','two','done'); return bash('printf shell-ok')"
+        replies += [(REPLY, F['stream'](F['call']('work', code), F['completed']())), (REPLY, F['FINAL'])]
     previous = set((root/'state/sessions').glob('*.jsonl'))
     if case in ('stale', 'authority', 'stop-review'):
         edit = F['call']('invalidate', "return edit('src','old','new')")
@@ -556,8 +571,10 @@ def journey(root, server, trap, mode, case, duration=0):
         (skill/'SKILL.md').write_text('---\nname: example\ndescription: SKILL_FIXTURE\n---\nNO_BODY')
         replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
     if case == 'defaults':
-        for key, code in [('read', "return read('src')"), ('change', "return edit('src','old','new')")]:
+        for key, code in [('read', "return read('src')"), ('deny', "return edit('src','old','new')"),
+                          ('change', "return edit('src','old','new')")]:
             replies += [(REPLY, F['stream'](F['call'](key, code), F['completed']())), (REPLY, F['FINAL'])]
+        replies.append((REPLY, F['FINAL']))
     if case == 'grant':
         read = F['call']('remember', "return read('src')")
         replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
@@ -571,7 +588,8 @@ def journey(root, server, trap, mode, case, duration=0):
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account')))
-    with launch(root, server, trap, mode, case if case in ('quit','pending','invalid','eof','partial') else '') as (wait, buf, proc, slave):
+    exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
+    with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
         if case == 'wrong-ca':
             wait('TLS refusal', lambda: server.connections >= 2, b'/model \r')
             time.sleep(.2)
@@ -714,14 +732,43 @@ def journey(root, server, trap, mode, case, duration=0):
                                              expires_at_ms=1, account_id='synthetic-account')))
             wait('refresh after restore', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\r')
             require(server.seen[-1][1].count(b'hold-me') == 1, 'restored draft ownership')
+        elif case in ('trust', 'restart', 'other'):
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            original = settings.read_bytes()
+            if case == 'trust':
+                for key in (b'\x1b', b'\x17'):
+                    wait('preview', lambda: b'permissions:true' in buf, b'/permissions workspace\r')
+                    require(settings.read_bytes() == original, 'preview or cancel saved permissions')
+                    wait('choice', lambda: b'pick:none bytes:0' in buf, key)
+                require(settings.read_bytes() != original, 'project save not acknowledged')
+                wait('only shell', lambda: b'review:1 ' in buf, b'work\r')
+                require(source.read_text() == 'new' and (source.parent/'second').read_text() == 'done', 'edit prompt')
+                wait('shell approved', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\x12\x19')
+                require('shell-ok' in call_output(server.seen[3][1], 'work'), 'missing command result')
+            elif case == 'restart':
+                wait('remembered', lambda: len(server.seen) == 4 and b'running:false' in buf, b'work\r')
+                require(b'review:1 ' not in buf and source.read_text() == 'new', 'project not remembered')
+            else:
+                wait('unrelated', lambda: b'review:1 ' in buf, b'work\r')
+                wait('deny', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\x1b')
+                require(source.read_text() == 'old', 'project authority leaked')
+            if case != 'trust':
+                require(settings.read_bytes() == original, 'unexpected settings change')
         elif case == 'defaults':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('ordinary read', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'read\r')
-            require(b'old' in server.seen[3][1] and b'review:1 ' not in buf, 'unexpected read approval')
+            require('old' in call_output(server.seen[3][1], 'read'), 'ordinary file content missing')
+            require(b'review:1 ' not in buf, 'unexpected read approval')
             wait('default mutation', lambda: b'review:1 ' in buf, b'change\r')
             require(source.read_text() == 'old' and len(server.seen) == 5, 'mutation without permission')
-            wait('allow once', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x12\x19')
+            wait('deny default', lambda: len(server.seen) == 6 and b'running:false' in buf, b'\x1b')
+            require(source.read_text() == 'old', 'denied edit changed file')
+            wait('fresh edit', lambda: b'review:2 ' in buf, b'again\r')
+            wait('allow once', lambda: len(server.seen) == 8 and b'running:false' in buf, b'\x12\x19')
             require(source.read_text() == 'new' and b'grants:0' in buf, 'default mutation not approved once')
+            wait('local diff', lambda: b'completed:1' in buf, b'\x04' if mode == 'terminal' else b'\x1c')
+            wait('close diff', lambda: b'signed:true grants:0' in buf, b'\x1b')
+            wait('healthy', lambda: len(server.seen) == 9 and b'running:false' in buf, b'healthy\r')
             require(all(b'Executor: Direct' in body for _, body in server.seen[2:]), 'default execution')
         elif case == 'grant':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
@@ -816,6 +863,13 @@ def journey(root, server, trap, mode, case, duration=0):
         time.sleep(.2)
     require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    if case in ('defaults', 'trust', 'restart', 'other'):
+        journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        outcomes = [e['ToolOutcome'] for e in events if 'ToolOutcome' in e]
+        expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'trust': ['Completed'] * 3,
+                    'restart': ['Completed'], 'other': ['Denied']}[case]
+        require([end['status'] for end in outcomes] == expected, 'unexpected workflow outcome')
     if case in ('review', 'isolated'):
         route = b'Executor: Isolated' if case == 'isolated' else b'Executor: Direct'
         require(all(body.count(route) == 1 for _, body in server.seen[2:]), 'execution guidance')
@@ -850,7 +904,7 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='m7-ui-') as tmp, socket.socket() as trap:
         root = Path(tmp)
-        for name in ('home/.agents/skills', 'state', 'work', 'tmp'):
+        for name in ('home/.agents/skills', 'state', 'work', '東京', 'other', 'tmp'):
             (root/name).mkdir(parents=True)
         (root/'guard.py').write_text(GUARD)
         shutil.copy2(BINARY, root/'interactive')
@@ -900,7 +954,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('defaults', 'isolated', 'queue', 'switch', 'review', 'stale', 'authority',
+                    for case in ('defaults', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
             finally:

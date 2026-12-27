@@ -49,7 +49,10 @@ The check installs each package from a local Git clone into a separate temporary
 
 Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.22 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
 
+Use the Quick start compiler setting for every build, including standalone consumers. The offline certificate fixture needs a recent OpenSSL CLI with both `x509 -not_before` and `-not_after`. It checks support before creating certificates. Neither app runs this command.
+
 ~~~sh
+export BLOOD_CC="$PWD/scripts/openssl-cc"
 mkdir -p dist
 blood build integrity.main --release -o dist/integrity
 python3 -B scripts/check-https.py -v
@@ -108,3 +111,16 @@ Blood 0.0.22 supplies `diff` to magi.tools. It declares no capabilities. The res
 After frozen release builds, run `python3 -B scripts/check-integrity.py -v -k test_review -k test_isolation`, `python3 -B scripts/check-https.py -v -k test_context_review_control` and both full suites. Run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
 
 Never put synthetic authentication in a shipping launcher environment. `serve_live` restores production endpoints regardless of the setup client. For interactive loopback tests, use a separate test-only build that explicitly runs `serve` under the fixture CA and a verified loopback-only client. Confirm loopback capture before interaction. Do not modify system trust.
+
+## M8 platform checks
+
+Fresh checkout at db5cf56 on an existing development Mac, not a clean machine. Apple command line tools, Blood 0.0.22, Python 3, Homebrew and OpenSSL 4.1.1 were already installed. No system trust changes. A second host was not available.
+
+| Platform | Terminal | Desktop | Transport | Isolated |
+| --- | --- | --- | --- | --- |
+| macOS 27.0.1 arm64 | Release built, signed-out PTY and guarded turns exercised | Release built, signed-out startup, headless turns and wake exercised | OpenSSL 4.1.1, system roots ready, verified private HTTPS | Native probes passed; nested sandbox_apply refused (71), no fallback |
+| Intel macOS, Linux, Windows | Untested | Untested | Untested; fallback C test does not prove app support | Untested |
+
+In both guarded adapters, project 東京 remembered Workspace after restart. Two file changes needed no decisions. One shell request needed one decision. A different directory still asked before editing. Native desktop startup was a process smoke test, not a visual check.
+
+For [physical QA #52](https://github.com/magimetal/magi-code-blood/issues/52), use the guarded window procedure above with a human present. Record revision, OS, terminal, devices and scaling. Check held keys across Inspect and Allow, grant/revoke, Escape, Stop, Unicode paste and composition, drag-out, focus changes, resize and recovery. Verify final bytes and journal. Do not substitute headless events for physical input or [live account checks #32](https://github.com/magimetal/magi-code-blood/issues/32).

@@ -79,3 +79,15 @@ test "ordinal is local to each occurrence; unfinished activity stays unknown" {
     assert s.calls.len() == 3 && s.calls[0].steps[0].status == .Completed
     assert s.calls[1].steps[0].status == .Failed && s.calls[2].steps[0].status == .Unknown
 }
+
+test "Workspace editing does not authorize commands, external files or protected storage" {
+    let c = Controls {}
+    assert c.rule(.Modify).0 == .Ask && c.rule(.Create).0 == .Ask
+    for key in accesses() { c.workspace.set_rule(key, preset("workspace", key)) }
+    for key in [Access.Read, Access.Modify, Access.Create] { assert c.rule(key).0 == .Allow }
+    for key in [Access.ExternalRead, Access.ExternalWrite, Access.Sensitive] { assert c.rule(key).0 == .Deny }
+    assert c.rule(.Shell) == (Rule.Ask, Scope.Workspace)
+    c.session.set_rule(.Modify, .Ask)
+    assert c.rule(.Modify) == (Rule.Ask, Scope.Session)
+    assert c.execution().1 == .Default
+}

@@ -154,7 +154,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {
-            d.stage.control(engine, action, id)
+            d.stage.click(engine, action, id)
             cmds.focus(ui.key("root"))
         }
         .SettingsAction { save } => {
