@@ -148,7 +148,25 @@ class HTTPS(unittest.TestCase):
                 pass
 
             def do_POST(self):
-                payload = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                length = int(self.headers.get('Content-Length', 0))
+                if getattr(owner, 'hold_upload', False):
+                    owner.hold_upload = False
+                    if self.rfile.read(1):
+                        owner.ready.set()
+                    if owner.release.wait(4):
+                        received = 1
+                        try:
+                            while received < length:
+                                chunk = self.rfile.read1(16384)
+                                if not chunk:
+                                    break
+                                received += len(chunk)
+                        except (ConnectionResetError, ssl.SSLEOFError):
+                            pass  # cancellation may truncate a TLS record
+                        owner.partial_upload = (received, length)
+                        owner.disconnected.set()
+                    return
+                payload = self.rfile.read(length)
                 owner.requests.append((self.path.split('?')[0], payload, self.headers))
                 status, body = replies.pop(0) if replies else (400, 'unexpected')
                 if body == 'pause' or isinstance(body, tuple):
@@ -1272,6 +1290,25 @@ class HTTPS(unittest.TestCase):
         self.serve([], 'handshake')
         self.case.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
         self.assertTrue(self.disconnected.wait(1))
+
+    def test_upload_stop(self):
+        self.hold_upload = True
+        self.serve([(200, FINAL)])
+        with self.child('web-stop-upload') as p:
+            self.assertTrue(self.ready.wait(3))
+            start = time.monotonic()
+            out, err = p.communicate(b'stop\n', timeout=2)
+            self.clean((out+err).decode())
+            self.assertEqual(p.returncode, 0)
+            self.assertTrue(err.strip() == b'Stopped.')
+            print('upload stop to exit ms', round(1000*(time.monotonic()-start)))
+        self.release.set()
+        self.assertTrue(self.disconnected.wait(2))
+        received, requested = self.partial_upload
+        self.assertLess(received, requested)
+        self.assertEqual(self.requests, [])
+        self.web('delta')
+        self.assertEqual(self.paths(), ['/reply'])
 
     def test_headers_stop(self):
         self.serve([(200,'headers'),(200,FINAL)])
