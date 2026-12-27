@@ -255,6 +255,18 @@ pub fn Stage.choose(mut s: Stage, engine: Engine) {
 
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bool = false) -> Next {
+    if s.scene.sharing is .Some(choice) && s.review.is_none() && s.scene.picking == .Nothing {
+        if code == ui.tokens.KEY_ESCAPE {
+            s.scene.sharing = .None
+            s.scene.state.receive(.Problem { text: "History stays local. Nothing sent." })
+            return .Stay
+        }
+        if code == 'y' && (mods & ui.tokens.MOD_CTRL) != 0 && !repeat {
+            engine.send(choice)
+            s.scene.sharing = .None
+            return .Stay
+        }
+    }
     if s.review.is_none() && s.scene.changes.open {
         let action: Control = match code {
             ui.tokens.KEY_ESCAPE => .Close
@@ -291,6 +303,11 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         return .Stay
     }
     if s.review.is_some() {
+        if code == 'l' && (mods & ui.tokens.MOD_CTRL) != 0 && s.armed && !repeat {
+            s.armed = false
+            engine.send(.SignOut)
+            return .Stay
+        }
         let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
         let action: Control = match code {
             ui.tokens.KEY_ESCAPE => .Deny
@@ -348,6 +365,9 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         }
         if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
         return .Stay
+    }
+    if ctrl && code == 'p' && !repeat && !s.scene.state.running && s.scene.waiting == 0 {
+        return s.scene.submit("/continue", engine)
     }
     if ctrl && code == 's' {
         s.scene.confirm_directory(engine)

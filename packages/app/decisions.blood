@@ -21,12 +21,34 @@ priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.co
     same_authority(settings, actual, c)
 }
 
-priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+// Never wait for a credential writer while holding Gate. Recheck cancellation
+// under the gate so a prior Stop, switch or shutdown keeps its reason.
+priv fn check_login(gate: std.sync.Shared<std.sync.Mutex<Gate>>, client: codex.Client, owner: Option<codex.Identity>, cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if owner is .Some(pin) {
+        match (try client.confirm(pin, cancel)) {
+            .Ok(_) => return true
+            .Err(.Cancelled) => return false
+            .Err(_) => {}
+        }
+    }
+    gate.with_mutex { mut g =>
+        if !g.source.is_cancelled() && !cancel.is_cancelled() {
+            g.interrupted = .AccountChanged
+            g.grants.clear()
+            g.source.cancel()
+        }
+    }
+    false
+}
+
+priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str, owner: Option<codex.Identity>): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     fn compared() { Observer.mark(.Diff, 0) }
     fn interruption() -> Option<magi.core.Status> {
         // Recheck the gate after the filesystem read. A local revoke or switch
         // during validation takes precedence over a conflicting settings file.
-        let current = authority_current(setup, cwd, settings, controls)
+        let source = gate.with_mutex { mut g => g.source.share() }
+        defer std.tasks.CancelSource.close(move source)
+        let current = authority_current(setup, cwd, settings, controls) && check_login(gate, setup.client, owner, source.token())
         gate.with_mutex { mut g =>
             if g.destinations != 0 || g.closing || g.source.is_cancelled() { return .Some(g.interrupted) }
             if current { .None } else { .Some(.Invalidated) }
@@ -34,6 +56,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
     }
 
     fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken, mut committed: Option<u64>) -> magi.core.Decision {
+        if !check_login(gate, setup.client, owner, cancel) { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
         let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
             if g.destinations != 0 { g.source.cancel() }
@@ -55,12 +78,14 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
             if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
             let left = magi.core.wait_slice(until, std.sys.Clock.now(), 40_000_000)
             if left == 0 { return .Interrupted { status: .TimedOut } }
+            if !check_login(gate, setup.client, owner, cancel) { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
                 if choice == .Remember && !grantable { return .Deny }
                 if choice != .Deny { Observer.mark(.Approved, id) }
                 if choice == .Remember {
                     if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
+                    if !check_login(gate, setup.client, owner, cancel) { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
                     let result: Result<(u64, Vec<str>), magi.core.Status> = gate.with_mutex { mut g =>
                         if g.destinations != 0 || g.closing || g.source.is_cancelled() || cancel.is_cancelled() { return .Err(g.interrupted) }
                         if g.awaiting != id || g.answer != .Some(.Remember) { return .Err(.Invalidated) }

@@ -13,7 +13,7 @@ pub enum TurnEnd {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown, Switched, Invalidated, Disconnected, Restricted, Unavailable, StartupFailed }
+pub enum Status { Requested, Completed, Failed, Denied, Refused, Cancelled, TimedOut, Unknown, Switched, Invalidated, AccountChanged, Disconnected, Restricted, Unavailable, StartupFailed }
 
 pub fn Status.label(s: Status) -> str {
     match s {
@@ -26,6 +26,7 @@ pub fn Status.label(s: Status) -> str {
         .TimedOut => "Timed out"
         .Unknown => "Unknown"
         .Switched => "Session change"
+        .AccountChanged => "Sign-in changed"
         .Invalidated => "Permission invalidated"
         .Disconnected => "Interface disconnected"
         .Restricted => "Isolation restriction"
@@ -120,7 +121,7 @@ pub enum Signal {
     Recover { session: str, turn: u64, prompt: str },
     Unsaved { text: str },
     /// `url` is the page to open while a sign-in waits, or empty.
-    Account { signed_in: bool, url: str },
+    Account { signed_in: bool, url: str, generation: u64 = 0 },
     Sessions { list: Vec<Saved> },
     /// The models that the provider offers.
     Models { list: Vec<Offer> },

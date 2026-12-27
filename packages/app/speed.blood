@@ -13,16 +13,23 @@ fn Engine.sync_login(e: Engine, client: codex.Client, reset: bool, out: std.sync
     let owner = client.identity()
     let changed = e.gate.with_mutex { mut g =>
         if !reset && g.catalog.owner == owner { return false }
+        g.generation += 1
+        g.grants.clear()
         g.catalog = Catalog { owner: owner.clone(), revision: g.catalog.revision + 1 }
         true
     }
-    if changed { tell(out, .Models { list: [] }) }
+    if changed {
+        tell(out, .Models { list: [] })
+        tell(out, .Grants { list: [] })
+        e.report_account(client, out)
+    }
     changed
 }
 
 fn Engine.selection(e: Engine, settings: Settings) -> Choice {
     e.gate.with_mutex { mut g =>
         let selected = Choice { model: settings.model.clone(), effort: settings.effort.clone(), owner: g.catalog.owner.clone() }
+        selected.revision = g.generation
         if settings.speed != .Standard {
             selected.revision = g.catalog.revision
             if selected.owner is .Some(owner) && owner.bound() {

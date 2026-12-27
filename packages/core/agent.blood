@@ -118,8 +118,15 @@ pub fn run_turn(
 pub fn run_metered(mut history: Vec<Event>, mut pending: Vec<Event>, prompt: str, cancel: std.tasks.CancelToken,
     out: std.sync.Sink<Signal>, mut meter: Meter,
 ) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
+    run_guarded(mut history, mut pending, prompt, cancel, out, mut meter, { end => end.clone() })?
+}
+
+/// Resolve the reason for a cooperative cancellation before recording the end.
+pub fn run_guarded(mut history: Vec<Event>, mut pending: Vec<Event>, prompt: str, cancel: std.tasks.CancelToken,
+    out: std.sync.Sink<Signal>, mut meter: Meter, finish: |TurnEnd| -> TurnEnd,
+) -> TurnEnd needs { Model, Tools, Journal, std.tasks.Tasks, std.sys.Clock } fails { SaveError } {
     if !pending.is_empty() { fail SaveError { message: "Save pending events first." } }
-    let end = steps(mut history, mut pending, prompt, cancel, out, mut meter)?
+    let end = finish(steps(mut history, mut pending, prompt, cancel, out, mut meter)?)
     if meter.expired(std.sys.Clock.now()) { end = .Failed { message: meter.reason.clone() } }
     if end != .Done {
         for event in move missing(history, .Some("Not started.")) { record(mut history, mut pending, move event, out)? }
@@ -182,6 +189,7 @@ priv fn steps(
                 called.insert(id.clone(), true)
             }
         }
+        if cancel.is_cancelled() { return .Cancelled }
         let first = history.len()
         let reply_error: Option<SaveError> = .None
         for event in move events {

@@ -110,7 +110,7 @@ test "header and turn start failures reject both sends, not newer typing or next
                 for _ in 0..2 {
                     let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
                     let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
-                    Desk.execute(mut desk, text, mut meter, source.token(), out)
+                    Desk.execute(mut desk, engine, text, mut meter, source.token(), out)
                 }
             }
             Desk.change(mut desk, setup, .New, 1, out)
@@ -167,7 +167,7 @@ test "recovery commands preserve typing while acknowledgement waits" {
             let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
             provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(true) } {
                 let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
-                Desk.execute(mut desk, text, mut meter, source.token(), out)
+                Desk.execute(mut desk, engine, text, mut meter, source.token(), out)
             }
             while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
             stage.write(command)
@@ -187,4 +187,18 @@ test "recovery commands preserve typing while acknowledgement waits" {
             else { assert !std.sys.Fs.exists(path)? }
         }
     }
+}
+
+test "a delayed account signal cannot rebind a draft or history choice" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 0)
+    stage.hear(.Signal { signal: .Account { signed_in: true, url: "", generation: 2 } })
+    engine.gate.with_mutex { mut g => g.generation = 3 }
+    let _ = stage.scene.submit("one", engine)
+    assert engine.commands.try_recv() is .Ok(.Send { generation: 2, .. })
+    let _ = stage.scene.submit("/continue", engine)
+    stage.hear(.Signal { signal: .Account { signed_in: true, url: "", generation: 3 } })
+    let _ = stage.press(engine, 'y', ui.tokens.MOD_CTRL)
+    assert engine.commands.try_recv() is .Ok(.Continue { generation: 2, .. })
 }

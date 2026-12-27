@@ -17,6 +17,9 @@ priv struct Gate {
     /// `Stop` came before the work that it was meant for.
     priv stop_next: bool = false
     priv active: Option<Work> = .None
+    // Worker-owned login generation, independent of catalog revisions. Logout
+    // invalidates the queue synchronously, even if removal later fails.
+    priv generation: u64 = 1
     priv catalog: Catalog = Catalog {}
     priv awaiting: u64 = 0
     /// Count every requested destination until the worker reaches it, even if it fails.
@@ -71,6 +74,16 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.awaiting != 0 { g.source.cancel() }
         }
     }
+    if command is .SignOut {
+        e.gate.with_mutex { mut g =>
+            g.generation += 1
+            g.grants.clear()
+            if g.active.is_some() && !g.source.is_cancelled() {
+                g.interrupted = .AccountChanged
+                g.source.cancel()
+            }
+        }
+    }
     if command is .Stop {
         e.gate.with_mutex { mut g =>
             g.source.cancel()
@@ -85,10 +98,14 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
         }
     }
-    if command is .Compact { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    if command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
-    let _ = e.commands.send(command.clone())
+    let queued = match command {
+        .Send { text, generation: 0 } => Command.Send { text: text.clone(), generation: e.generation() }
+        _ => command.clone()
+    }
+    let _ = e.commands.send(move queued)
 }
 
 /// Reserve idle work now, not when a queued command eventually reaches the worker.
@@ -208,6 +225,8 @@ priv struct Desk {
     priv cwd: str
     /// The first event is on disk. An unused session leaves no file.
     priv saved: bool
+    /// Never saved: a loaded transcript has no proven recipient.
+    priv authorized: u64 = 0
     /// Stage holds rejected prompts under this ID. Make it selectable before leaving.
     priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
@@ -265,12 +284,30 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
     let _ = out.send(signal.clone())
 }
 
-priv fn report_account(client: codex.Client, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+priv fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
+
+fn Engine.report_account(e: Engine, client: codex.Client, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let status = client.sign_in_state()
-    tell(out, .Account { signed_in: status is .Ready, url: "" })
+    tell(out, .Account { signed_in: status is .Ready, url: "", generation: e.generation() })
+    if status is .Unavailable {
+        tell(out, .Problem { text: "Cannot read sign-in storage. Check permissions or use /login." })
+    }
     if status is .Pending {
         tell(out, .Problem { text: "Refresh not confirmed. If no refresh is running, sign in again with /login." })
     }
+}
+
+priv const SHARE: str = "History is local. /continue allows prior messages and tool output to be shared on your next send. /new starts fresh. Otherwise stay local."
+
+priv fn Engine.admission(e: Engine, client: codex.Client, generation: u64, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { codex.Failure } {
+    let owner = e.gate.with_mutex { mut g => g.catalog.owner.clone() }
+    if generation != e.generation() { fail codex.Failure.AccountChanged }
+    let .Some(pin) = owner else {
+        if client.sign_in_state() is .Unavailable { fail codex.Failure.Store { message: "cannot read sign-in" } }
+        fail codex.Failure.SignedOut
+    }
+    client.confirm(pin, cancel)?
+    if generation != e.generation() { fail codex.Failure.AccountChanged }
 }
 
 /// Composition boundary for the single scoped worker shared by both UI loops.
@@ -304,8 +341,15 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     }
 }
 
+priv fn prepare_home(setup: Setup) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(setup.home) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    if (try std.sys.Fs.create_dir_mode(setup.home, 0o700)) is .Err(e) && !(e.kind is .Exists) { fail e }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+}
+
 priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, counter: Counter) -> bool needs { Machine } {
-    if (try std.sys.Fs.make_dir_all(setup.sessions())) is .Err(_) {
+    if (try prepare_home(setup)) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
     let settings = checked_settings(setup) catch { std.sys.IoError { .. } => {
@@ -323,7 +367,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
-    report_account(setup.client, out)
+    e.report_account(setup.client, out)
     if !setup.client.allow_loopback {
         let notice = codex.live_notice()
         if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
@@ -341,12 +385,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Err(.Timeout) => Command.Preview { epoch: 0 }
         }
         if e.gate.with_mutex({ mut g => g.closing }) {
-            if command is .Send { text } { tell(out, .Rejected { prompt: text.clone() }) }
+            if command is .Send { text, .. } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
         }
         if e.sync_login(setup.client, false, out) {
             e.speed_status(e.selection(settings), settings.speed, out)
-            report_account(setup.client, out)
         }
         // Check retained local material off the render thread, including while idle.
         if monitor { Observer.mark(.Poll, 0) }
@@ -382,7 +425,21 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 tell(out, .Problem { text: message })
                 watching = .None
             }
-            .Send { text } => {
+            .Continue { session, generation } => {
+                let .Some(source) = e.begin() else { continue }
+                defer std.tasks.CancelSource.close(move source)
+                let text = if session != desk.id || desk.history.len() < 2 || !desk.pending.is_empty() {
+                    "No matching saved history. Review the current session."
+                } else if (try e.admission(setup.client, generation, source.token())) is .Err(failure) {
+                    failure.text()
+                } else {
+                    desk.authorized = generation
+                    "History sharing enabled for this session and sign-in. Nothing sent."
+                }
+                e.rest()
+                tell(out, .Problem { text })
+            }
+            .Send { text, generation } => {
                 let .Some(source) = e.begin() else {
                     if !desk.saved { desk.needs_listing = true }
                     tell(out, .Rejected { prompt: text.clone() })
@@ -436,15 +493,32 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: message })
                     continue
                 }
-                e.turn(setup, e.selection(settings), settings, controls, counter, mut desk, text, source.token(), out)
-                if e.sync_login(setup.client, false, out) { e.speed_status(e.selection(settings), settings.speed, out) }
+                let route = e.selection(settings)
+                let reason = match (try e.admission(setup.client, generation, source.token())) {
+                    .Err(.AccountChanged) => "Sign-in changed. $SHARE"
+                    .Err(failure) => failure.text()
+                    .Ok(_) if desk.history.len() > 1 && desk.authorized != generation => SHARE.clone()
+                    .Ok(_) => ""
+                }
+                if !reason.is_empty() {
+                    if !desk.saved { desk.needs_listing = true }
+                    e.rest()
+                    tell(out, .Rejected { prompt: text.clone() })
+                    tell(out, .Problem { text: "$reason Prompt stayed here. Use /restore to review or /new to start fresh." })
+                    continue
+                }
+                desk.authorized = generation
+                e.turn(setup, route, settings, controls, counter, mut desk, text, source.token(), out)
+                if e.sync_login(setup.client, false, out) {
+                    e.speed_status(e.selection(settings), settings.speed, out)
+                    tell(out, .Problem { text: SHARE.clone() })
+                } else { e.report_account(setup.client, out) }
                 monitor = authority_current(setup, desk.cwd, settings, controls)
                 if !monitor {
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
                 }
                 e.rest()
-                report_account(setup.client, out)
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
             .Stop | .Decide { .. } => {}
@@ -489,6 +563,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                 }
                 let changed = desk.change(setup, command, serial, out)
+                if changed && command is .Open { .. } && desk.history.len() > 1 {
+                    tell(out, .Problem { text: SHARE.clone() })
+                }
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
                     if (try checked_settings(setup)) is .Ok(latest) {
                         if latest != settings {
@@ -520,19 +597,15 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .SignIn => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let _ = e.sync_login(setup.client, true, out)
-                e.speed_status(e.selection(settings), settings.speed, out)
                 sign_in(setup, source.token(), out)
-                let _ = e.sync_login(setup.client, false, out)
+                if !e.sync_login(setup.client, false, out) { e.report_account(setup.client, out) }
                 e.speed_status(e.selection(settings), settings.speed, out)
-                report_account(setup.client, out)
                 e.rest()
             }
             .SignOut => {
                 if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
                 let _ = e.sync_login(setup.client, true, out)
                 e.speed_status(e.selection(settings), settings.speed, out)
-                report_account(setup.client, out)
             }
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
@@ -652,7 +725,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     accepted
 }
 
-fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock } {
+fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock } {
     if !d.pending.is_empty() { tell(out, .Rejected { prompt: text.clone() }); return }
     let start = d.history.len()
     let result = try {
@@ -660,7 +733,12 @@ fn Desk.execute(mut d: Desk, text: str, mut meter: magi.core.Meter, cancel: std.
             magi.core.Journal.append(d.history[0])?
             d.saved = true
         }
-        magi.core.run_metered(mut d.history, mut d.pending, text, cancel, out, mut meter)?
+        magi.core.run_guarded(mut d.history, mut d.pending, text, cancel, out, mut meter, { end =>
+            if end == .Cancelled && engine.gate.with_mutex({ mut g => g.interrupted == .AccountChanged }) {
+                return .Failed { message: "Signed-in account changed. Work stopped. Check completed effects before continuing." }
+            }
+            end.clone()
+        })?
     }
     if result is .Err(error) {
         if d.history.len() == start { tell(out, .Rejected { prompt: text.clone() }) }
@@ -686,6 +764,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 let left = magi.core.wait_slice(deadline, std.sys.Clock.now(), 200_000_000)
                 if finished.token().wait_timeout(left) { break }
                 if magi.core.due(deadline, std.sys.Clock.now()) { cancel.cancel(); break }
+                if cancel.is_cancelled() || !check_login(e.gate, setup.client, choice.owner, finished.token()) { break }
                 if !authority_current(setup, cwd, settings, controls) {
                     e.gate.with_mutex { mut g =>
                         if !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
@@ -699,11 +778,11 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {
             magi.core.Journal.File(path)
-            Decisions(e.gate, out, setup, settings, controls, desk.cwd)
+            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
             Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings, controls), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
         } {
-            desk.execute(text, mut meter, cancel, out)
+            desk.execute(e, text, mut meter, cancel, out)
         }
         finished.cancel()
         std.tasks.Task.join_ok(move timer)
@@ -712,8 +791,9 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
 
 /// Asks the server for its models. After a failure the old list stays.
 fn Engine.ask_offers(e: Engine, setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { codex.Failure } {
-    defer report_account(setup.client, out)
+    defer e.report_account(setup.client, out)
     let pin = e.gate.with_mutex { mut g => g.catalog.owner.clone() }
+    if pin.is_none() { fail codex.Failure.SignedOut }
     let models = setup.client.models(cancel, pin)?
     let owner = setup.client.identity()
     if cancel.is_cancelled() { fail codex.Failure.Cancelled }
@@ -817,7 +897,7 @@ test "compact stop and workspace switch invalidate pending publication" {
         }
         let desk = Desk { history, id: "test", cwd: "/repo", saved: true }
         let controls = magi.core.Controls {}
-        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls)
+        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls, engine.selection(Settings {}).route_key())
         let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move ch)
         let out = ch.sink()

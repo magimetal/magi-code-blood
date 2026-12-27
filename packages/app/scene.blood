@@ -16,6 +16,8 @@ pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills, Context }
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
     pub state: magi.core.State
+    priv sharing: Option<Command> = .None
+    priv generation: u64 = 1
     priv revision: u64 = 0
     priv compact: bool = false
     priv ticket: str = ""
@@ -69,6 +71,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
+                .Account { generation, .. } if generation != 0 => s.generation = generation
                 .Speed { label, detail } => {
                     s.speed = label.clone()
                     s.speed_detail = detail.clone()
@@ -103,6 +106,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 .Destination { serial, error, storage_only, .. } => {
                     if serial <= s.acknowledged || serial > s.requested { return }
                     s.acknowledged = serial
+                    s.sharing = .None
                     // Saving the old desk cannot confirm a failed switch.
                     if !storage_only { s.confirm = !error.is_empty() }
                     if error.is_empty() {
@@ -118,6 +122,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 }
                 .Fact { event: .Returned { ok: false, .. } } => s.pool.gush()
                 .Switched { .. } => {
+                    s.sharing = .None
                     s.warmth = 1.0
                     s.back = 0
                     s.book.reset()
@@ -171,7 +176,14 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
     s.held = false
     if line.trim().is_empty() { return .Stay }
     s.back = 0
+    s.sharing = .None
     match read_entry(line) {
+        .Continue => {
+            if s.requested == s.acknowledged && !s.confirm && !s.unsaved {
+                s.sharing = .Some(.Continue { session: s.state.id.clone(), generation: s.generation })
+                s.state.receive(.Problem { text: "Share prior messages and tool output with this sign-in on future sends? Ctrl-Y to continue, Esc to cancel, /new for a fresh session." })
+            }
+        }
         .SpeedStatus => s.state.receive(.Problem { text: s.speed_detail.clone() })
         .Run { command } => {
             if command is .Speed { .. } {
@@ -180,13 +192,15 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
                 }
                 return .Stay
             }
-            if command is .Send { .. } {
+            if command is .Send { text, .. } {
                 if s.requested != s.acknowledged || s.unsaved || s.confirm {
                     s.held = true
                     s.state.receive(.Problem { text: "Draft kept. ${s.whisper()}" })
                     return .Stay
                 }
                 s.waiting += 1
+                engine.send(.Send { text: text.clone(), generation: s.generation })
+                return .Stay
             }
             if (command is .Abandon || command is .Save) && !s.unsaved {
                 s.state.receive(.Problem { text: "No unsaved work." })
