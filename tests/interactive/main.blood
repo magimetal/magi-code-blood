@@ -87,6 +87,10 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if status.contains("Ultrafast ") { row.push(" speed:ultra") }
     if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
     if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.contains("Share prior messages") { row.push(" share:ask") }
+        if text.contains("History stays local") { row.push(" share:cancel") }
+        if text.contains("History sharing enabled") { row.push(" share:yes") }
+        if text.contains("Prompt stayed here") { row.push(" share:held") }
         if text.contains("Speed can change when idle") { row.push(" speed:busy") }
         if text.contains("Request: ultrafast") { row.push(" speed:status") }
         if text.contains("Using Standard") { row.push(" speed:fallback") }

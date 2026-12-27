@@ -446,6 +446,7 @@ class Integrity(unittest.TestCase):
             check(a, action, expected)
         check(a, 'open A', 'ok')
         check(a, 'set session 7 100', 'ok')
+        check(a, 'continue', 'History sharing')
         check(a, 'send', 'review write')
         check(a, 'wait', 'Budget: Approval ms')
         check(a, 'set session 7 5000', 'ok')
@@ -458,11 +459,13 @@ class Integrity(unittest.TestCase):
         a.stdin.close()
         self.assertEqual(a.wait(timeout=3), 0)
         check(b, 'open A', 'ok')
+        check(b, 'continue', 'History sharing')
         check(b, 'send', 'review write')
         b.stdin.close()
         self.assertEqual(b.wait(timeout=3), 0)
         c = self.actor()
         check(c, 'open A', 'ok')
+        check(c, 'continue', 'History sharing')
         check(c, 'offline', 'offline')
         self.until(lambda: file.read_text().count('TurnEnded') == 8)
         c.stdin.close()
@@ -606,6 +609,7 @@ class Integrity(unittest.TestCase):
         self.assertIn('Completed', check(a, 'diff', 'local'))
         check(a, 'closediff', 'local')
         check(a, 'open A', 'ok')
+        check(a, 'continue', 'History sharing')
         check(a, 'send', 'review edit')
         check(a, 'allow', 'done')
         self.assertEqual(src.read_text(), 'end')
@@ -1110,6 +1114,7 @@ class Integrity(unittest.TestCase):
         check(a, 'open B', 'ok')
         check(a, 'open A', 'ok')
         self.assertEqual(self.events(journal), saved)
+        check(a, 'continue', 'History sharing')
         check(a, 'send', 'done')
         self.counts(2)
         self.assertEqual(list(project.glob('committed-*')), [marker])
@@ -1202,6 +1207,7 @@ class Integrity(unittest.TestCase):
             a = self.actor()
         if action in ('open B','close'):
             check(a, 'open A', 'ok supervised uncapped Isolated supervised')
+            check(a, 'continue', 'History sharing')
         check(a, 'send', 'review write')
         check(a, 'allow', 'done')
         self.assertEqual((project/'ok').read_text(), 'ok')
@@ -1265,6 +1271,7 @@ class Integrity(unittest.TestCase):
         check(b, 'send', 'Budget: File mutations limit 1')
         self.assertFalse((self.root/'two').exists())
         check(b, 'open B', 'ok readonly 3')
+        check(b, 'continue', 'History sharing')
         check(b, 'send', 'done')
         self.assertFalse((other/'one').exists())
         check(b, 'set workspace reset', 'ok supervised 3')
@@ -1573,6 +1580,7 @@ class Integrity(unittest.TestCase):
         self.assertEqual(a.wait(timeout=3), 0)
         b = self.actor('ok custom')
         check(b, 'open A', 'ok custom')
+        check(b, 'continue', 'History sharing')
         check(b, 'send', 'review read')
         check(b, 'deny', 'done')
         self.counts(6)
@@ -1699,6 +1707,7 @@ class Integrity(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertIn('Completed' if known else 'Completion unknown', result['output'])
         self.assertIn('script', result['output'].lower())
+        self.check_actor(second, 'continue', 'History sharing')
         self.check_actor(second, 'send', 'done')
         self.counts(2)
         output, = [r for r in self.requests[-1][1]['input'] if r.get('type') == 'function_call_output']
@@ -1738,6 +1747,7 @@ class Integrity(unittest.TestCase):
             self.assertNotIn('ToolOutcome', str(events))
             self.assertIn('Completion unknown', str(events))
             self.counts(1)
+            self.check_actor(b, 'continue', 'History sharing')
             self.check_actor(b, 'send', 'done')
             self.counts(2)
             def exited():
@@ -2192,6 +2202,7 @@ open('late', 'x').close()
         if action == 'close':
             a = self.actor()
             check(a, 'open A', 'ok')
+            check(a, 'continue', 'History sharing')
         check(a, 'send', 'done')
         self.counts(2)
 
@@ -2425,6 +2436,29 @@ open('late', 'x').close()
         self.run_fixture('reply')
         self.counts(2, 1)
         self.assertEqual('final' in str(self.events()), success)
+
+    def test_refresh_plain_fence(self):
+        self.serve([(400, 'refused')])
+        store = self.root/'auth.json'
+        store.write_text(json.dumps(dict(json.loads(store.read_text()), expires_at_ms=1)))
+        before = store.read_bytes()
+        lock = Path(str(store)+'.lock')
+        lock.touch(mode=0o600)
+        mode = self.root.stat().st_mode & 0o777
+        self.root.chmod(0o500)
+        try:
+            result = subprocess.run([EXE, 'web-models'], cwd=self.root, env=self.env,
+                                    capture_output=True, timeout=5)
+        finally:
+            self.root.chmod(mode)
+        self.assertTrue(result.returncode == 0 and b'storage' in result.stderr)
+        self.assertTrue(store.read_bytes() == before)
+        self.counts(0)
+        for _ in range(2):
+            result = subprocess.run([EXE, 'web-models'], cwd=self.root, env=self.env,
+                                    capture_output=True, timeout=5)
+            self.assertTrue(result.returncode == 0 and b'sign in again' in result.stderr)
+        self.counts(0, 1)
 
     def test_refresh(self):
         self.refresh(True)

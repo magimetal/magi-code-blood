@@ -141,8 +141,10 @@ class Capture(http.server.BaseHTTPRequestHandler):
             require(parse_qs(body.decode()).get('refresh_token') == [server.canary], 'refresh identity')
             require('Authorization' not in self.headers, 'bearer on refresh')
         else:
-            require(self.headers.get('Authorization') == 'Bearer '+HTTPS['JWT'], 'unexpected bearer')
-            require(self.headers.get('chatgpt-account-id') == 'synthetic-account', 'unexpected account')
+            require(self.headers.get('Authorization') == 'Bearer '+server.bearer, 'unexpected bearer')
+            require(self.headers.get('chatgpt-account-id') == server.account, 'unexpected account')
+            if request == REPLY and server.account != 'synthetic-account':
+                require(self.headers.get_all('x-codex-routing-hint') == ['model=gpt-6.3-astra'], 'fallback hint')
         server.seen.append((request, body))
         require(server.replies, 'extra request')
         route, data = server.replies.pop(0)
@@ -521,6 +523,7 @@ def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
     server.seen = []
+    server.account, server.bearer = 'synthetic-account', HTTPS['JWT']
     server.streaming = threading.Event()
     server.stopped = threading.Event()
     server.canary = os.urandom(24).hex()
@@ -538,6 +541,8 @@ def journey(root, server, trap, mode, case, duration=0):
             replies.append((REPLY, F['stream'](measured)))
         if case != 'combined-restart':
             replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
+    if case == 'combined':
+        replies += [(MODELS, json.dumps(dict(models=[offer('gpt-6.3-astra', ['fast'])]))), (REPLY, F['FINAL'])]
     if case == 'redirect':
         replies[1] = (MODELS, 'redirect')
     if case == 'run':
@@ -696,6 +701,28 @@ def journey(root, server, trap, mode, case, duration=0):
                     require(body['model'] == 'gpt-6.3-astra' and body['reasoning']['effort'] == 'high'
                             and body['service_tier'] == 'ultrafast' and body['input'][-1]['content'][0]['text'] == last,
                             'wrong queued speed dispatch')
+                # Synthetic replacement after a normal renewal. No account lookup
+                # on the input thread: the first stale prompt must come back.
+                server.account, server.bearer = os.urandom(12).hex(), os.urandom(16).hex()
+                replacement = dict(json.loads(store.read_text()), account_id=server.account,
+                                   login_id=os.urandom(12).hex(), access=server.bearer)
+                staging = store.with_suffix('.new')
+                staging.write_text(json.dumps(replacement))
+                staging.replace(store)
+                key('never-share', b'share:held')
+                key('/continue ', b'share:ask')
+                wait('cancel history', lambda: b'share:cancel' in buf, esc)
+                key('/continue ', b'share:ask')
+                wait('share history', lambda: b'share:yes' in buf, bytes([25]))
+                require(len(server.seen) == 5, 'choice sent work')
+                wait('deliberate continuation', lambda: len(server.seen) == 7 and b'speed:unsupported' in buf
+                     and b'running:false' in buf, b'after-switch'+enter)
+                projected = server.seen[-1][1]
+                require(b'never-share' not in projected and projected.count(b'after-switch') == 1
+                        and b'sample' in projected and b'healthy' in projected
+                        and 'service_tier' not in json.loads(projected), 'shared history or fallback')
+                journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+                require(b'never-share' not in journal.read_bytes(), 'rejected prompt persisted')
             saved = json.loads(settings.read_text())
             want = 'Ultrafast' if case == 'combined' else 'Standard'
             require((saved['model'], saved['effort'], saved['speed']) == ('gpt-6.3-astra', 'high', want), 'combined persistence')
@@ -794,6 +821,8 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
             wait('recovery rows', lambda: b'known:true unknown:true hint:true missing:true' in buf, b'\r')
             require(len(server.seen) == 2, 'recovery requested model work')
+            wait('history choice', lambda: b'share:ask' in buf, b'/continue \r')
+            wait('allow history', lambda: b'share:yes' in buf, bytes([25]))
             wait('explicit new turn', lambda: len(server.seen) == 3, b'continue\r')
             require(b'.magi-recover-' not in server.seen[-1][1], 'local hint escaped')
             sent = json.loads(server.seen[-1][1])['input']
@@ -828,6 +857,10 @@ def journey(root, server, trap, mode, case, duration=0):
                 require(len(server.seen) == 3, 'switch submitted draft')
                 if i != 4:
                     wait('clear draft', lambda: b'pick:none bytes:0' in buf, b'\x03')
+            wait('history with draft', lambda: b'share:ask' in buf, bytes([16]))
+            wait('cancel with draft', lambda: b'share:cancel' in buf and b'cursor:6 ' in buf, bytes([27]))
+            wait('offer again', lambda: b'share:ask' in buf, bytes([16]))
+            wait('share with draft', lambda: b'share:yes' in buf and b'cursor:6 ' in buf, bytes([25]))
             wait('submit restored', lambda: len(server.seen) == 4, b'\r')
             require(all(server.seen[3][1].count(value) == 1 for value in (b'from-A', b'from-B')), 'wrong history')
         elif case == 'idle':

@@ -12,6 +12,8 @@ import runpy
 import socket
 import ssl
 import subprocess
+import signal
+import sys
 import tempfile
 import threading
 import time
@@ -161,7 +163,10 @@ class HTTPS(unittest.TestCase):
                     return
                 payload = self.rfile.read(length)
                 owner.requests.append((self.path.split('?')[0], payload, self.headers))
-                status, body = replies.pop(0) if replies else (400, 'unexpected')
+                if isinstance(replies, dict):
+                    status, body = replies.pop(self.path.split('?')[0], (400, 'unexpected'))
+                else:
+                    status, body = replies.pop(0) if replies else (400, 'unexpected')
                 if body == 'pause' or isinstance(body, tuple):
                     owner.ready.set()
                     if not owner.release.wait(8):
@@ -661,6 +666,7 @@ class HTTPS(unittest.TestCase):
         check(actor, 'preview', 'Wire:')
         check(actor, 'apply', 'Context reduced')
         cost = check(actor, 'draft go', 'cost')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         body, = self.speed_wire(['swift_v2'], 'gpt-5.5')
         self.assertIn(str(len(body)), cost)
@@ -677,6 +683,7 @@ class HTTPS(unittest.TestCase):
         self.finish_actor(actor)
         actor = self.reopen()
         self.assertEqual(self.paths(), ['/models'])
+        self.case.check_actor(actor, 'continue', 'History sharing')
         self.case.check_actor(actor, 'send', 'done')
         self.assertEqual(self.paths(), ['/models']*2+['/reply']*2)
         first, second = self.speed_wire(['ultrafast']*2, 'gpt-5.5')
@@ -739,6 +746,9 @@ class HTTPS(unittest.TestCase):
         self.release.set()
         check(actor, 'wait', 'Signed-in account changed')
         check(actor, 'settled', 'idle')
+        check(actor, 'send', 'rejected')
+        check(actor, 'continue', 'History sharing')
+        self.assertEqual(self.paths(), ['/models', '/reply'])
         check(actor, 'send', 'done')
         self.speed_wire(['ultrafast', None])
         journal, = (self.root/'state/sessions').glob('*.jsonl')
@@ -916,6 +926,28 @@ class HTTPS(unittest.TestCase):
         self.assertEqual((preserved, len(self.requests)), (True, 2))
         self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
 
+    def test_recovery_death_before_rename(self):
+        self.expire()
+        before = self.store.read_bytes()
+        self.serve([(200, TOKEN), (200, MODELS)])
+        # Limit only the disposable child. Its first regular-file write is
+        # the exclusive sibling. Die during that write, before rename.
+        child = ('import os,resource,signal,sys; '
+                 'resource.setrlimit(resource.RLIMIT_CORE,(0,0)); '
+                 'resource.setrlimit(resource.RLIMIT_FSIZE,(1,1)); '
+                 'signal.signal(signal.SIGXFSZ,signal.SIG_DFL); '
+                 'os.execv(sys.argv[1],sys.argv[1:])')
+        proc = subprocess.run([sys.executable, '-B', '-c', child, EXE, 'web-models'],
+                              cwd=self.root, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(proc.returncode, -signal.SIGXFSZ)
+        self.assertTrue(self.store.read_bytes() == before)
+        self.assertEqual(len(self.requests), 0)
+        abandoned, = self.root.glob('auth.json.*.tmp')
+        self.assertEqual(abandoned.stat().st_mode & 0o777, 0o600)
+        self.web('models')
+        self.assertTrue(abandoned.exists())
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
     def test_recovery_private_files(self):
         self.expire()
         # A crashed writer's name alone proves nothing. Even a sibling
@@ -960,6 +992,164 @@ class HTTPS(unittest.TestCase):
             self.assertTrue('success' in self.finish(winner))
         self.web('models')
         self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated', '/models-rotated'])
+
+    def queued_login(self, replacement):
+        self.speed_setup()
+        replies = [(200, ('pause', FINAL))]
+        if replacement:
+            replies.append((200, replacement))
+        self.serve(replies + [(200, FINAL)] * 2)
+        actor, check = self.case.actor(), self.case.check_actor
+        check(actor, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(3))
+        check(actor, 'enqueue-pair', 'queued')
+        self.web('paste' if replacement else 'out')
+        self.release.set()
+        check(actor, 'wait', '')
+        results = [check(actor, 'wait', '') for _ in range(2)]
+        journal, = (self.root/'state/sessions').glob('*.jsonl')
+        markers = (b'queued-one', b'queued-two', b'draft-only')
+        sent = sum(any(m in body for m in markers) for _, body, _ in self.requests)
+        saved = sum(m in journal.read_bytes() for m in markers)
+        self.assertEqual((sent, saved, results.count('rejected')), (0, 0, 2))
+        check(actor, 'check-pair', 'ordered')
+
+    def test_account_queue_replaced(self):
+        self.queued_login(self.other)
+
+    def test_account_queue_relogin(self):
+        self.queued_login(TOKEN)
+
+    def test_account_queue_removed(self):
+        self.queued_login(None)
+
+    def test_account_review_after_append(self):
+        self.speed_setup()
+        code = ("bash('printf x >> effects'); try { bash('printf y >> effects') } "
+                "catch (e) { bash('printf z >> effects') }")
+        call = fixture['stream'](fixture['call']('two', code), fixture['completed']())
+        self.serve([(200, call), (200, self.other), (200, FINAL)])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'send', 'review bash')
+        check(a, 'allow', 'review bash')
+        marker = self.root/'effects'
+        self.assertTrue(marker.read_bytes() == b'x')
+        self.web('paste')
+        check(a, 'allow', 'Signed-in account changed')
+        check(a, 'settled', 'idle')
+        self.assertEqual(self.paths(), ['/reply', '/token'])
+        journal, = (self.root/'state/sessions').glob('*.jsonl')
+        self.assertEqual(journal.read_bytes().count(b'Completed'), 1)
+        self.finish_actor(a)
+        a = self.case.actor()
+        check(a, 'open '+journal.stem, 'ok')
+        check(a, 'send', 'rejected')
+        check(a, 'continue', 'History sharing')
+        check(a, 'send', 'done')
+        self.assertTrue(marker.read_bytes() == b'x')
+        self.assertEqual(self.traffic(), ['/reply-original', 'login', '/reply-next'])
+
+    def test_account_review_logout(self):
+        self.speed_setup()
+        call = fixture['stream'](fixture['call']('one', "write('never','x')"), fixture['completed']())
+        self.serve([(200, ('pause', call)), (200, TOKEN), (200, FINAL)])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(3))
+        check(a, 'enqueue-pair', 'queued')
+        self.release.set()
+        check(a, 'wait', 'review write')
+        check(a, 'logout-review', 'Signed-in account changed')
+        for _ in range(2):
+            check(a, 'wait', 'rejected')
+        check(a, 'check-pair', 'ordered')
+        self.case.until(lambda: not self.store.exists())
+        self.assertFalse((self.root/'never').exists())
+        self.web('models', 'Not signed in')
+        self.web('paste')
+        check(a, 'new', 'ok')
+        check(a, 'send', 'done')
+        self.assertEqual(self.paths(), ['/reply', '/token', '/reply'])
+        self.assertEqual(len(json.loads(self.requests[-1][1])['input']), 1)
+
+    def test_account_late_remember(self):
+        self.speed_setup()
+        (self.root/'readable').write_text('result-only')
+        call = fixture['stream'](fixture['call']('read', "return read('readable')"), fixture['completed']())
+        self.serve([(200, call), (200, self.other), (200, call), (200, FINAL)])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'set session askread', 'ok')
+        check(a, 'send', 'review read')
+        self.web('paste')
+        check(a, 'remember', 'Signed-in account changed')
+        check(a, 'settled', 'idle')
+        check(a, 'grant-count', 'grants 0')
+        journal, = (self.root/'state/sessions').glob('*.jsonl')
+        self.assertFalse(b'result-only' in journal.read_bytes())
+        check(a, 'continue', 'History sharing')
+        check(a, 'send', 'review read')
+        check(a, 'allow', 'done')
+        self.assertTrue(b'result-only' in self.requests[-1][1])
+
+    def test_account_stale_history_choice(self):
+        self.speed_setup()
+        self.history(1)
+        self.serve([(200, self.other), (200, TOKEN), (200, FINAL)])
+        self.web('out')
+        a, check = self.reopen(), self.case.check_actor
+        check(a, 'context', '[')
+        check(a, 'send', 'rejected')
+        self.assertEqual(self.paths(), [])
+        self.web('paste')
+        check(a, 'send', 'rejected')
+        check(a, 'offer', 'offered')
+        self.web('paste')
+        check(a, 'confirm', 'Signed-in account changed')
+        check(a, 'send', 'rejected')
+        check(a, 'continue', 'History sharing')
+        self.assertEqual(self.paths(), ['/token', '/token'])
+        check(a, 'send', 'done')
+        self.assertEqual(self.traffic(), ['login', 'login', '/reply-rotated'])
+        self.assertGreater(len(json.loads(self.requests[-1][1])['input']), 1)
+
+    def test_account_active_writer_at_admission(self):
+        self.speed_setup()
+        self.expire()
+        self.serve({'/token': (200, 'hold-token'), '/models': (200, MODELS), '/reply': (200, FINAL)})
+        a, check = self.case.actor(), self.case.check_actor
+        with self.child('web-models') as writer:
+            self.assertTrue(self.ready.wait(3))
+            check(a, 'begin', 'sent')
+            self.waiting(a)
+            self.assertEqual(self.paths(), ['/token'])
+            self.assertFalse(any((self.root/'state/sessions').glob('*.jsonl')))
+            # Both clients may run as soon as Ready is published. The
+            # response order is controlled by handling each path separately.
+            self.release.set()
+            self.assertTrue('success' in self.finish(writer))
+            check(a, 'wait', 'done')
+        self.assertCountEqual(self.traffic(), ['refresh-original', '/models-rotated', '/reply-rotated'])
+
+    def test_account_refresh_queue(self):
+        catalog = self.speed_setup()
+        self.serve([(200, catalog), (401, ECHO), (200, 'hold-token')] + [(200, FINAL)]*3)
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, '/ultrafast on', 'Ultrafast')
+        self.ready.clear()
+        check(a, 'begin', 'sent')
+        self.case.until(lambda: self.paths() == ['/models', '/reply', '/token'])
+        self.assert_fenced()
+        check(a, 'enqueue-pair', 'queued')
+        self.release.set()
+        for _ in range(3):
+            check(a, 'wait', 'done')
+        bodies = self.speed_wire(['ultrafast']*4)
+        self.assertEqual(self.paths().count('/token'), 1)
+        self.assertEqual(self.paths().count('/models'), 1)
+        self.assertTrue(bodies[0] == bodies[1])
+        for data, expected in zip(bodies[2:], ('queued-one', 'queued-two')):
+            self.assertTrue(json.loads(data)['input'][-1]['content'][0]['text'] == expected)
+            self.assertFalse(b'draft-only' in data)
 
     def test_recovery_restart(self):
         self.expire()
@@ -1076,9 +1266,18 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated']*2)
 
     def test_recovery_invalid_refresh(self):
+        self.invalid_refresh(None)
+
+    def test_recovery_empty_refresh(self):
+        self.invalid_refresh('')
+
+    def test_recovery_wrong_type_refresh(self):
+        self.invalid_refresh(42)
+
+    def invalid_refresh(self, value):
         self.expire()
         body = json.loads(TOKEN)
-        body['refresh_token'] = None
+        body['refresh_token'] = value
         self.serve([(200, json.dumps(body))])
         self.web('models', 'sign in again')
         self.assert_fenced()
@@ -1185,6 +1384,7 @@ class HTTPS(unittest.TestCase):
         self.serve([(200, FINAL)])
         actor = self.case.actor()
         self.case.check_actor(actor, 'open mixed', 'ok')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         self.case.check_actor(actor, 'send', 'done')
         body = self.requests[0][1].decode().replace(str(self.root), '/workspace')
         doc = json.loads(body)
@@ -1251,6 +1451,7 @@ class HTTPS(unittest.TestCase):
                     self.finish_actor(actor)
         self.assertEqual(path.read_bytes().count(b'"Checkpoint"'), 2)
         actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
         self.case.check_actor(actor, 'send', 'done')
         self.assertNotIn(b'context_omission', self.requests[-1][1])
         self.finish_actor(actor)
@@ -1281,12 +1482,14 @@ class HTTPS(unittest.TestCase):
             started = time.monotonic()
             actor = self.reopen()
             print('process start and reopen ms', round((time.monotonic()-started)*1000, 2))
+            self.case.check_actor(actor, 'continue', 'History sharing')
             check(actor, 'send', 'done')
             self.assertEqual(self.requests[-1][1].count(b'context_omission'), 5)
             self.finish_actor(actor)
         actor = self.reopen()
         check(actor, 'preview', 'Wire:')
         check(actor, 'restore', 'Original context')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertFalse(b'context_omission' in self.requests[-1][1])
         check(actor, 'preview', 'Wire:')
@@ -1315,6 +1518,7 @@ class HTTPS(unittest.TestCase):
         self.finish_actor(actor)
         for n in range(2):
             actor = self.reopen()
+            self.case.check_actor(actor, 'continue', 'History sharing')
             check(actor, 'send', 'done')
             items = json.loads(self.requests[-1][1])['input']
             self.assertTrue(items[4]['content'][0]['text'].encode() == text.encode())
@@ -1326,6 +1530,7 @@ class HTTPS(unittest.TestCase):
         actor = self.reopen()
         check(actor, 'preview', 'Wire:')
         check(actor, 'restore', 'Original context')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertNotIn(b'context_omission', self.requests[-1][1][:20000])
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 2)
@@ -1349,6 +1554,7 @@ class HTTPS(unittest.TestCase):
         preview = self.case.check_actor(actor, 'preview', 'Wire:')
         print('stress', preview if all(c in 'Wire: ->bytes;odnay0123456789' for c in preview) else 'checked')
         self.assertTrue(path.read_bytes() == prefix)
+        self.case.check_actor(actor, 'continue', 'History sharing')
         self.case.check_actor(actor, 'send', 'done')
         self.assertTrue(path.read_bytes().startswith(prefix))
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
@@ -1370,6 +1576,7 @@ class HTTPS(unittest.TestCase):
         check(actor, 'set policy global 0:2', 'conflict')
         check(actor, 'set policy global 0:2 1:30000', 'ok')
         check(actor, 'set policy workspace 7:1 0:1', 'ok')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertFalse(b'context_omission' in self.requests[-1][1])
         check(actor, 'set policy session 7:0 0:2', 'ok')
@@ -1381,6 +1588,7 @@ class HTTPS(unittest.TestCase):
         check(actor, 'apply', 'Context changed')
         self.finish_actor(actor)
         actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertFalse(b'context_omission' in self.requests[-1][1])
         check(actor, 'set policy workspace reset', 'ok')
@@ -1403,12 +1611,14 @@ class HTTPS(unittest.TestCase):
         check = self.case.check_actor
         check(actor, 'set policy session 0:2 1:30000', 'ok')
         check(actor, 'open absent', 'busy')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertIn(b'context_omission', self.requests[-1][1])
         check(actor, 'preview', 'Wire:')
         check(actor, 'restore', 'Original context')
         check(actor, 'open other', 'ok')
         check(actor, 'open long', 'ok')
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertNotIn(b'context_omission', self.requests[-1][1])
         self.assertEqual(self.connections, 2)
@@ -1451,12 +1661,15 @@ class HTTPS(unittest.TestCase):
         self.serve([(200, FINAL)]*2)
         actor = self.reopen()
         check = self.case.check_actor
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertFalse(b'context_omission' in self.requests[-1][1])
         self.finish_actor(actor)
         policy = [dict(key='Mode', value=2), dict(key='Ceiling', value=30000)]
         (self.root/'state/settings.json').write_text(json.dumps({'global': dict(context=policy)}))
-        check(self.reopen(), 'send', 'done')
+        actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
+        check(actor, 'send', 'done')
         self.assertEqual(json.loads(self.requests[-1][1])['model'], 'gpt-6.2-sol')
         self.assertTrue(b'context_omission' in self.requests[-1][1])
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
@@ -1469,6 +1682,7 @@ class HTTPS(unittest.TestCase):
         self.serve(responses + [(200, FINAL)])
         actor = self.reopen()
         check = self.case.check_actor
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'Provider context full')
         check(actor, 'edit', 'edited')
         self.assertEqual(self.connections, len(responses))
@@ -1512,6 +1726,7 @@ class HTTPS(unittest.TestCase):
             for i in range(4):
                 (self.root/f'src{i}').write_text(before)
             actor = self.reopen()
+            self.case.check_actor(actor, 'continue', 'History sharing')
             check(actor, 'send', 'review write')
             for i in range(4):
                 check(actor, 'allow', 'review write' if i < 3 else 'done')
@@ -1560,6 +1775,7 @@ class HTTPS(unittest.TestCase):
             path.write_bytes(original)
             src.write_text(('CONTROL___' if state == 'closed' else 'LOCAL_ONLY') + '\nold\n')
             actor = self.reopen()
+            self.case.check_actor(actor, 'continue', 'History sharing')
             review = check(actor, 'send', 'review edit')
             self.assertEqual('LOCAL_ONLY' in review, state != 'closed')
             check(actor, 'allow', 'done')
@@ -1586,6 +1802,7 @@ class HTTPS(unittest.TestCase):
         self.serve([(200, accepted), (200, self.failed_stream('error'))])
         actor = self.reopen()
         check = self.case.check_actor
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'review bash')
         check(actor, 'allow', 'Provider context full after tool work')
         check(actor, 'empty', 'empty')
@@ -1603,10 +1820,13 @@ class HTTPS(unittest.TestCase):
         self.serve([(200, accepted), (200, 'abort'), (200, FINAL), (200, FINAL)])
         actor = self.reopen()
         check = self.case.check_actor
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'review bash')
         check(actor, 'allow', 'done')
         self.finish_actor(actor)
-        check(self.reopen(), 'send', 'done')
+        actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
+        check(actor, 'send', 'done')
         self.assertTrue(path.read_bytes().startswith(original))
         self.assertTrue((self.root/'applied').read_text() == 'once\n')
         self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
@@ -1629,6 +1849,7 @@ class HTTPS(unittest.TestCase):
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
         self.serve([])
         actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
         self.case.check_actor(actor, 'send', 'Input too large')
         self.assertEqual(self.connections, 0)
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 0)
@@ -1639,7 +1860,9 @@ class HTTPS(unittest.TestCase):
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
         (self.root/'AGENTS.md').write_text('🩸'*16384)
         self.serve([])
-        self.case.check_actor(self.reopen(), 'send', 'Input too large')
+        actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
+        self.case.check_actor(actor, 'send', 'Input too large')
         self.assertEqual(self.connections, 0)
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), 0)
 
@@ -1648,6 +1871,7 @@ class HTTPS(unittest.TestCase):
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
         self.serve([(200, FINAL)])
         actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
         self.case.check_actor(actor, 'huge', 'Input too large. Use /restore')
         self.case.check_actor(actor, 'recover', 'restored')
         self.assertEqual(self.connections, 0)
@@ -1661,7 +1885,9 @@ class HTTPS(unittest.TestCase):
         code = "console.log('🩸'.repeat(16000))"
         events = fixture['stream'](fixture['call']('large', code), fixture['completed']())
         self.serve([(200, events), (200, FINAL)])
-        self.case.check_actor(self.reopen(), 'send', expected)
+        actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
+        self.case.check_actor(actor, 'send', expected)
         self.assertFalse(b'context_omission' in self.requests[0][1])
         self.assertEqual(path.read_bytes().count(b'Checkpoint'), int(expected == 'done'))
 
@@ -1690,6 +1916,7 @@ class HTTPS(unittest.TestCase):
                          digest='invalid', summarize=True)
             print(json.dumps(dict(Checkpoint=dict(point=point))), file=out)
         actor = self.reopen()
+        self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertEqual(self.requests[-1][1].count(b'context_omission'), 5)
         self.finish_actor(actor)
@@ -1743,6 +1970,7 @@ class HTTPS(unittest.TestCase):
         self.finish_actor(a)
         a = self.case.actor(expected='ok readonly')
         check(a, 'open A', 'ok')
+        self.case.check_actor(a, 'continue', 'History sharing')
         verify('Direct', 'allow')
         self.assertNotIn('Executor:', journal.read_text())
 
@@ -1828,6 +2056,7 @@ class HTTPS(unittest.TestCase):
             if action == 'close':
                 self.env['SETUP_CASE'] = 'healthy'
                 a = launch()
+                self.case.check_actor(a, 'continue', 'History sharing')
             check(a, 'send', 'done')
             expect(b'R12')  # one failed address, then verified TLS; only one POST
             self.assertEqual(len(self.requests), 1)
