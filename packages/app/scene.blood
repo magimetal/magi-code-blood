@@ -23,6 +23,7 @@ pub struct Scene {
     priv speed: str = ""
     priv speed_detail: str = "Standard · No service tier requested."
     priv context: Vec<str> = []
+    priv preview_model: Option<(str, str)> = .None
     pub pool: gore.Pool
     /// The list that is open.
     pub picking: Pick = .Nothing
@@ -73,8 +74,9 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.speed_detail = detail.clone()
                     return
                 }
-                .Context { revision, session, status, rows, ticket } => {
+                .Context { revision, session, selection, status, rows, ticket } => {
                     if revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
+                        s.preview_model = selection.clone()
                         s.context = rows.clone()
                         s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1))
                         s.ticket = ticket.clone()
@@ -418,15 +420,8 @@ pub fn Scene.whisper(s: Scene) -> str {
     if !t.live_text.is_empty() { "it speaks" } else if !t.live_thought.is_empty() { "something stirs in the dark" } else { "listening for a pulse" }
 }
 
-/// Model and effort, latest request's cache percentage and input count, and session output total.
-pub fn Scene.prompt_status(s: Scene) -> str {
-    let t = s.state
-    let effort = if t.effort.is_empty() { "default" } else { t.effort.clone() }
-    let model = if t.model.is_empty() { "" } else { "${t.model} ($effort) " }
-    if !s.context.is_empty() && s.context[0] != "Cannot read settings" { model = "${s.context[0]} " }
-    let cache = cache_ratio(t.input_tokens, t.cached_tokens)
-    "${model}${s.speed}${s.status}Last request: ${t.input_tokens} in ($cache cached) · Session: ${t.output_tokens} out"
-}
+/// The full status is also used by the test observer, independent of window width.
+pub fn Scene.prompt_status(s: Scene) -> str { s.status_for(std.u64.MAX) }
 
 priv fn cache_ratio(input: u64, cached: u64) -> str {
     if input == 0 { return "n/a" }
@@ -435,11 +430,35 @@ priv fn cache_ratio(input: u64, cached: u64) -> str {
     "$percent%"
 }
 
-/// Keep space for the mode and any notice; details remain in /context.
+/// Both adapters reserve the left side for mode, activity, notices and queue.
+/// Fit whole fields, never a prefix of a count or a fallback label.
 pub fn Scene.status_for(s: Scene, cells: u64) -> str {
-    let detail = s.prompt_status()
-    if std.text.str_width(detail) + 48 <= cells { return detail }
-    if !s.speed.is_empty() && cells >= 42 { return s.speed.trim() }
-    if cells >= 68 { return s.status.trim() }
+    let room = cells.saturating_sub(48)
+    if cells >= 68 {
+        let t = s.state
+        let (model, level) = s.preview_model ?? (t.model.clone(), t.effort.clone())
+        let effort = if level.is_empty() { "default" } else { level.clone() }
+        let name = if model.is_empty() { "" } else { "$model ($effort) " }
+        let cache = cache_ratio(t.input_tokens, t.cached_tokens)
+        let full = "${name}${s.speed}${s.status}Last request: ${t.input_tokens} in ($cache cached) · Session: ${t.output_tokens} out"
+        if std.text.str_width(full) <= room { return full }
+        let identity = if model.is_empty() { s.speed.clone() } else { "$model $effort ${s.speed}" }
+        let request = "Req ${t.input_tokens} in $cache cached"
+        let usage = "$request Sess ${t.output_tokens} out"
+        let available = room.saturating_sub(std.text.str_width(identity))
+        if std.text.str_width(usage) <= available {
+            if std.text.str_width(s.status) + std.text.str_width(usage) <= available { return "$identity${s.status}$usage" }
+            return "$identity$usage"
+        }
+        if std.text.str_width(request) <= available { return "$identity$request" }
+        let short = identity.trim()
+        if !short.is_empty() && std.text.str_width(short) <= room { return short }
+        if s.speed.is_empty() {
+            let hint = s.status.replace(" | ", "").trim()
+            if std.text.str_width(hint) <= room { return hint }
+        }
+    }
+    // On small windows keep the existing speed-only slot.
+    if cells >= 42 { return s.speed.trim() }
     ""
 }

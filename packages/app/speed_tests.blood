@@ -70,8 +70,63 @@ test "speed changes retire stale count tickets and keep narrow footers compact" 
     s.scene.context = ["old estimate"]
     s.hear(.Signal { signal: .Speed { label: "Ultrafast→Std ", detail: "Ultrafast unavailable for this model · Using Standard." } })
     assert s.scene.ticket.is_empty() && s.scene.context.is_empty()
-    s.hear(.Signal { signal: .Context { revision: prior, session: s.scene.state.id.clone(), status: "old", rows: ["stale"], ticket: "stale" } })
+    s.hear(.Signal { signal: .Context { selection: .None, revision: prior, session: s.scene.state.id.clone(), status: "old", rows: ["stale"], ticket: "stale" } })
     assert s.scene.ticket.is_empty() && s.scene.context.is_empty()
     assert s.scene.status_for(52) == "Ultrafast→Std"
     assert s.scene.status_for(20).is_empty()
+}
+
+test "pending speed diagnostics never replace the selected model or accept stale estimates" {
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .Using { model: "gpt-6.3-astra", effort: "high" } })
+    let old = s.scene.revision
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast? ", detail: "pending" } })
+    let id = s.scene.state.id.clone()
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: id.clone(), selection: .None,
+        status: "context ? | ", rows: ["Speed pending. Check /model before compacting."], ticket: "" } })
+    s.hear(.Signal { signal: .Context { revision: old, session: id.clone(), selection: .Some(("old", "low")),
+        status: "~11 next | ", rows: ["old"], ticket: "old" } })
+    assert s.scene.status_for(120).starts_with("gpt-6.3-astra high Ultrafast? context ? | Req 0 in n/a cached")
+    assert s.scene.status_for(180).starts_with("gpt-6.3-astra (high) Ultrafast? context ? | Last request:")
+    assert s.scene.ticket.is_empty()
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: id, selection: .Some(("fixture", "low")),
+        status: "~24 next | ", rows: ["fixture (low)", "Full original view"], ticket: "" } })
+    assert s.scene.status_for(180).starts_with("fixture (low) Ultrafast? ~24 next | Last request:")
+}
+
+test "speed and budget editors reject stale saves both ways without changing permissions" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.Fs.make_dir_all(setup.cwd)?
+        std.sys.write_text(setup.settings(), """
+            {"model":"fixture","effort":"high","skill_dirs":["~/extra"],"permission_epoch":7,"other":42}
+            """)?
+        let c = magi.core.Controls { identity: workspace_id(setup.cwd) }
+        let old = checked_settings(setup)?
+        let speed = old.clone()
+        speed.speed = .Fast
+        let budget = magi.core.Overrides {}
+        budget.set_limit(.Input, 2000000)
+        let command = Command.Configure { section: .Budgets, draft: budget, revision: c.revision, scope: .Workspace }
+        save_settings(setup, old, mut speed)?
+        let bytes = std.sys.Fs.read(setup.settings())?
+        assert configure(setup, setup.cwd, mut old, mut c, command) == CONFLICT
+        assert std.sys.Fs.read(setup.settings())? == bytes
+        old = checked_settings(setup)?
+        assert configure(setup, setup.cwd, mut old, mut c, command).is_empty()
+        let with_limit = std.sys.Fs.read(setup.settings())?
+        let off = speed.clone()
+        off.speed = .Standard
+        assert (try save_settings(setup, speed, mut off)).is_err()
+        assert std.sys.Fs.read(setup.settings())? == with_limit
+        off = checked_settings(setup)?
+        assert off.speed == .Fast && same_authority(speed, off, c)
+        off.speed = .Standard
+        save_settings(setup, old, mut off)?
+        let saved = checked_settings(setup)?
+        assert saved.speed == .Standard && saved.permission_epoch == 7 && saved.skill_dirs == ["~/extra"]
+        assert saved.model == "fixture" && saved.effort == "high" && same_authority(old, saved, c)
+        assert current_controls(saved, c).limit(.Input) == (Option<u64>.Some(2000000), magi.core.Scope.Workspace)
+    }
 }

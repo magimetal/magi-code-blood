@@ -88,8 +88,17 @@ test "multibyte model uses cells not bytes at status threshold" {
     let full = s.prompt_status()
     let width = std.text.str_width(full) + 48
     assert s.status_for(67) == ""
-    assert s.status_for(68) == "~10 next |"
-    assert s.status_for(width-1) == "~10 next |"
+    assert s.status_for(68) == "界🩸 default"
+    let compact = "界🩸 default Req 0 in n/a cached Sess 0 out"
+    let with_hint = "界🩸 default ~10 next | Req 0 in n/a cached Sess 0 out"
+    let hinted = std.text.str_width(with_hint) + 48
+    assert s.status_for(width-1) == with_hint
+    assert s.status_for(hinted) == with_hint && s.status_for(hinted-1) == compact
+    let request = "界🩸 default Req 0 in n/a cached"
+    let medium = std.text.str_width(compact) + 48
+    let small = std.text.str_width(request) + 48
+    assert s.status_for(medium) == compact && s.status_for(medium-1) == request
+    assert s.status_for(small) == request && s.status_for(small-1) == "界🩸 default"
     assert s.status_for(width) == full
     assert s.status_for(full.len()+48) == full
 }
@@ -115,4 +124,50 @@ test "same width restart preserves visible terminal rows and clamps removed anch
     s.back = 4
     s.hear(.Signal { signal: .Stream { flow: .Restart } })
     assert s.window(68, 20).1 == s.book.rows.len() && s.back == 0
+}
+
+test "footer at 120 cells keeps the request and session beside speed, active and idle" {
+    for label in ["", "Fast ", "Ultrafast ", "Fast? ", "Ultrafast? ", "Fast→Std ", "Ultrafast→Std "] {
+        let s = Scene.new(73, 0)
+        s.hear(.Signal { signal: .Using { model: "gpt-6.3-astra", effort: "high" } })
+        s.hear(.Signal { signal: .Speed { label: label.clone(), detail: "" } })
+        s.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+        let last = magi.core.Event.Used { input: 302561, cached: 299535, output: 76551 }
+        s.hear(.Signal { signal: .Fact { event: last.clone() } })
+        let expected = "gpt-6.3-astra high ${label}Req 302561 in 99% cached Sess 76551 out"
+        assert s.status_for(120) == expected
+        assert std.text.str_width(expected) <= 72
+        if label == "Ultrafast→Std " { assert std.text.str_width(expected) == 72 }
+        s.hear(.Signal { signal: .Switched { events: [last] } })
+        for hint in ["context ? | ", "~302612 next | "] {
+            s.hear(.Signal { signal: .Context { selection: .Some(("gpt-6.3-astra", "high")), revision: s.revision, session: s.state.id.clone(), status: hint.clone(), rows: ["gpt-6.3-astra (high)", "Full original view"], ticket: "" } })
+            let hinted = "gpt-6.3-astra high $label${hint}Req 302561 in 99% cached Sess 76551 out"
+            assert s.status_for(120) == (if label.is_empty() && hint == "context ? | " { hinted.clone() } else { expected.clone() })
+            let full = "gpt-6.3-astra (high) $label${hint}Last request: 302561 in (99% cached) · Session: 76551 out"
+            assert s.status_for(200) == full
+            let threshold = std.text.str_width(full) + 48
+            assert s.status_for(threshold) == full && s.status_for(threshold-1) == hinted
+        }
+    }
+}
+
+test "footer drops whole fields at narrow boundaries and handles maximum counts" {
+    let s = Scene.new(1, 0)
+    s.hear(.Signal { signal: .Using { model: "gpt-6.3-astra", effort: "high" } })
+    s.status = "~10 next | "
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast→Std ", detail: "" } })
+    let short = "gpt-6.3-astra high Ultrafast→Std"
+    assert s.status_for(80) == short && s.status_for(79) == "Ultrafast→Std"
+    assert s.status_for(42) == "Ultrafast→Std" && s.status_for(41).is_empty()
+    s.hear(.Signal { signal: .Fact { event: .Used { input: std.u64.MAX, cached: 0, output: std.u64.MAX } } })
+    assert s.status_for(120) == "$short Req 18446744073709551615 in 0% cached"
+    for model in ["界🩸", "界🩸".repeat(128)] {
+        s.hear(.Signal { signal: .Using { model: model.clone(), effort: "high" } })
+        for cells in [20u64, 42, 52, 67, 68, 80, 100, 120, 140, 220] {
+            let line = s.status_for(cells)
+            assert line.is_empty() || line == "Ultrafast→Std" || std.text.str_width(line) + 48 <= cells
+            assert !line.ends_with("|") && !line.ends_with("→") && !line.contains("…")
+            if line.contains("Req") || line.contains("request:") { assert line.contains("18446744073709551615 in") }
+        }
+    }
 }

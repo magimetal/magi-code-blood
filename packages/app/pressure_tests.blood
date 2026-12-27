@@ -279,7 +279,7 @@ test "revoke and conflicting saves rearm unchanged draft once without a grants l
         let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
         s.update_context(e)
         let held = next_preview(e)
-        let stale = magi.core.Signal.Context { session: "A", revision: held.revision, rows: ["old"], status: "old", ticket: "old" }
+        let stale = magi.core.Signal.Context { selection: .None, session: "A", revision: held.revision, rows: ["old"], status: "old", ticket: "old" }
         if path != "button" { s.hear(.Signal { signal: stale.clone() }) }
         let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
         if path == "save" {
