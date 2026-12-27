@@ -211,7 +211,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                             }
                             // A canceled click leaves this child focused. Intercept
                             // its keys before toolkit Enter/Space activation.
-                            if d.stage.reviewing() { v.on_input({ move e => on_input(move e) }) }
+                            v.on_input({ move e => on_input(move e) })
                         }
                     }
                 }

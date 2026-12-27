@@ -390,3 +390,62 @@ test "desktop pending review remains reachable across minimum size resize" {
         }
     }
 }
+
+test "desktop canceled permission clicks never activate on Enter or Space" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for action in [magi.app.Control.Project, magi.app.Control.Session, magi.app.Control.Confirm] {
+            let engine = magi.app.Engine.new()
+            defer magi.app.Engine.release(move engine)
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+            defer r.close()
+            let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+            assert open(mut r, mut d, engine)
+            let host = r.window_handle(ui.app.MAIN)
+            let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+            d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+            let active = d.stage.scene.mode.clone()
+            let blocks = d.stage.scene.state.blocks.len()
+            for cancel in [true, false] {
+                d.stage.write("/permissions workspace")
+                let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                if action == .Confirm { d.stage.control(engine, .Apply, 0) }
+                flush_review(mut r, mut d, engine)
+                let buttons = d.stage.buttons()
+                let button = for i in 0..buttons.len() { if buttons[i].action == action { break i } } else { buttons.len() }
+                assert button < buttons.len()
+                let id = d.stage.button_id()
+                let bounds = review_rect(mut r, id, button, false)
+                let x = (bounds.x+bounds.w/2.0).to_i64()
+                let y = (bounds.y+bounds.h/2.0).to_i64()
+                poke(host, ui.engine.EV_MOVE, x*16, y*16)
+                poke(host, ui.engine.EV_DOWN, x*16, y*16)
+                flush_review(mut r, mut d, engine)
+                let _ = review_rect(mut r, id, button, true)
+                poke(host, ui.engine.EV_MOVE, 16, 16)
+                poke(host, ui.engine.EV_UP, 16, 16)
+                flush_review(mut r, mut d, engine)
+                let _ = review_rect(mut r, id, button, true)
+                for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] {
+                    for mods in [0u64, ui.engine.MOD_REPEAT.to_u64()] {
+                        assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), mods, key.to_i64(), 0) == 1
+                        flush_review(mut r, mut d, engine)
+                        assert !d.stage.lines(80).contains("Saving settings…")
+                        assert d.stage.scene.picking == .Settings && d.stage.button_id() == id
+                        assert d.stage.scene.mode == active && d.stage.scene.state.blocks.len() == blocks
+                    }
+                }
+                if cancel {
+                    poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE.to_i64(), 0)
+                    flush_review(mut r, mut d, engine)
+                    assert d.stage.scene.picking == .Nothing
+                } else {
+                    click(host, x, y)
+                    flush_review(mut r, mut d, engine)
+                    let lines = d.stage.lines(80)
+                    assert lines.contains("Saving settings…")
+                    assert lines[0].contains(if action == .Project { "Workspace" } else { "Session" })
+                }
+            }
+        }
+    }
+}
