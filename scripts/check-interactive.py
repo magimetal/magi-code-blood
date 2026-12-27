@@ -28,6 +28,12 @@ HTTPS = runpy.run_path(str(Path(__file__).with_name('check-https.py')))
 F = HTTPS['fixture']
 HOST = '127.0.0.1'
 BINARY = Path('dist/interactive').resolve(strict=True)
+# Resolve the developer tool before applying the /Users and network denials.
+# Invoking the xcrun shim inside each guard may start other tools or touch
+# developer caches. The actual interpreter and every child stay restricted.
+PYTHON = subprocess.check_output(['/usr/bin/xcrun', '--find', 'python3'], text=True, timeout=15).strip()
+if not PYTHON.startswith(('/Applications/', '/Library/Developer/')) or not Path(PYTHON).is_file():
+    raise RuntimeError('expected system developer Python')
 
 
 def require(ok, phase):
@@ -39,7 +45,7 @@ def require(ok, phase):
 GUARD = '''import sys, time
 def mark(phase):
     if sys.argv[3] == 'preflight':
-        print(phase, time.clock_gettime_ns(time.CLOCK_MONOTONIC), file=sys.stderr, flush=True)
+        print(phase, time.clock_gettime_ns(time.CLOCK_MONOTONIC), flush=True)
 mark('child-start' if sys.argv[2] == 'descendant' else 'start')
 import errno, os, socket, subprocess
 port = int(sys.argv[4])
@@ -53,7 +59,7 @@ if sys.argv[2] == 'descendant':
     mark('child-denied')
     sys.exit(0)
 mark('denied')
-subprocess.run(['/usr/bin/python3', '-I', '-S', __file__, sys.argv[1], 'descendant', sys.argv[3], str(port)],
+subprocess.run([sys.executable, '-I', '-S', __file__, sys.argv[1], 'descendant', sys.argv[3], str(port)],
                check=True, timeout=8, stdin=subprocess.DEVNULL)
 mark('child-exit')
 with socket.socket() as s:
@@ -78,28 +84,28 @@ def preflight(root, trap, port):
     # A reserved but non-listening Darwin socket can drop the SYN rather
     # than send RST. Accept only that connect's specific negative result.
     phases = ('start', 'denied', 'child-start', 'child-denied', 'child-exit')
-    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), '/usr/bin/python3', '-I', '-S',
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), PYTHON, '-I', '-S',
            str(root/'guard.py'), str(trap.getsockname()[1]), '/usr/bin/true', 'preflight', str(port)]
     start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     try:
-        probe = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=18,
+        probe = subprocess.run(cmd, cwd=root/'work', stdin=subprocess.DEVNULL, capture_output=True, timeout=18,
                                env={'HOME': str(root/'home'), 'TMPDIR': str(root/'tmp'), 'PATH': '/usr/bin:/bin'})
     except subprocess.TimeoutExpired as error:
-        rows = (error.stderr or b'').splitlines()
+        rows = (error.stdout or b'').splitlines()
         done = [p for p in phases if any(row.startswith(p.encode()+b' ') for row in rows)]
         raise RuntimeError(f'guard preflight exceeded 18s, completed={done}') from None
-    phases += ('socket-timeout' if b'socket-timeout ' in probe.stderr else 'refused',)
+    phases += ('socket-timeout' if b'socket-timeout ' in probe.stdout else 'refused',)
     times = [start]
-    for phase, line in zip(phases, probe.stderr.splitlines()):
+    for phase, line in zip(phases, probe.stdout.splitlines()):
         fields = line.split()
         if len(fields) != 2 or fields[0] != phase.encode() or not fields[1].isdigit():
             break
         times.append(int(fields[1]))
     elapsed = {p: round((t-s)/1e6, 2) for p, s, t in zip(phases, times, times[1:])}
     print('guard phases (ms)', elapsed, flush=True)
-    require(probe.returncode == 71 and not probe.stdout and len(elapsed) == len(phases)
-            and len(probe.stderr.splitlines()) == len(phases) and not select.select([trap], [], [], 0)[0],
-            f'guard preflight failed, exit={probe.returncode}, completed={list(elapsed)}')
+    require(probe.returncode == 71 and not probe.stderr and len(elapsed) == len(phases)
+            and len(probe.stdout.splitlines()) == len(phases) and not select.select([trap], [], [], 0)[0],
+            f'guard preflight failed, exit={probe.returncode}, completed={list(elapsed)}, stderr bytes={len(probe.stderr)}')
 
 
 class Listener(http.server.ThreadingHTTPServer):
@@ -204,7 +210,7 @@ def capability(root, port):
 def refusal(root, server, trap, fault):
     port = server.server_address[1]
     server.connections, server.failed, server.seen, server.replies = 0, False, [], []
-    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), '/usr/bin/python3', '-I', '-S',
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), PYTHON, '-I', '-S',
            str(root/'guard.py'), str(trap.getsockname()[1]), str(root/'interactive'),
            'refuse-'+fault, str(port), str(root)]
     check = subprocess.run(cmd, cwd=root/'work', env=dict(PATH='/usr/bin:/bin', HOME=str(root/'home'),
@@ -223,7 +229,7 @@ def launch(root, server, trap, mode, exit_case=''):
     profile = restriction(port)
     env = dict(PATH='/usr/bin:/bin', HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
-    cmd = ['/usr/bin/sandbox-exec', '-p', profile, '/usr/bin/python3', '-I', '-S', str(root/'guard.py'),
+    cmd = ['/usr/bin/sandbox-exec', '-p', profile, PYTHON, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
     master, slave = pty.openpty()
     try:
