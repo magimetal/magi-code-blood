@@ -49,6 +49,15 @@ priv fn transport(c: codex.Client, mode: str, source: std.tasks.CancelSource)
         if list.len() != 1 || list[0].name != "fixture" { fail codex.Failure.Reply { message: "invalid list" } }
         return
     }
+    if mode == "web-standard" {
+        let request = codex.Request { model: "fixture", effort: "high", thread: "stable", instructions: "rules",
+            tools: "[{\"name\":\"code_mode\"}]", items: [
+                codex.Item.User { text: "go" }, codex.Item.Raw { json: "{\"type\": \"reasoning\"}" },
+                codex.Item.Call { id: "c", name: "code_mode", args: "{}" }, codex.Item.Output { id: "c", text: "ok" },
+            ] }
+        let _ = c.respond(request, source.token(), { _ => () })?
+        return
+    }
     if mode == "web-delta" {
         let request = codex.Request { model: "fixture", thread: "test", instructions: "test", items: [] }
         let answer = c.respond(request, source.token(), { u =>

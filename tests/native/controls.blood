@@ -18,6 +18,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             let msg = (raw.to_str() ?? "").trim()
             pending = msg.clone()
             if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
+            else if msg.starts_with("/fast") || msg.starts_with("/ultrafast") {
+                let before = stage.scene.state.blocks.len()
+                let _ = stage.scene.submit(msg, engine)
+                if stage.scene.state.blocks.len() > before && stage.scene.state.blocks[before] is .Notice { text } {
+                    report(text)?
+                    pending = ""
+                    continue
+                }
+            }
             else if msg == "new" { engine.send(.New) }
             else if msg == "draft g" || msg == "draft go" {
                 stage.scene.picking = .Nothing
@@ -25,10 +34,15 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.write(msg[6..])
                 stage.update_context(engine)
             }
-            else if msg == "preview" {
+            else if msg == "watch-context" {}
+            else if msg == "catalog" {
+                let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+                let _ = stage.scene.submit("/model", engine)
+            }
+            else if msg == "preview" || msg == "pending-compact" || msg == "context" {
                 stage.input.clear()
                 stage.scene.picking = .Nothing
-                stage.write("/compact ")
+                stage.write(if msg == "context" { "/context " } else { "/compact " })
                 let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
                 stage.update_context(engine)
             }
@@ -90,12 +104,19 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "start" { stage.control(engine, .Once, last); report("sent")?; pending = ""; continue }
             else if msg == "deny" { stage.control(engine, .Deny, last) }
             else if msg == "remember" { stage.control(engine, .Remember, last) }
+            else if msg == "input" {
+                let (value, scope) = controls.limit(.Input)
+                let cap = if value is .Some(n) { "$n" } else { "uncapped" }
+                report("$cap ${scope.label()}")?
+                pending = ""
+                continue
+            }
             else if msg == "grant-count" { report("grants ${stage.grant_count()}")?; pending = ""; continue }
             else if msg == "revoke" { engine.send(.Revoke) }
             else if msg == "stop-ack" { engine.send(.Stop); report("stopped")?; pending = ""; continue }
             else if msg == "stop" { engine.send(.Stop); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
-            else if msg == "wait" {}
+            else if msg == "wait" || msg == "settled" {}
             else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
             else if msg == "model" { engine.send(.Use { model: "next", effort: "high" }) }
             else if msg == "effort" { engine.send(.SetEffort { effort: "" }) }
@@ -141,7 +162,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 } else {
                     let index = std.num.parse_u64(parts[2]) ?? 8
                     if index >= 8 { return false }
-                    draft.set_limit(magi.core.limits()[index], std.num.parse_u64(parts[3]) ?? 0)
+                    if parts[3] == "inherit" { draft.budgets.retain({ b => b.key != magi.core.limits()[index] }) }
+                    else { draft.set_limit(magi.core.limits()[index], std.num.parse_u64(parts[3]) ?? 0) }
                 }
                 engine.send(.Configure { scope, draft, section: if permissions { .Permissions } else { .Budgets }, revision: controls.revision })
                 if stage.review_id() != 0 && !permissions { pending = ""; report("queued")?; continue }
@@ -155,6 +177,18 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         }
         stage.hear(.Signal { signal: signal.clone() })
         let response = match signal {
+            .Speed { .. } if pending == "catalog" => "resolved"
+            .Context { ticket: key, rows, .. } if pending == "context" || pending == "watch-context" || pending == "pending-compact" => {
+                if stage.scene.picking != .Context || stage.scene.listing().rows != rows { continue }
+                if pending == "pending-compact" {
+                    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                    let _ = stage.press(engine, 'r', 0)
+                    if stage.scene.picking != .Context { return false }
+                }
+                let panel: Vec<str> = [stage.scene.status_for(120), stage.scene.prompt_status(), if key.is_empty() { "empty" } else { "ticket" }]
+                for row in rows { panel.push(row.clone()) }
+                std.json.encode(panel)
+            }
             .Context { status, rows, .. } if pending.starts_with("draft ") => {
                 let wire = ""
                 for line in rows { if line.contains("ordinary o200k_base") { wire = line.clone() } }
@@ -165,6 +199,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 if rows.len() < 3 { return false }
                 rows[1].clone()
             }
+            .Sessions { .. } if pending == "settled" => "idle"
+            .Problem { text } if pending.starts_with("/") => text.clone()
             .Problem { text } if pending == "apply" || pending == "restore" => text.clone()
             .ControlsChanged { controls: c, error, ack } => {
                 controls = c.clone()

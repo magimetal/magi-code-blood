@@ -1,0 +1,132 @@
+namespace magi.app
+
+test "speed commands toggle replace disable and reject extra arguments locally" {
+    assert read_entry("/fast") == .Run { command: .Speed { speed: .Fast, toggle: true } }
+    assert read_entry("/ultrafast on") == .Run { command: .Speed { speed: .Ultrafast, toggle: false } }
+    for name in ["/fast", "/ultrafast"] {
+        assert read_entry("$name off") == .Run { command: .Speed { speed: .Standard, toggle: false } }
+        assert read_entry("$name status") == .SpeedStatus
+        assert read_entry("$name nope") is .Wrong { .. }
+        assert read_entry("$name status extra") is .Wrong { .. }
+    }
+}
+
+test "speed saves preserve unknown keys and fence stale editors both ways" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.write_text(setup.settings(), "{\"other\":42,\"effort\":\"high\",\"permission_epoch\":7}")?
+        let original = checked_settings(setup)?
+        assert original.speed == .Standard
+        let fast = original.clone()
+        fast.speed = .Fast
+        save_settings(setup, original, mut fast)?
+        let editor = original.clone()
+        editor.skill_dirs.push("more")
+        assert (try save_settings(setup, original, mut editor)).is_err()
+        assert checked_settings(setup)? == fast && fast.permission_epoch == 7 && fast.effort == "high"
+        editor = fast.clone()
+        editor.skill_dirs.push("more")
+        save_settings(setup, fast, mut editor)?
+        let off = fast.clone()
+        off.speed = .Standard
+        assert (try save_settings(setup, fast, mut off)).is_err()
+        assert checked_settings(setup)? == editor
+        assert std.sys.Fs.read_text(setup.settings())?.contains("\"other\":42")
+        for damaged in ["{\"speed\":true}", "{\"speed\":\"Unknown\"}", "{\"speed\":null}"] {
+            std.sys.write_text(setup.settings(), damaged)?
+            assert (try checked_settings(setup)).is_err()
+            assert (try save_settings(setup, editor, mut off)).is_err()
+            assert std.sys.Fs.read_text(setup.settings())? == damaged
+        }
+    }
+}
+
+test "speed busy guard covers unbegun active and unacknowledged work" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 4)
+    stage.write("draft 🩸")
+    let caret = stage.input.caret()
+    engine.send(.Send { text: "waiting" })
+    let _ = stage.scene.submit("/fast on", engine)
+    assert engine.commands.try_recv().is_ok() && engine.commands.try_recv().is_err()
+    let .Some(active) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move active)
+    let _ = stage.scene.submit("/ultrafast", engine)
+    let _ = stage.scene.submit("/fast status", engine)
+    assert engine.commands.try_recv().is_err() && !active.is_cancelled()
+    engine.rest()
+    stage.scene.requested += 1
+    let _ = stage.scene.submit("/fast off", engine)
+    assert stage.input.text() == "draft 🩸" && stage.input.caret() == caret
+    assert engine.commands.try_recv().is_err()
+}
+
+test "speed changes retire stale count tickets and keep narrow footers compact" {
+    let s = Stage.new(1, 4)
+    let prior = s.scene.revision
+    s.scene.ticket = "previous"
+    s.scene.context = ["old estimate"]
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast→Std ", detail: "Ultrafast unavailable for this model · Using Standard." } })
+    assert s.scene.ticket.is_empty() && s.scene.context.is_empty()
+    s.hear(.Signal { signal: .Context { selection: .None, revision: prior, session: s.scene.state.id.clone(), status: "old", rows: ["stale"], ticket: "stale" } })
+    assert s.scene.ticket.is_empty() && s.scene.context.is_empty()
+    assert s.scene.status_for(52) == "Ultrafast→Std"
+    assert s.scene.status_for(20).is_empty()
+}
+
+test "pending speed diagnostics never replace the selected model or accept stale estimates" {
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .Using { model: "gpt-6.3-astra", effort: "high" } })
+    let old = s.scene.revision
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast? ", detail: "pending" } })
+    let id = s.scene.state.id.clone()
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: id.clone(), selection: .None,
+        status: "context ? | ", rows: ["Speed pending. Check /model before compacting."], ticket: "" } })
+    s.hear(.Signal { signal: .Context { revision: old, session: id.clone(), selection: .Some(("old", "low")),
+        status: "~11 next | ", rows: ["old"], ticket: "old" } })
+    assert s.scene.status_for(120).starts_with("gpt-6.3-astra high Ultrafast? context ? | Req 0 in n/a cached")
+    assert s.scene.status_for(180).starts_with("gpt-6.3-astra (high) Ultrafast? context ? | Last request:")
+    assert s.scene.ticket.is_empty()
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: id, selection: .Some(("fixture", "low")),
+        status: "~24 next | ", rows: ["fixture (low)", "Full original view"], ticket: "" } })
+    assert s.scene.status_for(180).starts_with("fixture (low) Ultrafast? ~24 next | Last request:")
+}
+
+test "speed and budget editors reject stale saves both ways without changing permissions" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/project", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        std.sys.Fs.make_dir_all(setup.cwd)?
+        std.sys.write_text(setup.settings(), """
+            {"model":"fixture","effort":"high","skill_dirs":["~/extra"],"permission_epoch":7,"other":42}
+            """)?
+        let c = magi.core.Controls { identity: workspace_id(setup.cwd) }
+        let old = checked_settings(setup)?
+        let speed = old.clone()
+        speed.speed = .Fast
+        let budget = magi.core.Overrides {}
+        budget.set_limit(.Input, 2000000)
+        let command = Command.Configure { section: .Budgets, draft: budget, revision: c.revision, scope: .Workspace }
+        save_settings(setup, old, mut speed)?
+        let bytes = std.sys.Fs.read(setup.settings())?
+        assert configure(setup, setup.cwd, mut old, mut c, command) == CONFLICT
+        assert std.sys.Fs.read(setup.settings())? == bytes
+        old = checked_settings(setup)?
+        assert configure(setup, setup.cwd, mut old, mut c, command).is_empty()
+        let with_limit = std.sys.Fs.read(setup.settings())?
+        let off = speed.clone()
+        off.speed = .Standard
+        assert (try save_settings(setup, speed, mut off)).is_err()
+        assert std.sys.Fs.read(setup.settings())? == with_limit
+        off = checked_settings(setup)?
+        assert off.speed == .Fast && same_authority(speed, off, c)
+        off.speed = .Standard
+        save_settings(setup, old, mut off)?
+        let saved = checked_settings(setup)?
+        assert saved.speed == .Standard && saved.permission_epoch == 7 && saved.skill_dirs == ["~/extra"]
+        assert saved.model == "fixture" && saved.effort == "high" && same_authority(old, saved, c)
+        assert current_controls(saved, c).limit(.Input) == (Option<u64>.Some(2000000), magi.core.Scope.Workspace)
+    }
+}

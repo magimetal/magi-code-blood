@@ -104,7 +104,7 @@ pub struct SkillCatalog { pub enabled_by_default: bool, pub list: Vec<SkillStatu
 /// What the agent sends to a front end.
 @derive(Eq)
 pub enum Signal {
-    Context { revision: u64, session: str, status: str, rows: Vec<str>, ticket: str },
+    Context { revision: u64, session: str, selection: Option<(str, str)>, status: str, rows: Vec<str>, ticket: str },
     Fact { event: Event },
     Review { proposal: Proposal },
     LocalChange { call_id: str, ordinal: u64, change: Change },
@@ -125,6 +125,8 @@ pub enum Signal {
     /// The models that the provider offers.
     Models { list: Vec<Offer> },
     Using { model: str, effort: str },
+    /// Local-only speed summary. Never part of a journal or model input.
+    Speed { label: str, detail: str },
     SkillDirs { dirs: Vec<str>, saved: bool },
     SkillDirsFailed { text: str },
     Skills { catalog: SkillCatalog },

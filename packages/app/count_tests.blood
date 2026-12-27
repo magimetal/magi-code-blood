@@ -28,22 +28,40 @@ test "encoding evidence and capacity evidence are independent" {
     }
 }
 
-test "draft tail deltas exactly match unsegmented wire recounts across edits" {
+test "speed draft tail deltas exactly match unsegmented wire recounts across edits" {
     let t = magi_tokenizer.Tokenizer.new()?
     let counts = Counts {}
-    let choice = Choice { model: "gpt-5.5", effort: "high" }
-    let history = long_turns(8)
-    let first = project(choice, "initial", "test", history, "tiny")
-    let base = measure(mut counts, t, first, "tiny", window_for(choice.model))
-    let initial = tail_count(mut counts, t, "tiny", first.trailer())
-    base.ordinary -= initial.ordinary
-    base.next -= initial.ordinary
-    base.bytes -= initial.bytes
-    for draft in ["a", "😀\n🐟", "\"+\t1", "δοκιμή".repeat(3000), "    !".repeat(2000)] {
-        let r = project(choice, "initial", "test", history, draft)
-        let cost = draft_cost(base, tail_count(mut counts, t, draft, r.trailer()))
-        assert cost.ordinary == t.count_ordinary(r.body()) && cost.bytes == r.body().len()
-        assert cost.draft == t.count_ordinary(draft)
+    let standard = project(Choice { model: "gpt-5.5" }, "initial", "test", [], "😀")
+    let boundary = measure(mut counts, t, standard, "😀", window_for("gpt-5.5")).next
+    let catalog = codex.parse_models("""
+        {"models":[
+          {"slug":"gpt-5.5","visibility":"list","additional_speed_tiers":["fast","ultrafast"]},
+          {"slug":"gpt-6.0","visibility":"list","service_tiers":[{"name":"Fast","id":"swift_v2"},{"name":"Ultra","id":"ultrafast"}]}
+        ]}
+        """)?
+    for model in ["gpt-5.5", "gpt-6.0"] {
+        for speed in [codex.Speed.Standard, .Fast, .Ultrafast] {
+            let choice = Choice { model: model.clone(), effort: "high", tier: codex.resolve_tier(speed, model, catalog) }
+            assert choice.tier.is_some() == (speed != .Standard)
+            if speed == .Fast && model == "gpt-5.5" {
+                let fast = standard.clone()
+                fast.tier = choice.tier.clone()
+                assert measure(mut counts, t, fast, "😀", window_for(model)).next > boundary
+            }
+            let history = long_turns(8)
+            let first = project(choice, "initial", "test", history, "tiny")
+            let base = measure(mut counts, t, first, "tiny", window_for(choice.model))
+            let initial = tail_count(mut counts, t, "tiny", first.trailer())
+            base.ordinary -= initial.ordinary
+            base.next -= initial.ordinary
+            base.bytes -= initial.bytes
+            for draft in ["a", "😀\n🐟", "\"+\t1", "δοκιμή".repeat(3000), "    !".repeat(2000)] {
+                let r = project(choice, "initial", "test", history, draft)
+                let cost = draft_cost(base, tail_count(mut counts, t, draft, r.trailer()))
+                assert cost.ordinary == t.count_ordinary(r.body()) && cost.bytes == r.body().len()
+                assert cost.draft == t.count_ordinary(draft)
+            }
+        }
     }
 }
 

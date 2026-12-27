@@ -117,6 +117,7 @@ test "the prompt status keeps its format in new, active, and reopened sessions" 
     scene.hear(.Signal { signal: .Fact { event: second.clone() } })
     assert scene.prompt_status() == "test-model (high) Last request: 5120 in (0% cached) · Session: 35 out"
     scene.hear(.Signal { signal: .Switched { events: [first, second] } })
+    assert scene.status_for(120) == "test-model (high) Last request: 5120 in (0% cached) · Session: 35 out"
     assert scene.prompt_status() == "test-model (high) Last request: 5120 in (0% cached) · Session: 35 out"
     scene.hear(.Signal { signal: .Switched { events: [] } })
     assert scene.prompt_status() == "test-model (high) Last request: 0 in (n/a cached) · Session: 0 out"

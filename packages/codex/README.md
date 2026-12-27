@@ -44,15 +44,24 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, codex.Secure, codex.Verified(codex.SYSTEM_CA) } {
         if !codex.live_ready() { return 2 }
         let request = codex.Request {
-            model: "example-model"
+            model: "gpt-5.4"
+            tier: codex.resolve_tier(.Fast, "gpt-5.4", [])
             instructions: "Answer briefly."
             thread: "example-thread"
             items: [.User { text: "Hello" }]
         }
-        if request.body().contains("Hello") { 0 } else { 1 }
+        if !request.body().contains("priority") { return 1 }
+        request.tier = .None
+        if request.body().contains("service_tier") { 1 } else { 0 }
     }
 }
 ```
+
+## Request a speed
+
+Omit `Request.tier` for Standard. The offline example exercises the Fast compatibility rule for missing metadata. For a real request, read `client.identity()` first, require a bound login, then pass that identity to `client.models(cancel, identity)` and `Request.identity`. Use `codex.resolve_tier(speed, model, models)` with that catalog. Keep the original model on the request. Discard offers and reports when the login changes.
+
+Fast uses the advertised ID or legacy `priority`. Only absent tier metadata allows the GPT 5.4+ fallback. Ultrafast requires the exact `ultrafast` ID. Both can cost more. The validated tier sets the Responses body and routing hint together. Read `Answer.reported` only after success. Missing, `default` and `auto` do not confirm a requested tier. No report guarantees faster service.
 
 ## Sign in and stream
 

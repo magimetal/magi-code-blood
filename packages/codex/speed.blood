@@ -1,0 +1,96 @@
+namespace codex
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Speed { Standard, Fast, Ultrafast }
+
+/// A validated wire identifier, never a display name.
+@derive(Eq, Show)
+pub struct Tier { priv value: str }
+
+pub fn Tier.id(t: Tier) -> view str from { t } { t.value }
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn tier_id(value: str) -> Option<Tier> {
+    if value.is_empty() || value.len() > 64 { return .None }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.' || b == '_' { continue }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(value)
+    if lower.starts_with("sk-") || lower.starts_with("eyj") { return .None }
+    for marker in ["token", "secret", "bearer", "api_key", "authorization"] {
+        if lower.contains(marker) { return .None }
+    }
+    .Some(Tier { value: value.clone() })
+}
+
+/// Keep only usable candidates. Some(empty) explicitly disables inference.
+@derive(Eq, Show)
+priv struct Tiers { priv fast: Option<Tier> = .None, priv ultra: Option<Tier> = .None }
+
+priv fn advertised(entry: std.json.Value) -> Option<Tiers> {
+    let modern = entry.get_view("service_tiers").is_some()
+    let .Some(list) = entry.get_view(if modern { "service_tiers" } else { "additional_speed_tiers" }) else { return .None }
+    let tiers = Tiers {}
+    if !list.is_array() { return .Some(tiers) }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let name = if modern {
+            let .Some(field) = item.get_view("name") else { continue }
+            field.as_str_view() ?? ""
+        } else { item.as_str_view() ?? "" }
+        if name.trim_view().is_empty() { continue }
+        let fast = std.text.eq_ignore_ascii_case(name.trim_view(), "fast")
+        let candidate: Option<Tier> = if modern {
+            let .Some(id) = item.get_view("id") else { continue }
+            let value = id.as_str_view() ?? ""
+            if value.len() > 64 { continue }
+            tier_id(value.to_owned())
+        } else if fast { tier_id("priority") } else if name.len() <= 64 { tier_id(name.to_owned()) } else { .None }
+        let .Some(tier) = candidate else { continue }
+        if tier.id() == "ultrafast" { tiers.ultra = .Some(tier.clone()) }
+        if fast && tiers.fast.is_none() { tiers.fast = .Some(tier) }
+    }
+    .Some(tiers)
+}
+
+priv fn normalized(model: str) -> view str from { model } {
+    match model {
+        "sol" | "gpt-5.6" => "gpt-5.6-sol"
+        "terra" => "gpt-5.6-terra"
+        "luna" => "gpt-5.6-luna"
+        _ => model
+    }
+}
+
+priv fn legacy_fast(model: str) -> bool {
+    if !model.starts_with("gpt-") { return false }
+    let i: u64 = 4
+    while i < model.len() && digit(model.byte(i)) { i += 1 }
+    if i == 4 || i == model.len() || model.byte(i) != '.' { return false }
+    let major = std.num.parse_u64(model[4..i]) ?? { return false }
+    i += 1
+    let start = i
+    while i < model.len() && digit(model.byte(i)) { i += 1 }
+    if i == start { return false }
+    if i < model.len() && model.byte(i) != '.' && model.byte(i) != '-' && model.byte(i) != '_' { return false }
+    let minor = std.num.parse_u64(model[start..i]) ?? { return false }
+    major > 5 || (major == 5 && minor >= 4)
+}
+
+/// Resolve against one account's catalog. Do not normalize the actual request model.
+pub fn resolve_tier(speed: Speed, model: str, models: [Model]) -> Option<Tier> {
+    if speed == .Standard { return .None }
+    let key = normalized(model)
+    for entry in models {
+        if normalized(entry.name) != key { continue }
+        if entry.tiers is .Some(tiers) {
+            return if speed == .Fast { tiers.fast.clone() } else { tiers.ultra.clone() }
+        }
+        break
+    }
+    if speed == .Fast && legacy_fast(key) { return tier_id("priority") }
+    .None
+}

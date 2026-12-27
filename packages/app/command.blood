@@ -23,6 +23,7 @@ pub enum Command {
     Use { model: str, effort: str },
     /// Changes only the effort of the engine's current model.
     SetEffort { effort: str },
+    Speed { speed: codex.Speed, toggle: bool },
     SaveSkillDirs { dirs: Vec<str> },
     ListSkills,
     ConfigureSkills { change: SkillChange },
@@ -44,6 +45,7 @@ pub enum Entry {
     Diff,
     /// Show the saved sessions.
     ShowSessions,
+    SpeedStatus,
     /// Show the models that the server offers.
     ShowModels,
     /// Show the reasoning efforts of the current model.
@@ -68,6 +70,8 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/login", about: "sign the pact with ChatGPT" },
         Help { name: "/logout", about: "break the pact" },
         Help { name: "/model", about: "list models, or name [effort]" },
+        Help { name: "/fast", about: "toggle Fast or on | off | status" },
+        Help { name: "/ultrafast", about: "toggle Ultrafast or on | off | status" },
         Help { name: "/effort", about: "choose a reasoning level for this model" },
         Help { name: "/settings", about: "skills, permissions, budgets, execution" },
         Help { name: "/execution", about: "status direct isolated reset" },
@@ -123,6 +127,19 @@ pub fn read_entry(line: str) -> Entry {
             2 => .Run { command: .Use { model: words[1].to_owned(), effort: "" } }
             3 => .Run { command: .Use { model: words[1].to_owned(), effort: words[2].to_owned() } }
             _ => .Wrong { text: "Use /model for the list, or /model name [effort]." }
+        }
+        "/fast" | "/ultrafast" => {
+            let speed = if words[0] == "/fast" { codex.Speed.Fast } else { codex.Speed.Ultrafast }
+            if words.len() == 1 { return .Run { command: .Speed { speed, toggle: true } } }
+            if words.len() == 2 {
+                match words[1] {
+                    "on" => return .Run { command: .Speed { speed, toggle: false } }
+                    "off" => return .Run { command: .Speed { speed: .Standard, toggle: false } }
+                    "status" => return .SpeedStatus
+                    _ => {}
+                }
+            }
+            .Wrong { text: "Use ${words[0]} [on|off|status]." }
         }
         "/effort" => match words.len() {
             1 => .ShowEfforts

@@ -4,6 +4,7 @@ namespace codex
 @derive(Eq, Show)
 pub struct Model {
     pub name: str
+    priv tiers: Option<Tiers> = .None
     /// Values that `Request.effort` can have for this model.
     pub efforts: Vec<str> = []
 }
@@ -12,7 +13,7 @@ pub struct Model {
 const MAX_MODELS_BYTES: u64 = 16_777_216
 
 /// Reads the reply of the server. Models that it marks as hidden are left out.
-priv fn parse_models(body: str) -> Vec<Model> fails { Failure } {
+pub fn parse_models(body: str) -> Vec<Model> fails { Failure } {
     let .Ok(root) = try std.json.Value.parse(body) else { fail Failure.Reply { message: "the model list is invalid JSON" } }
     let .Some(list) = root.get_view("models") else { fail Failure.Reply { message: "the reply has no model list" } }
     if !list.is_array() { fail Failure.Reply { message: "invalid model list" } }
@@ -29,7 +30,7 @@ priv fn parse_models(body: str) -> Vec<Model> fails { Failure } {
                 }
             }
         }
-        models.push(Model { name, efforts })
+        models.push(Model { name, efforts, tiers: advertised(entry) })
     }
     models
 }
@@ -45,11 +46,14 @@ priv fn ask_models(c: Client, tokens: Tokens, cancel: std.tasks.CancelToken) -> 
 }
 
 /// The models that this account can use now, in the order of the server.
-pub fn Client.models(c: Client, cancel: std.tasks.CancelToken) -> Vec<Model> needs { Web, std.sys.Fs } fails { Failure } {
-    let tokens = select_tokens(c, cancel)?
-    match (try ask_models(c, tokens, cancel)) {
+pub fn Client.models(c: Client, cancel: std.tasks.CancelToken, identity: Option<Identity> = .None) -> Vec<Model> needs { Web, std.sys.Fs } fails { Failure } {
+    let tokens = if identity is .Some(pin) { retry_tokens(c, pin, "", cancel)? } else { select_tokens(c, cancel)? }
+    let result = match (try ask_models(c, tokens, cancel)) {
         .Ok(models) => models.clone()
         .Err(.Refused { status: 401, .. }) => ask_models(c, retry_tokens(c, identity_of(tokens), tokens.access, cancel)?, cancel)?
         .Err(e) => fail e.clone()
     }
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+    if c.identity() != .Some(identity_of(tokens)) { fail Failure.AccountChanged }
+    result
 }

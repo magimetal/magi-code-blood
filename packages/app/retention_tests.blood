@@ -44,7 +44,7 @@ test "late counts cannot cross draft changes or session switches" {
     let s = Stage.new(1, 1)
     s.hear(.Signal { signal: .Switched { events: [.Opened { id: "A", cwd: "/a", at_ms: 1 }] } })
     s.write("🩸")
-    let late = magi.core.Signal.Context { revision: s.scene.revision, session: "A", status: "stale", rows: ["stale"], ticket: "" }
+    let late = magi.core.Signal.Context { selection: .None, revision: s.scene.revision, session: "A", status: "stale", rows: ["stale"], ticket: "" }
     s.write("more")
     s.hear(.Signal { signal: late.clone() })
     assert s.scene.status.is_empty()
@@ -99,6 +99,7 @@ test "synthetic usage counts cached tokens once and keeps measured limits distin
         "Next turn: Input tokens · 99 · Workspace", "Next turn: Output tokens · No limit · Default"]
     assert cache_ratio(0, 0) == "n/a" && cache_ratio(3, 2) == "67%"
     assert cache_ratio(302_561, 299_535) == "99%"
+    assert cache_ratio(10, 11) == "100%" && cache_ratio(10, 0) == "0%"
 }
 
 test "queued settings isolate preview revisions even on the same desk" {

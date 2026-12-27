@@ -29,7 +29,11 @@ If the switch interrupts your first queued prompt, the original session appears 
 
 Tool cards in the transcript show a call number, the tool name, and its status. Each card separates the script (or raw arguments), the functions it calls (`STEP`), and the result or error. Long scripts and results are shown as previews; press Ctrl-O to expand or collapse them.
 
-When space permits, the footer shows the model, effort, next input estimate and measured usage. In `Last request: 4906 in (75% cached) · Session: 20 out`, the percentage is the cached share of the last completed request’s input, rounded to the nearest percent. It says nothing about the session’s cache rate or remaining context. With zero input the percentage reads `n/a`. Open `/context` for the cached count, last turn’s totals and next turn’s limits.
+When space permits, the footer shows the model, effort, next input estimate and measured usage. In `Last request: 4906 in (75% cached) · Session: 20 out`, the percentage is the cached share of the last completed request’s input, rounded to the nearest percent. It says nothing about the session’s cache rate or remaining context. With zero input the percentage reads `n/a`.
+
+At 120 columns you might see `gpt-6.3-astra high Ultrafast Req 302561 in 99% cached Sess 76551 out`. `Req` describes the last completed request. `Sess` counts output across the session, including earlier turns after you reopen it. As space shrinks, the footer drops the estimate before the usage fields. On narrow screens it can show just the speed. `Ultrafast?` means availability is pending. `Ultrafast→Std` means the preference is saved but this request uses Standard. `Ultrafast` alone describes the request, not a provider confirmation.
+
+Open `/context` for the cached count, last turn’s totals, session output and the next turn’s limits and sources. Use `/fast status` or `/ultrafast status` for the requested tier and the provider’s report.
 
 In the desktop app, Command-V pastes. Command-C copies the last answer, or the sign-in address during a sign-in.
 
@@ -90,6 +94,20 @@ To skip the list, type the name. The effort is optional:
 magi-code refuses a name or an effort that is not in the list. If it cannot get the list, for example without a network, it uses your choice and tells you that the choice is not checked. The choice is saved.
 
 `/model` waits for a running turn to end. Without a saved choice, the model is `gpt-6.2-sol`.
+
+## Choose Codex speed
+
+Standard is the default. In either app, type `/fast on` or `/ultrafast on` while idle. Faster processing may use more allowance or credits. The choice applies across projects and sessions and survives restart. It doesn't change the model, reasoning effort, conversation or tools.
+
+- `/fast` and `/ultrafast` toggle the named mode. Choosing one replaces the other. Repeating on keeps the same setting.
+- `/fast off` or `/ultrafast off` restores Standard, even offline.
+- `/fast status` and `/ultrafast status` show the preference, the tier this model will request and the last relevant accepted report. Status works during a turn. A change requested while busy won't run later.
+
+Fast uses the account's advertised Fast ID. If the catalog omits tier information, GPT versions from 5.4 can request `priority`. Ultrafast requires the exact advertised ID `ultrafast`. For example, “Ultrafast→Std” means this model will use Standard. Switch back to an eligible model to use Ultrafast again.
+
+A question mark means the app still needs the model list. While speed is pending, `/context` shows measured usage and effective limits with their sources. The next input estimate stays unknown and compaction is unavailable until the app checks the route. Open `/model` or send a prompt to check. Typing, status and local compaction don't fetch the list. If an old sign-in lacks a login ID, use `/login` again. If Codex refuses a tier, check account access or turn speed off and resend manually. The app won't silently retry on another tier.
+
+A matching report confirms the requested ID. A different explicit ID appears as reported. A missing report, `default` or `auto` leaves routing unconfirmed. Only the provider controls access, billing and actual speed.
 
 ## Change reasoning effort
 

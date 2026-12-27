@@ -91,7 +91,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
         receive_changes(mut s.scene.changes, signal)
         match signal {
-            .Fact { .. } | .Destination { .. } | .Switched { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
+            .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
             _ => {}
         }
     }
@@ -358,6 +358,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         return .Stay
     }
     let modifiers = ui.tokens.MOD_SHIFT | ui.tokens.MOD_ALT | ui.tokens.MOD_CTRL | ui.tokens.MOD_SUPER
+    if code == ui.tokens.KEY_ENTER && (s.input.text() == "/fast" || s.input.text() == "/ultrafast") { s.slash = SlashPicker {} }
     if !s.slash.matches.is_empty() && (mods & modifiers) == 0 {
         match code {
             ui.tokens.KEY_UP => { s.slash.picked = s.slash.picked.saturating_sub(1); return .Stay }

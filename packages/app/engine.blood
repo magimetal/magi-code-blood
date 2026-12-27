@@ -17,6 +17,7 @@ priv struct Gate {
     /// `Stop` came before the work that it was meant for.
     priv stop_next: bool = false
     priv active: Option<Work> = .None
+    priv catalog: Catalog = Catalog {}
     priv awaiting: u64 = 0
     /// Count every requested destination until the worker reaches it, even if it fails.
     priv destinations: u64 = 0
@@ -46,6 +47,7 @@ pub fn Engine.new() -> Engine {
 
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
+    if command is .Speed { .. } { let _ = e.admit_speed(command); return }
     if command is .Decide { id, answer } {
         if answer is .Interrupted { .. } { return }
         e.gate.with_mutex { mut g =>
@@ -89,6 +91,17 @@ pub fn Engine.send(e: Engine, command: Command) {
     let _ = e.commands.send(command.clone())
 }
 
+/// Reserve idle work now, not when a queued command eventually reaches the worker.
+fn Engine.admit_speed(e: Engine, command: Command) -> bool {
+    e.gate.with_mutex { mut g =>
+        if g.closing || g.active.is_some() || g.unbegun != 0 || g.destinations != 0 || g.awaiting != 0 { return false }
+        g.unbegun += 1
+        g.epoch += 1
+        if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
+        e.commands.send(command.clone()).is_ok()
+    }
+}
+
 /// Stops the current work and ends `serve`.
 pub fn Engine.close(e: Engine) {
     e.gate.with_mutex { mut g =>
@@ -112,7 +125,7 @@ pub fn Engine.release(move e: Engine) {
 }
 
 /// Admit work and install its cancellation source under the same lock as a switch.
-priv fn Engine.begin(e: Engine, work: Work = .Session) -> Option<std.tasks.CancelSource> {
+fn Engine.begin(e: Engine, work: Work = .Session) -> Option<std.tasks.CancelSource> {
     e.gate.with_mutex { mut g =>
         if g.closing { return .None }
         g.unbegun = g.unbegun.saturating_sub(1)
@@ -130,7 +143,7 @@ priv fn Engine.begin(e: Engine, work: Work = .Session) -> Option<std.tasks.Cance
     }
 }
 
-priv fn Engine.rest(e: Engine) { e.gate.with_mutex { mut g => g.active = .None } }
+fn Engine.rest(e: Engine) { e.gate.with_mutex { mut g => g.active = .None } }
 
 test "a stop that comes before the work cancels that work only" {
     let e = Engine.new()
@@ -301,7 +314,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     } }
     let controls = resolve(setup, settings, setup.cwd, 1)
     let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-    let offers: Vec<magi.core.Offer> = []
+    let _ = e.sync_login(setup.client, false, out)
+    e.speed_status(e.selection(settings), settings.speed, out)
     let desk = Desk.fresh(setup.cwd)
     let lease: Option<std.os.Fd> = .None
     defer release_lease(move lease)
@@ -321,7 +335,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let warm: Option<Warm> = .None
     let monitor = false
     loop {
-        let command = match e.commands.recv_timeout(if watching.is_some() || monitor { 2_000_000_000 } else { 3_600_000_000_000 }) {
+        let command = match e.commands.recv_timeout(if watching.is_some() || monitor || settings.speed != .Standard { 2_000_000_000 } else { 3_600_000_000_000 }) {
             .Ok(cmd) => cmd
             .Err(.Closed) => break
             .Err(.Timeout) => Command.Preview { epoch: 0 }
@@ -329,6 +343,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
+        }
+        if e.sync_login(setup.client, false, out) {
+            e.speed_status(e.selection(settings), settings.speed, out)
+            report_account(setup.client, out)
         }
         // Check retained local material off the render thread, including while idle.
         if monitor { Observer.mark(.Poll, 0) }
@@ -399,6 +417,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         controls = move next
                         settings = latest.clone()
                         choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+                        e.speed_status(e.selection(settings), settings.speed, out)
                         tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
@@ -417,7 +436,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: message })
                     continue
                 }
-                e.turn(setup, choice, settings, controls, counter, mut desk, text, source.token(), out)
+                e.turn(setup, e.selection(settings), settings, controls, counter, mut desk, text, source.token(), out)
+                if e.sync_login(setup.client, false, out) { e.speed_status(e.selection(settings), settings.speed, out) }
                 monitor = authority_current(setup, desk.cwd, settings, controls)
                 if !monitor {
                     e.gate.with_mutex { mut g => g.grants.clear() }
@@ -474,6 +494,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         if latest != settings {
                             settings = latest.clone()
                             choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+                            e.speed_status(e.selection(settings), settings.speed, out)
                             tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
                             tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         }
@@ -489,21 +510,36 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     release_lease(std.mem.replace(mut lease, move candidate))
                 } else { release_lease(move candidate) }
             }
+            .Speed { speed, toggle } => {
+                let .Some(source) = e.begin(.Global) else { continue }
+                defer std.tasks.CancelSource.close(move source)
+                let text = e.set_speed(setup, mut settings, speed, toggle, source.token(), out)
+                e.rest()
+                tell(out, .Problem { text })
+            }
             .SignIn => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
+                let _ = e.sync_login(setup.client, true, out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 sign_in(setup, source.token(), out)
+                let _ = e.sync_login(setup.client, false, out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 report_account(setup.client, out)
                 e.rest()
             }
             .SignOut => {
                 if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
+                let _ = e.sync_login(setup.client, true, out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 report_account(setup.client, out)
             }
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                if (try ask_offers(setup, mut offers, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
+                if (try e.ask_offers(setup, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
+                let _ = e.sync_login(setup.client, false, out)
+                e.speed_status(e.selection(settings), settings.speed, out)
                 e.rest()
             }
             .ListSkills => tell_skills(setup, desk.cwd, settings, out)
@@ -541,9 +577,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let offered = if source.is_cancelled() {
                     tell(out, .Problem { text: "Stopped. The selection did not change." })
                     false
-                } else { reset || is_offered(setup, wanted, mut offers, source.token(), out) }
+                } else { reset || e.is_offered(setup, wanted, source.token(), out) }
                 e.rest()
-                if !offered { continue }
+                let _ = e.sync_login(setup.client, false, out)
+                if !offered { e.speed_status(e.selection(settings), settings.speed, out); continue }
                 let next = settings.clone()
                 next.model = wanted.model.clone()
                 next.effort = wanted.effort.clone()
@@ -557,6 +594,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 }
                 settings = move next
                 choice = move wanted
+                e.speed_status(e.selection(settings), settings.speed, out)
                 tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
             }
         }
@@ -673,19 +711,34 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
 }
 
 /// Asks the server for its models. After a failure the old list stays.
-priv fn ask_offers(setup: Setup, mut offers: Vec<magi.core.Offer>, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } fails { codex.Failure } {
+fn Engine.ask_offers(e: Engine, setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { codex.Failure } {
     defer report_account(setup.client, out)
-    let found: Vec<magi.core.Offer> = []
-    for model in setup.client.models(cancel)? { found.push(magi.core.Offer { name: model.name.clone(), efforts: model.efforts.clone() }) }
-    offers = move found
-    tell(out, .Models { list: offers.clone() })
+    let pin = e.gate.with_mutex { mut g => g.catalog.owner.clone() }
+    let models = setup.client.models(cancel, pin)?
+    let owner = setup.client.identity()
+    if cancel.is_cancelled() { fail codex.Failure.Cancelled }
+    if !e.gate.with_mutex({ mut g =>
+        if g.catalog.owner != owner || owner.is_none() { return false }
+        g.catalog.models = models.clone()
+        g.catalog.loaded = true
+        g.catalog.revision += 1
+        true
+    }) { fail codex.Failure.AccountChanged }
+    tell(out, .Models { list: e.offers() })
 }
 
-/// Whether to use this choice. It reports the reason when the answer is no.
-priv fn is_offered(setup: Setup, wanted: Choice, mut offers: Vec<magi.core.Offer>, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
-    if refusal(offers, wanted) is .None { return true }
+priv fn Engine.offers(e: Engine) -> Vec<magi.core.Offer> {
+    e.gate.with_mutex { mut g =>
+        let found: Vec<magi.core.Offer> = []
+        for model in g.catalog.models { found.push(magi.core.Offer { name: model.name.clone(), efforts: model.efforts.clone() }) }
+        found
+    }
+}
+
+priv fn Engine.is_offered(e: Engine, setup: Setup, wanted: Choice, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
+    if refusal(e.offers(), wanted) is .None { return true }
     // The list may be empty or old, so ask before refusing.
-    match (try ask_offers(setup, mut offers, cancel, out)) {
+    match (try e.ask_offers(setup, cancel, out)) {
         .Ok(_) => {}
         .Err(.Cancelled) => {
             tell(out, .Problem { text: "Stopped. The selection did not change." })
@@ -698,7 +751,7 @@ priv fn is_offered(setup: Setup, wanted: Choice, mut offers: Vec<magi.core.Offer
             return true
         }
     }
-    let .Some(reason) = refusal(offers, wanted) else { return true }
+    let .Some(reason) = refusal(e.offers(), wanted) else { return true }
     tell(out, .Problem { text: reason })
     false
 }

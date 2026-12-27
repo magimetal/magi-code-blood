@@ -70,8 +70,33 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     }
     row.push(" offset:${s.review_offset()} cursor:${s.input.caret()} estimate:$estimate unavailable:${status.contains("context ?")}")
     row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()}")
+    let footer = s.scene.status_for(120)
+    if footer == "gpt-6.3-astra high Ultrafast Req 302561 in 99% cached Sess 76551 out" {
+        if s.scene.state.running { row.push(" footer:active") }
+        else if status.contains("context ?") { row.push(" footer:idle") }
+    }
+    if !s.scene.state.running && footer == "gpt-6.3-astra high Ultrafast Req 20 in 75% cached Sess 76553 out" { row.push(" footer:healthy") }
+    if s.scene.picking == .Context {
+        let rows = s.scene.listing().rows
+        if rows.contains("Last request: 302561 in, 299535 cached (99%), 76551 out") &&
+           rows.contains("Last turn: 302561 in, 76551 out · Session: 76551 out") &&
+           rows.contains("Next turn: Input tokens · 2000000 · Workspace") { row.push(" scopes:measured") }
+    }
+    if status.contains("(high)") { row.push(" high:true") }
+    if status.contains("Fast ") { row.push(" speed:fast") }
+    if status.contains("Ultrafast ") { row.push(" speed:ultra") }
+    if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
+    if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.contains("Speed can change when idle") { row.push(" speed:busy") }
+        if text.contains("Request: ultrafast") { row.push(" speed:status") }
+        if text.contains("Using Standard") { row.push(" speed:fallback") }
+        if text.contains("No service tier requested") { row.push(" speed:standard") }
+        if text.contains("Check settings.json") { row.push(" speed:conflict") }
+    }
     if s.scene.picking == .Settings && s.settings.section == .Budgets {
         let text = std.text.join(s.lines(120), " ")
+        if text.contains("Input tokens: Inherit → 2000000 · Workspace") { row.push(" input:workspace") }
+        if text.contains("Input tokens: Inherit → No limit · Default") { row.push(" input:default") }
         row.push(" budget-default:${text.contains("Turn ms: Inherit → No limit · Default")} wait:${text.contains("Wait for decision")}")
         row.push(" budget-workspace:${text.contains("900000 · Workspace")} budget-session:${text.contains("900000 · Session")}")
     }

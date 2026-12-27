@@ -1,0 +1,102 @@
+namespace magi.app
+
+/// Only the worker changes this snapshot. Never hold the gate over filesystem or network I/O.
+priv struct Catalog {
+    priv owner: Option<codex.Identity> = .None
+    priv models: Vec<codex.Model> = []
+    priv loaded: bool = false
+    priv summary: str = ""
+    priv revision: u64 = 0
+}
+
+fn Engine.sync_login(e: Engine, client: codex.Client, reset: bool, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs } {
+    let owner = client.identity()
+    let changed = e.gate.with_mutex { mut g =>
+        if !reset && g.catalog.owner == owner { return false }
+        g.catalog = Catalog { owner: owner.clone(), revision: g.catalog.revision + 1 }
+        true
+    }
+    if changed { tell(out, .Models { list: [] }) }
+    changed
+}
+
+fn Engine.selection(e: Engine, settings: Settings) -> Choice {
+    e.gate.with_mutex { mut g =>
+        let selected = Choice { model: settings.model.clone(), effort: settings.effort.clone(), owner: g.catalog.owner.clone() }
+        if settings.speed != .Standard {
+            selected.revision = g.catalog.revision
+            if selected.owner is .Some(owner) && owner.bound() {
+                if g.catalog.loaded { selected.tier = codex.resolve_tier(settings.speed, settings.model, g.catalog.models) }
+                else { selected.pending = true }
+            }
+        }
+        selected
+    }
+}
+
+priv fn speed_label(speed: codex.Speed) -> str {
+    match speed { .Standard => "Standard", .Fast => "Fast", .Ultrafast => "Ultrafast" }
+}
+
+priv fn describe(choice: Choice, speed: codex.Speed) -> (str, str) {
+    let name = speed_label(speed)
+    if speed == .Standard { return ("", "Standard · No service tier requested.") }
+    if choice.pending { return ("$name? ", "$name · Checking availability before sending.") }
+    if choice.tier is .Some(tier) { return ("$name ", "$name · Request: ${tier.id()}.") }
+    let why = if choice.owner is .Some(owner) && owner.bound() { "unavailable for this model" } else { "needs /login" }
+    ("$name→Std ", "$name $why · Using Standard.")
+}
+
+priv fn route_summary(choice: Choice, speed: codex.Speed) -> (str, str) {
+    let (label, description) = describe(choice, speed)
+    (label, "${choice.model} · $description")
+}
+
+fn speed_notice(choice: Choice, speed: codex.Speed, observation: str) -> magi.core.Signal {
+    let (label, summary) = route_summary(choice, speed)
+    .Speed { label, detail: "$summary$observation" }
+}
+
+/// Deduplicate route refreshes only. Request resets and accepted reports are
+/// ordered notifications; neither a speculative report nor a replay updates this key.
+fn Engine.speed_status(e: Engine, choice: Choice, speed: codex.Speed, out: std.sync.Sink<magi.core.Signal>) {
+    let (label, detail) = route_summary(choice, speed)
+    let changed = e.gate.with_mutex { mut g =>
+        if g.catalog.summary == detail { return false }
+        g.catalog.summary = detail.clone()
+        true
+    }
+    if changed { tell(out, .Speed { label, detail }) }
+}
+
+fn observed(choice: Choice, answer: codex.Answer) -> str {
+    let .Some(requested) = choice.tier else { return "" }
+    let .Some(report) = answer.reported else { return " No tier reported · unconfirmed." }
+    let id = report.id()
+    if id == "auto" || id == "default" { return " Reported: $id · unconfirmed." }
+    if requested == report { return " Reported: $id · confirmed." }
+    " Reported: $id."
+}
+
+fn Engine.set_speed(e: Engine, setup: Setup, mut settings: Settings, speed: codex.Speed, toggle: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { Machine } {
+    let target = if toggle && settings.speed == speed { codex.Speed.Standard } else { speed }
+    let changed = target != settings.speed
+    let next = settings.clone()
+    next.speed = target
+    if cancel.is_cancelled() { return "Stopped. Speed unchanged." }
+    if changed {
+        if (try save_settings(setup, settings, mut next)).is_err() { return CONFLICT.clone() }
+        settings = move next
+        e.speed_status(e.selection(settings), target, out)
+    } else if (try checked_settings(setup)) != .Ok(settings.clone()) {
+        return CONFLICT.clone()
+    }
+    if e.selection(settings).pending {
+        if (try e.ask_offers(setup, cancel, out)) is .Err(err) { tell(out, .Problem { text: "No model list. ${err.text()}" }) }
+        let _ = e.sync_login(setup.client, false, out)
+        e.speed_status(e.selection(settings), target, out)
+    }
+    let (_, message) = describe(e.selection(settings), target)
+    let warning = if changed && target != .Standard { " Faster processing may consume more allowance or credits." } else { "" }
+    "$message$warning"
+}
