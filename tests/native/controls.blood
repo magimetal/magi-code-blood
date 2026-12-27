@@ -169,7 +169,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 controls = c.clone()
                 if pending == "send" || pending == "allow" || pending == "huge" { continue }
                 if ack && !pending.starts_with("set ") && pending != "wait" { continue }
-                if error.is_empty() { "ok ${c.profile()} ${c.limit(.Mutations).0} ${magi.app.mode(c)}" } else { "conflict" }
+                let mutations = if c.limit(.Mutations).0 is .Some(n) { "$n" } else { "uncapped" }
+                if error.is_empty() { "ok ${c.profile()} $mutations ${magi.app.mode(c)}" } else { "conflict" }
             }
             .Destination { error, .. } => {
                 if !error.is_empty() { "busy" } else { continue }

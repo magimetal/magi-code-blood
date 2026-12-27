@@ -105,7 +105,7 @@ class Integrity(unittest.TestCase):
     def events(self, name='session.jsonl'):
         return [json.loads(line) for line in (self.root / name).read_text().splitlines()]
 
-    def actor(self, expected='ok supervised 100', program=EXE, pass_fds=()):
+    def actor(self, expected='ok supervised uncapped', program=EXE, pass_fds=()):
         proc = subprocess.Popen([program, 'control', program], cwd=self.root, env=self.env,
                                 pass_fds=pass_fds,
                                 stderr=subprocess.PIPE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -478,7 +478,7 @@ class Integrity(unittest.TestCase):
         actor = self.actor()
         self.check_actor(actor, 'open A', 'ok')
         if isolated:
-            self.check_actor(actor, 'set session isolated', 'ok supervised 100 Isolated')
+            self.check_actor(actor, 'set session isolated', 'ok supervised uncapped Isolated')
         review = self.check_actor(actor, 'send', 'review edit')
         return actor, src, journal, review
 
@@ -594,6 +594,7 @@ class Integrity(unittest.TestCase):
         self.assertEqual(src.read_text(), 'new')
         self.assertFalse((project/'bad').exists())
         self.assertNotIn('fresh', journal.read_text())
+        self.assertEqual([r['Used']['input'] for r in self.events(journal) if 'Used' in r], [20])
         self.assertIn('Completed', check(a, 'diff', 'local'))
         check(a, 'closediff', 'local')
         check(a, 'open A', 'ok')
@@ -758,7 +759,7 @@ class Integrity(unittest.TestCase):
         a = self.actor()
         check = self.check_actor
         check(a, 'open A', 'ok')
-        check(a, 'set session isolated', 'ok supervised 100 Isolated supervised')
+        check(a, 'set session isolated', 'ok supervised uncapped Isolated supervised')
         check(a, 'send', 'review edit')
         check(a, 'allow', 'review bash')
         check(a, 'allow', 'done')
@@ -802,7 +803,7 @@ class Integrity(unittest.TestCase):
         self.serve(responses)
         actor = self.actor()
         self.check_actor(actor, 'open A', 'ok')
-        self.check_actor(actor, 'set workspace isolated', 'ok supervised 100 Isolated supervised')
+        self.check_actor(actor, 'set workspace isolated', 'ok supervised uncapped Isolated supervised')
         return actor, project, file
 
     def operation(self, code, key='one'):
@@ -823,7 +824,7 @@ class Integrity(unittest.TestCase):
             (self.root/path).write_text('sentinel-data')
         (project/'link').symlink_to(self.root/'outside')
         os.link(self.root/'outside', project/'hard')
-        self.check_actor(a, 'set session full', 'ok full 100 Isolated')
+        self.check_actor(a, 'set session full', 'ok full uncapped Isolated')
         self.check_actor(a, 'send', 'done')
         self.assertEqual((project/'allowed').read_text(), 'aBc')
         self.assertIn('No fork', self.requests[0][1]['instructions'])
@@ -873,15 +874,15 @@ class Integrity(unittest.TestCase):
                     self.operation("write('target','good')", 'two'), (200, FINAL)])
         a = self.actor()
         check = self.check_actor
-        check(a, 'set global isolated', 'ok supervised 100 Isolated unavailable')
+        check(a, 'set global isolated', 'ok supervised uncapped Isolated unavailable')
         a.stdin.close()
         self.assertEqual(a.wait(timeout=3), 0)
-        b = self.actor('ok supervised 100 Isolated unavailable')
+        b = self.actor('ok supervised uncapped Isolated unavailable')
         check(b, 'send', 'done')
         self.assertFalse((self.root/'target').exists())
         self.assertIn('Executor: Isolated unavailable', self.requests[0][1]['instructions'])
         self.assertIn('Isolation unavailable', str(self.requests[1][1]))
-        check(b, 'set session direct', 'ok supervised 100 Direct!')
+        check(b, 'set session direct', 'ok supervised uncapped Direct!')
         check(b, 'send', 'review write')
         check(b, 'allow', 'done')
         self.assertEqual((self.root/'target').read_text(), 'good')
@@ -897,20 +898,20 @@ class Integrity(unittest.TestCase):
         check(a, 'send', 'review bash')
         check(a, 'allow', 'done')
         self.assertFalse((self.root/'outside').exists())
-        check(a, 'set session direct', 'ok supervised 100 Direct!')
-        check(a, 'open B', 'ok supervised 100 Direct!')
-        check(a, 'set workspace direct', 'ok supervised 100 Direct!')
+        check(a, 'set session direct', 'ok supervised uncapped Direct!')
+        check(a, 'open B', 'ok supervised uncapped Direct!')
+        check(a, 'set workspace direct', 'ok supervised uncapped Direct!')
         check(a, 'send', 'review bash')
         check(a, 'allow', 'done')
         self.assertEqual((self.root/'outside').read_text(), 'changed')
         self.assertIn('Executor: Isolated eligible', self.requests[0][1]['instructions'])
         self.assertIn('Executor: Direct', self.requests[2][1]['instructions'])
-        check(a, 'open A', 'ok supervised 100 Isolated supervised')
+        check(a, 'open A', 'ok supervised uncapped Isolated supervised')
         a.stdin.close()
         self.assertEqual(a.wait(timeout=3), 0)
         b = self.actor()
-        check(b, 'open A', 'ok supervised 100 Isolated supervised')
-        check(b, 'set workspace inherit', 'ok supervised 100 Direct!')
+        check(b, 'open A', 'ok supervised uncapped Isolated supervised')
+        check(b, 'set workspace inherit', 'ok supervised uncapped Direct!')
 
     def test_isolation_pending(self):
         a, project, file = self.isolated([self.operation("write('first','good')"), (200, FINAL),
@@ -1131,7 +1132,7 @@ class Integrity(unittest.TestCase):
         if action == 'close':
             a = self.actor()
         if action in ('open B','close'):
-            check(a, 'open A', 'ok supervised 100 Isolated supervised')
+            check(a, 'open A', 'ok supervised uncapped Isolated supervised')
         check(a, 'send', 'review write')
         check(a, 'allow', 'done')
         self.assertEqual((project/'ok').read_text(), 'ok')
@@ -1261,7 +1262,7 @@ class Integrity(unittest.TestCase):
         check(a, 'open A', 'ok')
         check(b, 'open B', 'ok')
         if isolated:
-            check(a, 'set session isolated', 'ok supervised 100 Isolated')
+            check(a, 'set session isolated', 'ok supervised uncapped Isolated')
         if phase == 'approved':
             check(a, 'send', 'review edit' if isolated else 'review bash')
             check(a, 'start', 'sent')
@@ -1380,7 +1381,7 @@ class Integrity(unittest.TestCase):
         check(a, 'set session 4 1', 'ok workspace 1')
         check(a, 'open missing', 'busy')
         check(a, 'set session supervised', 'ok supervised 1')
-        check(a, 'open B', 'ok readonly 100')
+        check(a, 'open B', 'ok readonly uncapped')
         check(a, 'set workspace 4 5', 'ok readonly 5')
         c = self.actor('ok workspace 2')
         check(c, 'set workspace reset', 'ok readonly 2')
@@ -1802,6 +1803,69 @@ class Integrity(unittest.TestCase):
     def test_control_cached_above(self):
         self.heavy_input(2117928)
 
+    def test_control_pending_calls_reopen(self):
+        journal = self.session('A')
+        self.session('B')
+        calls = [call(key, f"bash('printf {key} >> effects')") for key in 'abc']
+        self.serve([(200, stream(*calls, completed()))])
+        a = self.actor()
+        check = self.check_actor
+        check(a, 'open A', 'ok')
+        check(a, 'send', 'review bash')
+        self.assertEqual([e['Called']['id'] for e in self.events(journal) if 'Called' in e], list('abc'))
+        check(a, 'allow', 'review bash')
+        check(a, 'stop', 'cancelled')
+        saved = self.events(journal)
+        for _ in range(2):
+            check(a, 'open B', 'ok')
+            check(a, 'open A', 'ok')
+            self.assertEqual(self.events(journal), saved)
+            self.assertEqual((self.root/'effects').read_text(), 'a')
+        self.assertEqual([e['ToolOutcome']['status'] for e in saved if 'ToolOutcome' in e], ['Completed', 'Cancelled'])
+        results = [e['Returned'] for e in saved if 'Returned' in e]
+        self.assertEqual([r['id'] for r in results], list('abc'))
+        self.assertTrue(results[0]['ok'])
+        self.assertEqual(results[-1]['output'], 'Not started.')
+        self.counts(1)
+
+    def test_control_command_timeout_is_local(self):
+        journal = self.session('A')
+        code = "if (bash('exec sleep 5',{timeout_ms:40}).timed_out) bash('printf ok >> healthy')"
+        self.serve([self.operation(code), (200, FINAL)])
+        a = self.actor()
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'set session full', 'ok full')
+        self.check_actor(a, 'send', 'done')
+        self.assertEqual((self.root/'healthy').read_text(), 'ok')
+        self.assertEqual([e['ToolOutcome']['status'] for e in self.events(journal) if 'ToolOutcome' in e],
+                         ['TimedOut', 'Completed'])
+        self.counts(2)
+
+    def test_control_mutations_uncapped(self):
+        journal = self.session('A')
+        code = "for(let i=0;i<100;i++) write('n',String(i))"
+        self.serve([self.operation(code, 'first'), self.operation("write('n','101')", 'next'), (200, FINAL)])
+        a = self.actor()
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'set session workspace', 'ok workspace uncapped')
+        self.check_actor(a, 'send', 'done')
+        self.assertEqual((self.root/'n').read_text(), '101')
+        self.assertEqual([e['ToolOutcome']['status'] for e in self.events(journal) if 'ToolOutcome' in e], ['Completed']*101)
+        self.counts(3)
+
+    def test_control_turn_bounds_approval(self):
+        journal = self.session('A')
+        self.serve([self.operation("write('never','x')")])
+        a = self.actor()
+        self.check_actor(a, 'open A', 'ok')
+        self.check_actor(a, 'set session 0 600', 'ok')
+        self.check_actor(a, 'send', 'review write')
+        self.check_actor(a, 'wait', 'Budget: Turn ms')
+        self.check_actor(a, 'stale', 'sent')
+        self.assertFalse((self.root/'never').exists())
+        self.assertEqual([e['ToolOutcome']['status'] for e in self.events(journal) if 'ToolOutcome' in e], ['TimedOut'])
+        self.counts(1)
+
     def test_control_cumulative(self):
         call1 = call('a', "write('first','ok')")
         call2 = call('b', "write('second','bad')")
@@ -1839,6 +1903,35 @@ class Integrity(unittest.TestCase):
         self.check_actor(b, 'set global readonly', 'ok readonly')
         self.check_actor(a, 'allow', 'cancelled')
         self.assertFalse((self.root/'never').exists())
+
+    def test_control_saved_budgets(self):
+        path = self.root/'state/settings.json'
+        fields = dict(model='gpt-5.5', effort='high', skill_dirs=['~/extra'], permission_epoch=7)
+        fields['global'] = dict(execution='Direct', permissions=[dict(key='Read', value='Ask')])
+        fields['global']['budgets'] = [dict(key='Mutations', value=100), dict(key='Input', value=2000000)]
+        original = json.dumps(fields)
+        path.write_text(original)
+        a = self.actor('ok custom 100')
+        self.assertEqual(path.read_text(), original)
+        self.check_actor(a, 'set global 4 101', 'ok custom 101')
+        fields['global']['budgets'] = [dict(key='Input', value=2000000), dict(key='Mutations', value=101)]
+        saved = json.loads(path.read_text())
+        for key in ('effort', 'model', 'skill_dirs', 'permission_epoch'):
+            self.assertEqual(fields[key], saved[key])
+        for key in fields['global']:
+            self.assertEqual(fields['global'][key], saved['global'][key])
+        self.actor('ok custom 101')
+
+    def test_control_invalid_budgets(self):
+        path = self.root/'state/settings.json'
+        for values in [[1, 2], [0], [1000000001], [2**64], ['invalid']]:
+            with self.subTest(values=values):
+                original = json.dumps({'global': {'budgets': [dict(key='Input', value=n) for n in values]}})
+                path.write_text(original)
+                a = self.actor()
+                self.check_actor(a, 'set global 5 23', 'conflict')
+                self.check_actor(a, 'send', 'rejected')
+                self.assertEqual(path.read_text(), original)
 
     def test_control_bad_settings(self):
         file = self.root/'state/settings.json'
@@ -2151,7 +2244,7 @@ open('late', 'x').close()
                             else call(i) for i in ids), completed())
         self.serve([(200, PARTIAL), (200, accepted), (200, FINAL)])
         log = self.run_fixture(mode)
-        self.assertIn('restart 20% cache, 10 in, 7 out', log)
+        self.assertIn('restart Last request: 10 in (20% cached) · Session: 7 out', log)
         self.assertNotIn('bad', str(self.events()))
         self.assertEqual(self.requests[0], self.requests[1])
         self.assertEqual([e['Called']['id'] for e in self.events() if 'Called' in e], ids)
@@ -2170,7 +2263,7 @@ open('late', 'x').close()
             return
         self.counts(3)
         self.assertEqual([e['Used']['output'] for e in self.events() if 'Used' in e], [7, 3, 2])
-        self.assertTrue(log.endswith('75% cache, 20 in, 12 out\n'))
+        self.assertTrue(log.endswith('Last request: 20 in (75% cached) · Session: 12 out\n'))
         items = self.requests[-1][1]['input']
         self.assertEqual([i['type'] for i in items], ['message'] + ['function_call'] * len(ids)
                          + ['function_call_output'] * len(ids))
@@ -2199,7 +2292,7 @@ open('late', 'x').close()
         self.counts(4)
         self.assertEqual(log.count('restart'), 3)
         self.assertFalse((self.root/'effects').exists())
-        self.assertTrue(log.endswith('20% cache, 10 in, 7 out\n'))
+        self.assertTrue(log.endswith('Last request: 10 in (20% cached) · Session: 7 out\n'))
 
     def test_rate(self):
         self.serve([(429, 'rate limit'), (503, 'busy'), (200, FINAL)])
