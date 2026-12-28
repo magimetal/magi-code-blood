@@ -5,6 +5,7 @@ priv enum Panel { Index, Waiting, Read, Delete, Fresh, Fork }
 
 priv struct Library {
     priv panel: Panel = .Index
+    priv deleting: bool = false
     priv offset: u64 = 0
     priv list: Vec<magi.core.Saved> = []
     priv selected: u64 = 0
@@ -42,6 +43,7 @@ fn Scene.library_reply(mut s: Scene, signal: magi.core.Signal) {
             s.library.transcript = move state
             s.library.token = token.clone()
             s.library.book = Book {}
+            s.library.deleting = false
             s.library.panel = .Read
             s.library.notice = ""
             s.picked = 0
@@ -91,6 +93,7 @@ fn Scene.library_rows(s: Scene, fit: u64) -> Listing {
 }
 
 priv fn Scene.wait_local(mut s: Scene, engine: Engine, command: Command) {
+    s.library.deleting = command is .Remove { .. }
     s.library.panel = .Waiting
     s.library.notice = "Waiting for the worker…"
     s.picked = 0
@@ -101,6 +104,7 @@ fn Stage.library_key(mut stage: Stage, engine: Engine, code: u32, mods: u8, repe
     let panel = stage.scene.library.panel
     let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
     if ctrl && code == 'c' { engine.send(.Stop); return }
+    if stage.scene.library.deleting { return }
     if code == ui.tokens.KEY_ESCAPE {
         if panel == .Index { stage.scene.escape(engine); stage.scene.library = Library {} }
         else if panel == .Read || panel == .Waiting {

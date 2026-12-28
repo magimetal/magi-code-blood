@@ -1655,6 +1655,44 @@ class HTTPS(unittest.TestCase):
         self.assertTrue(all(p.read_bytes() == data for p, data in untouched.items()))
         self.assertEqual(self.paths(), [])
 
+    def test_library_substitution_and_stale_branch(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(2)
+        neighbor = self.case.session('neighbor')
+        saved = neighbor.read_bytes()
+        before = path.read_bytes()
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        check(a, 'inspect long', 'cuts 2')
+        check(b, 'open long', 'ok')
+        check(a, 'fork 1', 'busy')
+        check(b, 'new', 'ok')
+        check(a, 'fork 1', 'busy')  # failed confirmations cannot be replayed
+        check(a, 'inspect long', 'cuts 2')
+        path.write_bytes(before+b'{')
+        check(a, 'fork 0', 'busy')
+        self.assertEqual(path.read_bytes(), before+b'{')
+        self.assertEqual(set(path.parent.glob('*.jsonl')), {path, neighbor})
+        for method in ('symlink_to', 'hardlink_to'):
+            check(a, 'inspect long', 'cuts 2')
+            path.unlink()
+            getattr(path, method)(neighbor)
+            check(a, 'delete', 'cuts 0 Session busy')
+            self.assertTrue(path.samefile(neighbor))
+            self.assertEqual(neighbor.read_bytes(), saved)
+            path.unlink()
+            path.write_bytes(before)
+        check(a, 'inspect long', 'cuts 2')
+        check(a, 'open neighbor', 'ok')
+        check(a, 'delete', 'cuts 0 Session changed')
+        self.assertEqual(path.read_bytes(), before)
+        syntax = b'not-json\n'
+        path.write_bytes(before + syntax)
+        check(a, 'inspect long', 'cuts 0 Damaged')
+        check(a, 'open long', 'busy')
+        self.assertEqual(path.read_bytes(), before + syntax)
+        self.assertEqual(self.paths(), [])
+
     def test_library_legacy_read_only(self):
         self.speed_setup()
         self.serve([(200, FINAL)])
@@ -1687,6 +1725,63 @@ class HTTPS(unittest.TestCase):
     @staticmethod
     def user_item(text):
         return dict(type='message', role='user', content=[dict(type='input_text', text=text)])
+
+    def test_library_compacted_fork_stale_logins_and_independent_deletion(self):
+        self.speed_setup()
+        path = self.history(8, 4200)
+        self.serve([(200, self.other), (200, TOKEN), (200, TOKEN), (200, FINAL)])
+        a, check = self.reopen(), self.case.check_actor
+        check(a, 'preview', 'Wire:')
+        check(a, 'apply', 'Context reduced')
+        check(a, 'preview', 'Wire:')
+        check(a, 'restore', 'Original context')
+        check(a, 'preview', 'Wire:')
+        check(a, 'apply', 'Context reduced')
+        check(a, 'continue', 'History sharing')
+        self.finish_actor(a)
+        records = self.case.events(path)
+        stale = json.loads(json.dumps(records[-1]))
+        stale['Checkpoint']['session'] = 'other'
+        with path.open('a') as out:
+            for event in [stale, 'TurnStarted', dict(Said=dict(role='User', text='retained')),
+                          dict(Said=dict(role='Assistant', text='tail')), dict(TurnEnded=dict(end='Done'))]:
+                print(json.dumps(event), file=out)
+        original = path.read_bytes()
+        a = self.reopen()
+        check(a, 'continue', 'History sharing')
+        check(a, 'inspect long', 'cuts 9')
+        check(a, 'fork 8', 'ok')
+        child, = set(path.parent.glob('*.jsonl')) - {path}
+        before = child.read_bytes()
+        self.assertNotIn(b'Checkpoint', before)
+        self.assertEqual(before.count(b'bulk'), 8*4200)
+        self.assertEqual(self.paths(), [])
+        for _ in range(3):
+            check(a, 'offer', 'offered')
+            self.web('paste')
+            check(a, 'confirm', 'Signed-in account changed')
+            check(a, 'send', 'rejected')
+            self.assertEqual(child.read_bytes(), before)
+        check(a, 'continue', 'History sharing')
+        self.assertEqual(self.paths(), ['/token'] * 3)
+        check(a, 'send', 'done')
+        self.assertEqual(self.paths(), ['/token'] * 3 + ['/reply'])
+        body = self.requests[-1][1]
+        self.assertEqual(json.loads(body)['prompt_cache_key'], child.stem)
+        self.assertEqual(body.count(b'bulk'), 8*4200)
+        self.finish_actor(a)
+        b = self.case.actor()
+        check(b, 'inspect long', 'cuts 9')
+        check(b, 'fork 1', 'ok')
+        sibling, = set(path.parent.glob('*.jsonl')) - {path, child}
+        saved = child.read_bytes()
+        check(b, 'open long', 'ok')
+        check(b, 'inspect '+sibling.stem, 'cuts 2')
+        check(b, 'delete', 'Removed')
+        self.assertFalse(sibling.exists())
+        check(b, 'open '+child.stem, 'ok')
+        self.assertEqual(child.read_bytes(), saved)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_library_children_first_requests(self):
         self.speed_setup()

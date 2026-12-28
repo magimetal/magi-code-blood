@@ -252,6 +252,7 @@ priv fn claim(setup: Setup, id: str, fresh: bool) -> std.os.Fd needs { std.sys.F
     let path = magi.core.session_path(setup.sessions(), id)
     if !(std.os.target() is .MacOs || std.os.target() is .Linux) { fail std.sys.io(.Invalid, path) }
     if id.is_empty() || id.contains("/") || id.contains("\0") { fail std.sys.io(.Invalid, path) }
+    if !(std.sys.Fs.lstat(setup.sessions())?.kind is .Dir) { fail std.sys.io(.Invalid, path) }
     let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let info = std.sys.Fs.stat_fd(fd)?
@@ -372,6 +373,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let lease: Option<std.os.Fd> = .None
     defer release_lease(move lease)
     let serial: u64 = 0
+    // A mutation consumes the most recent inspection, even on failure.
+    let inspected = ""
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
@@ -402,8 +405,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             if command is .Send { text, .. } { tell(out, .Rejected { prompt: text.clone() }) }
             continue
         }
+        let receipt = if command is .Preview { .. } { "" } else { std.mem.take(mut inspected) }
         if command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } {
-            let _ = out.send(e.local(setup, desk, command))
+            let reply = e.local(setup, desk, command, receipt)
+            if command is .Inspect { .. } && reply is .Inspection { token, .. } { inspected = token.clone() }
+            let _ = out.send(move reply)
             continue
         }
         if e.sync_login(setup.client, false, out) {
@@ -549,7 +555,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .New | .Open { .. } | .Branch { .. } | .Save | .Abandon => {
                 if !(command is .Save) { e.gate.with_mutex { mut g => g.destinations -= 1 } }
                 serial += 1
-                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. } || command is .Branch { .. }) {
+                if desk.needs_listing && command is .Branch { .. } {
+                    e.gate.with_mutex { mut g => g.unbegun = g.unbegun.saturating_sub(1) }
+                    tell(out, .Destination { serial, events: [], storage_only: false,
+                        error: "Unsent work. Use /restore or /new before forking. Still in ${desk.cwd}." })
+                    continue
+                }
+                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. }) {
                     if lease.is_none() {
                         let .Ok(fd) = try claim(setup, desk.id, true) else {
                             tell(out, .Destination { serial, events: [], storage_only: false,
@@ -581,7 +593,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                 }
                 let changed = if command is .Branch { .. } {
-                    let created = e.branch(setup, mut desk, command, mut candidate, serial, out)
+                    let created = e.branch(setup, mut desk, command, receipt, mut candidate, serial, out)
                     if created { tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) }) }
                     created
                 } else { desk.change(setup, command, serial, out) }
@@ -727,7 +739,15 @@ priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> need
     }
     let list = magi.core.list_sessions(setup.sessions(), LISTED)
     for entry in list { if entry.id == d.id { d.needs_listing = false; break } }
-    if d.needs_listing { fail magi.core.SaveError { message: "Session missing from picker" } }
+    if d.needs_listing {
+        // The origin may predate the newest page. Verify it directly instead
+        // of stranding a queued prompt behind a permanently full page.
+        let .Ok(origin) = try magi.core.saved_entry(setup.sessions(), d.id) else {
+            fail magi.core.SaveError { message: "Session missing from picker" }
+        }
+        list.push(origin)
+        d.needs_listing = false
+    }
     list
 }
 
