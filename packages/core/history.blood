@@ -27,8 +27,12 @@ pub fn analyze(events: [Event]) -> Analysis {
     let steps: u64 = 0
     let last: u64 = 0
     let turn: u64 = 0
+    let framed = true
     for i in 0..events.len() {
         let fault: Option<HistoryFault> = .None
+        if !facts.running && !(events[i] is .Opened { .. } || events[i] is .Checkpoint { .. } || events[i] is .TurnStarted) {
+            framed = false
+        }
         match events[i] {
             .TurnStarted => {
                 if facts.running || facts.pending { fault = .Some(.Turn) }
@@ -54,7 +58,7 @@ pub fn analyze(events: [Event]) -> Analysis {
             .TurnEnded { end } => {
                 if !facts.running { fault = .Some(.Turn) }
                 else if facts.pending { fault = .Some(.Unresolved) }
-                else if end == .Done { facts.cuts.push(Cut { turn, count: i + 1 }) }
+                else if framed && end == .Done { facts.cuts.push(Cut { turn, count: i + 1 }) }
                 facts.running = false
             }
             _ => {}

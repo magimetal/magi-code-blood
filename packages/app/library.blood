@@ -1,7 +1,7 @@
 namespace magi.app
 
 @derive(Copy, Eq)
-priv enum Panel { Index, Waiting, Read, Delete, Fresh }
+priv enum Panel { Index, Waiting, Read, Delete, Fresh, Fork }
 
 priv struct Library {
     priv panel: Panel = .Index
@@ -9,6 +9,8 @@ priv struct Library {
     priv list: Vec<magi.core.Saved> = []
     priv selected: u64 = 0
     priv token: str = ""
+    priv cuts: Vec<magi.core.Cut> = []
+    priv boundary: u64 = 0
     priv notice: str = ""
     priv transcript: magi.core.State = magi.core.State {}
     priv book: Book = Book {}
@@ -36,6 +38,7 @@ fn Scene.library_reply(mut s: Scene, signal: magi.core.Signal) {
                 }
                 state.running = false
             }
+            s.library.cuts = magi.core.analyze(events).cuts
             s.library.transcript = move state
             s.library.token = token.clone()
             s.library.book = Book {}
@@ -79,7 +82,8 @@ fn Scene.library_rows(s: Scene, fit: u64) -> Listing {
     }
     let hint = match lib.panel {
         .Waiting => "Please wait"
-        .Read => "↑↓ scroll · D delete · N new · Esc back"
+        .Read => if lib.cuts.is_empty() { "↑↓ scroll · D delete · N new · Esc" } else { "F fork · D delete · N new · ↑↓ · Esc" }
+        .Fork => "←/→ turn · Ctrl-Y fork · Esc cancel"
         .Delete | .Fresh => "Ctrl-Y confirm · Esc cancel"
         .Index => ""
     }
@@ -150,6 +154,29 @@ fn Stage.library_key(mut stage: Stage, engine: Engine, code: u32, mods: u8, repe
     if at >= stage.scene.library.list.len() || stage.scene.library.token.is_empty() { return }
     let saved = stage.scene.library.list[at]
     let id = saved.id.clone()
+    if (panel == .Read && code == 'f') || panel == .Fork {
+        let size = stage.scene.library.cuts.len()
+        if size == 0 { return }
+        let index = stage.scene.library.boundary
+        if panel == .Read { index = size - 1 }
+        else if code == ui.tokens.KEY_LEFT { index = index.saturating_sub(1) }
+        else if code == ui.tokens.KEY_RIGHT { index = std.num.min(index + 1, size - 1) }
+        else if ctrl && code == 'y' {
+            let command = Command.Branch { id, token: stage.scene.library.token.clone(), cut: stage.scene.library.cuts[index] }
+            stage.scene.picking = .Nothing
+            stage.scene.library = Library {}
+            stage.scene.requested += 1
+            stage.invalidate_context()
+            engine.send(command)
+            return
+        } else { return }
+        stage.scene.library.boundary = index
+        let turn = stage.scene.library.cuts[index].turn
+        stage.scene.library.panel = .Fork
+        stage.scene.library.notice = "Start a new conversation through turn $turn?\nParent: $id\n${saved.cwd}\nKeep all recorded messages and results through this turn. Both conversations use the files as they are now."
+        stage.scene.picked = 0
+        return
+    }
     if (panel == .Read && code == 'd') || (panel == .Delete && ctrl && code == 'y') {
         let notice = if stage.scene.unsaved { "Use /save or /abandon before deletion." }
             else if id == stage.scene.state.id { "Active session. Switch away first." } else { "" }

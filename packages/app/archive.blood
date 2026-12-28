@@ -1,5 +1,79 @@
 namespace magi.app
 
+/// The child's stable lease is held throughout. Only the private staging
+/// name exists until the complete, closed file is published.
+priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.$nonce.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        for event in events {
+            if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
+            let line = std.json.encode(event)
+            line.push("\n")
+            std.sys.Fs.write_all(fd, line)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    // exists() follows dangling links. Only ENOENT is fresh under this lease.
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(error) if error.kind is .NotFound => {}
+        _ => fail std.sys.io(.Exists, path)
+    }
+    if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.core.Cut, mut lease: Option<std.os.Fd>, cancel: std.tasks.CancelToken) -> Desk needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { LocalError } {
+    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
+    let parent: Option<std.os.Fd> = .None
+    defer release_lease(move parent)
+    if id != desk.id || !desk.saved {
+        let .Ok(fd) = try claim(setup, id, false) else { fail LocalError { text: BUSY.clone() } }
+        release_lease(std.mem.replace(mut parent, .Some(move fd)))
+    }
+    let current = snapshot(magi.core.session_path(setup.sessions(), id), id, "", cancel)?
+    if current.token != token || !magi.core.analyze(current.events).cuts.contains(cut) { fail LocalError { text: CHANGED.clone() } }
+    let .Opened { cwd, .. } = current.events[0] else { fail LocalError { text: CHANGED.clone() } }
+    let child = Desk.fresh(cwd)
+    let .Ok(fd) = try claim(setup, child.id, true) else { fail LocalError { text: "Cannot reserve a fresh journal. Try again." } }
+    release_lease(std.mem.replace(mut lease, .Some(move fd)))
+    for i in 1..cut.count {
+        if !(current.events[i] is .Checkpoint { .. }) { child.history.push(current.events[i].clone()) }
+    }
+    let path = magi.core.session_path(setup.sessions(), child.id)
+    if (try publish_child(path, child.history, cancel)).is_err() {
+        fail LocalError { text: if cancel.is_cancelled() { "Fork stopped." } else { "Cannot publish fork. Check storage." } }
+    }
+    child.saved = true
+    child
+}
+
+fn Engine.branch(e: Engine, setup: Setup, mut desk: Desk, command: Command, mut candidate: Option<std.os.Fd>, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    let .Branch { id, token, cut } = command else { return false }
+    let error = "Fork stopped."
+    if e.begin() is .Some(source) {
+        defer std.tasks.CancelSource.close(move source)
+        defer e.rest()
+        match (try branch_from(setup, desk, id, token, cut, mut candidate, source.token())) {
+            .Err(problem) => error = problem.text.clone()
+            .Ok(child) => {
+                desk = move child
+                let _ = out.send(.Destination { serial, events: desk.history.clone(), error: "", storage_only: false })
+                if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(setup.sessions()))).is_err() {
+                    tell(out, .Problem { text: "Fork ${desk.id} created. Directory sync failed. Check storage; do not retry." })
+                }
+                return true
+            }
+        }
+    }
+    tell(out, .Destination { serial, events: [], error: "$error Still in ${desk.cwd}. Check before sending.", storage_only: false })
+    false
+}
+
 fn explain_history(issue: magi.core.Issue) -> str {
     let where = if issue.turn == 0 { "Line ${issue.line}" } else { "Turn ${issue.turn}" }
     let reason = match issue.reason {

@@ -60,13 +60,13 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
-    if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) || command is .Open { .. } || command is .New || command is .Abandon {
+    if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) || command is .Open { .. } || command is .Branch { .. } || command is .New || command is .Abandon {
         e.gate.with_mutex { mut g =>
             if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) {
                 g.grants.clear()
                 if g.active.is_some() && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
             }
-            if command is .New || command is .Abandon || command is .Open { .. } {
+            if command is .New || command is .Abandon || command is .Open { .. } || command is .Branch { .. } {
                 g.destinations += 1
                 if g.active is .Some(.Session) && !g.source.is_cancelled() {
                     g.interrupted = .Switched
@@ -105,7 +105,7 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
         }
     }
-    if command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } || command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    if command is .Branch { .. } || command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } || command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let queued = match command {
@@ -546,10 +546,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
-            .New | .Open { .. } | .Save | .Abandon => {
+            .New | .Open { .. } | .Branch { .. } | .Save | .Abandon => {
                 if !(command is .Save) { e.gate.with_mutex { mut g => g.destinations -= 1 } }
                 serial += 1
-                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. }) {
+                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. } || command is .Branch { .. }) {
                     if lease.is_none() {
                         let .Ok(fd) = try claim(setup, desk.id, true) else {
                             tell(out, .Destination { serial, events: [], storage_only: false,
@@ -580,8 +580,12 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         .Ok(fd) => release_lease(std.mem.replace(mut candidate, .Some(move fd)))
                     }
                 }
-                let changed = desk.change(setup, command, serial, out)
-                if changed && command is .Open { .. } && desk.history.len() > 1 {
+                let changed = if command is .Branch { .. } {
+                    let created = e.branch(setup, mut desk, command, mut candidate, serial, out)
+                    if created { tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) }) }
+                    created
+                } else { desk.change(setup, command, serial, out) }
+                if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.history.len() > 1 {
                     tell(out, .Problem { text: SHARE.clone() })
                 }
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
