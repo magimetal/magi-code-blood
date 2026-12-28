@@ -1,6 +1,7 @@
 """Cheap dispatch checks. No compiler, fixture executable or sockets required."""
 from contextlib import redirect_stdout, redirect_stderr
 import io
+import json
 from pathlib import Path
 import runpy
 import unittest
@@ -65,6 +66,33 @@ class Feedback(unittest.TestCase):
         self.assertFalse(ready('terminal', state+watch+frame[:-1]))
         self.assertTrue(ready('terminal', state+watch+frame))
 
+    def test_cancelled_picker(self):
+        target = ui['picker_target']
+        empty = b'pick:session bytes:0 selected:0 library:I read saved:false\n'
+        self.assertIsNone(target(empty))
+        self.assertIsNone(target(empty+b'target:0 library:I read '))
+        self.assertEqual(target(empty+b'pick:session bytes:0 selected:0 target:0 library:I read '), (0,0))
+        self.assertEqual(target(b'pick:session bytes:0 selected:0 target:2 library:I read '), (0,2))
+        self.assertEqual(target(b'pick:session bytes:0 selected:2 target:2 library:I read '), (2,2))
+
+    def test_queued_dispatch(self):
+        def request(items, session='test'):
+            return ui['REPLY'], json.dumps(dict(model='gpt-5.5', prompt_cache_key=session, input=items)).encode()
+        prompt = dict(type='message', role='user', content=[dict(type='input_text', text='after')])
+        items = [dict(type='function_call', call_id='long'), dict(type='function_call_output', call_id='long'), prompt]
+        seen = [(ui['TOKEN'], b''), (ui['MODELS'], b'')] + [request([])]*5 + [request(items)]
+        receipts = [(i, body) for i, (_, body) in enumerate(seen)]
+        check = ui['queued_dispatch_ms']
+        self.assertEqual(check(6.5, 6.75, 8, receipts, seen, 'test'), 500)
+        for invalid in (receipts[:-1], receipts[::-1], receipts+receipts[-1:],
+                        receipts[:-1]+[(6.6, receipts[-1][1])], receipts[:-1]+[(9, receipts[-1][1])]):
+            with self.assertRaises(RuntimeError):
+                check(6.5, 6.75, 8, invalid, seen, 'test')
+        for wrong in (request(items, 'other'), request(items[1:]), request(items+[prompt]),
+                      request(items[:-1]+[dict(prompt, role='assistant')])):
+            with self.assertRaises(RuntimeError):
+                check(6.5, 6.75, 8, receipts[:-1]+[(7, wrong[1])], seen[:-1]+[wrong], 'test')
+
     def test_attempt_identity(self):
         points = []
         def emit(tags, n=0):
@@ -83,6 +111,29 @@ class Feedback(unittest.TestCase):
                 emit('Failed Backoff Resumed' if (request,attempt)==(4,1) else 'Accepted', attempt)
         stats = ui['attempt_stats']
         self.assertEqual(len(stats(points)), 7)
+
+        def move_before(events, boundary):
+            # Rebuild a monotonic clock: these are impossible causal histories,
+            # not out-of-order timestamps in the observer pipe.
+            keys = [(tag, n) for tag, n, _ in points]
+            for event in events:
+                keys.remove(event)
+            i = len(keys) if boundary is None else keys.index(boundary)
+            keys[i:i] = events
+            return [(tag, n, at) for at, (tag, n) in enumerate(keys)]
+
+        restart = [('Decode', 0), ('Forward', 0), ('Receive', 0)]
+        overlap = move_before(restart[1:], ('Forward', 8))
+        self.assertEqual(len(stats(overlap)), 7)
+        for name, events, boundary in [
+                ('early restart', restart, ('Failed', 1)),
+                ('early decode', restart, ('Resumed', 1)),
+                ('late decode', restart, ('Prepared', 2)),
+                ('late failed text', [('Receive', 7), ('Receive', 0)], ('Prepared', 2)),
+                ('late accepted text', [('Receive', 8)], None),
+                ('restart received before forward', [('Receive', 0)], ('Forward', 0))]:
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                stats(move_before(events, boundary))
         for tag in ('Attempt','Text','Handshake','Forward','Resumed','Accepted'):
             i = next(i for i,v in enumerate(points) if v[0]==tag)
             for wrong in ([], [points[i]]*2, [(tag,42,i)]):

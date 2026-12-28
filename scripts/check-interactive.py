@@ -112,6 +112,7 @@ def preflight(root, trap, port, python):
 
 class Listener(http.server.ThreadingHTTPServer):
     daemon_threads = False
+    daily_receipts = None
 
     def server_bind(self):
         socket.socket.bind(self.socket, self.server_address)
@@ -138,6 +139,8 @@ class Capture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         server = self.server
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if server.daily_receipts is not None:
+            server.daily_receipts.append((time.monotonic(), body))
         request = (self.command, self.path)
         if request == ('POST', '/token'):
             require(parse_qs(body.decode()).get('refresh_token') == [server.canary], 'refresh identity')
@@ -237,7 +240,7 @@ def refusal(root, server, trap, fault):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case='', project='work', capture=None):
+def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = restriction(port)
@@ -245,6 +248,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
+    if target is not None:
+        cmd.append(target)
     master, slave = pty.openpty()
     try:
         saved = termios.tcgetattr(slave)
@@ -342,6 +347,14 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                     os.close(master)
                     master = None
                 wait('shutdown', exited, b'' if terminal else b'\x04', timeout=3)
+                # start_new_session makes the original PID the process group ID.
+                # Check before the emergency killpg in finally can hide a leak.
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise RuntimeError('pressure exit left a live process group')
                 check_attempts()
                 print(mode, 'pressure exit', proc.returncode, round((time.monotonic()-start)*1000, 3), flush=True)
                 require(proc.returncode == (1 if terminal else 0), 'unexpected close status')
@@ -910,15 +923,22 @@ def footprint(pid):
 def attempt_stats(points):
     # One worker. Only the fourth logical request retries. Reject truncated,
     # crossed and additional attempts, including a second accepted response.
-    http = 'Serialize Serialized Attempt Prepared Dial TlsStart Handshake Written Data Text Failed Accepted Backoff Resumed'.split()
+    http = 'Serialize Serialized Attempt Prepared Dial TlsStart Handshake Written Data Text Decode Failed Accepted Backoff Resumed'.split()
     rows = [(tag, n, at) for tag,n,at in points if tag in http]
     require(all(a[2] <= b[2] for a,b in zip(rows,rows[1:])), 'attempt clock')
     require([tag for tag,_,_ in rows[:2]] == ['Serialize','Serialized'], 'missing request')
     result = []
     # Only these two text deltas and the intervening Restart may cross each
     # edge. Their byte lengths distinguish the two fixed markers.
+    hops = {7: [], 0: [], 8: []}
     for edge in ('Decode', 'Forward', 'Receive'):
-        require([n for name,n,_ in points if name == edge] == [7,0,8], 'unexpected '+edge)
+        events = [(n, t) for name, n, t in points if name == edge]
+        require([n for n, _ in events] == list(hops), 'unexpected '+edge)
+        require(events[0][1] <= events[1][1] <= events[2][1], 'crossed '+edge)
+        for n, t in events:
+            hops[n].append(t)
+    for decode, forward, receive in hops.values():
+        require(decode <= forward <= receive, 'attempt delivery order')
 
     def take(tag, ordinal=0):
         require(rows and rows[0][:2] == (tag, ordinal), 'expected '+tag+' '+str(ordinal))
@@ -941,6 +961,7 @@ def attempt_stats(points):
                 if rows[0][0] == 'Text':
                     require(request == 4 and text is None, 'crossed text')
                     text = take('Text', number)
+                    take('Decode', 6+number)
                 else:
                     take('Data')
             failed = request == 4 and number == 1
@@ -953,16 +974,16 @@ def attempt_stats(points):
             else:
                 row.update(resubmit=begin-resumed)
             if request == 4:
-                require(text and first <= text <= end, 'missing useful text')
-                hops = [text]
-                for tag in ('Decode', 'Forward', 'Receive'):
-                    at, = [t for name,n,t in points if name == tag and n == 6+number]
-                    hops.append(at)
-                require(hops == sorted(hops) and hops[1] <= end, 'attempt delivery order')
-                row.update(text=text-first, model=hops[1]-text, pump=hops[2]-hops[1], ui=hops[3]-hops[2])
+                # The server withholds each tail until it sees that frame.
+                decode, forward, receive = hops[6+number]
+                require(text is not None and first <= text <= decode and receive <= end, 'crossed attempt frame')
+                row.update(text=text-first, model=decode-text, pump=forward-decode, ui=receive-forward)
             if failed:
                 wait = take('Backoff', number)
                 resumed = take('Resumed', number)
+                # Only the producer must restart before the next attempt.
+                # Forward and Receive can overlap that attempt.
+                take('Decode', 0)
                 row.update(backoff=resumed-wait)
             result.append({k: v if k in ('request','attempt') else round(v/1e6, 5) for k,v in row.items()})
     require(not rows, 'extra attempts')
@@ -1008,6 +1029,30 @@ def phase_stats(mode, replay):
                           observer_bytes=len(replay.observer))))
 
 
+def queued_dispatch_ms(submitted, stopped, observed, receipts, seen, session):
+    # Bind the handler timestamp to the full body, not a substring, byte
+    # count or a poll of len(seen). The last request follows the held call.
+    require(len(receipts) == len(seen) and len(seen) in (8, 9), 'missing daily receipt')
+    require(all(body == capture for (_, body), (_, capture) in zip(receipts, seen)), 'crossed daily receipt')
+    require(all(a[0] < b[0] for a, b in zip(receipts, receipts[1:])), 'daily receipt order')
+    prompt = dict(type='message', role='user', content=[dict(type='input_text', text='after')])
+    for i, (route, body) in enumerate(seen[2:], 2):
+        request = json.loads(body)
+        require(route == REPLY and request['prompt_cache_key'] == session and request['model'] == 'gpt-5.5',
+                'wrong daily session or model')
+        items = request['input']
+        if i != len(seen)-1:
+            require(prompt not in items, 'premature queued prompt')
+        else:
+            require(len(items) >= 3 and items[:-3] == json.loads(seen[-2][1])['input'] and
+                    items[-3].get('type') == 'function_call' and items[-3].get('call_id') == 'long' and
+                    items[-2].get('type') == 'function_call_output' and items[-2].get('call_id') == 'long' and
+                    items[-1] == prompt, 'wrong queued request')
+    received = receipts[-1][0]
+    require(receipts[-2][0] < submitted < stopped <= received <= observed, 'crossed queued submission')
+    return round((received-submitted)*1000, 3)
+
+
 def daily(mode, wait, buf, proc, source, server, previous, replay):
     wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
     samples = [footprint(proc.pid)]
@@ -1026,6 +1071,7 @@ def daily(mode, wait, buf, proc, source, server, previous, replay):
         elapsed.append(round((time.monotonic()-start)*1000, 2))
         if len(painted) > len(delays):
             delays.append(round((time.monotonic()-painted[len(painted)])*1000, 2))
+        return start
     # A draw is not authority to approve. Also wait for the UI turn fence.
     def review(n):
         def visible():
@@ -1050,8 +1096,9 @@ def daily(mode, wait, buf, proc, source, server, previous, replay):
     step('child ready', approve, lambda: ready.exists() and ready.stat().st_size and b'review:0 ' in buf)
     shell = int(ready.read_text())
     samples.append(footprint(proc.pid))
-    step('queued', b'after\r', lambda: b'waiting:1 running:true' in buf)
-    step('stop to next request', b'\x03', lambda: len(server.seen) == 8+extra)
+    submitted = step('queued', b'after\r', lambda: b'waiting:1 running:true' in buf)
+    stopped = step('stop to next request', b'\x03', lambda: len(server.seen) == 8+extra)
+    observed = previous_step
     step('next edit', b'x', lambda: b'cursor:1 ' in buf and b'running:false counted:true' in buf)
     samples.append(footprint(proc.pid))
     require(samples[2][2] and not samples[-1][2] and not (source.parent/'late').exists(), 'child cleanup')
@@ -1080,7 +1127,15 @@ def daily(mode, wait, buf, proc, source, server, previous, replay):
         require([e['Used'] for e in events if 'Used' in e] == usage and
                 [e['Said']['text'] for e in events if 'Said' in e and e['Said']['role']=='Assistant'] ==
                 ['A14first', 'final'], 'attempt accounting')
-    print(json.dumps(dict(mode=mode, scenario='daily', steps_ms=elapsed, fence_ms=delays, decision_ms=decisions, samples=samples)))
+    queued_ms = queued_dispatch_ms(submitted, stopped, observed, server.daily_receipts, server.seen, journal.stem)
+    print(json.dumps(dict(mode=mode, scenario='daily', queued_dispatch_ms=queued_ms, steps_ms=elapsed,
+                          fence_ms=delays, decision_ms=decisions, samples=samples)))
+
+
+def picker_target(buf):
+    # Both indices must come from one loaded picker frame, not the empty hint.
+    match = re.search(rb'pick:session [^\n]* selected:(\d+) target:(\d+) library:I read ', buf)
+    return tuple(map(int, match.groups())) if match else None
 
 
 def journey(root, server, trap, mode, case, duration=0):
@@ -1088,6 +1143,7 @@ def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
     server.seen = []
+    server.daily_receipts = [] if case in ('daily', 'phases') else None
     server.account, server.bearer = 'synthetic-account', HTTPS['JWT']
     server.streaming = threading.Event()
     server.stopped = threading.Event()
@@ -1906,11 +1962,12 @@ def journey(root, server, trap, mode, case, duration=0):
         server.connections = 0
         server.seen.clear()
         server.replies = [(REPLY, F['FINAL'])]
-        with launch(root, server, trap, mode) as (wait, buf, proc, _):
-            wait('history', lambda: b'library:I read' in buf, b'\x02')
-            index = sorted(journal.parent.glob('*.jsonl'), reverse=True).index(journal)
+        with launch(root, server, trap, mode, target=journal.stem) as (wait, buf, proc, _):
+            wait('cancelled row loaded', lambda: picker_target(buf) is not None, b'\x02')
+            selected, index = picker_target(buf)
+            require(selected == 0, 'unexpected initial selection')
             for i in range(index):
-                wait('select cancelled', lambda: f'selected:{i+1} '.encode() in buf,
+                wait('select cancelled', lambda: picker_target(buf) == (i+1, index),
                      b'\x1b[B' if mode == 'terminal' else bytes([14]))
             wait('cancelled session', lambda: b'share:local' in buf, b'\r')
             wait('confirm', lambda: b'share:ask' in buf, b'\x10')
