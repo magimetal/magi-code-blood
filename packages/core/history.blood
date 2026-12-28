@@ -1,0 +1,69 @@
+namespace magi.core
+
+@derive(Copy, Eq, Show)
+pub enum HistoryFault { Duplicate, Overlap, EmptyId, Return, Step, Turn, Unresolved }
+
+@derive(Copy, Eq, Show)
+pub struct Issue { pub turn: u64, pub line: u64, pub reason: HistoryFault }
+
+@derive(Copy, Eq, Show)
+pub struct Cut { pub turn: u64, pub count: u64 }
+
+pub struct Analysis {
+    pub issue: Option<Issue> = .None
+    pub running: bool = false
+    pub pending: bool = false
+    pub cuts: Vec<Cut> = []
+}
+
+/// Calls in one reply execute in emission order. Steps are optional, but
+/// an outcome must name a real step of the current occurrence exactly once.
+/// Keep earlier safe boundaries even when a later turn is unreadable for send.
+pub fn analyze(events: [Event]) -> Analysis {
+    let facts = Analysis {}
+    let seen: Map<str, bool> = Map.new()
+    let calls: Vec<str> = []
+    let next: u64 = 0
+    let steps: u64 = 0
+    let last: u64 = 0
+    let turn: u64 = 0
+    for i in 0..events.len() {
+        let fault: Option<HistoryFault> = .None
+        match events[i] {
+            .TurnStarted => {
+                if facts.running || facts.pending { fault = .Some(.Turn) }
+                else { turn += 1; facts.running = true; seen.clear(); calls.clear(); next = 0 }
+            }
+            .Called { id, .. } => {
+                if id.is_empty() { fault = .Some(.EmptyId) }
+                else if seen.lookup(id) is .Some(open) { fault = .Some(if open { .Overlap } else { .Duplicate }) }
+                else { seen.insert(id.clone(), true); calls.push(id.clone()) }
+            }
+            .ToolStep { call_id, .. } => {
+                if next >= calls.len() || calls[next] != call_id { fault = .Some(.Step) }
+                steps += 1
+            }
+            .ToolOutcome { call_id, ordinal, .. } => {
+                if next >= calls.len() || calls[next] != call_id || ordinal <= last || ordinal > steps { fault = .Some(.Step) }
+                last = ordinal
+            }
+            .Returned { id, .. } => {
+                if next >= calls.len() || calls[next] != id { fault = .Some(.Return) }
+                else { seen.insert(id.clone(), false); next += 1; steps = 0; last = 0 }
+            }
+            .TurnEnded { end } => {
+                if !facts.running { fault = .Some(.Turn) }
+                else if facts.pending { fault = .Some(.Unresolved) }
+                else if end == .Done { facts.cuts.push(Cut { turn, count: i + 1 }) }
+                facts.running = false
+            }
+            _ => {}
+        }
+        facts.pending = next < calls.len()
+        if fault is .Some(reason) {
+            facts.issue = .Some(Issue { turn, line: i + 1, reason })
+            break
+        }
+    }
+    facts
+}

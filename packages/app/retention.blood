@@ -6,29 +6,8 @@ priv struct View { cut: u64 = 0, minimum: u64 = 2048 }
 /// Prefix ends after a closed turn; keep the configured recent turns and
 /// everything newer. Refuse cuts across incomplete or misordered groups.
 priv fn coherent(history: [magi.core.Event]) -> bool {
-    let calls: Vec<str> = []
-    let next: u64 = 0
-    let seen: Map<str, bool> = Map.new()
-    for event in history {
-        match event {
-            .Called { id, .. } => {
-                if id.is_empty() || seen.get_cloned(id).is_some() { return false }
-                seen.insert(id.clone(), true)
-                calls.push(id.clone())
-            }
-            .Returned { id, .. } => {
-                if next >= calls.len() || calls[next] != id { return false }
-                next += 1
-            }
-            // IDs may be reused by independent responses, never while pending.
-            .TurnStarted | .TurnEnded { .. } => {
-                if next != calls.len() { return false }
-                seen.clear()
-            }
-            _ => {}
-        }
-    }
-    next == calls.len()
+    let facts = magi.core.analyze(history)
+    facts.issue.is_none() && !facts.pending
 }
 
 priv fn eligible(history: [magi.core.Event]) -> u64 { protected_cut(history, 3) }

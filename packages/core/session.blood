@@ -33,19 +33,25 @@ priv fn parse_session(bytes: [u8]) -> Loaded fails { std.Malformed, Damaged } {
 
 pub fn session_path(dir: str, id: str) -> str { std.path.join(dir, "$id.jsonl") }
 
-/// Reads a session and cuts off a torn last line, so that later events start on a new line.
-pub fn load_session(path: str, expected: Option<str> = .None) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Damaged } {
-    let bytes = std.sys.Fs.read(path)?
+/// Strict identity checks without recovery. Even the uncommitted suffix stays on disk.
+pub fn inspect_session(bytes: [u8], expected: Option<str>) -> Loaded fails { std.Malformed, Damaged } {
     let loaded = parse_session(bytes)?
-    // Under the writer lock, validate this exact prefix before replacing any bytes.
     if expected is .Some(wanted) {
         if loaded.events.is_empty() { fail Damaged { line: 1 } }
         let .Opened { id, cwd, .. } = loaded.events[0] else { fail Damaged { line: 1 } }
-        if id != wanted || !std.path.OsPath.from_str(cwd).is_absolute() { fail Damaged { line: 1 } }
+        if id != wanted || id.is_empty() || id.contains("/") || id.contains("\0") || cwd.contains("\0") || !std.path.OsPath.from_str(cwd).is_absolute() { fail Damaged { line: 1 } }
         for i in 1..loaded.events.len() {
             if loaded.events[i] is .Opened { .. } { fail Damaged { line: i + 1 } }
         }
     }
+    loaded
+}
+
+/// Reads a session and cuts off a torn last line, so that later events start on a new line.
+pub fn load_session(path: str, expected: Option<str> = .None) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Damaged } {
+    let bytes = std.sys.Fs.read(path)?
+    let loaded = inspect_session(bytes, expected)?
+    if analyze(loaded.events).issue is .Some(issue) { fail Damaged { line: issue.line } }
     if loaded.torn { std.sys.Fs.write_atomic(path, bytes.view_of()[..committed_bytes(bytes)])? }
     loaded
 }

@@ -1,5 +1,39 @@
 namespace magi.core
 
+test "inspection verifies the opening without consuming a torn scalar" {
+    let header = std.json.encode(Event.Opened { id: "A", cwd: "/α", at_ms: 1 })
+    let relative = std.json.encode(Event.Opened { id: "A", cwd: "α", at_ms: 1 })
+    for bad in ["", "bad\n", "$header\nbad\n", "$header\n$header\n", "$relative\n"] {
+        let result: Option<Loaded> = try inspect_session(bad, .Some("A"))
+        assert result.is_none()
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_str("$header\n")
+    assert !inspect_session(data.view_of(), .Some("A"))?.torn
+    data.push_byte(0xf0)
+    let result = inspect_session(data.view_of(), .Some("A"))?
+    assert result.torn && result.events.len() == 1 && data.len() == header.len() + 2
+    let wrong: Option<Loaded> = try inspect_session(data.view_of(), .Some("B"))
+    assert wrong.is_none()
+}
+
+test "safe cuts stop at the first contradictory occurrence, not an unfinished suffix" {
+    let call = Event.Called { id: "x", name: "code_mode", args: "{}" }
+    let result = Event.Returned { id: "x", output: "ok", ok: true }
+    let events: Vec<Event> = [.TurnStarted, call.clone(), result.clone(), .TurnEnded { end: .Done }, .TurnStarted, call.clone()]
+    let facts = analyze(events)
+    assert facts.running && facts.pending && facts.issue.is_none() && facts.cuts == [Cut { turn: 1, count: 4 }]
+    for (event, reason) in [(call.clone(), HistoryFault.Overlap), (Event.TurnEnded { end: .Done }, HistoryFault.Unresolved),
+        (Event.ToolOutcome { call_id: "x", ordinal: 1, status: .Completed, elapsed_ms: 1 }, HistoryFault.Step)] {
+        let copy = events.clone()
+        copy.push(event.clone())
+        assert analyze(copy).issue == .Some(Issue { turn: 2, line: 7, reason })
+    }
+    events.push(result)
+    events.push(call)
+    assert analyze(events).issue == .Some(Issue { turn: 2, line: 8, reason: .Duplicate })
+}
+
 test "a torn last line is cut off and later events stay readable" {
     provide { std.sys.MemFs } {
         let good = std.json.encode(Event.TurnStarted)
