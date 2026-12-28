@@ -35,7 +35,8 @@ priv fn review_ticket(desk: Desk, stamp: str, draft: str, ordinal: Option<u64>) 
     fingerprint("$stamp:$prior:${std.json.encode(ordinal)}:$draft")
 }
 
-priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.core.Controls, counter: Counter, ticket: str, action: ViewAction, draft: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, cached: Settings, controls: magi.core.Controls, counter: Counter, ticket: str, action: ViewAction, draft: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if cancel.is_cancelled() { return "Stopped. View unchanged." }
     if action == .Undo {
         desk.included = .None
         return "Selection cleared. Saved view unchanged."
@@ -45,7 +46,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     let .Ok(settings) = try context_settings(setup) else { return stale }
     let choice = engine.selection(desk.choice, settings.speed)
     if choice.pending { return stale }
-    let effective = live_controls(setup, desk.cwd, settings, controls)
+    let effective = refreshed_controls(setup, desk.cwd, cached, settings, controls)
     let rules = instructions(desk.cwd, setup.user_home, settings, effective)
     let stamp = view_ticket(desk, settings, rules, effective, choice.route_key())
     let ordinal: Option<u64> = if action is .Include { ordinal: n } { .Some(n) } else { .None }

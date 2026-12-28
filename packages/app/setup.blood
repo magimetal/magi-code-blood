@@ -209,6 +209,16 @@ priv fn live_controls(setup: Setup, cwd: str, settings: Settings, controls: magi
     current
 }
 
+// Review the snapshot Send will adopt. A change to new-session defaults
+// alone does not revise an existing conversation's controls.
+priv fn refreshed_controls(setup: Setup, cwd: str, cached: Settings, latest: Settings, controls: magi.core.Controls) -> magi.core.Controls needs { std.sys.Fs, std.sys.Process } {
+    let next = live_controls(setup, cwd, latest, controls)
+    if next.backend != controls.backend || shared_inputs(cached.clone()) != shared_inputs(latest.clone()) {
+        next.revision += 1
+    }
+    next
+}
+
 /// Validate every inherited layer, including overrides hidden by this session.
 priv fn valid_scopes(model: str, settings: Settings, c: magi.core.Controls) -> bool {
     if !valid_policy(policy(model, c)) { return false }

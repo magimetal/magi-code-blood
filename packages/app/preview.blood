@@ -60,7 +60,7 @@ pub fn Stage.schedule(mut s: Stage, e: Engine) needs { Observer } {
 priv fn context_draft(text: str) -> str { match read_entry(text) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
 
 priv fn Stage.admit(mut s: Stage, e: Engine, enqueue: |u64| -> ()) {
-    if !s.dirty || s.scene.state.id.is_empty() || s.scene.waiting != 0 || s.scene.state.running || s.scene.unsaved || s.scene.requested != s.scene.acknowledged { return }
+    if !s.dirty || !(s.scene.view_review is .Idle) || s.scene.state.id.is_empty() || s.scene.waiting != 0 || s.scene.state.running || s.scene.unsaved || s.scene.requested != s.scene.acknowledged { return }
     s.dirty = false
     let text = s.input.text()
     let oversized = text.len() > PREVIEW_BYTES
@@ -159,7 +159,7 @@ priv fn same_inputs(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Con
     effective.backend == backend && instructions(desk.cwd, setup.user_home, now, effective) == rules
 }
 
-priv fn show_context(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, mut warm: Option<Warm>, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, controls: magi.core.Controls, counter: Counter, work: Preview, mut previous: str, mut warm: Option<Warm>, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.sys.Process } {
     if work.oversized {
         warm = .None
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "estimate unavailable | ", rows: ["Draft exceeds 1 MiB preview limit. Submission still requires planning."], ticket: "" })
@@ -190,7 +190,7 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Co
         if work.panel { usage_rows(desk.history, effective, mut rows) }
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows, ticket: "" })
     }
-    let effective = live_controls(setup, desk.cwd, settings, controls)
+    let effective = refreshed_controls(setup, desk.cwd, cached, settings, controls)
     let rules = instructions(desk.cwd, setup.user_home, settings, effective)
     let w = policy(choice.model, effective)
     let prior = if desk.included is .Some(pin) { pin.event } else { 0u64 }

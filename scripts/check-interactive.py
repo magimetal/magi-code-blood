@@ -708,19 +708,41 @@ def journey(root, server, trap, mode, case, duration=0):
         if case == 'selective':
             def step(data, marker):
                 wait('selective '+marker.decode(), lambda: marker in buf, data)
+            def include(outcome="included"):
+                before = len(server.seen)
+                step(b'\r', b'include-held')
+                # Plain rapid Returns also cover terminals without repeat flags.
+                down = b'\x1b[B' if mode == 'terminal' else bytes([14])
+                rules_file = source.parent/'AGENTS.md'
+                if outcome == 'stale':
+                    require(not rules_file.exists(), 'unexpected rules fixture')
+                    rules_file.write_text('updated during review')
+                keys = b'\r\r' + (b'\x03' if outcome == 'stopped' else b'') + down
+                result = ('result:'+outcome).encode()
+                wait('inclusion '+outcome,
+                     lambda: b'include-released' in buf and b'result:finished' in buf and result in buf, keys)
+                if outcome == 'stale':
+                    rules_file.unlink()
+                require(b'cursor:0 ' in buf and b'bytes:2 ' in buf and b'waiting:1 ' not in buf,
+                        'early submit changed the draft')
+                step(b'\r\r\x1b', b'pick:none bytes:2')
+                require(b'cursor:0 ' in buf and len(server.seen) == before and source.read_text() == 'old'
+                        and parent.read_bytes() == saved, 'context review submitted the draft')
             step(b'\x02', b'library:I read')
             step(b'\r', b'share:local')
-            step(b'/compact \r', b'result:preview')
-            step(b'\r', b'result:reduced')
+            step(b'go\x01\x0bc', b'result:preview')
+            step(b'\r\r\r', b'result:reduced')
+            step(b'\x1b', b'pick:none bytes:2')
             saved = parent.read_bytes()
-            step(b'go\x01\x0b', b'result:inspect')
+            step(b'\x0b', b'result:inspect')
             step(b'i', b'result:historic')
             require(b'result:cost' in buf, 'missing cost')
             step(b'\x1b[C' if mode == 'terminal' else bytes([31]), b'result:rejected')
             step(b'\ri', b'result:historic')
-            step(b'\r', b'result:included')
+            include()
             step(b'\x0bi', b'result:selected')
             step(b'u', b'result:undo')
+            step(b'\x1b', b'pick:none bytes:2')
             step(b'\x0bi', b'result:historic')
             require(b'cursor:0 ' in buf and b'bytes:2 ' in buf, 'draft lost')
             step(b'\x1b', b'pick:none bytes:2')
@@ -989,10 +1011,16 @@ def journey(root, server, trap, mode, case, duration=0):
             step(b'\x1b', b'pick:none bytes:0')
             step(b'/continue \r', b'share:ask')
             step(bytes([25]), b'share:yes')
-            step(b'go\x0bi', b'result:historic')
-            step(b'\r', b'result:included')
+            step(b'go\x01\x0bi', b'result:historic')
+            for outcome in ('stale', 'stopped'):
+                include(outcome)
+                step(b'\x0bi', b'result:historic')
+            include()
             require(len(server.seen) == 2 and source.read_text() == 'old', 'premature send')
             step(b'\r', b'review:1 ')
+            outputs = [i['output'] for i in json.loads(server.seen[2][1])['input'] if i.get('type') == 'function_call_output']
+            require(outputs[:2] == [HTTPS['FAILURE'], HTTPS['DIAGNOSTIC']] and len(outputs) == 3
+                    and json.loads(outputs[2])['source_event'] == 15, 'wrong occurrence')
             wait('approved edit', lambda: len(server.seen) == 4 and parent.read_bytes().count(b'TurnEnded') == 7
                  and b'running:false counted:true' in buf,
                  b'\x12\x19')

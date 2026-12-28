@@ -106,7 +106,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.update_context(engine)
             }
             else if msg == "apply" || msg == "restore" {
-                engine.send(.Compact { ticket: ticket.clone(), action: if msg == "restore" { .Restore } else { .Reduce } })
+                engine.send(.Compact { session: stage.scene.state.id.clone(), serial: 0, ticket: ticket.clone(), action: if msg == "restore" { .Restore } else { .Reduce } })
                 stage.scene.picking = .Nothing
             }
             else if msg == "edit" || msg == "empty" {
@@ -324,7 +324,10 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             .Problem { text } if pending == "logout" && text.contains("writer busy") => "busy"
             .Problem { text } if pending == "continue" && (text.starts_with("History sharing") || text.starts_with("Signed-in") || text.starts_with("Not signed") || text.starts_with("No matching")) => text.clone()
             .Problem { text } if pending.starts_with("/") => text.clone()
-            .Problem { text } if pending == "apply" || pending == "restore" => text.clone()
+            .ViewResult { text, .. } if pending == "apply" || pending == "restore" => {
+                if stage.scene.picking == .Context { let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0) }
+                text.clone()
+            }
             .ControlsChanged { controls: c, error, ack } => {
                 controls = c.clone()
                 if pending == "send" || pending.starts_with("say ") || pending == "allow" || pending == "huge" { continue }

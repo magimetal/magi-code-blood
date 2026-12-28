@@ -85,7 +85,7 @@ To opt in on the default model, select Local and enter a local input ceiling (fo
 
 **Before using an existing session:** older binaries cannot read a session after its first checkpoint, including an automatic one. Keep a protected backup if you need to go back. Compaction does not delete local data. Tool results, user input and usage remain in the session file.
 
-Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels. Enter applies the proposed view; R restores the original view. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
+Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels the preview. Enter applies the proposed view. R restores the original view. During the check, Esc or Ctrl-C requests Stop. Wait for the result, then press Esc to return to the editor. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
 
 ### Include one recorded result
 
@@ -94,8 +94,10 @@ Suppose a test failed and a later successful inspection showed the value you nee
 1. Type your follow-up. Press Ctrl-K, then I. You can also press I in `/context` or `/compact`. With a draft, Ctrl-K then C opens the compact preview without clearing it.
 2. Use Left and Right to browse one omission at a time. I returns to the first. Check the zero-based event number, byte length, call and recorded excerpt. Long fields show up to 96 bytes. Ctrl-O still expands transcript details outside the panel.
 3. Check **With result** for the estimated whole request including your draft. If it is too large, Enter won't apply it. Press Esc to close without changing the draft or cursor.
-4. Press Enter to include that event for the next turn. Wait for confirmation. This replaces any earlier selection. Ctrl-K then U clears it. Inspection and selection work signed out. Neither sends a request, runs a tool nor reads the source file again.
-5. After signing in or changing accounts, select again. Use `/continue` and confirm sharing separately if needed. Submit the draft yourself. Review edits as usual.
+4. Press Enter to include that event for the next turn. Check the result, then press Esc to return to your draft. Extra Enter presses in the panel never submit or queue it. A successful choice replaces any earlier selection. A failed or stopped change leaves the previous view intact. Ctrl-K then U clears the selection. Press Esc after the result.
+5. After signing in or changing accounts, select again. Use `/continue` and confirm sharing separately if needed. When ready, press Enter in the editor to submit. Review edits as usual.
+
+Inspection and selection work signed out. They don't send a request, run a tool or read the source file again.
 
 The selection lasts through that submission's model steps and retries. A failed, stopped or rejected send also consumes it. Later turns use the saved view again. Switching, reopening, forking or restoring the full view does not carry a selection forward. Changed rules, settings or history can invalidate it. Review again before sending. For another manual reduction, undo the selection first.
 

@@ -495,7 +495,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let .Some(work) = watching else { continue }
                 if work.session != desk.id || !desk.pending.is_empty() { watching = .None; continue }
                 if epoch == 0 { Observer.mark(.Watch, 0) } else { Observer.mark(.Start, work.revision) }
-                let sent = show_context(e, setup, desk, controls, counter, work, mut previous, mut warm, out)
+                let sent = show_context(e, setup, desk, settings, controls, counter, work, mut previous, mut warm, out)
                 if !current_preview(e, work) {
                     e.gate.with_mutex { mut g => g.stats.superseded += 1 }
                     watching = .None
@@ -504,14 +504,15 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     previous.clear()
                 } else if !work.watch || work.oversized { watching = .None }
             }
-            .Compact { ticket, action, draft } => {
-                let .Some(source) = e.begin() else { continue }
-                defer std.tasks.CancelSource.close(move source)
-                let message = if lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
-                    else { compact(e, setup, mut desk, controls, counter, ticket, action, draft, source.token(), out) }
-                e.rest()
-                tell(out, .Problem { text: message })
-                watching = .None
+            .Compact { session, serial: operation, ticket, action, draft } => {
+                let text = if e.begin() is .Some(source) {
+                    defer std.tasks.CancelSource.close(move source)
+                    defer e.rest()
+                    if action is .Include { .. } { Observer.mark(.Include, operation) }
+                    if session != desk.id || lease.is_none() || !desk.pending.is_empty() { "No matching saved idle session to compact." }
+                    else { compact(e, setup, mut desk, settings, controls, counter, ticket, action, draft, source.token(), out) }
+                } else { "Switching sessions. View unchanged." }
+                tell(out, .ViewResult { session: session.clone(), serial: operation, text })
             }
             .Continue { session, generation } => {
                 let .Some(source) = e.begin() else { continue }
@@ -550,12 +551,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let current: Option<Settings> = try checked_settings(setup)
                 let ready = false
                 if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
-                    let backend_changed = controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend
+                    let next = refreshed_controls(setup, desk.cwd, settings, latest, controls)
+                    let backend_changed = next.backend != controls.backend
                     ready = !backend_changed && same_authority(settings, latest, controls)
                     if latest != settings || backend_changed {
-                        let default_only = !backend_changed && shared_inputs(latest.clone()) == shared_inputs(settings.clone())
-                        let next = resolve(setup, latest, desk.cwd, if default_only { controls.revision } else { controls.revision + 1 })
-                        next.session = controls.session.clone()
                         controls = move next
                         settings = latest.clone()
                         e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
@@ -1109,7 +1108,7 @@ test "failed fresh origin save keeps the opening pending for storage-only recove
 test "compact stop and workspace switch invalidate pending publication" {
     let engine = Engine.new()
     defer Engine.release(move engine)
-    engine.send(.Compact { ticket: "test", action: .Reduce })
+    engine.send(.Compact { session: "test", serial: 1, ticket: "test", action: .Reduce })
     let .Some(source) = engine.begin() else { assert false; return }
     defer std.tasks.CancelSource.close(move source)
     engine.send(.New)
@@ -1137,7 +1136,7 @@ test "compact stop and workspace switch invalidate pending publication" {
         for n in [8000u64, 4000u64] {
             assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
         }
-        assert compact(engine, setup, mut desk, controls, counter, ticket, .Reduce, "", source.token(), out) == "Stopped. View unchanged."
+        assert compact(engine, setup, mut desk, Settings {}, controls, counter, ticket, .Reduce, "", source.token(), out) == "Stopped. View unchanged."
         assert desk.history.len() == 17 && desk.pending.is_empty() && ch.try_recv().is_err()
     }
     engine.send(.Stop)
@@ -1151,7 +1150,7 @@ test "mandatory Stop drains exactly one held reply and skips later search" {
         let c = Counter.new()
         defer Counter.release(move c)
         let manual = phase == "manual"
-        e.send(if manual { Command.Compact { ticket: "current", action: .Reduce } } else { Command.Send { text: "question" } })
+        e.send(if manual { Command.Compact { session: "test", serial: 1, ticket: "current", action: .Reduce } } else { Command.Send { text: "question" } })
         let _ = e.commands.try_recv()
         let .Some(source) = e.begin() else { assert false; return }
         defer std.tasks.CancelSource.close(move source)

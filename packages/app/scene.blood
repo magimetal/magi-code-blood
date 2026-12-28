@@ -13,6 +13,10 @@ pub const GOLD: u32 = 0xc9a24b
 @derive(Copy, Eq, Show)
 pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills, Context }
 
+// Stay modal after the acknowledgement. A terminal can report a held Enter
+// as a series of ordinary key presses, even after the worker has replied.
+priv enum ViewReview { Idle, Applying { serial: u64 }, Finished { text: str } }
+
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
     pub state: magi.core.State
@@ -24,6 +28,7 @@ pub struct Scene {
     priv account_hint: str = ""
     priv revision: u64 = 0
     priv compact: bool = false
+    priv view_review: ViewReview = .Idle
     priv omission: Option<u64> = .None
     priv ticket: str = ""
     priv status: str = ""
@@ -90,8 +95,13 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.speed_detail = detail.clone()
                     return
                 }
+                .ViewResult { session, serial, text } => {
+                    if session != s.state.id || !(s.view_review is .Applying { serial: expected } && serial == expected) { return }
+                    s.view_review = .Finished { text: text.clone() }
+                    s.picked = 0
+                }
                 .Context { revision, session, selection, status, rows, ticket } => {
-                    if revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
+                    if s.view_review is .Idle && revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
                         s.preview_model = selection.clone()
                         s.context = rows.clone()
                         s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1))
@@ -123,6 +133,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     // Saving the old desk cannot confirm a failed switch.
                     if !storage_only { s.confirm = !error.is_empty() }
                     if error.is_empty() {
+                        if !storage_only { s.reset_review() }
                         s.unsaved = false
                         s.warmth = 1.0
                         s.back = 0
@@ -135,6 +146,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 }
                 .Fact { event: .Returned { ok: false, .. } } => s.pool.gush()
                 .Switched { events } => {
+                    s.reset_review()
                     if !events.is_empty() && events[0] is .Opened { cwd, .. } { s.origin = cwd.clone() }
                     s.sharing = .None
                     s.warmth = 1.0
@@ -197,6 +209,7 @@ priv fn Scene.choose_here(mut s: Scene) -> bool {
 
 /// Handles one submitted line.
 pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
+    if !(s.view_review is .Idle) { s.held = true; return .Stay }
     s.held = false
     if line.trim().is_empty() { return .Stay }
     s.back = 0
@@ -286,15 +299,22 @@ fn Scene.quit(mut s: Scene, engine: Engine) -> Next {
     .Quit
 }
 
+fn Scene.reset_review(mut s: Scene) {
+    s.view_review = .Idle
+    if s.picking == .Context { s.picking = .Nothing }
+}
+
 /// Closes the list, or else stops what runs.
 pub fn Scene.escape(mut s: Scene, engine: Engine) {
+    if s.view_review is .Applying { .. } { engine.send(.Stop); return }
+    if s.picking == .Context { s.reset_review(); return }
     if s.picking != .Nothing { s.picking = .Nothing } else { engine.send(.Stop) }
 }
 
 priv fn Scene.pick_count(s: Scene) -> u64 {
     match s.picking {
         .Nothing | .Settings => 0
-        .Context => s.context.len()
+        .Context => if s.view_review is .Applying { .. } { 2 } else { s.context.len() }
         .Skills => if s.skills is .Some(catalog) { catalog.list.len() + 1 } else { 0 }
         .Session => if s.library.panel == .Index { s.library.list.len() } else { s.library.book.rows.len() }
         .Model => s.state.models.len()
@@ -355,7 +375,7 @@ fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) -> bool {
 
 /// Acts on the marked row. Only the skills list stays open after a choice.
 pub fn Scene.choose(mut s: Scene, engine: Engine) {
-    if s.picking == .Session && s.library.panel != .Index { return }
+    if s.picking == .Context || (s.picking == .Session && s.library.panel != .Index) { return }
     let kind = s.picking
     if kind == .Skills { let _ = s.change_skill(engine, false); return }
     let exists = s.picked < s.pick_count()
@@ -408,6 +428,12 @@ priv fn Scene.skill_listing(s: Scene) -> Listing {
 pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
     if s.picking == .Session { return s.library_rows(fit) }
     if s.picking == .Context {
+        if s.view_review is .Applying { .. } {
+            return Listing { title: "APPLYING CONTEXT", hint: "Esc stops", empty: "", rows: ["Checking context…", "Draft kept. Nothing sent."] }
+        }
+        if s.view_review is .Finished { text } {
+            return Listing { title: "CONTEXT RESULT", hint: "Esc returns to the draft", empty: "", rows: [text.clone()] }
+        }
         if s.omission.is_some() { return Listing { title: "OMITTED RESULT • local history", hint: "←/→ browse, Enter include once, U undo, Esc close", empty: "Checking...", rows: s.context.clone() } }
         if s.compact { return Listing { title: "COMPACT • originals stay on disk", hint: "Enter applies, R restores, Esc cancels", empty: "Checking...", rows: s.context.clone() } }
         return Listing { title: "NEXT REQUEST", hint: "I inspect, C compact, U undo, ↑/↓ scroll, Esc close", empty: "Waiting for idle engine...", rows: s.context.clone() }

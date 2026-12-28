@@ -7,7 +7,7 @@ pub enum ViewAction { Reduce, Restore, Include { ordinal: u64 }, Undo }
 @derive(Eq, Show)
 pub enum Command {
     Preview { epoch: u64 },
-    Compact { ticket: str, action: ViewAction, draft: str = "" },
+    Compact { session: str, serial: u64, ticket: str, action: ViewAction, draft: str = "" },
     Send { text: str, generation: u64 = 0 },
     Continue { session: str, generation: u64 },
     /// Ends the running turn or the waiting sign-in.
