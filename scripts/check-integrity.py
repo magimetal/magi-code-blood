@@ -2466,6 +2466,24 @@ open('late', 'x').close()
         self.assertIn('Failed', str(self.events()))
         self.assertNotIn('final', str(self.events()))
 
+    def conflicting_completion(self, terminal):
+        buffered = stream(call('withheld', "bash('printf x >> effects')"))
+        self.serve([(200, buffered + 'data: ' + terminal + '\n\n'), (200, FINAL)])
+        log = self.run_fixture('conflicting')  # Includes reload and replay.
+        self.assertFalse((self.root/'effects').exists())
+        self.counts(1)
+        events = self.events()
+        self.assertEqual([e['Used']['output'] for e in events if 'Used' in e], [7])
+        self.assertFalse(any('Called' in e or 'Returned' in e or 'ToolOutcome' in e for e in events))
+        self.assertIn('Failed', str(events))
+        self.assertNotIn('restart', log)
+
+    def test_conflicting_completion_type(self):
+        self.conflicting_completion('{"type":"response.failed","type":"response.completed","response":{"id":"f","status":"completed"}}')
+
+    def test_conflicting_completion_status(self):
+        self.conflicting_completion('{"type":"response.completed","response":{"id":"f","status":"failed","status":"completed"}}')
+
     def test_http_advice_rate(self):
         body = json.dumps(dict(error=dict(code='rate_limit_exceeded')))
         self.http_advice_stop(429, body, ('Retry-After', '120'))

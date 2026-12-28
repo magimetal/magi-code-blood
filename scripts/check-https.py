@@ -2866,6 +2866,10 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(users.count('go edited'), 1)
         self.assertNotIn('go', users)
 
+    def test_context_nested_refusal(self):
+        error = dict(code='context_length_exceeded')
+        self.refused_prompt([(400, json.dumps(dict(response=dict(error=error))))])
+
     def test_context_refusal(self):
         self.refused_prompt([(400, json.dumps(dict(error=dict(code='context_length_exceeded'))))], 200)
 

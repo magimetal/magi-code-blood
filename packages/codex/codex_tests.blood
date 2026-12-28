@@ -397,3 +397,30 @@ test "retry advice cannot silently fall back to a shorter wait" {
         assert !is_passing(error)
     }
 }
+
+test "duplicate decisions cannot authorize retry or completion" {
+    for data in [
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error","code":"invalid_prompt","code":"server_error"}}}"#,
+        r#"{"type":"response.failed","type":"response.completed","response":{"id":"f","status":"completed"}}"#,
+        r#"{"type":"response.completed","response":{"id":"f","status":"failed","status":"completed"}}"#,
+        r#"{"type":"response.completed","response":{"id":"f","error":{"code":"bad"},"error":null}}"#,
+        r#"{"type":"response.completed","response":{"status":"failed"},"response":{"id":"f"}}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","status":"completed","call_id":"a","name":"read","arguments":"{}"}}"#,
+    ] {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, data, { (_u: Update) -> () => () }) else { assert false; return }
+        assert !is_passing(error) && answer.items.is_empty()
+    }
+}
+
+test "mixed 400 errors do not restore a prompt" {
+    for data in [
+        r#"{"code":"invalid_prompt","response":{"error":{"code":"context_length_exceeded"}}}"#,
+        r#"{"response":{"status":"completed","error":{"code":"context_length_exceeded"}}}"#,
+        r#"{"error":{"type":"server_error","code":"context_length_exceeded"}}"#,
+        r#"{"response":{"error":{"code":"invalid_prompt","code":"context_length_exceeded"}}}"#,
+    ] {
+        let error = stream_error(std.json.Value.parse(data)?, .Http { status: 400 })
+        assert error is .Provider { kind: .InvalidEvent, .. } && !is_passing(error)
+    }
+}

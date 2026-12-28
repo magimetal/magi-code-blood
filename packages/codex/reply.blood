@@ -121,6 +121,7 @@ priv fn check_done(value: std.json.Value, kind: StreamFault) fails { Failure } {
 }
 
 priv fn take_item(mut answer: Answer, item: std.json.Value) fails { Failure } {
+    if repeated(item, "type") { fail Failure.Stream { kind: .InvalidEvent } }
     match required(item, "type", .InvalidEvent)? {
         "reasoning" => {
             let summary = texts(item, "summary", "\n\n")
@@ -132,6 +133,9 @@ priv fn take_item(mut answer: Answer, item: std.json.Value) fails { Failure } {
             if !text.is_empty() { answer.items.push(.Assistant { text }) }
         }
         "function_call" => {
+            for key in ["status", "call_id", "name", "arguments"] {
+                if repeated(item, key) { fail Failure.Stream { kind: .InvalidCall } }
+            }
             if text_at(item, "status") == .Some("incomplete") { fail Failure.Stream { kind: .PartialCall } }
             check_done(item, .InvalidCall)?
             let id = required(item, "call_id", .InvalidCall)?
@@ -160,12 +164,24 @@ priv fn present(root: std.json.Value, key: str) -> bool {
     root.get_view(key) is .Some(field) && !field.is_null()
 }
 
-// Reject ambiguous discriminators rather than trusting the last JSON member.
+// The DOM preserves every member. First and last can agree across a conflict.
+priv fn repeated(value: std.json.Value, key: str) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    let seen = false
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            if seen { return true }
+            seen = true
+        }
+    }
+    false
+}
+
 priv fn envelope(value: std.json.Value) -> bool {
     if !value.is_object() { return false }
     if value.get_view("headers") is .Some(headers) && !headers.is_object() { return false }
     for key in ["type", "code", "status", "error", "response", "incomplete_details", "reason", "headers"] {
-        if value.get_first_view(key) != value.get_view(key) { return false }
+        if repeated(value, key) { return false }
     }
     true
 }
@@ -198,6 +214,7 @@ priv fn provider_error(error: std.json.Value, source: Source, flat: bool) -> Str
     if kind.is_empty() || kind == code { return reason }
     match reason {
         .Server | .Capacity | .Overload if kind != "server_error" => .InvalidEvent
+        .ContextFull if kind != "invalid_request_error" => .InvalidEvent
         .Rate => .InvalidEvent
         _ => reason
     }
@@ -249,7 +266,10 @@ priv fn http_advice(headers: http.ClientHeaders) -> Advice {
 
 priv fn classify(event: std.json.Value, source: Source, mut delay: Advice) -> StreamFault {
     if !envelope(event) || present(event, "status") || present(event, "incomplete_details") || present(event, "reason") { return .InvalidEvent }
-    if source is .Error || source is .Http { .. } {
+    // Keep the legacy nested 400 shape only for an unambiguous context refusal.
+    let nested = source is .Http { status: 400 } && present(event, "response")
+    if nested && present(event, "type") { return .InvalidEvent }
+    if !nested && (source is .Error || source is .Http { .. }) {
         if present(event, "response") { return .InvalidEvent }
         if event.get_view("error") is .Some(error) {
             if event.get_view("code").is_some() || (source is .Http { .. } && present(event, "type")) { return .InvalidEvent }
@@ -270,6 +290,7 @@ priv fn classify(event: std.json.Value, source: Source, mut delay: Advice) -> St
     if present(response, "incomplete_details") && (!incomplete || present(response, "error")) { return .InvalidEvent }
     if response.get_view("error") is .Some(error) && !error.is_null() {
         let reason = provider_error(error, source, false)
+        if nested && reason != .ContextFull { return .InvalidEvent }
         if incomplete && !(reason is .ContextFull || reason is .Quota) { return .InvalidEvent }
         delay = retry_delay(error)
         return reason
@@ -309,6 +330,7 @@ priv fn stream_error(event: std.json.Value, source: Source, transport: Advice = 
 /// Reads one stream event. Returns true when the reply is complete.
 priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }) -> bool fails { Failure } {
     let .Ok(event) = try std.json.Value.parse(data) else { fail Failure.Stream { kind: .InvalidEvent } }
+    if repeated(event, "type") { fail Failure.Stream { kind: .InvalidEvent } }
     if event.get_view("service_tier").is_some() {
         answer.reported = tier_id(text_at(event, "service_tier") ?? "")
     } else if event.get_view("response") is .Some(response) && response.get_view("service_tier").is_some() {
@@ -320,18 +342,30 @@ priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }
         "response.reasoning_summary_text.delta" => on(.Thought { delta: text_at(event, "delta") ?? "" })
         "response.reasoning_summary_part.added" => if number_at(event, "summary_index") > 0 { on(.Thought { delta: "\n\n" }) }
         "response.output_item.done" => {
+            if repeated(event, "item") { fail Failure.Stream { kind: .InvalidEvent } }
             let .Some(item) = event.get_view("item") else { fail Failure.Stream { kind: .InvalidEvent } }
             take_item(mut answer, item)?
         }
         "response.completed" => {
             let .Some(response) = event.get_view("response") else { fail Failure.Stream { kind: .InvalidCompletion } }
+            if !envelope(event) || !envelope(response) || repeated(response, "id") || repeated(response, "usage") ||
+                present(event, "error") || present(event, "incomplete_details") || present(event, "code") || present(response, "code") {
+                fail Failure.Stream { kind: .InvalidCompletion }
+            }
+            check_done(event, .InvalidCompletion)?
             let _ = required(response, "id", .InvalidCompletion)?
             check_done(response, .InvalidCompletion)?
             for key in ["error", "incomplete_details"] {
                 if present(response, key) { fail Failure.Stream { kind: .InvalidCompletion } }
             }
             if response.get_view("usage") is .Some(usage) {
-                let cached = if usage.get_view("input_tokens_details") is .Some(details) { number_at(details, "cached_tokens") } else { 0 }
+                if repeated(usage, "input_tokens") || repeated(usage, "output_tokens") || repeated(usage, "input_tokens_details") {
+                    fail Failure.Stream { kind: .InvalidCompletion }
+                }
+                let cached = if usage.get_view("input_tokens_details") is .Some(details) {
+                    if repeated(details, "cached_tokens") { fail Failure.Stream { kind: .InvalidCompletion } }
+                    number_at(details, "cached_tokens")
+                } else { 0 }
                 answer.usage = Usage { input: number_at(usage, "input_tokens"), cached, output: number_at(usage, "output_tokens") }
             }
             return true
@@ -374,7 +408,7 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
         let status = stream.status()
         let refusal = body_text(mut stream, cancel)?
         if status == 400 || status == 429 || status >= 500 {
-            if (try std.json.Value.parse(refusal)) is .Ok(root) && (present(root, "error") || present(root, "code") || present(root, "type") || status == 429) {
+            if (try std.json.Value.parse(refusal)) is .Ok(root) && (present(root, "error") || present(root, "code") || present(root, "type") || present(root, "response") || status == 429) {
                 let fault = stream_error(root, .Http { status }, http_advice(stream.headers()))
                 if status == 400 && (fault is .Provider { kind: .Missing, .. } || fault is .Provider { kind: .Unknown, .. }) {
                     fail Failure.Refused { status, message: "" }
