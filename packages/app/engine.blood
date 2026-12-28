@@ -733,11 +733,12 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             }
             .Use { .. } | .SetEffort { .. } => {
                 let reset = command is .SetEffort { effort: "" }
-                let wanted = match command {
-                    .Use { model, effort } => Choice { model, effort }
+                let wanted = if command is .Use { model, effort } {
+                    Choice { model: model.clone(), effort: effort.clone() }
+                } else {
                     // Resolve the model when the command runs, after earlier changes in the queue.
-                    .SetEffort { effort } => Choice { model: desk.choice.model.clone(), effort }
-                    _ => continue
+                    let .SetEffort { effort } = command else { continue }
+                    Choice { model: desk.choice.model.clone(), effort: effort.clone() }
                 }
                 let .Some(source) = e.begin() else {
                     tell(out, .Problem { text: "Switching sessions. The selection did not change." })

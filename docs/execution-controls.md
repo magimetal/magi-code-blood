@@ -38,7 +38,7 @@ Linux, but Linux has not been verified here. Other targets, missing file identit
 non-regular or multiply linked locks, and lock errors refuse ownership. Keep application
 state in a private local directory on a filesystem with working advisory locks, stable
 file identities, exclusive creation and atomic rename. Never remove a lock while an
-instance is running. Blood 0.0.22 exposes no portable filesystem locality check here:
+instance is running. Magi does not check filesystem locality:
 network, synchronized, virtual and untrusted mounts are unsupported. A successful system
 call cannot detect a filesystem that ignores locks. Old versions and unrelated writers
 need not cooperate. Do not run them against the same store.
@@ -160,7 +160,7 @@ Run [development checks](development.md) with synthetic fixtures only.
 
 ## Replacement and recovery
 
-Blood 0.0.22 `Fs.write_atomic` creates an exclusive sibling and renames it over a
+Blood’s `Fs.write_atomic` creates an exclusive sibling and renames it over a
 pathname. `Fs.exchange` swaps two existing names. Neither checks that the destination
 is still the approved inode at commit. Even a directory-relative rename would have
 this problem. Neither path preserves the existing descriptor, links or all metadata.

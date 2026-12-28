@@ -37,8 +37,8 @@ jobs:
           archive="$install_dir/blood.tar.gz"
           curl --disable --fail --silent --show-error --location --retry 3 \
             --proto '=https' --proto-redir '=https' --output "$archive" \
-            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz
-          printf '%s  %s\n' c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 "$archive" | shasum -a 256 -c -
+            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+          printf '%s  %s\n' d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 "$archive" | shasum -a 256 -c -
           tar -xzf "$archive" -C "$install_dir"
           "$install_dir/blood" --version
           printf '%s\n' "$install_dir" >> "$GITHUB_PATH"

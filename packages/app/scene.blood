@@ -478,11 +478,18 @@ priv fn cache_ratio(input: u64, cached: u64) -> str {
 /// Both adapters reserve the left side for mode, activity, notices and queue.
 /// Fit whole fields, never a prefix of a count or a fallback label.
 pub fn Scene.status_for(s: Scene, cells: u64) -> str {
+    if s.preview_model is .Some(pair) {
+        let (model, level) = pair
+        return s.format_status(cells, model, level)
+    }
+    s.format_status(cells, s.state.model, s.state.effort)
+}
+
+priv fn Scene.format_status(s: Scene, cells: u64, model: str, level: str) -> str {
     let room = cells.saturating_sub(48)
     if cells >= 68 {
         let t = s.state
-        let (model, level) = s.preview_model ?? (t.model.clone(), t.effort.clone())
-        let effort = if level.is_empty() { "default" } else { level.clone() }
+        let effort = if level.is_empty() { "default" } else { level }
         let name = if model.is_empty() { "" } else { "$model ($effort) " }
         let cache = cache_ratio(t.input_tokens, t.cached_tokens)
         let full = "${name}${s.speed}${s.status}Last request: ${t.input_tokens} in ($cache cached) · Session: ${t.output_tokens} out"

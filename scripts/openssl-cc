@@ -1,5 +1,5 @@
 #!/bin/sh
-# Blood 0.0.22 strips CPATH. Only configure the Codex adapter, not other packages.
+# Configure only the Codex adapter. Do not rely on CPATH.
 set -eu
 for arg do
     case "$arg" in

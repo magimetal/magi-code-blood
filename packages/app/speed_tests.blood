@@ -92,6 +92,9 @@ test "pending speed diagnostics never replace the selected model or accept stale
     s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: id, selection: .Some(("fixture", "low")),
         status: "~24 next | ", rows: ["fixture (low)", "Full original view"], ticket: "" } })
     assert s.scene.status_for(180).starts_with("fixture (low) Ultrafast? ~24 next | Last request:")
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: s.scene.state.id.clone(), selection: .None,
+        status: "", rows: [], ticket: "" } })
+    assert s.scene.status_for(180).starts_with("gpt-6.3-astra (high) Ultrafast? Last request:")
 }
 
 test "speed and budget editors reject stale saves both ways without changing permissions" {
