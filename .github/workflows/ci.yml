@@ -9,20 +9,27 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_TOOLCHAIN_AUTO: '0'
+
 jobs:
   blood:
-    name: Blood checks
+    name: Blood and standalone consumers
     runs-on: macos-15
-    timeout-minutes: 20
-    env:
-      BLOOD_TOOLCHAIN_AUTO: '0'
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install pinned Blood toolchain
+      - &install
+        name: Install pinned Blood toolchain
         shell: bash
         run: |
           set -euo pipefail
@@ -37,51 +44,53 @@ jobs:
           printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
           printf 'BLOOD_CC=%s/scripts/openssl-cc\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
-      - name: Test, check, and lint
+      - &fetch
+        name: Verify dependencies and lock
         run: |
-          python3 -B scripts/check-markdown.py
-          cc -std=c11 tests/secure-unavailable.c -o "$RUNNER_TEMP/secure-unavailable"
-          "$RUNNER_TEMP/secure-unavailable"
-          prefix=$(brew --prefix openssl)
-          for lib in "$prefix/lib/libssl.dylib" "$RUNNER_TEMP/missing.dylib" /usr/lib/libSystem.B.dylib; do
-            cc -std=c11 -I"$prefix/include" '-DCODEX_SSL_LIBRARY="'"$lib"'"' tests/secure-readiness.c -o "$RUNNER_TEMP/readiness"
-            "$RUNNER_TEMP/readiness" "$prefix/lib/libssl.dylib"
-          done
           blood pkg fetch
-          blood test packages
-          blood check
-          blood lint packages
-          blood lint tests/native
-          blood test tests/interactive
-          blood lint tests/interactive
           git diff --exit-code -- package.lock
-          BLOOD_NO_VERDICT_CACHE=1 blood test packages --release --guard
 
+      - name: Probes, tests, check, lint, guarded tests and standalone examples
+        run: ./dev ci blood
+
+  native:
+    name: Native and release apps
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *install
+      - *fetch
       - name: Native execution and streaming (offline)
         timeout-minutes: 5
-        run: |
-          mkdir -p dist
-          blood build integrity.main --release -o dist/integrity --frozen
-          "$(brew --prefix openssl)/bin/openssl" version
-          python3 -B scripts/check-https.py -v
-          python3 -B scripts/check-seatbelt.py
-          python3 -B scripts/check-integrity.py -v
+        run: ./dev ci native
+      - name: Release launchers, Seatbelt, PTY context and frontend measurements
+        run: ./dev ci apps
 
-      - name: Build both front ends
-        run: |
-          blood build magi.tui.main --release -o "$RUNNER_TEMP/magi-code-blood" --frozen
-          blood build magi.desktop.main --release -o "$RUNNER_TEMP/magi-code-blood-desktop" --frozen
-          python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood"
-          python3 -B scripts/check-seatbelt.py "$RUNNER_TEMP/magi-code-blood-desktop"
-
+  interactive:
+    name: Interactive terminal and desktop
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - *checkout
+      - *install
+      - *fetch
       - name: Contained PTY and headless sessions, idle wake and measurement completeness
         timeout-minutes: 9
-        run: |
-          blood build interactive.main --release -o dist/interactive --frozen
-          python3 -B scripts/check-interactive.py
-          python3 -B scripts/check-interactive.py --idle 5
-          python3 -B scripts/check-context-ui.py "$RUNNER_TEMP/magi-code-blood"
-          python3 -B scripts/probe-frontend.py --terminal "$RUNNER_TEMP/magi-code-blood" --processes 1 .
+        run: ./dev ci interactive
 
-      - name: Verify standalone packages
-        run: sh scripts/check-package-distribution.sh HEAD
+  verdict:
+    name: Blood checks
+    needs: [blood, native, interactive]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all three workers
+        env:
+          BLOOD: ${{ needs.blood.result }}
+          NATIVE: ${{ needs.native.result }}
+          INTERACTIVE: ${{ needs.interactive.result }}
+        run: |
+          printf 'blood=%s native=%s interactive=%s\n' "$BLOOD" "$NATIVE" "$INTERACTIVE"
+          test "$BLOOD" = success && test "$NATIVE" = success && test "$INTERACTIVE" = success

@@ -13,16 +13,12 @@ See [architecture](docs/architecture.md) for package boundaries and the [README]
 
 ## Verify
 
-Run the narrowest relevant `blood test <target>` while editing. Before finishing, run from the repo root:
+Reproduce the problem first. Use `./dev help` and the [development guide](docs/development.md#commands) to choose checks. Skip the full baseline.
 
-```sh
-blood test packages
-blood check
-blood lint packages
-git diff --check
-```
-
-Build affected binaries with `blood build <entry> --release` and exercise changed behavior with a temporary `MAGI_CODE_BLOOD_HOME` and no live credentials. See [development](docs/development.md) for guarded tests and the VM lane.
+- While editing, run the narrowest relevant test, for example `./dev test packages/app/engine.blood -k 'an empty model'`. Widen reach for shared changes. Investigate failures and repeat the smallest useful case.
+- Before pushing code, run `./dev quick` once and exercise the affected behavior. Use `./dev native` for offline regressions, `./dev ui --list` to choose journeys (both adapters for shared UI), and `./dev build` for affected release smoke tests. Use disposable homes and projects without live credentials. Keep callback port 1455 free across worktrees.
+- For prose alone, check Markdown, links, changed examples and diffs. Check committed work with `git diff --check origin/main...HEAD`.
+- Let GitHub run the full suite on the merge candidate. Reserve `./dev full` for diagnosis. Report the exact PR head, local results, CI link and pending checks without polling. Require all three workers and **Blood checks** to pass on the current candidate before merge.
 
 ## Blood conventions
 
