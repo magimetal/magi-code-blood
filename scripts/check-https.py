@@ -1616,6 +1616,419 @@ class HTTPS(unittest.TestCase):
         actor.stdin.flush()
         self.assertEqual(actor.wait(timeout=6), 0)
 
+    def test_library_fresh_origin_authority_fork(self):
+        self.speed_setup()
+        self.serve([])
+        parent = self.history(1)
+        before = parent.read_bytes()
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        origin = parent.parent / (check(a, 'session-id', '') + '.jsonl')
+        self.assertFalse(origin.exists())
+        check(b, 'set global readonly', 'ok readonly')
+        check(a, 'send', 'rejected')
+        self.assertIn('/restore', check(a, 'refusal', 'Permissions or execution changed'))
+        self.assertFalse(origin.exists())
+        newer = {self.case.session('z%02d' % n) for n in range(51)}
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'ok readonly')
+        self.assertTrue(origin.exists(), 'rejected origin missing after fork')
+        opening, = self.case.events(origin)
+        self.assertEqual(opening['Opened']['id'], origin.stem)
+        child, = set(parent.parent.glob('*.jsonl')) - {parent, origin, *newer}
+        self.assertEqual(self.case.events(child)[1:], self.case.events(parent)[1:])
+        self.assertEqual(check(a, 'session-id', ''), child.stem)
+        check(a, 'empty', 'empty')
+        check(a, 'pick-origin '+origin.stem, 'ok readonly')
+        check(a, 'edit', 'edited')
+        self.assertEqual(parent.read_bytes(), before)
+        self.assertEqual(self.paths(), [])
+
+    def test_library_fresh_origin_lease_retry(self):
+        self.speed_setup()
+        self.serve([])
+        parent = self.history(1)
+        a, check = self.case.actor(), self.case.check_actor
+        origin = parent.parent / (check(a, 'session-id', '') + '.jsonl')
+        with Path(str(origin)+'.lock').open('xb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            check(a, 'send', 'rejected')
+            check(a, 'refusal', 'Session busy')
+            check(a, 'inspect long', 'cuts 1')
+            check(a, 'fork 0', 'busy Cannot save this session')
+            self.assertFalse(origin.exists())
+        self.assertEqual(check(a, 'session-id', ''), origin.stem)
+        check(a, 'fork 0', 'busy Session changed')  # receipt consumed on failure
+        collision = self.case.session(origin.stem, self.root/'other').read_bytes()
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'busy Cannot save this session')
+        self.assertEqual(origin.read_bytes(), collision)
+        self.assertEqual(set(parent.parent.glob('*.jsonl')), {origin, parent})
+        origin.unlink()
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'ok supervised')
+        opening, = self.case.events(origin)
+        self.assertEqual(opening['Opened']['cwd'], str(self.root))
+        check(a, 'empty', 'empty')
+        check(a, 'open '+origin.stem, 'ok')
+        check(a, 'edit', 'edited')
+        self.assertEqual(self.paths(), [])
+
+    def test_library_fresh_origin_failed_save(self):
+        self.speed_setup()
+        self.serve([(200, FINAL)])
+        parent = self.history(1)
+        before = parent.read_bytes()
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        origin = parent.with_name(check(a, 'session-id', '') + '.jsonl')
+        check(b, 'set global readonly', 'ok readonly')
+        check(a, 'send', 'rejected')
+        check(a, 'refusal', 'Permissions or execution changed')
+        check(a, 'inspect long', 'cuts 1')
+        # The lease already exists. Fail creation of just the origin opening.
+        mode = parent.parent.stat().st_mode & 0o777
+        try:
+            parent.parent.chmod(0o500)
+            check(a, 'fork 0', 'unsaved')
+            check(a, 'wait', 'busy Cannot list this session')
+        finally:
+            parent.parent.chmod(mode)
+        self.assertEqual(check(a, 'session-id', ''), origin.stem)
+        self.assertFalse(origin.exists())
+        check(a, 'fork 0', 'busy Session changed')
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'busy Use /save')
+        check(a, 'save-journal', 'saved')
+        opening, = self.case.events(origin)
+        self.assertEqual(opening['Opened']['id'], origin.stem)
+        self.assertEqual(set(parent.parent.glob('*.jsonl')), {parent, origin})
+        check(a, 'pick-origin '+origin.stem, 'ok readonly')
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'ok readonly')
+        check(a, 'empty', 'empty')
+        check(a, 'open '+origin.stem, 'ok readonly')
+        check(a, 'edit', 'edited')
+        self.assertEqual(self.paths(), [])
+        check(a, 'healthy-origin', 'done')
+        self.assertEqual(self.paths(), ['/reply'])
+        self.assertEqual(json.loads(self.requests[0][1])['input'], [self.user_item('healthy')])
+        self.assertEqual(self.requests[0][2]['session-id'], origin.stem)
+        self.assertEqual(parent.read_bytes(), before)
+
+    def test_library_fresh_origin_recovered_turn(self):
+        self.speed_setup()
+        (self.root/'readable').write_text('local')
+        call = fixture['stream'](fixture['call']('read', "return read('readable')"), fixture['completed']())
+        self.serve([(200, TOKEN), (200, call), (200, FINAL)])
+        self.web('out')
+        a, check = self.case.actor(), self.case.check_actor
+        origin = self.root/'state/sessions' / (check(a, 'session-id', '') + '.jsonl')
+        check(a, 'send', 'rejected')
+        self.assertFalse(origin.exists())
+        self.web('paste')
+        check(a, 'set session askread', 'ok custom')  # drain the new login generation
+        check(a, 'edit', 'edited')
+        self.assertEqual(self.paths(), ['/token'])
+        check(a, 'submit', 'review read')
+        check(a, 'remember', 'done')
+        check(a, 'settled', 'idle')
+        check(a, 'grant-count', 'grants 1')
+        self.assertEqual(json.loads(self.requests[1][1])['input'], [self.user_item('go edited')])
+        check(a, 'empty', 'empty')
+        before = origin.read_bytes()
+        check(a, 'inspect '+origin.stem, 'cuts 1')
+        check(a, 'fork 0', 'ok supervised')
+        child, = set(origin.parent.glob('*.jsonl')) - {origin}
+        self.assertEqual(check(a, 'session-id', ''), child.stem)
+        check(a, 'send', 'rejected')
+        check(a, 'refusal', 'History is local')
+        check(a, 'grant-count', 'grants 0')
+        self.assertEqual(origin.read_bytes(), before)
+        self.assertEqual(self.paths(), ['/token', '/reply', '/reply'])
+
+    def test_library_picker_repair_version(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(1)
+        before = path.read_bytes()
+        path.write_bytes(before + b'{')
+        actor, check = self.reopen(), self.case.check_actor
+        self.assertEqual(path.read_bytes(), before)
+        check(actor, 'inspect-current', 'cuts 1')
+        replacement = path.with_suffix('.new')
+        replacement.write_bytes(before)
+        replacement.replace(path)
+        check(actor, 'inspect-current', 'cuts 0 Session changed')
+        self.assertEqual(self.paths(), [])
+
+    def test_library_picker_compact_version(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(8, 4200)
+        actor, check = self.reopen(), self.case.check_actor
+        for command, result in [('apply', 'Context reduced'), ('restore', 'Original context')]:
+            before = path.stat().st_size
+            check(actor, 'preview', 'Wire:')
+            check(actor, command, result)
+            self.assertGreater(path.stat().st_size, before)
+            check(actor, 'inspect-current', 'cuts 8')
+        self.assertEqual(self.paths(), [])
+
+    def test_library_picker_version_after_storage_retry(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(8)
+        actor, check = self.reopen(), self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        # Fail checkpoint append while holding the writer lease, then restore
+        # the very same file. /save must refresh its nonempty cached version.
+        parked = path.with_suffix('.parked')
+        path.rename(parked)
+        path.mkdir()
+        check(actor, 'apply', 'unsaved')
+        path.rmdir()
+        parked.rename(path)
+        check(actor, 'save-journal', 'saved')
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        check(actor, 'inspect-current', 'cuts 8')
+        self.assertEqual(self.paths(), [])
+
+    def test_library_local_leases_deletion(self):
+        self.speed_setup()
+        self.serve([])
+        old = self.history(2)
+        before = old.read_bytes() + b'{"partial":"\xf0'
+        old.write_bytes(before)
+        neighbors = [self.case.session('z%02d' % i) for i in range(51)]
+        settings = self.root/'state/settings.json'
+        for name in ['later-edit', '.magi-recover-sibling']:
+            file = self.root/name
+            file.write_text('keep')
+            neighbors.append(file)
+        untouched = {p: p.read_bytes() for p in neighbors + [settings, self.store]}
+        self.web('out')
+        untouched.pop(self.store)
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        self.assertIn('long', check(a, 'older', 'z00'))
+        check(a, 'inspect long', 'cuts 2 Interrupted')
+        self.assertEqual(old.read_bytes(), before)
+        check(b, 'open long', 'ok')  # repairs only on explicit open
+        repaired = old.read_bytes()
+        self.assertEqual(repaired, before[:before.rindex(b'\n') + 1])
+        check(a, 'delete', 'cuts 0 Session busy')
+        check(b, 'inspect long', 'cuts 2')
+        check(b, 'delete', 'cuts 0 Active')
+        check(b, 'new', 'ok')
+        check(a, 'inspect long', 'cuts 2')
+        substitute = old.with_suffix('.replacement')
+        substitute.write_bytes(repaired)
+        substitute.replace(old)
+        check(a, 'delete', 'cuts 0 Session changed')
+        check(a, 'inspect long', 'cuts 2')
+        check(a, 'delete', 'Removed local journal')
+        check(b, 'open long', 'busy')
+        self.assertFalse(old.exists())
+        self.assertTrue(Path(str(old)+'.lock').exists())
+        self.assertTrue(all(p.read_bytes() == data for p, data in untouched.items()))
+        self.assertEqual(self.paths(), [])
+
+    def test_library_substitution_and_stale_branch(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(2)
+        neighbor = self.case.session('neighbor')
+        saved = neighbor.read_bytes()
+        before = path.read_bytes()
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        check(a, 'inspect long', 'cuts 2')
+        check(b, 'open long', 'ok')
+        check(a, 'fork 1', 'busy')
+        check(b, 'new', 'ok')
+        check(a, 'fork 1', 'busy')  # failed confirmations cannot be replayed
+        check(a, 'inspect long', 'cuts 2')
+        path.write_bytes(before+b'{')
+        check(a, 'fork 0', 'busy')
+        self.assertEqual(path.read_bytes(), before+b'{')
+        self.assertEqual(set(path.parent.glob('*.jsonl')), {path, neighbor})
+        for method in ('symlink_to', 'hardlink_to'):
+            check(a, 'inspect long', 'cuts 2')
+            path.unlink()
+            getattr(path, method)(neighbor)
+            check(a, 'delete', 'cuts 0 Session busy')
+            self.assertTrue(path.samefile(neighbor))
+            self.assertEqual(neighbor.read_bytes(), saved)
+            path.unlink()
+            path.write_bytes(before)
+        check(a, 'inspect long', 'cuts 2')
+        check(a, 'open neighbor', 'ok')
+        check(a, 'delete', 'cuts 0 Session changed')
+        self.assertEqual(path.read_bytes(), before)
+        syntax = b'not-json\n'
+        path.write_bytes(before + syntax)
+        check(a, 'inspect long', 'cuts 0 Damaged')
+        check(a, 'open long', 'busy')
+        self.assertEqual(path.read_bytes(), before + syntax)
+        self.assertEqual(self.paths(), [])
+
+    def test_library_legacy_read_only(self):
+        self.speed_setup()
+        self.serve([(200, FINAL)])
+        journal = self.history(1, 1)
+        header = journal.read_bytes()
+        call = dict(Called=dict(id='dup', name='code_mode', args='{}'))
+        one, two = [dict(Returned=dict(id='dup', output=word, ok=True)) for word in ('ONE', 'TWO')]
+        check = self.case.check_actor
+        for group, reason in [([call, one, call, two], 'used the same'), ([call, call, one, two], 'has overlapping'),
+                              ([one], 'has an unmatched')]:
+            original = header + b''.join((json.dumps(e)+'\n').encode() for e in ['TurnStarted']+group) + b'{'
+            journal.write_bytes(original)
+            for _ in range(2):
+                actor = self.case.actor()
+                check(actor, 'inspect long', 'cuts 1 Turn 2 '+reason)
+                check(actor, 'open long', 'busy')
+                check(actor, 'continue', 'No matching')
+                check(actor, 'restore', 'No saved')
+                self.finish_actor(actor)
+                self.assertEqual(journal.read_bytes(), original)
+                self.assertEqual(self.paths(), [])
+        actor = self.case.actor()
+        check(actor, 'open long', 'busy')
+        check(actor, 'new', 'ok')
+        check(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/reply'])
+        self.assertEqual(json.loads(self.requests[0][1])['input'], [self.user_item('go')])
+        self.assertEqual(journal.read_bytes(), original)
+
+    @staticmethod
+    def user_item(text):
+        return dict(type='message', role='user', content=[dict(type='input_text', text=text)])
+
+    def test_library_compacted_fork_stale_logins_and_independent_deletion(self):
+        self.speed_setup()
+        path = self.history(8, 4200)
+        self.serve([(200, self.other), (200, TOKEN), (200, TOKEN), (200, FINAL)])
+        a, check = self.reopen(), self.case.check_actor
+        check(a, 'preview', 'Wire:')
+        check(a, 'apply', 'Context reduced')
+        check(a, 'preview', 'Wire:')
+        check(a, 'restore', 'Original context')
+        check(a, 'preview', 'Wire:')
+        check(a, 'apply', 'Context reduced')
+        check(a, 'continue', 'History sharing')
+        self.finish_actor(a)
+        records = self.case.events(path)
+        stale = json.loads(json.dumps(records[-1]))
+        stale['Checkpoint']['session'] = 'other'
+        with path.open('a') as out:
+            for event in [stale, 'TurnStarted', dict(Said=dict(role='User', text='retained')),
+                          dict(Said=dict(role='Assistant', text='tail')), dict(TurnEnded=dict(end='Done'))]:
+                print(json.dumps(event), file=out)
+        original = path.read_bytes()
+        a = self.reopen()
+        check(a, 'continue', 'History sharing')
+        check(a, 'inspect long', 'cuts 9')
+        check(a, 'fork 8', 'ok')
+        child, = set(path.parent.glob('*.jsonl')) - {path}
+        before = child.read_bytes()
+        self.assertNotIn(b'Checkpoint', before)
+        self.assertEqual(before.count(b'bulk'), 8*4200)
+        self.assertEqual(self.paths(), [])
+        for _ in range(3):
+            check(a, 'offer', 'offered')
+            self.web('paste')
+            check(a, 'confirm', 'Signed-in account changed')
+            check(a, 'send', 'rejected')
+            self.assertEqual(child.read_bytes(), before)
+        check(a, 'continue', 'History sharing')
+        self.assertEqual(self.paths(), ['/token'] * 3)
+        check(a, 'send', 'done')
+        self.assertEqual(self.paths(), ['/token'] * 3 + ['/reply'])
+        body = self.requests[-1][1]
+        self.assertEqual(json.loads(body)['prompt_cache_key'], child.stem)
+        self.assertEqual(body.count(b'bulk'), 8*4200)
+        self.finish_actor(a)
+        b = self.case.actor()
+        check(b, 'inspect long', 'cuts 9')
+        check(b, 'fork 1', 'ok')
+        sibling, = set(path.parent.glob('*.jsonl')) - {path, child}
+        saved = child.read_bytes()
+        check(b, 'open long', 'ok')
+        check(b, 'inspect '+sibling.stem, 'cuts 2')
+        check(b, 'delete', 'Removed')
+        self.assertFalse(sibling.exists())
+        check(b, 'open '+child.stem, 'ok')
+        self.assertEqual(child.read_bytes(), saved)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_library_children_first_requests(self):
+        self.speed_setup()
+        self.serve([(200, FINAL), (200, FINAL)])
+        path = self.case.session('parent')
+        project = self.root/'later-edit'
+        project.write_text('after')
+        raw = '{"type":"reasoning", "id":"opaque"}'
+        prefix, expected = [], []
+        for n in (1, 2):
+            if n == 2:
+                prefix += ['TurnStarted', dict(Said=dict(role='User', text='EXCLUDE')),
+                           dict(TurnEnded=dict(end=dict(Failed=dict(message='stop'))))]
+            prefix += ['TurnStarted', dict(Said=dict(role='User', text='retain%d' % n)),
+                       dict(Kept=dict(json=raw)), dict(Called=dict(id='same', name='code_mode', args='{}')),
+                       dict(Returned=dict(id='same', output='result%d 🩸' % n, ok=True)),
+                       dict(Used=dict(input=10, cached=6, output=2)), dict(TurnEnded=dict(end='Done'))]
+            expected.append(prefix.copy())
+        prefix += ['TurnStarted', dict(Said=dict(role='User', text='LATER'))]
+        with path.open('a') as out:
+            for e in prefix:
+                print(json.dumps(e, ensure_ascii=False), file=out)
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'open parent', 'ok')
+        check(a, 'continue', 'History sharing')
+        original = path.read_bytes()
+        check(a, 'inspect parent', 'cuts 2')
+        children, inputs = [], []
+        for i in range(2):
+            n = i+1
+            if i:
+                self.finish_actor(a)
+                a = self.case.actor()
+                check(a, 'inspect parent', 'cuts 2')
+            check(a, 'fork %d' % i, 'ok')
+            child, = set(path.parent.glob('*.jsonl')) - {path, *children}
+            children.append(child)
+            self.assertEqual(child.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(child.read_bytes().endswith(b'\n'))
+            opening, *rest = self.case.events(child)
+            self.assertEqual(opening['Opened']['id'], child.stem)
+            self.assertEqual(opening['Opened']['cwd'], str(self.root))
+            self.assertEqual(rest, expected[i])
+            untouched = child.read_bytes()
+            check(a, 'send', 'rejected')
+            check(a, 'continue', 'History sharing')
+            self.assertEqual(self.paths(), ['/reply'] * i)
+            self.assertEqual(child.read_bytes(), untouched)
+            check(a, 'send', 'done')
+            route, body, headers = self.requests[-1]
+            doc = json.loads(body)
+            self.assertEqual((route, doc['model'], doc['reasoning']['effort']), ('/reply', 'fixture', 'high'))
+            for key in ('session-id', 'thread-id'):
+                self.assertEqual(headers[key], child.stem)
+            self.assertEqual(doc['prompt_cache_key'], child.stem)
+            inputs.extend([self.user_item('retain%d' % n), json.loads(raw),
+                           dict(type='function_call', call_id='same', name='code_mode', arguments='{}'),
+                           dict(type='function_call_output', call_id='same', output='result%d 🩸' % n)])
+            self.assertEqual(doc['input'], inputs + [self.user_item('go')])
+            self.assertEqual(body.count(raw.encode()), n)
+            self.assertEqual(path.read_bytes(), original)
+        self.finish_actor(a)
+        a = self.case.actor()
+        check(a, 'inspect parent', 'cuts 2')
+        check(a, 'delete', 'Removed')
+        for child in children:
+            check(a, 'open '+child.stem, 'ok')
+            check(a, 'send', 'rejected')
+        self.assertEqual(self.paths(), ['/reply', '/reply'])
+        self.assertEqual(project.read_text(), 'after')
+
     def test_context_interrupted_publication(self):
         path = self.history(8)
         self.serve([(200, FINAL)])

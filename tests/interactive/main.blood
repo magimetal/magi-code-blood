@@ -44,6 +44,18 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     }
     let row = "review:$id pick:$picked bytes:${s.input.text().len()} open:${s.scene.opened} waiting:${s.scene.waiting} running:${s.scene.state.running}"
     row.push(" counted:${s.scene.prompt_status().contains("~")} selected:${s.scene.picked}")
+    if s.input.text() == "first-unsent" { row.push(" restore:first") }
+    if s.input.text() == "second-unsent" { row.push(" restore:second") }
+    if s.scene.picking == .Session {
+        let list = s.scene.listing(12)
+        for marker in ["I read", "F fork", "Ctrl-Y confirm", "Ctrl-Y fork", "Removed local"] {
+            if list.hint.contains(marker) { row.push(" library:$marker") }
+        }
+        for line in list.rows {
+            if line.contains("Plain text:") { row.push(" library:transcript") }
+            if line.contains("same tool ID") { row.push(" legacy:true") }
+        }
+    }
     if s.scene.picking == .Skills {
         let listing = s.scene.listing()
         if listing.rows.len() == 2 {
@@ -90,6 +102,8 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
         if text.contains("Share prior messages") { row.push(" share:ask") }
         if text.contains("History stays local") { row.push(" share:cancel") }
         if text.contains("History sharing enabled") { row.push(" share:yes") }
+        if text.starts_with("History is local") { row.push(" share:local") }
+        if text.starts_with("No unsent or refused") { row.push(" restore:empty") }
         if text.contains("Prompt stayed here") { row.push(" share:held") }
         if text.contains("Speed can change when idle") { row.push(" speed:busy") }
         if text.contains("Request: ultrafast") { row.push(" speed:status") }

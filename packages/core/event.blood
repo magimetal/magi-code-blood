@@ -84,7 +84,7 @@ pub enum Flow {
 
 /// One saved session, as shown in a list.
 @derive(Eq, Show)
-pub struct Saved { pub id: str, pub cwd: str, pub at_ms: u64, pub title: str }
+pub struct Saved { pub id: str, pub cwd: str, pub at_ms: u64, pub title: str, pub modified: str = "", pub version: str = "" }
 
 /// One model that the user can choose.
 @derive(Eq, Show)
@@ -123,6 +123,10 @@ pub enum Signal {
     /// `url` is the page to open while a sign-in waits, or empty.
     Account { signed_in: bool, url: str, generation: u64 = 0, hint: str = "" },
     Sessions { list: Vec<Saved> },
+    /// Refresh only this journal after a local write, not unrelated versions.
+    SessionUpdated { entry: Saved },
+    Page { serial: u64, offset: u64, list: Vec<Saved>, notice: str },
+    Inspection { serial: u64, path: str, events: Vec<Event>, token: str, notice: str },
     /// The models that the provider offers.
     Models { list: Vec<Offer> },
     Using { model: str, effort: str },

@@ -135,7 +135,8 @@ priv fn draw_prompt(mut v: ui.View<Msg>, d: Desk) {
 
 priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
     let scene = d.stage.scene
-    let list = scene.listing()
+    let fit = std.num.max<f32>((d.height * 0.7) / (LINE + 8.0), 1.0).to_u64()
+    let list = scene.listing(fit)
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.72)) })
     v.col("shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
@@ -151,14 +152,13 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
                 let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
                 line(mut v, "none", list.empty, inner, quiet)
             }
-            let fit = std.num.max<f32>((d.height * 0.7) / (LINE + 8.0), 1.0).to_u64()
-            let first = (scene.picked + 1).saturating_sub(fit)
-            let cells = ((inner - 12.0) / d.cell).to_u64()
+            let first = (scene.picked + 1).saturating_sub(fit).saturating_sub(list.first)
+            let cells = std.num.max<f32>((inner - 12.0) / d.cell, 1.0).to_u64()
             for i in first..std.num.min<u64>(first + fit, count) {
-                let marked = i == scene.picked
+                let marked = i + list.first == scene.picked
                 let back = v.style(ui.Style { bg: if marked { .Some(ink(magi.app.SCAB)) } else { .None }, hover_bg: .Some(ink(magi.app.SCAB)), radius: 5.0 })
                 v.row_ix(i, ui.Box { h: .Fixed(LINE + 6.0), align: .Center, style: back, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    v.on_click(.Raise { index: i })
+                    v.on_click(.Raise { index: i + list.first })
                     let whole = list.rows[i]
                     let style = text_style(mut v, d.faces, if marked { magi.app.BONE } else { magi.app.ASH }, marked)
                     line(mut v, "t", whole[..ui.tokens.wrap_break(whole, 0, whole.len(), cells).end], inner - 12.0, style)

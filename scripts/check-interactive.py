@@ -623,7 +623,7 @@ def journey(root, server, trap, mode, case, duration=0):
                   dict(ToolStep=dict(call_id='prior', tool='write', detail='first')),
                   dict(ToolOutcome=dict(call_id='prior', ordinal=1, status='Completed', elapsed_ms=2)),
                   dict(ToolStep=dict(call_id='prior', tool='edit', detail='second'))]
-        recovered.write_text(''.join(json.dumps(e)+'\n' for e in events))
+        recovered.write_text(''.join(json.dumps(e)+'\n' for e in events)+'{')
         replies.append((REPLY, F['FINAL']))
     previous = set((root/'state/sessions').glob('*.jsonl'))
     if case in ('stale', 'authority', 'stop-review'):
@@ -666,7 +666,60 @@ def journey(root, server, trap, mode, case, duration=0):
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
     exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
+    if case == 'library':
+        store.unlink()
+        directory = root/'state/sessions'
+        directory.mkdir(exist_ok=True)
+        parent = directory/'zzzz-parent.jsonl'
+        call = dict(Called=dict(id='repeat', name='code_mode', args='{}'))
+        result = dict(Returned=dict(id='repeat', output='one', ok=True))
+        events = [dict(Opened=dict(id='zzzz-parent', cwd=str(source.parent), at_ms=1)), 'TurnStarted',
+                  dict(Said=dict(role='User', text='first')), dict(TurnEnded=dict(end='Done')),
+                  'TurnStarted', call, result, call, dict(Returned=dict(id='repeat', output='two', ok=True))]
+        original = ''.join(json.dumps(e)+'\n' for e in events).encode()
+        parent.write_bytes(original)
     with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
+        if case == 'library':
+            def key(data, marker):
+                wait('library '+marker.decode(), lambda: marker in buf, data)
+            for word in (b'first-unsent', b'second-unsent'):
+                key(word, f'cursor:{len(word)} '.encode())
+                wait('local rejection', lambda: re.search(rb'bytes:0 open:false waiting:0 [^\n]*share:held', buf), b'\r')
+            key(b'keep\x02', b'library:I read')
+            key(b'i', b'legacy:true')
+            key(b'd', b'library:Ctrl-Y confirm')
+            key(b'\x1b', b'library:F fork')
+            key(b'f', b'library:Ctrl-Y fork')
+            key(b'\x1b', b'library:F fork')
+            require(parent.read_bytes() == original, 'preview changed source')
+            key(b'f', b'library:Ctrl-Y fork')
+            wait('fork with independent draft', lambda: re.search(rb'grants:0 offset:0 cursor:4 [^\n]*share:local', buf), b'\x19')
+            key(b'\x02', b'library:I read')
+            key(b'i', b'legacy:true')
+            key(b'd', b'library:Ctrl-Y confirm')
+            key(b'\x19', b'library:Removed local')
+            key(b'\x1b', b'pick:none bytes:4')
+            require(not parent.exists() and source.read_text() == 'old', 'wrong deletion')
+            added = set(directory.glob('*.jsonl')) - previous
+            origin, = [p for p in added if len(p.read_bytes().splitlines()) == 1]
+            child, = added - {origin}
+            require(json.loads(origin.read_bytes())['Opened']['id'] == origin.stem, 'wrong origin')
+            key(b'\x03', b'cursor:0 ')
+            key(b'/restore \r', b'restore:empty')
+            key(b'\x02', b'library:I read')
+            index = sorted(directory.glob('*.jsonl'), reverse=True).index(origin)
+            down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+            for i in range(index):
+                key(down, f'selected:{i+1} '.encode())
+            key(b'\r', b'history:false')
+            for marker in (b'restore:first', b'restore:second'):
+                key(b'/restore \r', marker)
+                key(b'\x03', b'cursor:0 ')
+            key(b'/restore \r', b'restore:empty')
+            require([json.loads(x) for x in child.read_bytes().splitlines()][1:] == events[1:4], 'wrong fork')
+            require(not server.seen and server.connections == 1, 'local activity sent requests')
+            print(mode, 'local history, fork, deletion: zero requests', flush=True)
+            return
         if case == 'wrong-ca':
             wait('TLS refusal', lambda: server.connections >= 2, b'/model \r')
             time.sleep(.2)
@@ -867,6 +920,10 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
             wait('recovery rows', lambda: b'known:true unknown:true hint:true missing:true' in buf, b'\r')
+            wait('repaired row', lambda: b'library:I read' in buf, b'\x02')
+            wait('inspect repaired journal without refresh', lambda: b'library:transcript' in buf, b'i')
+            wait('back to repaired row', lambda: b'library:I read' in buf, b'\x1b')
+            wait('close repaired picker', lambda: b'pick:none' in buf, b'\x1b')
             require(len(server.seen) == 2, 'recovery requested model work')
             wait('history choice', lambda: b'share:ask' in buf, b'/continue \r')
             wait('allow history', lambda: b'share:yes' in buf, bytes([25]))
@@ -1200,6 +1257,7 @@ def main():
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
+                    journey(root, server, trap, mode, 'library')
                     journey(root, server, trap, mode, 'restore')
                     journey(root, server, trap, mode, 'grant')
                     if mode == 'desktop':

@@ -340,6 +340,9 @@ test "review ordinals restart on Returned even in legacy duplicate histories" {
     }
     events.push(.TurnEnded { end: .Done })
     let replay = Changes {}
+    let state = magi.core.State.replay(events)
+    assert state.calls.len() == 2 && state.calls[0].steps.len() == 1 && state.calls[1].steps.len() == 1
+    assert state.calls[0].result.is_some() && state.calls[1].result.is_some()
     receive_changes(mut replay, .Switched { events })
     for i in 0..2 {
         assert replay.last.entries[i].status == .Completed && replay.last.entries[i].rows.is_empty()

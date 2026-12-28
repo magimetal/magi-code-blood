@@ -10,6 +10,9 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
     let controls = magi.core.Controls {}
     let last: u64 = 0
     let ticket = ""
+    let inspected = ""
+    let token = ""
+    let cuts: Vec<magi.core.Cut> = []
     let pending = "start"
     loop {
         if pending.is_empty() {
@@ -18,6 +21,41 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             let msg = (raw.to_str() ?? "").trim()
             pending = msg.clone()
             if msg.starts_with("open ") { engine.send(.Open { id: msg[5..msg.len()].clone() }) }
+            else if msg == "session-id" {
+                report(stage.scene.state.id)?
+                pending = ""
+                continue
+            }
+            else if msg == "save-journal" { engine.send(.Save) }
+            else if msg == "healthy-origin" { engine.send(.Send { text: "healthy" }) }
+            else if msg.starts_with("pick-origin ") {
+                let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
+                let index = 0u64
+                for row in stage.scene.state.sessions {
+                    if row.id == msg[12..] && row.title.is_empty() && !row.version.is_empty() { break }
+                    index += 1
+                }
+                if index == stage.scene.state.sessions.len() { report("origin missing")?; pending = ""; continue }
+                for _ in 0..index { let _ = stage.press(engine, ui.tokens.KEY_DOWN, 0) }
+                let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            }
+            else if msg == "inspect-current" {
+                let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
+                let rows = stage.scene.state.sessions
+                if rows.is_empty() || rows[0].id != stage.scene.state.id || rows[0].version.is_empty() { return false }
+                let _ = stage.press(engine, 'i', 0)
+            }
+            else if msg == "older" { engine.send(.Browse { serial: 1, offset: 50 }) }
+            else if msg.starts_with("inspect ") {
+                inspected = msg[8..].clone()
+                engine.send(.Inspect { serial: 2, id: inspected.clone(), version: "" })
+            }
+            else if msg == "delete" { engine.send(.Remove { serial: 3, id: inspected.clone(), token: token.clone() }) }
+            else if msg.starts_with("fork ") {
+                let n = std.num.parse_u64(msg[5..]) ?? 0
+                let .Some(cut) = cuts.get_cloned(n) else { return false }
+                engine.send(.Branch { id: inspected.clone(), token: token.clone(), cut })
+            }
             else if msg.starts_with("/fast") || msg.starts_with("/ultrafast") {
                 let before = stage.scene.state.blocks.len()
                 let _ = stage.scene.submit(msg, engine)
@@ -161,7 +199,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "stop-ack" { engine.send(.Stop); report("stopped")?; pending = ""; continue }
             else if msg == "stop" { engine.send(.Stop); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
-            else if msg == "wait" || msg == "settled" {}
+            else if msg == "wait" || msg == "settled" || msg == "refusal" {}
             else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
             else if msg == "model" { engine.send(.Use { model: "next", effort: "high" }) }
             else if msg == "effort" { engine.send(.SetEffort { effort: "" }) }
@@ -247,7 +285,22 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 if rows.len() < 3 { return false }
                 rows[1].clone()
             }
+            .Inspection { events, token: key, notice, .. } => {
+                if pending == "inspect-current" {
+                    let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+                    let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+                }
+                token = key.clone()
+                cuts = magi.core.analyze(events).cuts
+                "cuts ${cuts.len()} $notice"
+            }
+            .Page { list, notice, .. } => {
+                let result = notice.clone()
+                for item in list { result.push(" ${item.id}") }
+                result
+            }
             .Sessions { .. } if pending == "settled" => "idle"
+            .Problem { text } if pending == "refusal" => text.clone()
             .Problem { text } if pending == "logout" && text.contains("writer busy") => "busy"
             .Problem { text } if pending == "continue" && (text.starts_with("History sharing") || text.starts_with("Signed-in") || text.starts_with("Not signed") || text.starts_with("No matching")) => text.clone()
             .Problem { text } if pending.starts_with("/") => text.clone()
@@ -259,8 +312,9 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 let mutations = if c.limit(.Mutations).0 is .Some(n) { "$n" } else { "uncapped" }
                 if error.is_empty() { "ok ${c.profile()} $mutations ${magi.app.mode(c)}" } else { "conflict" }
             }
+            .Destination { error, storage_only: true, .. } if pending == "save-journal" => if error.is_empty() { "saved" } else { "failed" }
             .Destination { error, .. } => {
-                if !error.is_empty() { "busy" } else { continue }
+                if !error.is_empty() { "busy $error" } else { continue }
             }
             .SkillDirs { saved: true, .. } => "saved"
             .SkillDirsFailed { .. } => "conflict"

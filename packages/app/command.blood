@@ -15,7 +15,11 @@ pub enum Command {
     New,
     Save,
     Abandon,
-    Open { id: str },
+    Open { id: str, version: str = "" },
+    Branch { id: str, token: str, cut: magi.core.Cut },
+    Browse { serial: u64, offset: u64 },
+    Inspect { serial: u64, id: str, version: str },
+    Remove { serial: u64, id: str, token: str },
     SignIn,
     SignOut { generation: u64 },
     /// Asks the server which models it offers.

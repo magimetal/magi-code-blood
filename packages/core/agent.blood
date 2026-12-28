@@ -91,7 +91,9 @@ priv fn missing(history: [Event], message: Option<str>) -> Vec<Event> {
     for event in history {
         match event {
             .Called { id, .. } => open.push(id.clone())
-            .Returned { id, .. } => open.retain({ o => o != id })
+            .Returned { id, .. } => for i in 0..open.len() {
+                if open[i] == id { let _ = open.try_remove(i); break }
+            }
             _ => {}
         }
     }

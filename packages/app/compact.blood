@@ -51,6 +51,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
             return "View not confirmed."
         }
     }
+    Desk.refresh_entry(desk, setup, out)
     if restore { "Original context restored. Capacity checked before sending." }
     else { "Context reduced. Original history retained. /compact then R restores it." }
 }

@@ -26,6 +26,7 @@ pub struct Call {
     pub args: str
     pub steps: Vec<Step> = []
     pub result: Option<Outcome> = .None
+    pub ambiguous: bool = false
 }
 
 /// Everything a front end needs to draw a session.
@@ -35,6 +36,7 @@ pub struct State {
     pub cwd: str = ""
     pub blocks: Vec<Block> = []
     pub calls: Vec<Call> = []
+    pub turn_start: u64 = 0
     /// Reply text and reasoning that are still arriving.
     pub live_text: str = ""
     pub live_thought: str = ""
@@ -67,10 +69,10 @@ pub fn State.replay(events: [Event]) -> State {
 
 pub fn State.receive(mut s: State, signal: Signal) {
     match signal {
-        .Context { .. } | .Recover { .. } => {}
+        .Page { .. } | .Inspection { .. } | .Context { .. } | .Recover { .. } => {}
         .Fact { event } => s.apply(event)
         .Destination { error, .. } if !error.is_empty() => s.blocks.push(.Notice { text: error.clone() })
-        .Rejected { prompt } => s.blocks.push(.Notice { text: "Not sent. Use /restore to edit: $prompt" })
+        .Rejected { .. } => s.blocks.push(.Notice { text: "Not sent. Use /restore to edit." })
         .Unsaved { text } => {
             s.running = false
             s.live_text = ""
@@ -93,6 +95,9 @@ pub fn State.receive(mut s: State, signal: Signal) {
             s.sign_in_url = url.clone()
         }
         .Sessions { list } => s.sessions = list.clone()
+        .SessionUpdated { entry } => {
+            for row in mut s.sessions { if row.id == entry.id { row = entry.clone(); break } }
+        }
         .Models { list } => s.models = list.clone()
         .Using { model, effort } => {
             s.model = model.clone()
@@ -110,6 +115,13 @@ priv fn finish_step(mut step: Step, status: Status, elapsed_ms: u64) {
     }
 }
 
+priv fn State.owner(s: State, id: str) -> Option<u64> {
+    for i in s.turn_start..s.calls.len() {
+        if s.calls[i].id == id && s.calls[i].result.is_none() && !s.calls[i].ambiguous { return .Some(i) }
+    }
+    .None
+}
+
 pub fn State.apply(mut s: State, event: Event) {
     match event {
         .Checkpoint { .. } => {}
@@ -117,7 +129,7 @@ pub fn State.apply(mut s: State, event: Event) {
             s.id = id.clone()
             s.cwd = cwd.clone()
         }
-        .TurnStarted => s.running = true
+        .TurnStarted => { s.running = true; s.turn_start = s.calls.len() }
         .Said { role, text } => match role {
             .User => s.blocks.push(.User { text: text.clone() })
             .Assistant => {
@@ -132,22 +144,32 @@ pub fn State.apply(mut s: State, event: Event) {
         .Kept { .. } => {}
         .Called { id, name, args } => {
             s.blocks.push(.Call { index: s.calls.len() })
-            s.calls.push(Call { id: id.clone(), name: name.clone(), args: args.clone() })
-        }
-        .ToolStep { call_id, tool, detail } => for call in mut s.calls {
-            if call.id == call_id && call.result is .None {
-                call.steps.push(Step { tool: tool.clone(), detail: detail.clone() })
+            let ambiguous = false
+            for i in s.turn_start..s.calls.len() {
+                if s.calls[i].id == id && s.calls[i].result.is_none() {
+                    s.calls[i].ambiguous = true
+                    ambiguous = true
+                }
             }
+            s.calls.push(Call { id: id.clone(), name: name.clone(), args: args.clone(), ambiguous })
         }
-        .ToolOutcome { call_id, ordinal, status, elapsed_ms } => for call in mut s.calls {
-            if call.id == call_id && call.result.is_none() && ordinal > 0 && ordinal <= call.steps.len() {
-                finish_step(mut call.steps[ordinal - 1], status, elapsed_ms)
-            }
+        .ToolStep { call_id, tool, detail } => {
+            if s.owner(call_id) is .Some(index) {
+                s.calls[index].steps.push(Step { tool: tool.clone(), detail: detail.clone() })
+            } else { s.blocks.push(.Notice { text: "Unassigned step: $tool $detail" }) }
         }
-        .Returned { id, output, ok } => for call in mut s.calls {
-            if call.id == id && call.result is .None {
-                for step in mut call.steps { if step.status == .Requested { step.status = .Unknown } }
-                call.result = .Some(Outcome { output: output.clone(), ok })
+        .ToolOutcome { call_id, ordinal, status, elapsed_ms } => {
+            if s.owner(call_id) is .Some(index) && ordinal > 0 && ordinal <= s.calls[index].steps.len() {
+                finish_step(mut s.calls[index].steps[ordinal - 1], status, elapsed_ms)
+            } else { s.blocks.push(.Notice { text: "Unassigned step $ordinal: ${status.label()}" }) }
+        }
+        .Returned { id, output, ok } => {
+            if s.owner(id) is .Some(index) {
+                for step in mut s.calls[index].steps { if step.status == .Requested { step.status = .Unknown } }
+                s.calls[index].result = .Some(Outcome { output: output.clone(), ok })
+            } else {
+                let label = if ok { "result" } else { "error" }
+                s.blocks.push(.Notice { text: "Unassigned $label: $output" })
             }
         }
         .Used { input, cached, output } => {

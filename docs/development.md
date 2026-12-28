@@ -63,6 +63,31 @@ Keep the compiler's usual environment. The runner gives each test process a disp
 
 The regular package tests inject journal failures with MemFs. Run only the fiber tests refused by the guarded native run with `blood test --engine vm 'fully qualified test name'`. The VM does not run native process fixtures.
 
+## Local session checks
+
+After building the native harness above, run `python3 -B scripts/check-https.py -v -k library`. These private loopback cases cover the second page, competing leases, substitutions, duplicate IDs, child request order, login changes and independent removal. The full interactive suite below runs the signed-out journey through the PTY and headless desktop. The staging fault tests use MemFs.
+
+For a manual demonstration, point `candidate` at an absolute path to the terminal build. This creates a disposable project and a synthetic two-turn journal. It doesn't read your sessions.
+
+~~~sh
+sample=$(mktemp -d)
+mkdir -p "$sample/home" "$sample/state/sessions" "$sample/project"
+(
+  cd "$sample/project" || exit 1
+  python3 - <<'PY'
+import json, pathlib
+rows = [dict(Opened=dict(id="demo", cwd=str(pathlib.Path.cwd()), at_ms=1))]
+for n in (1, 2):
+    rows += ["TurnStarted", dict(Said=dict(role="User", text=f"question {n}")),
+             dict(Said=dict(role="Assistant", text=f"answer {n}")), dict(TurnEnded=dict(end="Done"))]
+pathlib.Path("../state/sessions/demo.jsonl").write_text("".join(json.dumps(x)+"\n" for x in rows))
+PY
+  HOME="$sample/home" MAGI_CODE_BLOOD_HOME="$sample/state" "$candidate"
+)
+~~~
+
+Type a draft. Press Ctrl-B, I, D, then Esc. Press F, Left, Ctrl-Y. The child has only the first turn and the editor still holds the draft. Inspect the demo parent again and remove it with D, Ctrl-Y. Reopen the child. No login is necessary.
+
 ## Account continuity checks
 
 Use private loopback fixtures only. Build from the root with the pinned compiler and OpenSSL wrapper as above. Keep port 1455 free. Never use a developer's real home or print request captures.

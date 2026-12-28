@@ -2589,9 +2589,12 @@ open('late', 'x').close()
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='old')))
         self.serve([(200, FINAL)] if kind == 'open' else [], hold_catalog=True)
         self.check_output = lambda log: self.assertNotIn('fresh origin missing from picker', log)
+        neighbors = set()
         def catalog_ready():
             if not self.ready.is_set():
                 return False
+            if kind == 'new':
+                neighbors.update(self.session('z%02d' % i) for i in range(51))
             if kind == 'busy':
                 origin = (self.root/'origin').read_text()
                 lock = (destination.parent/(origin+'.jsonl.lock')).open('xb')
@@ -2606,7 +2609,7 @@ open('late', 'x').close()
             self.assertFalse(journal.exists())
             self.assertEqual(destination.read_bytes(), before)
             return
-        self.assertEqual(set(destination.parent.glob('*.jsonl')), {destination, journal})
+        self.assertEqual(set(destination.parent.glob('*.jsonl')), {destination, journal, *neighbors})
         opening, = self.events(journal)
         self.assertEqual(opening['Opened']['id'], origin)
         self.assertEqual(opening['Opened']['cwd'], str(self.root))

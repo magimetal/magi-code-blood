@@ -81,6 +81,14 @@ One event per line. State is rebuilt by replaying events through the same reduce
 
 Opening a session validates the first record, identifier and absolute directory. Missing call results get an unsuccessful interruption record with unknown completion before any further requests. Recovery never replays side effects. Exactly-once dispatch applies only to accepted calls within a provider retry, not across crashes or independent requests.
 
+### Local inspection and independent forks
+
+The worker samples one page of journal heads. Stage keeps that page stable while the active desk continues to receive signals. Inspection takes a short nonblocking lease (or uses the desk's own), validates the opening and parses only newline-committed events. It never invokes recovery. Core checks call groups, step ordinals and turn boundaries for inspection, Open and request planning. A contradictory turn stops new cuts, but doesn't invalidate earlier completed turns. Only an explicit, verified Open can repair an interrupted prefix.
+
+The picker ignores old reply serials. The worker consumes a single inspection receipt and compares file identity, metadata and a digest of all bytes, including any torn suffix, under the lease before deletion or branching. Stage separately protects its in-memory restoration queue. A fork copies canonical events through the selected event count under a new opening. It drops checkpoints because the session, prefix and policy are inputs to their validity. The child follows the ordinary destination and login admission paths.
+
+Publication assumes a trusted sessions directory and cooperating writers. The fresh lease covers exclusive private staging, a final no-follow absence check and rename. Rename itself can replace a file. This is not protection from a hostile process that ignores the lease. Failure before publication cleans up owned staging on normal error exits. Forced termination can leave an unlisted temporary file. A directory sync error after rename reports a visible child, not a failed creation to retry.
+
 ### The desktop window is woken from another thread
 
 `Runner.next` waits for window events. The pump runs in another task, so it posts an empty event through `WakeSys`. This is the only native function that magi-code declares itself.

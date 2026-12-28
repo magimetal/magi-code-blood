@@ -1,0 +1,245 @@
+namespace magi.app
+
+priv service Publication {
+    fn line(fd: std.os.Fd, text: str) fails { std.sys.IoError };
+    fn sync(dir: str) fails { std.sys.IoError };
+}
+
+priv layer LocalDisk: Publication needs { std.sys.Fs } {
+    fn line(fd: std.os.Fd, text: str) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, text)? }
+    fn sync(dir: str) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+}
+
+/// The child's stable lease is held throughout. Only the private staging
+/// name exists until the complete, closed file is published.
+priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks, Publication } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.$nonce.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        for event in events {
+            if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
+            let line = std.json.encode(event)
+            line.push("\n")
+            Publication.line(fd, line)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    require_absent(path)?
+    if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.rename(temp, path)?
+    // After rename: never retry or roll back an already visible child.
+    (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
+}
+
+priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.core.Cut, mut lease: Option<std.os.Fd>, cancel: std.tasks.CancelToken) -> (Desk, bool) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { LocalError } {
+    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
+    let parent: Option<std.os.Fd> = .None
+    defer release_lease(move parent)
+    if id != desk.id || !desk.saved {
+        let .Ok(fd) = try claim(setup, id, false) else { fail LocalError { text: BUSY.clone() } }
+        release_lease(std.mem.replace(mut parent, .Some(move fd)))
+    }
+    let current = snapshot(magi.core.session_path(setup.sessions(), id), id, "", cancel)?
+    if current.token != token || !magi.core.analyze(current.events).cuts.contains(cut) { fail LocalError { text: CHANGED.clone() } }
+    let .Opened { cwd, .. } = current.events[0] else { fail LocalError { text: CHANGED.clone() } }
+    let child = Desk.fresh(cwd)
+    let .Ok(fd) = try claim(setup, child.id, true) else { fail LocalError { text: "Cannot reserve a fresh journal. Try again." } }
+    release_lease(std.mem.replace(mut lease, .Some(move fd)))
+    for i in 1..cut.count {
+        if !(current.events[i] is .Checkpoint { .. }) { child.history.push(current.events[i].clone()) }
+    }
+    let path = magi.core.session_path(setup.sessions(), child.id)
+    let result = provide { LocalDisk } { try publish_child(path, child.history, cancel) }
+    let .Ok(synced) = result else {
+        fail LocalError { text: if cancel.is_cancelled() { "Fork stopped." } else { "Cannot publish fork. Check storage." } }
+    }
+    child.saved = true
+    (child, synced)
+}
+
+fn Engine.branch(e: Engine, setup: Setup, mut desk: Desk, command: Command, receipt: str, mut lease: Option<std.os.Fd>, mut candidate: Option<std.os.Fd>, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    let .Branch { id, token, cut } = command else { return false }
+    let error = "Fork stopped."
+    if e.begin() is .Some(source) {
+        defer std.tasks.CancelSource.close(move source)
+        defer e.rest()
+        if receipt.is_empty() || receipt != token {
+            tell(out, .Destination { serial, events: [], error: CHANGED.clone(), storage_only: false })
+            return false
+        }
+        if source.is_cancelled() {
+            tell(out, .Destination { serial, events: [], error, storage_only: false })
+            return false
+        }
+        if (try Desk.ensure_origin(mut desk, setup, mut lease, out)) is .Err(problem) {
+            tell(out, .Destination { serial, events: [], error: problem.text.clone(), storage_only: false })
+            return false
+        }
+        match (try branch_from(setup, desk, id, token, cut, mut candidate, source.token())) {
+            .Err(problem) => error = problem.text.clone()
+            .Ok((child, synced)) => {
+                desk = move child
+                let _ = out.send(.Destination { serial, events: desk.history.clone(), error: "", storage_only: false })
+                if !synced {
+                    tell(out, .Problem { text: "Fork ${desk.id} created. Directory sync failed. Check storage; do not retry." })
+                }
+                return true
+            }
+        }
+    }
+    tell(out, .Destination { serial, events: [], error: "$error Still in ${desk.cwd}. Check before sending.", storage_only: false })
+    false
+}
+
+fn explain_history(issue: magi.core.Issue) -> str {
+    let where = if issue.turn == 0 { "Line ${issue.line}" } else { "Turn ${issue.turn}" }
+    let reason = match issue.reason {
+        .Duplicate => "used the same tool ID twice. Recorded results stay in order"
+        .Overlap => "has overlapping tool IDs. Results cannot be assigned safely"
+        .EmptyId => "has an empty tool ID"
+        .Return => "has an unmatched or out-of-order tool result"
+        .Step => "has inconsistent tool steps"
+        .Turn => "has inconsistent turn markers"
+        .Unresolved => "ended without all tool results"
+    }
+    "$where $reason. Read with I in /sessions. Use /new to keep working."
+}
+
+priv layer FailedPublish(write: bool): Publication needs { std.sys.Fs } {
+    fn line(fd: std.os.Fd, text: str) fails { std.sys.IoError } {
+        if write {
+            std.sys.Fs.write_all(fd, "{")?
+            fail std.sys.io(.Invalid, "partial")
+        }
+        std.sys.Fs.write_all(fd, text)?
+    }
+    fn sync(dir: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, dir) }
+}
+
+test "staging errors and cancellation leave no journal; visible children survive a sync failure and collision" {
+    provide { std.sys.MemFs, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let events: Vec<magi.core.Event> = [.Opened { id: "child", cwd: "/", at_ms: 1 }]
+        let path = "/s/child.jsonl"
+        std.sys.Fs.make_dir_all("/s")?
+        provide { FailedPublish(true) } { assert (try publish_child(path, events, source.token())).is_err() }
+        assert std.sys.Fs.list("/s")?.is_empty()
+        provide { FailedPublish(false) } {
+            assert !publish_child(path, events, source.token())?
+            assert (try publish_child(path, [], source.token())).is_err()
+            source.cancel()
+            assert (try publish_child("/s/other.jsonl", events, source.token())).is_err()
+        }
+        assert std.sys.Fs.list("/s")?.len() == 1
+        assert magi.core.load_session(path)?.events == events
+    }
+}
+
+priv struct Snapshot {
+    priv events: Vec<magi.core.Event>
+    priv token: str
+    priv notice: str
+}
+
+priv struct LocalError { priv text: str }
+priv const CHANGED: str = "Session changed or missing. Refresh the list and inspect again."
+priv const BUSY: str = "Session busy or unavailable. Close the other writer and refresh."
+
+priv fn checked_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { LocalError } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { fail LocalError { text: CHANGED.clone() } }
+    if !(st.kind is .File) || st.nlink != 1 || st.file_id().is_none() { fail LocalError { text: BUSY.clone() } }
+    st
+}
+
+/// Caller owns this journal's stable lease. Pin even an uncommitted fragment.
+priv fn snapshot(path: str, id: str, version: str, cancel: std.tasks.CancelToken) -> Snapshot needs { std.sys.Fs, std.tasks.Tasks } fails { LocalError } {
+    let .Ok(dir) = try std.sys.Fs.lstat(std.path.parent(path) ?? "") else { fail LocalError { text: BUSY.clone() } }
+    if !(dir.kind is .Dir) { fail LocalError { text: BUSY.clone() } }
+    let st = checked_file(path)?
+    let stamp = magi.core.journal_version(st)
+    if !version.is_empty() && version != stamp { fail LocalError { text: CHANGED.clone() } }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { fail LocalError { text: BUSY.clone() } }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(st) { fail LocalError { text: CHANGED.clone() } }
+    let bytes = std.bytes.Bytes.new()
+    let hash = std.hash.Blake3.new()
+    hash.update(stamp)
+    while bytes.len() < st.len {
+        if cancel.is_cancelled() { fail LocalError { text: "Stopped." } }
+        let start = bytes.len()
+        let size = std.num.min(st.len - start, 262144u64)
+        if (std.sys.Fs.read_at(fd, start, size, mut bytes) ?? 0) == 0 { fail LocalError { text: CHANGED.clone() } }
+        hash.update(bytes.view_of()[start..])
+    }
+    let loaded = try { magi.core.inspect_session(bytes.view_of(), .Some(id.clone()))? } catch {
+        magi.core.Damaged { line } => fail LocalError { text: "Damaged session at line $line. Keep the original; use /new." }
+        std.Malformed { .. } => fail LocalError { text: "Invalid text in session. Keep the original; use /new." }
+    }
+    if checked_file(path)? != st { fail LocalError { text: CHANGED.clone() } }
+    let facts = magi.core.analyze(loaded.events)
+    let notice = if facts.issue is .Some(issue) { explain_history(issue) }
+        else if loaded.torn || facts.running || facts.pending { "Interrupted. Open repairs the journal without running tools." }
+        else { "" }
+    Snapshot { events: move loaded.events, token: std.enc.hex_str(hash.finish()), notice }
+}
+
+priv fn inspect_local(setup: Setup, desk: Desk, id: str, version: str, cancel: std.tasks.CancelToken) -> Snapshot needs { std.sys.Fs, std.tasks.Tasks } fails { LocalError } {
+    let path = magi.core.session_path(setup.sessions(), id)
+    if id == desk.id && desk.saved { return snapshot(path, id, version, cancel)? }
+    let .Ok(fd) = try claim(setup, id, false) else { fail LocalError { text: BUSY.clone() } }
+    defer std.sys.Fs.close_quiet(move fd)
+    snapshot(path, id, version, cancel)?
+}
+
+priv fn remove_local(setup: Setup, desk: Desk, id: str, token: str, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks } fails { LocalError } {
+    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
+    if id == desk.id { fail LocalError { text: "Active session. Switch away first." } }
+    let .Ok(fd) = try claim(setup, id, false) else { fail LocalError { text: BUSY.clone() } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let path = magi.core.session_path(setup.sessions(), id)
+    let current = snapshot(path, id, "", cancel)?
+    if current.token != token || cancel.is_cancelled() { fail LocalError { text: CHANGED.clone() } }
+    if (try std.sys.Fs.remove(path)).is_err() { fail LocalError { text: "Could not remove session. Check storage and refresh." } }
+}
+
+priv fn page(setup: Setup, serial: u64, offset: u64, removed: bool) -> magi.core.Signal needs { std.sys.Fs } {
+    let notice = if removed { "Removed local journal. " } else { "" }
+    let list = magi.core.session_page(setup.sessions(), LISTED, offset) catch { std.sys.IoError { .. } => {
+        notice.push("Refresh failed. Check storage.")
+        []
+    } }
+    .Page { serial, offset, list, notice }
+}
+
+fn Engine.local(e: Engine, setup: Setup, desk: Desk, command: Command, receipt: str) -> magi.core.Signal needs { std.sys.Fs, std.tasks.Tasks } {
+    let serial = match command {
+        .Browse { serial, .. } | .Inspect { serial, .. } | .Remove { serial, .. } => serial
+        _ => 0u64
+    }
+    let stopped = magi.core.Signal.Inspection { serial, path: "", events: [], token: "", notice: "Stopped or switching. Try again." }
+    let .Some(source) = e.begin() else { return stopped }
+    defer std.tasks.CancelSource.close(move source)
+    defer e.rest()
+    if source.is_cancelled() { return stopped }
+    match command {
+        .Browse { offset, .. } => page(setup, serial, offset, false)
+        .Inspect { id, version, .. } => {
+            let path = magi.core.session_path(setup.sessions(), id)
+            match (try inspect_local(setup, desk, id, version, source.token())) {
+                .Err(error) => .Inspection { serial, path, events: [], token: "", notice: error.text.clone() }
+                .Ok(found) => .Inspection { serial, path, events: move found.events, token: move found.token, notice: move found.notice }
+            }
+        }
+        .Remove { token, .. } if receipt.is_empty() || token != receipt => .Inspection { serial, path: "", events: [], token: "", notice: CHANGED.clone() }
+        .Remove { id, token, .. } => match (try remove_local(setup, desk, id, token, source.token())) {
+            .Ok(_) => page(setup, serial, 0, true)
+            .Err(error) => .Inspection { serial, path: "", events: [], token: "", notice: error.text.clone() }
+        }
+        _ => stopped
+    }
+}

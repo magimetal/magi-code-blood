@@ -60,13 +60,13 @@ pub fn Engine.send(e: Engine, command: Command) {
         }
         return
     }
-    if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) || command is .Open { .. } || command is .New || command is .Abandon {
+    if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) || command is .Open { .. } || command is .Branch { .. } || command is .New || command is .Abandon {
         e.gate.with_mutex { mut g =>
             if command is .Revoke || (command is .Configure { section: .Permissions, .. } || command is .Configure { section: .Execution, .. }) {
                 g.grants.clear()
                 if g.active.is_some() && !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
             }
-            if command is .New || command is .Abandon || command is .Open { .. } {
+            if command is .New || command is .Abandon || command is .Open { .. } || command is .Branch { .. } {
                 g.destinations += 1
                 if g.active is .Some(.Session) && !g.source.is_cancelled() {
                     g.interrupted = .Switched
@@ -105,7 +105,7 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
         }
     }
-    if command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    if command is .Branch { .. } || command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } || command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let queued = match command {
@@ -234,7 +234,7 @@ priv struct Desk {
     priv saved: bool
     /// Never saved: a loaded transcript has no proven recipient.
     priv authorized: u64 = 0
-    /// Stage holds rejected prompts under this ID. Make it selectable before leaving.
+    /// A first submit needs a selectable origin. Only Stage tracks unsent text.
     priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
 }
@@ -252,13 +252,14 @@ priv fn claim(setup: Setup, id: str, fresh: bool) -> std.os.Fd needs { std.sys.F
     let path = magi.core.session_path(setup.sessions(), id)
     if !(std.os.target() is .MacOs || std.os.target() is .Linux) { fail std.sys.io(.Invalid, path) }
     if id.is_empty() || id.contains("/") || id.contains("\0") { fail std.sys.io(.Invalid, path) }
+    if !(std.sys.Fs.lstat(setup.sessions())?.kind is .Dir) { fail std.sys.io(.Invalid, path) }
     let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let info = std.sys.Fs.stat_fd(fd)?
     if !(info.kind is .File) || info.nlink != 1 || info.file_id().is_none() { fail std.sys.io(.Invalid, path) }
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     if fresh {
-        if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+        require_absent(path)?
     } else {
         let st = std.sys.Fs.lstat(path)?
         if !(st.kind is .File) || st.nlink != 1 { fail std.sys.io(.Invalid, path) }
@@ -266,24 +267,63 @@ priv fn claim(setup: Setup, id: str, fresh: bool) -> std.os.Fd needs { std.sys.F
     move fd
 }
 
+fn require_absent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A dangling link is a collision too.
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(error) if error.kind is .NotFound => {}
+        _ => fail std.sys.io(.Exists, path)
+    }
+}
+
+priv fn Desk.reserve(d: Desk, setup: Setup, mut lease: Option<std.os.Fd>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lease.is_none() {
+        let fd = claim(setup, d.id, true)?
+        release_lease(std.mem.replace(mut lease, .Some(move fd)))
+    } else if !d.saved {
+        // The lease can predate a rejected submit. Never adopt a replacement.
+        require_absent(magi.core.session_path(setup.sessions(), d.id))?
+    }
+}
+
 priv fn release_lease(move lease: Option<std.os.Fd>) needs { std.sys.Fs } {
     match move lease { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 
 fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
-    if id.is_empty() || id.contains("/") { return .None }
+    let .Ok((desk, _)) = try Desk.verified(setup, id, "") else { return .None }
+    .Some(move desk)
+}
+
+fn Desk.verified(setup: Setup, id: str, version: str) -> (Desk, bool) needs { std.sys.Fs } fails { LocalError } {
+    let error = LocalError { text: "Cannot verify or repair session $id. Inspect with I in /sessions." }
+    if id.is_empty() || id.contains("/") { fail error.clone() }
     let path = magi.core.session_path(setup.sessions(), id)
-    let loaded: Option<magi.core.Loaded> = try magi.core.load_session(path, .Some(id.clone()))
-    let .Some(found) = move loaded else { return .None }
+    if !version.is_empty() {
+        let .Ok(st) = try checked_file(path) else { fail error.clone() }
+        if magi.core.journal_version(st) != version { fail error.clone() }
+    }
+    let found = try { magi.core.recover_session(path, .Some(id.clone()))? } catch {
+        magi.core.Issue { turn, line, reason } => fail LocalError { text: explain_history(magi.core.Issue { turn, line, reason }) }
+        magi.core.Damaged { line } => fail LocalError { text: "Damaged session at line $line. Use /new." }
+        std.sys.IoError { .. } | std.Malformed { .. } => fail error.clone()
+    }
+    let length = found.events.len()
     let history = move found.events
-    if history.is_empty() { return .None }
-    let .Opened { cwd, .. } = history[0] else { return .None }
+    if history.is_empty() { fail error.clone() }
+    let .Opened { cwd, .. } = history[0] else { fail error.clone() }
     let directory = cwd.clone()
     let pending: Vec<magi.core.Event> = []
     provide { magi.core.Journal.File(path) } {
-        if (try magi.core.finish_interrupted(mut history, mut pending)) is .Err(_) { return .None }
+        if (try magi.core.finish_interrupted(mut history, mut pending)) is .Err(_) { fail error.clone() }
     }
-    .Some(Desk { history, id: id.clone(), cwd: directory, saved: true })
+    let repaired = found.torn || history.len() != length
+    (Desk { history, id: id.clone(), cwd: directory, saved: true }, repaired)
+}
+
+fn Desk.refresh_entry(d: Desk, setup: Setup, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+    if (try magi.core.saved_entry(setup.sessions(), d.id)) is .Ok(entry) {
+        let _ = out.send(.SessionUpdated { entry })
+    }
 }
 
 priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
@@ -360,6 +400,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let lease: Option<std.os.Fd> = .None
     defer release_lease(move lease)
     let serial: u64 = 0
+    // A mutation consumes the most recent inspection, even on failure.
+    let inspected = ""
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
@@ -388,6 +430,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         }
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text, .. } { tell(out, .Rejected { prompt: text.clone() }) }
+            continue
+        }
+        let receipt = if command is .Preview { .. } { "" } else { std.mem.take(mut inspected) }
+        if command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } {
+            let reply = e.local(setup, desk, command, receipt)
+            if command is .Inspect { .. } && reply is .Inspection { token, .. } { inspected = token.clone() }
+            let _ = out.send(move reply)
             continue
         }
         if e.sync_login(setup.client, false, out) {
@@ -442,8 +491,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 tell(out, .Problem { text })
             }
             .Send { text, generation } => {
+                if !desk.saved { desk.needs_listing = true }
                 let .Some(source) = e.begin() else {
-                    if !desk.saved { desk.needs_listing = true }
                     tell(out, .Rejected { prompt: text.clone() })
                     continue
                 }
@@ -453,16 +502,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Rejected { prompt: text.clone() })
                     continue
                 }
-                if lease.is_none() {
-                    match (try claim(setup, desk.id, true)) {
-                        .Ok(fd) => release_lease(std.mem.replace(mut lease, .Some(move fd)))
-                        .Err(_) => {
-                            e.rest()
-                            tell(out, .Rejected { prompt: text.clone() })
-                            tell(out, .Problem { text: "Session busy or unavailable. Check storage, then use /new or /restore." })
-                            continue
-                        }
-                    }
+                if (try desk.reserve(setup, mut lease)).is_err() {
+                    e.rest()
+                    tell(out, .Rejected { prompt: text.clone() })
+                    tell(out, .Problem { text: "Session busy or unavailable. Check storage, then use /new or /restore." })
+                    continue
                 }
                 // Refresh between turns only. Do not silently dispatch a prompt under new authority.
                 let current: Option<Settings> = try checked_settings(setup)
@@ -503,7 +547,6 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     .Ok(_) => ""
                 }
                 if !reason.is_empty() {
-                    if !desk.saved { desk.needs_listing = true }
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     tell(out, .Problem { text: "$reason Prompt stayed here. Use /restore to review or /new to start fresh." })
@@ -521,40 +564,29 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Grants { list: [] })
                 }
                 e.rest()
-                tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
+                let list = magi.core.list_sessions(setup.sessions(), LISTED)
+                desk.confirm_listing(list)
+                let _ = out.send(.Sessions { list })
             }
-            .Stop | .Decide { .. } => {}
+            .Browse { .. } | .Inspect { .. } | .Remove { .. } | .Stop | .Decide { .. } => {}
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command)
                 if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
-            .New | .Open { .. } | .Save | .Abandon => {
+            .New | .Open { .. } | .Branch { .. } | .Save | .Abandon => {
                 if !(command is .Save) { e.gate.with_mutex { mut g => g.destinations -= 1 } }
                 serial += 1
-                if desk.needs_listing && desk.pending.is_empty() && (command is .New || command is .Open { .. }) {
-                    if lease.is_none() {
-                        let .Ok(fd) = try claim(setup, desk.id, true) else {
-                            tell(out, .Destination { serial, events: [], storage_only: false,
-                                error: "Cannot save this session. Still in ${desk.cwd}. Use /restore or retry the switch." })
-                            continue
-                        }
-                        release_lease(std.mem.replace(mut lease, .Some(move fd)))
-                    }
-                    match (try desk.list_origin(setup)) {
-                        .Ok(list) => tell(out, .Sessions { list })
-                        .Err(error) => {
-                            if !desk.pending.is_empty() { tell(out, .Unsaved { text: "Unsaved: ${error.message}. Use /save to retry storage." }) }
-                            tell(out, .Destination { serial, events: [], storage_only: false,
-                                error: "Cannot list this session. Still in ${desk.cwd}. Use /restore or retry the switch." })
-                            continue
-                        }
+                if command is .New || command is .Open { .. } {
+                    if (try desk.ensure_origin(setup, mut lease, out)) is .Err(problem) {
+                        tell(out, .Destination { serial, events: [], storage_only: false, error: problem.text.clone() })
+                        continue
                     }
                 }
                 let before = desk.id.clone()
                 let candidate: Option<std.os.Fd> = .None
-                if command is .Open { id } && desk.pending.is_empty() && (id != before || lease.is_none()) {
+                if command is .Open { id, .. } && desk.pending.is_empty() && (id != before || lease.is_none()) {
                     match (try claim(setup, id, false)) {
                         .Err(_) => {
                             tell(out, .Destination { serial, events: [], storage_only: false, error: "Session busy or unavailable. Still in ${desk.cwd}. Check before sending." })
@@ -564,8 +596,18 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         .Ok(fd) => release_lease(std.mem.replace(mut candidate, .Some(move fd)))
                     }
                 }
-                let changed = desk.change(setup, command, serial, out)
-                if changed && command is .Open { .. } && desk.history.len() > 1 {
+                let changed = if command is .Branch { .. } {
+                    let keep_origin = desk.needs_listing || (desk.saved && desk.history.len() == 1)
+                    let created = e.branch(setup, mut desk, command, receipt, mut lease, mut candidate, serial, out)
+                    if created {
+                        let list = magi.core.list_sessions(setup.sessions(), LISTED)
+                        // Don't immediately evict an older origin added by ensure_origin.
+                        if keep_origin { let _ = include_origin(setup, before, mut list) }
+                        let _ = out.send(.Sessions { list })
+                    }
+                    created
+                } else { desk.change(setup, command, serial, out) }
+                if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.history.len() > 1 {
                     tell(out, .Problem { text: SHARE.clone() })
                 }
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
@@ -699,6 +741,25 @@ priv fn tell_skills(setup: Setup, cwd: str, settings: Settings, out: std.sync.Si
     tell(out, .Skills { catalog: skill_catalog(skills, settings.skill_policy) })
 }
 
+fn Desk.ensure_origin(mut d: Desk, setup: Setup, mut lease: Option<std.os.Fd>, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } fails { LocalError } {
+    if !d.needs_listing || !d.pending.is_empty() { return }
+    if (try d.reserve(setup, mut lease)).is_err() {
+        fail LocalError { text: "Cannot save this session. Still in ${d.cwd}. Use /restore or retry the switch." }
+    }
+    match (try d.list_origin(setup)) {
+        .Ok(list) => { let _ = out.send(.Sessions { list }) }
+        .Err(error) => {
+            if !d.pending.is_empty() { tell(out, .Unsaved { text: "Unsaved: ${error.message}. Use /save to retry storage." }) }
+            fail LocalError { text: "Cannot list this session. Still in ${d.cwd}. Use /restore or retry the switch." }
+        }
+    }
+}
+
+priv fn Desk.confirm_listing(mut d: Desk, list: [magi.core.Saved]) {
+    if !d.saved || !d.needs_listing { return }
+    for entry in list { if entry.id == d.id { d.needs_listing = false; break } }
+}
+
 /// Called with the writer lease. Only the opening goes on disk, never the rejected text.
 priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> needs { std.sys.Fs } fails { magi.core.SaveError } {
     if !d.saved {
@@ -706,9 +767,19 @@ priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> need
         d.save(setup)?
     }
     let list = magi.core.list_sessions(setup.sessions(), LISTED)
-    for entry in list { if entry.id == d.id { d.needs_listing = false; break } }
-    if d.needs_listing { fail magi.core.SaveError { message: "Session missing from picker" } }
+    if !include_origin(setup, d.id, mut list) {
+        fail magi.core.SaveError { message: "Session missing from picker" }
+    }
+    d.needs_listing = false
     list
+}
+
+/// The origin may predate the newest page. Verify it directly.
+priv fn include_origin(setup: Setup, id: str, mut list: Vec<magi.core.Saved>) -> bool needs { std.sys.Fs } {
+    for entry in list { if entry.id == id { return true } }
+    let .Ok(origin) = try magi.core.saved_entry(setup.sessions(), id) else { return false }
+    list.push(origin)
+    true
 }
 
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
@@ -723,15 +794,26 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     let error = ""
     if !d.pending.is_empty() {
         match command {
-            .Save => if (try d.save(setup)) is .Err(e) { error = e.message.clone() }
+            .Save => match (try d.save(setup)) {
+                .Ok(_) if d.needs_listing => {
+                    // A failed opening has no cached row to update. Publish the
+                    // list before acknowledging /save, without retrying work.
+                    if (try d.list_origin(setup)) is .Ok(list) { let _ = out.send(.Sessions { list }) }
+                }
+                .Ok(_) => d.refresh_entry(setup, out)
+                .Err(e) => error = e.message.clone()
+            }
             .Abandon => d = Desk.fresh(setup.cwd)
             _ => error = "Unsaved work. Use /save or /abandon."
         }
     } else {
         match command {
-            .Open { id } => match Desk.load(setup, id) {
-                .Some(found) => d = move found
-                .None => error = "Cannot verify or repair session $id."
+            .Open { id, version } => match (try Desk.verified(setup, id, version)) {
+                .Ok((found, repaired)) => {
+                    d = move found
+                    if repaired { d.refresh_entry(setup, out) }
+                }
+                .Err(problem) => error = problem.text.clone()
             }
             .New => d = Desk.fresh(setup.cwd)
             _ => error = "No unsaved work."
@@ -763,7 +845,7 @@ fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Met
         if d.history.len() == start { tell(out, .Rejected { prompt: text.clone() }) }
         if !d.saved { d.pending = std.mem.take(mut d.history) }
         let message = "Unsaved: ${error.message}. /save retries storage only; /abandon discards pending work."
-        if d.pending[0] is .Said { role: .User, text: prompt } { message.push("\nPrompt not dispatched: $prompt") }
+        if d.pending[0] is .Said { role: .User, .. } { message.push("\nPrompt not dispatched.") }
         for event in d.pending {
             if event is .Returned { output, .. } { message.push("\nUnsaved result: $output") }
         }
