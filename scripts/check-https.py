@@ -580,7 +580,8 @@ class HTTPS(unittest.TestCase):
         self.store.write_text(json.dumps(dict(json.loads(self.store.read_text()), login_id='replacement')))
         self.release.set()
         self.case.check_actor(actor, None, 'No model list')
-        self.case.check_actor(actor, 'send', 'done')
+        # Use the generation actually presented at the failure notice.
+        self.case.check_actor(actor, 'send-ui', 'done')
         self.assertEqual(self.paths(), ['/models','/models','/reply'])
         self.speed_wire([None])
 

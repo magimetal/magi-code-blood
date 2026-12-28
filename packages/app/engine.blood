@@ -610,10 +610,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                if (try e.ask_offers(setup, source.token(), out)) is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
+                let discovery = try e.ask_offers(setup, source.token(), out)
                 let _ = e.sync_login(setup.client, false, out)
                 e.speed_status(e.selection(settings), settings.speed, out)
                 e.rest()
+                if discovery is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
             }
             .ListSkills => tell_skills(setup, desk.cwd, settings, out)
             .ConfigureSkills { change } => {

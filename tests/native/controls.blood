@@ -116,6 +116,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = ""
                 continue
             }
+            else if msg == "send-ui" { let _ = stage.scene.submit("go", engine) }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
             else if msg == "keyallow" || msg == "keyremember" {
