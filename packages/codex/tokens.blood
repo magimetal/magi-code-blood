@@ -208,14 +208,37 @@ priv fn open_lock(c: Client) -> std.os.Fd needs { std.sys.Fs } fails { Failure }
     let opened = try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600)
     let .Ok(lock) = move opened else { fail Failure.Storage { stage: .Lock } }
     errdefer std.sys.Fs.close_quiet(move lock)
-    let .Ok(info) = try std.sys.Fs.stat_fd(lock) else { fail Failure.Storage { stage: .Lock } }
-    if !(info.kind is .File) || info.nlink > 1 || (info.mode & 0o077) != 0 { fail Failure.Storage { stage: .Lock } }
+    let _ = legacy_lock(lock)?
     move lock
+}
+
+// A trusted store has one stable lock inode. Never migrate by path: a
+// second lock inode would let two credential writers run at the same time.
+priv fn legacy_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } fails { Failure } {
+    let .Ok(info) = try std.sys.Fs.stat_fd(lock) else { fail Failure.Storage { stage: .Lock } }
+    if !(info.kind is .File) || info.len != 0 { fail Failure.Storage { stage: .Lock } }
+    // MemFs has no POSIX mode or native descriptor to migrate.
+    if info.mode == 0 && std.sys.Fs.native_fd(lock).is_none() { return false }
+    if info.nlink != 1 { fail Failure.Storage { stage: .Lock } }
+    match info.mode & 0o7777 {
+        0o600 => false
+        0o644 => true
+        _ => fail Failure.Storage { stage: .Lock }
+    }
 }
 
 priv fn try_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } fails { Failure } {
     match (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) {
-        .Ok(_) => true
+        .Ok(_) => {
+            // Recheck under exclusive ownership: a previous writer may have
+            // upgraded the file while we waited. fchmod enforces ownership.
+            if legacy_lock(lock)? {
+                if (try std.sys.set_file_mode(lock, 0o600)).is_err() || legacy_lock(lock)? {
+                    fail Failure.Storage { stage: .Lock }
+                }
+            }
+            true
+        }
         .Err(e) if e.kind is .WouldBlock => false
         .Err(_) => fail Failure.Storage { stage: .Lock }
     }

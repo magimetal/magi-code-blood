@@ -1,6 +1,7 @@
 """Offline HTTPS through the actual OpenSSL provider and native integrity driver."""
 import base64
 import contextlib
+import fcntl
 import hashlib
 import select
 from urllib.parse import parse_qs
@@ -948,6 +949,89 @@ class HTTPS(unittest.TestCase):
         self.web('models')
         self.assertTrue(abandoned.exists())
         self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def legacy_lock(self):
+        lock = Path(str(self.store)+'.lock')
+        lock.touch(exist_ok=False)
+        lock.chmod(0o644)  # independent of runner umask
+        self.assertEqual(lock.stat().st_mode & 0o7777, 0o644)
+        return lock, lock.stat()
+
+    def migrated(self, lock, before):
+        now = lock.stat()
+        self.assertTrue(os.path.samestat(before, now))
+        self.assertEqual((now.st_mode & 0o7777, now.st_nlink, now.st_size), (0o600, 1, 0))
+
+    def test_recovery_legacy_refresh(self):
+        lock, before = self.legacy_lock()
+        self.expire()
+        self.serve([(200, TOKEN), (200, MODELS)])
+        self.web('models')
+        self.migrated(lock, before)
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def test_recovery_legacy_login(self):
+        lock, before = self.legacy_lock()
+        self.serve([(200, TOKEN)])
+        self.web('paste')
+        self.migrated(lock, before)
+        self.assertEqual(self.traffic(), ['login'])
+        self.web('out')
+        self.migrated(lock, before)
+
+    def test_recovery_legacy_logout(self):
+        lock, before = self.legacy_lock()
+        self.serve([])
+        self.web('out')
+        self.migrated(lock, before)
+        self.web('models', 'Not signed in')
+        self.assertFalse(self.store.exists())
+        self.assertEqual(len(self.requests), 0)
+
+    def test_recovery_legacy_busy(self):
+        lock, before = self.legacy_lock()
+        self.expire()
+        saved = self.store.read_bytes()
+        self.serve([(200, TOKEN), (200, MODELS)])
+        with lock.open('r+') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.web('out', 'writer busy')
+            self.web('paste', 'writer busy')
+            with self.child('web-stop-models') as waiter:
+                self.waiting(waiter)
+                _, err = waiter.communicate(b'stop\n', timeout=2)
+                self.assertTrue(err.strip() == b'Stopped.')
+            self.assertEqual(lock.stat().st_mode & 0o7777, 0o644)
+            self.assertTrue(os.path.samestat(before, lock.stat()) and saved == self.store.read_bytes())
+            self.assertEqual(len(self.requests), 0)
+        self.web('models')
+        self.migrated(lock, before)
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
+
+    def test_recovery_unsafe_locks(self):
+        self.serve([])
+        saved = self.store.read_bytes()
+        lock = Path(str(self.store)+'.lock')
+        for kind in ('symlink', 'hardlink', 'nonempty', 'writable', 'special'):
+            with self.subTest(kind=kind):
+                target = self.root/kind
+                target.touch()
+                target.chmod({'writable': 0o666, 'special': 0o1644}.get(kind, 0o644))
+                if kind == 'symlink':
+                    lock.symlink_to(target)
+                elif kind == 'hardlink':
+                    os.link(target, lock)
+                else:
+                    if kind == 'nonempty':
+                        target.write_text('unrelated')
+                    target.rename(lock)
+                before, contents = lock.stat(), lock.read_bytes()
+                self.web('out', 'private lock')
+                self.assertTrue(saved == self.store.read_bytes() and contents == lock.read_bytes())
+                self.assertTrue(os.path.samestat(before, lock.stat()))
+                self.assertEqual(before.st_mode, lock.stat().st_mode)
+                lock.unlink()
+        self.assertEqual(len(self.requests), 0)
 
     def test_recovery_private_files(self):
         self.expire()
