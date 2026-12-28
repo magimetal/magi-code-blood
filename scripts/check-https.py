@@ -1703,6 +1703,34 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(origin.read_bytes(), before)
         self.assertEqual(self.paths(), ['/token', '/reply', '/reply'])
 
+    def test_library_picker_repair_version(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(1)
+        before = path.read_bytes()
+        path.write_bytes(before + b'{')
+        actor, check = self.reopen(), self.case.check_actor
+        self.assertEqual(path.read_bytes(), before)
+        check(actor, 'inspect-current', 'cuts 1')
+        replacement = path.with_suffix('.new')
+        replacement.write_bytes(before)
+        replacement.replace(path)
+        check(actor, 'inspect-current', 'cuts 0 Session changed')
+        self.assertEqual(self.paths(), [])
+
+    def test_library_picker_compact_version(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(8, 4200)
+        actor, check = self.reopen(), self.case.check_actor
+        for command, result in [('apply', 'Context reduced'), ('restore', 'Original context')]:
+            before = path.stat().st_size
+            check(actor, 'preview', 'Wire:')
+            check(actor, command, result)
+            self.assertGreater(path.stat().st_size, before)
+            check(actor, 'inspect-current', 'cuts 8')
+        self.assertEqual(self.paths(), [])
+
     def test_library_local_leases_deletion(self):
         self.speed_setup()
         self.serve([])

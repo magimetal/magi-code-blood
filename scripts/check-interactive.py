@@ -623,7 +623,7 @@ def journey(root, server, trap, mode, case, duration=0):
                   dict(ToolStep=dict(call_id='prior', tool='write', detail='first')),
                   dict(ToolOutcome=dict(call_id='prior', ordinal=1, status='Completed', elapsed_ms=2)),
                   dict(ToolStep=dict(call_id='prior', tool='edit', detail='second'))]
-        recovered.write_text(''.join(json.dumps(e)+'\n' for e in events))
+        recovered.write_text(''.join(json.dumps(e)+'\n' for e in events)+'{')
         replies.append((REPLY, F['FINAL']))
     previous = set((root/'state/sessions').glob('*.jsonl'))
     if case in ('stale', 'authority', 'stop-review'):
@@ -920,6 +920,10 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
             wait('recovery rows', lambda: b'known:true unknown:true hint:true missing:true' in buf, b'\r')
+            wait('repaired row', lambda: b'library:I read' in buf, b'\x02')
+            wait('inspect repaired journal without refresh', lambda: b'library:transcript' in buf, b'i')
+            wait('back to repaired row', lambda: b'library:I read' in buf, b'\x1b')
+            wait('close repaired picker', lambda: b'pick:none' in buf, b'\x1b')
             require(len(server.seen) == 2, 'recovery requested model work')
             wait('history choice', lambda: b'share:ask' in buf, b'/continue \r')
             wait('allow history', lambda: b'share:yes' in buf, bytes([25]))

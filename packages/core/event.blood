@@ -123,6 +123,8 @@ pub enum Signal {
     /// `url` is the page to open while a sign-in waits, or empty.
     Account { signed_in: bool, url: str, generation: u64 = 0, hint: str = "" },
     Sessions { list: Vec<Saved> },
+    /// Refresh only this journal after a local write, not unrelated versions.
+    SessionUpdated { entry: Saved },
     Page { serial: u64, offset: u64, list: Vec<Saved>, notice: str },
     Inspection { serial: u64, path: str, events: Vec<Event>, token: str, notice: str },
     /// The models that the provider offers.

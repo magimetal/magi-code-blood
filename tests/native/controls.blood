@@ -26,6 +26,12 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = ""
                 continue
             }
+            else if msg == "inspect-current" {
+                let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
+                let rows = stage.scene.state.sessions
+                if rows.is_empty() || rows[0].id != stage.scene.state.id || rows[0].version.is_empty() { return false }
+                let _ = stage.press(engine, 'i', 0)
+            }
             else if msg == "older" { engine.send(.Browse { serial: 1, offset: 50 }) }
             else if msg.starts_with("inspect ") {
                 inspected = msg[8..].clone()
@@ -267,6 +273,10 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 rows[1].clone()
             }
             .Inspection { events, token: key, notice, .. } => {
+                if pending == "inspect-current" {
+                    let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+                    let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
+                }
                 token = key.clone()
                 cuts = magi.core.analyze(events).cuts
                 "cuts ${cuts.len()} $notice"

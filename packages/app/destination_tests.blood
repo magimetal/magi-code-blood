@@ -121,10 +121,12 @@ test "header and turn start failures reject both sends, not newer typing or next
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             assert stage.input.text() == "newer"
             let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            stage.scene.state.sessions = [magi.core.Saved { id: desk.id.clone(), title: "", cwd: "/A", at_ms: 1, version: "stale" }]
             Desk.change(mut desk, setup, .Save, 2, out)
             while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
             assert !stage.scene.whisper().contains("Unsaved")
             assert stage.scene.state.cwd == "/A"
+            assert stage.scene.state.sessions[0] == magi.core.saved_entry(setup.sessions(), desk.id)?
             // Saving A did not confirm the failed switch. Keep the newer draft.
             let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
             assert stage.input.text() == "newer" && stage.scene.waiting == 0

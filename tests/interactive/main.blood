@@ -50,6 +50,7 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
             if list.hint.contains(marker) { row.push(" library:$marker") }
         }
         for line in list.rows {
+            if line.contains("Plain text:") { row.push(" library:transcript") }
             if line.contains("same tool ID") { row.push(" legacy:true") }
         }
     }

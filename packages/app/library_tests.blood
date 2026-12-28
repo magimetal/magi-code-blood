@@ -99,6 +99,22 @@ test "reading a pinned row keeps the draft and ignores stale replies and reorder
     assert stage.input.text() == "keep 🩸" && stage.scene.state.id.is_empty() && e.commands.try_recv().is_err()
 }
 
+test "local version updates keep the selected row and other pins" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let stage = Stage.new(1, 0)
+    let a = magi.core.Saved { id: "A", cwd: "/a", title: "same", at_ms: 1, version: "a1" }
+    let b = magi.core.Saved { id: "B", cwd: "/b", title: "same", at_ms: 2, version: "b1" }
+    stage.scene.state.sessions = [b.clone(), a.clone()]
+    let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_DOWN, 0)
+    a.version = "a2"
+    stage.hear(.Signal { signal: .SessionUpdated { entry: a.clone() } })
+    assert stage.scene.picked == 1 && stage.scene.state.sessions == [b, a]
+    let _ = stage.press(engine, 'i', 0)
+    assert engine.commands.try_recv() is .Ok(.Inspect { serial: 1, id: "A", version: "a2" })
+}
+
 test "older pages sample committed titles without reading long bodies" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/s")?

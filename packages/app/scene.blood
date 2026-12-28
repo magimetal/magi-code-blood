@@ -76,6 +76,9 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         .Signal { signal } => {
             match signal {
                 .Inspection { .. } | .Page { .. } => { s.library_reply(signal); return }
+                .SessionUpdated { entry } if s.picking == .Session => {
+                    for row in mut s.library.list { if row.id == entry.id { row = entry.clone(); break } }
+                }
                 .Sessions { list } if s.picking == .Session && s.library.panel == .Index && s.library.list.is_empty() && s.library.offset == 0 => s.library.list = list.clone()
                 .Account { generation, hint, .. } => {
                     if generation != 0 { s.generation = generation }

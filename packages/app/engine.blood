@@ -290,10 +290,11 @@ priv fn release_lease(move lease: Option<std.os.Fd>) needs { std.sys.Fs } {
 }
 
 fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
-    try Desk.verified(setup, id, "")
+    let .Ok((desk, _)) = try Desk.verified(setup, id, "") else { return .None }
+    .Some(move desk)
 }
 
-fn Desk.verified(setup: Setup, id: str, version: str) -> Desk needs { std.sys.Fs } fails { LocalError } {
+fn Desk.verified(setup: Setup, id: str, version: str) -> (Desk, bool) needs { std.sys.Fs } fails { LocalError } {
     let error = LocalError { text: "Cannot verify or repair session $id. Inspect with I in /sessions." }
     if id.is_empty() || id.contains("/") { fail error.clone() }
     let path = magi.core.session_path(setup.sessions(), id)
@@ -306,6 +307,7 @@ fn Desk.verified(setup: Setup, id: str, version: str) -> Desk needs { std.sys.Fs
         magi.core.Damaged { line } => fail LocalError { text: "Damaged session at line $line. Use /new." }
         std.sys.IoError { .. } | std.Malformed { .. } => fail error.clone()
     }
+    let length = found.events.len()
     let history = move found.events
     if history.is_empty() { fail error.clone() }
     let .Opened { cwd, .. } = history[0] else { fail error.clone() }
@@ -314,7 +316,14 @@ fn Desk.verified(setup: Setup, id: str, version: str) -> Desk needs { std.sys.Fs
     provide { magi.core.Journal.File(path) } {
         if (try magi.core.finish_interrupted(mut history, mut pending)) is .Err(_) { fail error.clone() }
     }
-    Desk { history, id: id.clone(), cwd: directory, saved: true }
+    let repaired = found.torn || history.len() != length
+    (Desk { history, id: id.clone(), cwd: directory, saved: true }, repaired)
+}
+
+fn Desk.refresh_entry(d: Desk, setup: Setup, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
+    if (try magi.core.saved_entry(setup.sessions(), d.id)) is .Ok(entry) {
+        let _ = out.send(.SessionUpdated { entry })
+    }
 }
 
 priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
@@ -777,14 +786,20 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     let error = ""
     if !d.pending.is_empty() {
         match command {
-            .Save => if (try d.save(setup)) is .Err(e) { error = e.message.clone() }
+            .Save => match (try d.save(setup)) {
+                .Ok(_) => d.refresh_entry(setup, out)
+                .Err(e) => error = e.message.clone()
+            }
             .Abandon => d = Desk.fresh(setup.cwd)
             _ => error = "Unsaved work. Use /save or /abandon."
         }
     } else {
         match command {
             .Open { id, version } => match (try Desk.verified(setup, id, version)) {
-                .Ok(found) => d = move found
+                .Ok((found, repaired)) => {
+                    d = move found
+                    if repaired { d.refresh_entry(setup, out) }
+                }
                 .Err(problem) => error = problem.text.clone()
             }
             .New => d = Desk.fresh(setup.cwd)
