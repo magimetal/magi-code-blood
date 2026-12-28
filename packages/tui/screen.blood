@@ -358,3 +358,80 @@ test "terminal repeated approvals cannot cross a displayed decision" {
         stage.hear(.Signal { signal: .Dismiss { id } })
     }
 }
+
+test "PR97 narrow budgets keep the number being typed visible" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    stage.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls { identity: "1:0:2:/tmp/ember" }, error: "", ack: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_F1+2, 0)
+    let _ = stage.press(engine, ui.tokens.KEY_UP, 0)
+    for digit in "12345678".chars() { let _ = stage.press(engine, digit, 0) }
+    let app = tui.TestApp.new<magi.app.Beat>(55, 20)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 55, 20) }
+    assert app.contains("12345678|") && app.contains("Approval ms")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 55, 20) }
+    assert stage.settings.confirm && app.contains("12345678") && app.contains("Approval ms")
+}
+
+test "PR97 narrow scope releases match the rendered press targets" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let s = Screen { stage: magi.app.Stage.new(1, 0), columns: 40, rows: 20, blood: gore.Canvas.new() }
+    let _ = s.stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = s.stage.press(engine, ui.tokens.KEY_F1+1, 0)
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let rt = tui.Runtime.new<magi.app.Beat>(s.columns.to_u16(), s.rows.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let _ = rt.render(0) { mut v => draw_settings(mut v, mut s.stage, s.columns, s.rows) }
+    let targets: Vec<magi.core.Scope> = []
+    for row in 0..s.rows {
+        for col in 0..s.columns {
+            let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }
+            let .Some(idx) = rt.route_event(event) else { continue }
+            let .Some(.Click { action: .Target { scope }, .. }) = rt.msg_at(idx) else { continue }
+            if !targets.contains(scope) { targets.push(scope) }
+            // Press and release use the same cells even with no intervening move.
+            for pressed in [magi.core.Scope.Session, .Workspace, .Global] {
+                assert release_inside(s, .Target { scope: pressed }, col, row) == (pressed == scope)
+            }
+        }
+    }
+    assert targets == [magi.core.Scope.Session, .Workspace, .Global]
+}
+
+test "PR97 Skills input stays visible at 40 by 20 even after validation errors" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    stage.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let app = tui.TestApp.new<magi.app.Beat>(40, 20)
+    stage.write("~/skills and tools/東京\nmissing")
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+    assert app.contains("missing")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+    assert app.contains("missing") && app.contains("Line 2") && app.contains("Ctrl-S Save")
+}
+
+test "PR97 masked shell warning stays with Confirm while paging" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    c.global.set_rule(.Shell, .Allow)
+    c.workspace.set_rule(.Shell, .Deny)
+    c.session.set_rule(.Shell, .Ask)
+    stage.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_F1+1, 0)
+    for code in "lrs".chars() { let _ = stage.press(engine, code, ui.tokens.MOD_CTRL) }
+    let app = tui.TestApp.new<magi.app.Beat>(40, 20)
+    for _ in 0..12 {
+        let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+        assert app.contains("After restart") && app.contains("Ctrl-Y Confirm")
+        let _ = stage.press(engine, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
+}

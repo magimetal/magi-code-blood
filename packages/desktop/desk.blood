@@ -20,7 +20,7 @@ const BOLD_FACE: u8 = ui.FACE_USER + 1
 priv struct Faces { priv plain: u8 = ui.FACE_MONO, priv bold: u8 = ui.FACE_MONO }
 
 pub enum Msg {
-    Focus,
+    Focus, WindowChanged,
     Key { code: u32, mods: u8, repeat: bool },
     Text { text: str },
     /// Text that an input method has not finished.
@@ -39,6 +39,7 @@ priv enum Clip { Idle, Paste, Copy }
 priv struct Desk {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv settings_click: Option<(magi.app.Control, u64)> = .None
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -111,13 +112,8 @@ priv fn arrange(mut d: Desk) {
         d.stage.lay_settings(cells_in(sheet_width(d)-40.0, d.cell), cells_in(d.height-72.0, 26.0))
     }
     let wide = cells_in(book_width(d), d.cell)
-    let text = d.stage.input.text()
-    let caret = d.stage.input.caret()
-    if !d.composing.is_empty() && d.stage.scene.picking != .Settings {
-        text = "${text[..caret]}${d.composing}${text[caret..]}"
-        caret += d.composing.len()
-    }
-    d.prompt = lay_prompt(text, caret, cells_in(prompt_width(d), d.cell))
+    let preedit = if d.stage.scene.picking == .Settings { "" } else { d.composing.clone() }
+    d.prompt = composed_prompt(d.stage.input.text(), d.stage.input.caret(), preedit, cells_in(prompt_width(d), d.cell))
     let url = d.stage.scene.state.sign_in_url.clone()
     d.link = if url.is_empty() { [] } else { lay_prompt(url, 0, wide).rows }
     let available = space_above_status(d)
@@ -133,6 +129,7 @@ priv fn arrange(mut d: Desk) {
 priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { magi.app.Observer } {
     match move msg {
         .Focus => cmds.focus(ui.key("root"))
+        .WindowChanged => d.stage.cancel_settings_press()
         .Key { code, mods, repeat } => {
             if d.displayed != d.stage.review_id() && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }
             if code >= ui.tokens.KEY_F1 && code < ui.tokens.KEY_F1+35 && d.stage.scene.picking != .Settings { return }
@@ -163,7 +160,11 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {
-            d.stage.click(engine, action, id)
+            // Shell changes (resize, blur) arrive after input routing. Wait
+            // until the batch ends before accepting a settings release.
+            if d.stage.scene.picking == .Settings && !d.stage.reviewing() {
+                d.settings_click = .Some((action, id))
+            } else { d.stage.click(engine, action, id) }
             cmds.focus(ui.key("root"))
         }
         .Raise { index } => {

@@ -45,6 +45,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
                 kind: .Standard { initial_size: ui.app.Size.new(FIRST_W, FIRST_H), min: .Some(ui.app.Size.new(420.0, 260.0)) }
                 capacity: 1024
             })
+            sh.on_change({ _ => Msg.WindowChanged })
         },
         { _, s, mut v =>
             // The new size is known only here. The wake makes the next turn lay out for it.
@@ -61,6 +62,13 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) },
     )
+    if d.settings_click is .Some(click) {
+        d.settings_click = .None
+        if alive {
+            d.stage.click(engine, click.0, click.1)
+            r.invalidate(ui.app.MAIN)
+        }
+    }
     d.displayed = d.stage.review_id()
     alive
 }

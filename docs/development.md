@@ -185,7 +185,9 @@ For a manual foreground check, run `python3 -B scripts/check-interactive.py --wi
 
 Run `./dev ui trust` on both adapters. The linked cases share disposable state. They set the Workspace preset over a draft in one project, reach a real shell approval after two edits, restart, deny an edit in a different project, then return to the first project. A temporary Ask rule must disappear after removal. Cancelling the project reset must leave the saved bytes intact and the next edit automatic. The driver reserves NUL for F2 and DEL for Left on the headless desktop. These are fixture bytes, not user shortcuts.
 
-Use `./dev ui --run-only grant` on the same build for pointer revocation, `combined` for budgets and speed, and `./dev native https test_speed_` for opposite save orders, restart and two writers. For local comparisons see the [Settings captures and physical checklist](settings-review.md). The terminal adapter receives clicks on press, so Settings checks the release against the same overlay and preview. Retest the grant coordinates and the desktop scene keys when changing layout.
+Use `./dev ui --run-only grant` on the same build for pointer revocation, `combined` for budgets and speed, and `./dev native https test_speed_` for opposite save orders, restart and two writers. For local comparisons see the [Settings captures and physical checklist](settings-review.md). The terminal adapter receives clicks on press, so Settings checks the release against the same overlay and preview. Desktop defers Settings clicks until the end of the routed event batch so a resize or focus change can invalidate an old press. Retest the grant coordinates and the desktop scene keys when changing layout.
+
+For the review regressions run `./dev test packages/app/editor_tests.blood packages/app/destination_tests.blood packages/tui/screen.blood packages/desktop/desktop_tests.blood -k 'PR97 '` on a host with the headless renderer, then `python3 -B tests/test-dev.py`. The Skills writer checks the editor's original directory list against the worker snapshot before the existing full-file comparison under lock.
 
 ## M14 closeout replay
 

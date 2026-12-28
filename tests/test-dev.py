@@ -161,7 +161,7 @@ class Feedback(unittest.TestCase):
             cases = 'wrong-ca library restore grant '
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
-            cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '
+            cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other return-project '
                       'isolated queue selection selective switch recovery review stale authority stream pressure pressure-exit daily phases stop-review run redirect logout relaunch')
             expected.extend(('journey', mode, case) for case in cases.split())
             expected.extend([('login', mode, 'Standard', False), ('login', mode, 'Fast', False),
@@ -170,7 +170,7 @@ class Feedback(unittest.TestCase):
 
     def test_focused_and_special_modes(self):
         self.assertEqual(self.dispatch('trust', '--frontend', 'terminal'),
-                         [('journey', 'terminal', case) for case in ('trust', 'restart', 'other')])
+                         [('journey', 'terminal', case) for case in ('trust', 'restart', 'other', 'return-project')])
         self.assertEqual(self.dispatch('--idle', '5'),
                          [('journey', 'terminal', 'idle', 5), ('journey', 'desktop', 'idle', 5)])
         self.assertEqual(self.dispatch('--window'), [('journey', 'window', 'manual')])

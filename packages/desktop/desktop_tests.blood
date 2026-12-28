@@ -467,3 +467,76 @@ test "desktop canceled permission clicks never activate on Enter or Space" {
         }
     }
 }
+
+priv fn check_cancelled_press(width: i64, height: i64, settle: bool, blur: bool = false) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+    assert open(mut r, mut d, engine)
+    let host = r.window_handle(ui.app.MAIN)
+    let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+    d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+    d.stage.write("/permissions workspace")
+    let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    flush_review(mut r, mut d, engine)
+    let bounds = settings_rect(mut r, d.stage, .Confirm, false)
+    let x = (bounds.x+bounds.w/2.0).to_i64()
+    let y = (bounds.y+bounds.h/2.0).to_i64()
+    poke(host, ui.engine.EV_MOVE, x*16, y*16)
+    poke(host, ui.engine.EV_DOWN, x*16, y*16)
+    flush_review(mut r, mut d, engine)
+    let _ = settings_rect(mut r, d.stage, .Confirm, true)
+    if blur { poke(host, ui.engine.EV_BLUR, 0, 0) }
+    else { poke(host, ui.engine.EV_RESIZE, width*16, height*16) }
+    if settle { flush_review(mut r, mut d, engine) }
+    poke(host, ui.engine.EV_UP, x*16, y*16)
+    flush_review(mut r, mut d, engine)
+    assert d.width == width.to_f32() && d.height == height.to_f32()
+    assert !d.stage.lines(80).contains("Saving settings…")
+}
+
+test "PR97 desktop cancels Confirm on resize even with the same row and column counts" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_cancelled_press(950, 710, true) }
+}
+
+test "PR97 desktop cancels Confirm when resize and release arrive in one batch" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_cancelled_press(550, 640, false) }
+}
+
+test "PR97 desktop cancels Confirm when the window loses focus" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_cancelled_press(980, 720, false, true) }
+}
+
+test "PR97 Skills preedit renders inside the path and cancellation leaves both drafts intact" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let e = magi.app.Engine.new()
+        defer magi.app.Engine.release(move e)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, e)
+        let host = r.window_handle(ui.app.MAIN)
+        d.stage.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+        d.stage.write("plan")
+        let _ = d.stage.press(e, ',', ui.tokens.MOD_CTRL)
+        d.stage.write("abc")
+        for _ in 0..2 { let _ = d.stage.press(e, ui.tokens.KEY_LEFT, 0) }
+        for text in ["x", "", "x"] {
+            let event = ui.InputEvent { kind: .Composing { text: text.clone(), caret: text.len() }, x: 0.0, y: 0.0,
+                rect: ui.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, mods: ui.Mods {}, time_ns: 73 }
+            let .Send(msg) = on_input(move event) else { assert false; return }
+            assert r.send(mut d, ui.app.MAIN, move msg, { mut s, move m, mut cmds => act(mut s, e, move m, mut cmds) })
+            flush_review(mut r, mut d, e)
+            let shown = path_prompt(d, sheet_width(d)-60.0)
+            assert shown == if text.is_empty() { Prompt { rows: ["abc"], column: 1 } } else { Prompt { rows: ["axbc"], column: 2 } }
+            assert d.stage.settings.input.text() == "abc" && d.stage.settings.input.caret() == 1
+        }
+        type_letter(host, 'x')
+        flush_review(mut r, mut d, e)
+        assert d.composing.is_empty() && d.stage.settings.input.text() == "axbc" && d.stage.settings.input.caret() == 2
+        assert d.stage.input.text() == "plan" && d.stage.input.caret() == 4
+    }
+}

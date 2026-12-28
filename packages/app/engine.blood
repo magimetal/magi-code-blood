@@ -736,15 +736,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell_skills(setup, desk.cwd, settings, out)
                 }
             }
-            .SaveSkillDirs { dirs } => {
-                let next = settings.clone()
-                next.skill_dirs = dirs.clone()
-                if (try save_settings(setup, settings, mut next)) is .Err(_) {
-                    tell(out, .SkillDirsFailed { text: CONFLICT.clone() })
-                } else {
-                    settings = move next
-                    tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: true })
-                }
+            .SaveSkillDirs { dirs, expected } => {
+                let error = save_skill_dirs(setup, mut settings, expected, dirs)
+                if error.is_empty() { tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: true }) }
+                else { tell(out, .SkillDirsFailed { text: error }) }
             }
             .Use { .. } | .SetEffort { .. } => {
                 let reset = command is .SetEffort { effort: "" }

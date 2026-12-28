@@ -113,6 +113,7 @@ fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
     if (p.section != .Budgets && p.section != .Context) || p.saving { return }
     if p.section == .Context && (p.index == 0 || p.index == 7) { return }
     p.epoch += 1
+    p.scroll = .None
     let raw = p.number ?? ""
     p.error = ""
     p.confirm = false
@@ -124,7 +125,7 @@ fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
 }
 
 fn SettingsPanel.edited(p: SettingsPanel) -> bool {
-    if p.section == .Skills { return p.input.text() != std.text.join(p.dirs ?? [], "\n") }
+    if p.section == .Skills { return p.dirs_conflict || p.input.text() != std.text.join(p.dirs ?? [], "\n") }
     p.number.is_some() || (p.preview != p.active && (p.selection == "custom" || p.selection.is_empty()))
 }
 
@@ -172,7 +173,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     if navigate || retarget || action == .Preset || action == .WorkspacePreset {
         // Named presets can be previewed at another scope. Never transfer a
         // reset, a typed value, or a hand-edited rule to a different target.
-        if p.edited() || (navigate && p.preview != p.active) || (retarget && p.resetting) {
+        if p.edited() || (navigate && p.section != .Skills && p.preview != p.active) || (retarget && p.resetting) {
             p.error = "Unsaved changes. Save or discard with Ctrl-K first."
             return
         }
@@ -275,6 +276,11 @@ pub fn Stage.reviewing(s: Stage) -> bool { s.review.is_some() || s.scene.changes
 pub fn Stage.review_id(s: Stage) -> u64 { if s.review is .Some(r) { r.id } else { 0 } }
 
 pub fn Stage.grant_count(s: Stage) -> u64 { s.settings.grants.len() }
+
+/// A window can change without changing the sheet's cell dimensions.
+pub fn Stage.cancel_settings_press(mut s: Stage) {
+    if s.scene.picking == .Settings { s.settings.epoch += 1 }
+}
 
 /// Bind clicks to the displayed settings preview, including close/reopen cycles.
 pub fn Stage.button_id(s: Stage) -> u64 {

@@ -18,6 +18,7 @@ pub struct SettingsPanel {
     pub input: tui.TextInputState
     pub error: str = ""
     priv dirs: Option<Vec<str>> = .None
+    priv dirs_conflict: bool = false
     priv saving: bool = false
     pub section: Section = .Skills
     priv model: str = DEFAULT_MODEL
@@ -42,6 +43,7 @@ pub fn SettingsPanel.hint(p: SettingsPanel) -> str {
 }
 
 fn SettingsPanel.reset(mut p: SettingsPanel) {
+    p.dirs_conflict = false
     p.input.clear()
     p.error = ""
     if p.dirs is .Some(dirs) { let _ = p.input.paste(std.text.join(dirs, "\n")) }
@@ -154,6 +156,10 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         .Signal { signal: .SkillDirs { dirs, saved } } => {
             let keep = s.scene.picking == .Settings && s.settings.dirs.is_some() && s.settings.section == .Skills && s.settings.edited()
             s.settings.epoch += 1
+            if keep && !saved && s.settings.dirs is .Some(old) && old != dirs {
+                s.settings.dirs_conflict = true
+                s.settings.error = DIRS_CHANGED.clone()
+            }
             s.settings.dirs = .Some(dirs.clone())
             if saved && s.settings.section == .Skills { s.settings.saving = false }
             if s.scene.picking == .Settings && s.settings.section == .Skills {
@@ -209,6 +215,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
             'x' if ctrl => .Revoke
             'n' if ctrl => .Grant
             ui.tokens.KEY_BACKSPACE if s.settings.section == .Budgets || (s.settings.section == .Context && s.settings.index != 0 && s.settings.index != 7) => {
+                s.settings.scroll = .None
                 let text = s.settings.number ?? ""
                 s.settings.number = .Some(text[..text.len().saturating_sub(1)].clone())
                 s.settings.confirm = false
@@ -225,12 +232,13 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
     if s.settings.dirs.is_none() { return }
     if code == 's' && (mods & (ui.tokens.MOD_CTRL | ui.tokens.MOD_SUPER)) != 0 {
         s.settings.epoch += 1
+        if s.settings.dirs_conflict { s.settings.error = DIRS_CHANGED.clone(); return }
         match read_skill_dirs(s.settings.input.text()) {
             .Ok(dirs) => {
                 s.settings.error = ""
                 s.settings.saving = true
                 s.invalidate_context()
-                engine.send(.SaveSkillDirs { dirs })
+                engine.send(.SaveSkillDirs { dirs, expected: s.settings.dirs.clone() ?? [] })
             }
             .Err(message) => s.settings.error = message
         }
@@ -395,6 +403,11 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         return .Stay
     }
     if code == ',' && (mods & ui.tokens.MOD_CTRL) != 0 && s.scene.picking != .Settings {
+        // Ctrl-Y must belong to one decision, even after a save closes Settings.
+        if s.scene.sharing.is_some() {
+            s.scene.sharing = .None
+            s.scene.state.receive(.Problem { text: "History stays local. Nothing sent." })
+        }
         s.scene.picking = .Settings
         s.settings.open(.Skills, "")
         return .Stay

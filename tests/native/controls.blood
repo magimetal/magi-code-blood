@@ -8,6 +8,7 @@ priv fn report(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     let stage = magi.app.Stage.new(1, 0)
     let controls = magi.core.Controls {}
+    let roots: Vec<str> = []
     let last: u64 = 0
     let ticket = ""
     let inspected = ""
@@ -217,7 +218,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "stop" { engine.send(.Stop); engine.send(.Decide { id: last, answer: .Once }) }
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
             else if msg == "wait" || msg == "settled" || msg == "refusal" {}
-            else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
+            else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"], expected: roots.clone() }) }
             else if msg.starts_with("/model ") || msg.starts_with("/effort ") { let _ = stage.scene.submit(msg, engine) }
             else if msg.starts_with("say ") { engine.send(.Send { text: msg[4..].clone() }) }
             else if msg == "empty-model" { engine.send(.Use { model: "", effort: "" }) }
@@ -279,6 +280,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             stage.hear(.Signal { signal: .Switched { events: events.clone() } })
         }
         stage.hear(.Signal { signal: signal.clone() })
+        if signal is .SkillDirs { dirs, .. } { roots = dirs.clone() }
         let response = match signal {
             .Account { signed_in, .. } if pending == "watch-login" => {
                 if signed_in { "ready" } else if stage.scene.whisper().contains("incomplete") { "stranded" } else { "other" }

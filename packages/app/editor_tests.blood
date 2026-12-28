@@ -417,3 +417,167 @@ test "settings reflow invalidates pressed buttons and ordinary repeats cannot sa
     let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
     assert !s.settings.saving && s.settings.error == "interrupted" && e.commands.try_recv().is_err()
 }
+
+test "PR97 project permission reset warns about unprompted shell after restart" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        for dir in ["/data", "/repo"] { std.sys.Fs.make_dir_all(dir)? }
+        let c = magi.core.Controls { identity: workspace_id("/repo"), revision: 1 }
+        c.global.set_rule(.Shell, .Allow)
+        c.workspace.set_rule(.Shell, .Deny)
+        c.session.set_rule(.Shell, .Ask)
+        let settings = Settings { global: c.global.clone(), workspaces: [WorkspaceSettings { identity: c.identity.clone(), overrides: c.workspace.clone() }] }
+        save_settings(setup, checked_settings(setup)?, mut settings)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.scene.picking = .Settings
+        s.settings.active = c.clone()
+        s.settings.open(.Permissions, "")
+        s.control(e, .Scope, 0)
+        s.control(e, .Reset, 0)
+        s.control(e, .Apply, 0)
+        let review = std.text.join(s.lines(120), " ")
+        s.control(e, .Confirm, 0)
+        let .Ok(save) = e.commands.try_recv() else { assert false; return }
+        assert configure(setup, "/repo", mut settings, mut c, save).is_empty()
+        let persisted = checked_settings(setup)?
+        let reopened = magi.core.Controls { global: persisted.global.clone() }
+        for w in persisted.workspaces { if w.identity == c.identity { reopened.workspace = w.overrides.clone() } }
+        assert c.rule(.Shell).0 == .Ask && reopened.rule(.Shell).0 == .Allow
+        // Match the existing warning for an unmasked reset.
+        assert review.contains("without asking")
+    }
+}
+
+test "PR97 execution reset distinguishes inherited Direct from Isolated behind a session rule" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let reviews: Vec<str> = []
+    for direct in [false, true] {
+        let s = Stage.new(1, 0)
+        s.scene.picking = .Settings
+        s.settings.active.global.execution = if direct { .Some(.Direct) } else { .Some(.Isolated) }
+        s.settings.active.workspace.execution = .Some(.Isolated)
+        s.settings.active.session.execution = .Some(.Isolated)
+        s.settings.open(.Execution, "")
+        s.control(e, .Scope, 0)
+        s.control(e, .Reset, 0)
+        s.control(e, .Apply, 0)
+        assert s.settings.confirm && s.settings.preview.execution().0 == .Isolated
+        let restarted = s.settings.preview.clone()
+        restarted.session = magi.core.Overrides {}
+        assert (restarted.execution().0 == .Direct) == direct
+        reviews.push(std.text.join(s.lines(120), " "))
+    }
+    assert reviews[0] != reviews[1]
+}
+
+test "PR97 Skills refresh cannot silently overwrite a concurrent addition" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: ["/old"], saved: false } })
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.write("\n/mine")
+    s.hear(.Signal { signal: .SkillDirs { dirs: ["/old", "/theirs"], saved: false } })
+    assert s.settings.input.text().contains("/mine")
+    let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+    if e.commands.try_recv() is .Ok(cmd) {
+        let .SaveSkillDirs { dirs, .. } = cmd else { assert false; return }
+        assert dirs.contains("/theirs") && dirs.contains("/mine")
+    } else {
+        assert s.scene.picking == .Settings && !s.settings.error.is_empty()
+    }
+}
+
+test "PR97 a controls refresh during Skills cannot block navigation after discard" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    let current = magi.core.Controls { identity: "1:0:2:/repo", revision: 1 }
+    s.hear(.Signal { signal: .ControlsChanged { controls: current.clone(), ack: false, error: "" } })
+    assert !s.settings.pending()
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, ui.tokens.KEY_F1+1, 0)
+    assert s.settings.section == .Permissions && s.settings.preview == current
+}
+
+test "PR97 queued Skills save compares the editor baseline before publishing" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        let settings = Settings { skill_dirs: ["/old"] }
+        save_settings(setup, checked_settings(setup)?, mut settings)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.hear(.Signal { signal: .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false } })
+        let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+        s.write("\n/mine")
+        let previous = settings.clone()
+        settings.skill_dirs.push("/theirs")
+        save_settings(setup, previous, mut settings)?
+        let before = std.sys.Fs.read(setup.settings())?
+        let refresh = magi.core.Signal.SkillDirs { dirs: settings.skill_dirs.clone(), saved: false }
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        let .Ok(.SaveSkillDirs { expected, dirs }) = e.commands.try_recv() else { assert false; return }
+        let text = save_skill_dirs(setup, mut settings, expected, dirs)
+        assert !text.is_empty() && std.sys.Fs.read(setup.settings())? == before
+        s.hear(.Signal { signal: refresh })
+        s.hear(.Signal { signal: .SkillDirsFailed { text } })
+        assert s.settings.input.text() == "/old\n/mine" && !s.settings.saving
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        assert e.commands.try_recv().is_err()
+        let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+        assert s.settings.input.text() == "/old\n/theirs" && !s.settings.pending()
+        s.write("\n/mine")
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        let .Ok(.SaveSkillDirs { expected: base, dirs: revised }) = e.commands.try_recv() else { assert false; return }
+        assert save_skill_dirs(setup, mut settings, base, revised).is_empty()
+        assert checked_settings(setup)?.skill_dirs == ["/old", "/theirs", "/mine"]
+    }
+}
+
+test "PR97 removing masked overrides previews the destination fallback, not the winner" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.picking = .Settings
+    s.settings.active.global.set_limit(.Duration, 3000)
+    s.settings.active.workspace.set_limit(.Duration, 2000)
+    s.settings.active.session.set_limit(.Duration, 1000)
+    s.settings.active.global.set_rule(.Shell, .Allow)
+    s.settings.active.workspace.set_rule(.Shell, .Deny)
+    s.settings.active.session.set_rule(.Shell, .Ask)
+    for clear in [Control.Inherit, .Reset] {
+        s.settings.open(.Budgets, "")
+        s.control(e, .Scope, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        let project = std.text.join(s.lines(120), " ")
+        assert project.contains("Turn ms · 1000 · This session") && project.contains("3000 · Global (masked)")
+        s.control(e, .Discard, 0)
+        s.control(e, .Scope, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        let global = std.text.join(s.lines(120), " ")
+        assert global.contains("Turn ms · 1000 · This session") && global.contains("No limit · Default (masked)")
+        s.settings.open(.Permissions, "")
+        s.control(e, .Scope, 0)
+        s.control(e, .Field { row: 5 }, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        let access = std.text.join(s.lines(120), " ")
+        assert access.contains("Shell commands · Ask · This session") && access.contains("Allow · Global (masked)")
+        assert access.contains("After restart: shell runs without asking")
+        s.control(e, .Discard, 0)
+        s.control(e, .Scope, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        assert std.text.join(s.lines(120), " ").contains("Ask · Default (masked)")
+    }
+    assert e.commands.try_recv().is_err()
+}

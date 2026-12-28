@@ -206,16 +206,16 @@ priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
 
 fn sheet_width(d: Desk) -> f32 { std.num.min(900.0f32, d.width-32.0) }
 
+fn path_prompt(d: Desk, text_w: f32) -> Prompt {
+    let input = d.stage.settings.input
+    composed_prompt(input.text(), input.caret(), d.composing, cells_in(text_w, d.cell))
+}
+
 priv fn draw_paths(mut v: ui.View<Msg>, d: Desk, inner: f32) {
     let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
     let text_w = inner - 20.0
-    let text = d.stage.settings.input.text()
-    let caret = d.stage.settings.input.caret()
-    if !d.composing.is_empty() {
-        text = "@{text[..caret]}@{d.composing}@{text[caret..]}"
-        caret += d.composing.len()
-    }
-    let prompt = lay_prompt(text, caret, cells_in(text_w, d.cell))
+    let empty = d.stage.settings.input.is_empty() && d.composing.is_empty()
+    let prompt = path_prompt(d, text_w)
     let rows = d.stage.layout.paths
     let first = (prompt.row + 1).saturating_sub(rows)
     let editor = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.SCAB)), border_w: 1.0, radius: 6.0 })
@@ -224,7 +224,7 @@ priv fn draw_paths(mut v: ui.View<Msg>, d: Desk, inner: f32) {
             let style = text_style(mut v, d.faces, magi.app.BONE, false)
             for i in first..std.num.min(first + rows, prompt.rows.len()) {
                 v.row_ix(i, ui.Box {}) { mut v =>
-                    line(mut v, "t", if text.is_empty() { "No extra directories" } else { prompt.rows[i] }, text_w, if text.is_empty() { quiet } else { style })
+                    line(mut v, "t", if empty { "No extra directories" } else { prompt.rows[i] }, text_w, if empty { quiet } else { style })
                 }
             }
         }

@@ -90,8 +90,8 @@ test "settings edits stay out of chat and only save valid paths on confirmation"
     stage.write("~/two\n/old")
     let _ = stage.press(engine, 's', ui.tokens.MOD_SUPER)
     let sent = engine.commands.try_recv()
-    let .Ok(.SaveSkillDirs { dirs }) = sent else { assert false; return }
-    assert dirs == ["/old", "~/two"]
+    let .Ok(.SaveSkillDirs { dirs, expected }) = sent else { assert false; return }
+    assert expected == ["/old"] && dirs == ["/old", "~/two"]
     assert stage.settings.hint() == "Saving settings…"
     stage.hear(.Signal { signal: .SkillDirsFailed { text: "Disk error" } })
     assert stage.scene.picking == .Settings && stage.settings.error == "Disk error"

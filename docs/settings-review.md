@@ -33,9 +33,20 @@ Start with Ctrl-, then F2, Ctrl-L and Ctrl-E. Verify the path and **This project
 | Removing all project permissions | [Reset preview](images/settings/terminal-reset.png) | [Reset preview](images/settings/desktop-reset.png) |
 | Invalid turn duration | [Error](images/settings/terminal-error.png) | [Error](images/settings/desktop-error.png) |
 
-The comparison with the transcript led to a darker sheet, Bone primary text, quieter source labels and a single prominent Save or Confirm action. In both apps, a marker and a crimson surface identify the current choice. Pending values occupy a separate column when they fit. Desktop uses a larger heading, hover and pressed states, and full-row selection. Terminal uses cell-aligned values and adds spacing when height permits. Narrow windows wrap the navigation and move long changes below their fields. The first narrow review pushed the access warning out of view. It now precedes the rules.
+The comparison with the transcript led to a darker sheet, Bone primary text, quieter source labels and a single prominent Save or Confirm action. In both apps, a marker and a crimson surface identify the current choice. Pending values occupy a separate column when they fit. Desktop uses a larger heading, hover and pressed states, and full-row selection. Terminal uses cell-aligned values and adds spacing when height permits. Narrow windows wrap the navigation and move long changes below their fields. The access warning stays with Confirm when the rules scroll.
 
 For #17, reuse the reading order, focus marker, distinction between source and change, and separation of decision text from actions. The table and scope selector belong to Settings. The section list can grow without giving a future global preference a project scope.
+
+## Review follow-up: what survives the session?
+
+The active rule can hide a lasting change. Here the session asks before shell commands and runs in Isolated mode. The project denies shell commands and also uses Isolated. Global allows shell commands and uses Direct. Each preview below removes a project rule. The current session stays restricted, but the warning explains the access that returns after restart.
+
+| Change | Terminal | Desktop |
+| --- | --- | --- |
+| Ctrl-R, project Permissions | [Ask now, Allow after restart](images/settings/terminal-masked.png) | [Ask now, Allow after restart](images/settings/desktop-masked.png) |
+| Left, project Execution | [Isolated now, Direct after restart](images/settings/terminal-direct.png) | [Isolated now, Direct after restart](images/settings/desktop-direct.png) |
+
+At 55×20 the last budget row keeps [the digits and caret](images/settings/terminal-budget.png) in view, then [the pending number at review](images/settings/terminal-amount.png). At 40×20 the [directory input](images/settings/terminal-paths.png) stays above the actions and the [scope controls](images/settings/terminal-scope.png) wrap. These are additional automated Ghostty captures, with grid sizes read from the PTY.
 
 ## Physical follow-up · #52
 
@@ -55,4 +66,4 @@ env -i PATH=/usr/bin:/bin HOME="$sample/home" MAGI_CODE_BLOOD_HOME="$sample/stat
 
 Do not sign in or give these apps fixture credentials. Use a new sample to start each independent comparison. To verify persistence, reopen with the same sample, then launch in `other` and return to `ember`. For actual tool effects use the [guarded journey](development.md#settings-verification), not a shipping launcher.
 
-Record host, terminal, keyboard, pointing device and scale. Repeat the walkthrough at both sizes. Hold Save, drag outside Confirm, change focus and resize between press and release. No save should occur until deliberate confirmation. Verify the draft by typing at the restored caret. In This session, change File edits to Ask, save, then remove just that rule with Left, save again and check inheritance. Try a long Unicode path with spaces, composition, invalid digits and correction. Keep device results and screenshots separate from generated events. Repeat affected steps after input or layout fixes.
+Record host, terminal, keyboard, pointing device and scale. Repeat the walkthrough at both sizes. Hold Save, drag outside Confirm, change focus and resize between press and release. No save should occur until deliberate confirmation. Verify the draft by typing at the restored caret. In This session, change File edits to Ask, save, then remove just that rule with Left, save again and check inheritance. Try a long Unicode path with spaces, composition, invalid digits and correction. Keep device results and screenshots separate from generated events. At 55×20 and 40×20, repeat the narrow examples above. Press Global and release over This project without a move event if possible. Hold Confirm while resizing to 950×710 or 550×640, then release. Neither gesture should apply a change. In Skills, compose between the first two characters of a path, cancel, then commit once. With saved history, press Ctrl-P before Ctrl-, save a session budget and hold Ctrl-Y across the acknowledgment. Sharing must require a fresh Ctrl-P. Repeat affected steps after input or layout fixes.
