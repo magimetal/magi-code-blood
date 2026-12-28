@@ -1,5 +1,19 @@
 namespace magi.app
 
+fn explain_history(issue: magi.core.Issue) -> str {
+    let where = if issue.turn == 0 { "Line ${issue.line}" } else { "Turn ${issue.turn}" }
+    let reason = match issue.reason {
+        .Duplicate => "used the same tool ID twice. Both results stay in order"
+        .Overlap => "has overlapping tool IDs. Results cannot be assigned safely"
+        .EmptyId => "has an empty tool ID"
+        .Return => "has an unmatched or out-of-order tool result"
+        .Step => "has inconsistent tool steps"
+        .Turn => "has inconsistent turn markers"
+        .Unresolved => "ended without all tool results"
+    }
+    "$where $reason. Read with I in /sessions. Use /new to keep working."
+}
+
 priv struct Snapshot {
     priv events: Vec<magi.core.Event>
     priv token: str
@@ -40,7 +54,7 @@ priv fn snapshot(path: str, id: str, version: str, cancel: std.tasks.CancelToken
     }
     if checked_file(path)? != st { fail LocalError { text: CHANGED.clone() } }
     let facts = magi.core.analyze(loaded.events)
-    let notice = if facts.issue.is_some() { "Unsafe history. Inspect only; use /new." }
+    let notice = if facts.issue is .Some(issue) { explain_history(issue) }
         else if loaded.torn || facts.running || facts.pending { "Interrupted. Open repairs the journal without running tools." }
         else { "" }
     Snapshot { events: move loaded.events, token: std.enc.hex_str(hash.finish()), notice }

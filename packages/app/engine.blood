@@ -270,24 +270,32 @@ priv fn release_lease(move lease: Option<std.os.Fd>) needs { std.sys.Fs } {
     match move lease { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 
-fn Desk.load(setup: Setup, id: str, version: str = "") -> Option<Desk> needs { std.sys.Fs } {
-    if id.is_empty() || id.contains("/") { return .None }
+fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
+    try Desk.verified(setup, id, "")
+}
+
+fn Desk.verified(setup: Setup, id: str, version: str) -> Desk needs { std.sys.Fs } fails { LocalError } {
+    let error = LocalError { text: "Cannot verify or repair session $id. Inspect with I in /sessions." }
+    if id.is_empty() || id.contains("/") { fail error.clone() }
     let path = magi.core.session_path(setup.sessions(), id)
     if !version.is_empty() {
-        let .Ok(st) = try checked_file(path) else { return .None }
-        if magi.core.journal_version(st) != version { return .None }
+        let .Ok(st) = try checked_file(path) else { fail error.clone() }
+        if magi.core.journal_version(st) != version { fail error.clone() }
     }
-    let loaded: Option<magi.core.Loaded> = try magi.core.load_session(path, .Some(id.clone()))
-    let .Some(found) = move loaded else { return .None }
+    let found = try { magi.core.recover_session(path, .Some(id.clone()))? } catch {
+        magi.core.Issue { turn, line, reason } => fail LocalError { text: explain_history(magi.core.Issue { turn, line, reason }) }
+        magi.core.Damaged { line } => fail LocalError { text: "Damaged session at line $line. Use /new." }
+        std.sys.IoError { .. } | std.Malformed { .. } => fail error.clone()
+    }
     let history = move found.events
-    if history.is_empty() { return .None }
-    let .Opened { cwd, .. } = history[0] else { return .None }
+    if history.is_empty() { fail error.clone() }
+    let .Opened { cwd, .. } = history[0] else { fail error.clone() }
     let directory = cwd.clone()
     let pending: Vec<magi.core.Event> = []
     provide { magi.core.Journal.File(path) } {
-        if (try magi.core.finish_interrupted(mut history, mut pending)) is .Err(_) { return .None }
+        if (try magi.core.finish_interrupted(mut history, mut pending)) is .Err(_) { fail error.clone() }
     }
-    .Some(Desk { history, id: id.clone(), cwd: directory, saved: true })
+    Desk { history, id: id.clone(), cwd: directory, saved: true }
 }
 
 priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
@@ -737,9 +745,9 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
         }
     } else {
         match command {
-            .Open { id, version } => match Desk.load(setup, id, version) {
-                .Some(found) => d = move found
-                .None => error = "Cannot verify or repair session $id."
+            .Open { id, version } => match (try Desk.verified(setup, id, version)) {
+                .Ok(found) => d = move found
+                .Err(problem) => error = problem.text.clone()
             }
             .New => d = Desk.fresh(setup.cwd)
             _ => error = "No unsaved work."

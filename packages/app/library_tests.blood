@@ -1,5 +1,29 @@
 namespace magi.app
 
+test "ambiguous results remain separate observations; neither reopen repairs the suffix" {
+    provide { std.sys.MemFs } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let path = magi.core.session_path(setup.sessions(), "old")
+        let call = magi.core.Event.Called { id: "x", name: "code_mode", args: "{}" }
+        let events: Vec<magi.core.Event> = [.Opened { id: "old", cwd: "/b", at_ms: 1 }, .TurnStarted,
+            call.clone(), call, .Returned { id: "x", output: "once", ok: true }, .Returned { id: "x", output: "twice", ok: false }]
+        let state = magi.core.State.replay(events)
+        assert state.calls[0].result.is_none() && state.calls[1].result.is_none()
+        assert state.blocks.len() == 4 && state.blocks[2] == .Notice { text: "Unassigned result: once" }
+        assert state.blocks[3] == .Notice { text: "Unassigned error: twice" }
+        let text = ""
+        for event in events { text.push(std.json.encode(event)); text.push("\n") }
+        text.push("{")
+        std.sys.write_text(path, text)?
+        for _ in 0..2 {
+            let .Err(error) = try Desk.verified(setup, "old", "") else { assert false; return }
+            assert error.text.contains("Turn 1") && error.text.contains("overlap")
+            assert std.sys.Fs.read_text(path)? == text
+        }
+    }
+}
+
 test "reading a pinned row keeps the draft and ignores stale replies and reordered lists" {
     let e = Engine.new()
     defer Engine.release(move e)

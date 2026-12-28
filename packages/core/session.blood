@@ -48,10 +48,14 @@ pub fn inspect_session(bytes: [u8], expected: Option<str>) -> Loaded fails { std
 }
 
 /// Reads a session and cuts off a torn last line, so that later events start on a new line.
-pub fn load_session(path: str, expected: Option<str> = .None) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Damaged } {
+pub fn load_session(path: str) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Damaged } {
+    try { recover_session(path, .None)? } catch { Issue { line, .. } => fail Damaged { line }, _ => ? }
+}
+
+pub fn recover_session(path: str, expected: Option<str>) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Damaged, Issue } {
     let bytes = std.sys.Fs.read(path)?
     let loaded = inspect_session(bytes, expected)?
-    if analyze(loaded.events).issue is .Some(issue) { fail Damaged { line: issue.line } }
+    if analyze(loaded.events).issue is .Some(issue) { fail issue }
     if loaded.torn { std.sys.Fs.write_atomic(path, bytes.view_of()[..committed_bytes(bytes)])? }
     loaded
 }
@@ -155,6 +159,7 @@ pub fn reconcile(path: str, mut history: Vec<Event>, mut pending: Vec<Event>) ne
     }
     let parsed: Option<Loaded> = try parse_session(bytes)
     let .Some(found) = move parsed else { fail SaveError { message: "Damaged session: $path" } }
+    if analyze(found.events).issue.is_some() { fail SaveError { message: "Cannot reconcile inconsistent history." } }
     let disk = found.events
     let conflict = SaveError { message: "Session changed on disk: $path" }
     if disk.len() < history.len() || disk.len() > history.len() + pending.len() { fail conflict.clone() }
@@ -175,6 +180,7 @@ pub fn reconcile(path: str, mut history: Vec<Event>, mut pending: Vec<Event>) ne
 
 /// Reload only closes holes. Never re-execute a call whose result is missing.
 pub fn finish_interrupted(mut history: Vec<Event>, mut pending: Vec<Event>) needs { Journal } fails { SaveError } {
+    if analyze(history).issue.is_some() { fail SaveError { message: "Cannot recover inconsistent history." } }
     for event in move unanswered(history) {
         if (try Journal.append(event)) is .Err(e) { pending.push(move event); fail e.clone() }
         history.push(move event)

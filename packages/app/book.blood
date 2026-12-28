@@ -155,6 +155,7 @@ priv fn Book.add_block(mut b: Book, state: magi.core.State, block: magi.core.Blo
 priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: bool) {
     let (status, ink) = match call.result {
         .Some(done) => if done.ok { ("ok", Ink.Call) } else { ("error", Ink.CallError) }
+        .None if call.ambiguous => ("ambiguous", Ink.CallError)
         .None => if running { ("running", Ink.CallRunning) } else { ("interrupted", Ink.CallError) }
     }
     let rail = b.rail()
