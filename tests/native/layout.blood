@@ -1,0 +1,17 @@
+namespace integrity
+
+/// Single-thread profile control; no window, actor, observer or provider.
+pub fn layout_profile() -> u8 {
+    let part = "Check 東京 é. ".repeat(12)
+    part.push("\n```js\nlet i = 42;\n```\n")
+    let rows = 0u64
+    for _ in 0..4 {
+        let s = magi.app.Scene.new(14, 0)
+        for _ in 0..256 {
+            s.state.live_text.push(part)
+            s.lay_book(100, 80)
+            rows += s.book.rows.len()
+        }
+    }
+    if rows.black_box() > 0 { 0 } else { 1 }
+}

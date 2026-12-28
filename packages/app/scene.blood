@@ -163,6 +163,9 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 let levels = s.effort_levels()
                 if s.picked < levels.len() { .Some(levels[s.picked].clone()) } else { .None }
             } else { .None }
+            // Only text deltas can extend a live suffix without changing
+            // the rows before it. In particular Restart can refill before paint.
+            if !(signal is .Stream { flow: .Text { .. } }) { s.book.live = LiveLines {} }
             let changed_choice = signal is .Using { .. }
             s.state.receive(signal)
             if s.picking == .Model { s.mark_model(marked) }
@@ -178,7 +181,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
 pub fn Scene.lay_book(mut s: Scene, width: u64, header_width: u64) {
     let before = s.book.rows.len()
     let same = s.book.width == width && s.book.header_width == header_width && s.book.opened == s.opened
-    s.book.lay_widths(s.state, width, header_width, s.opened)
+    s.book.lay_stream(s.state, width, header_width, s.opened)
     let count = s.book.rows.len()
     // Preserve the exclusive end while the suffix grows or restarts. Reflow
     // changes row identity; retain distance from bottom instead.

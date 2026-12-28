@@ -31,6 +31,15 @@ pub struct Row { pub text: str, pub ink: Ink }
 /// Rows shown of a script or a result while details are closed.
 const PEEK_ROWS: u64 = 4
 
+// A newline inside trimmed prose seals the preceding line, including its
+// fence transition. Never commit the last line: even its last grapheme can grow.
+@derive(Copy)
+priv struct LiveLines {
+    bytes: u64 = 0
+    rows: u64 = 0
+    fenced: bool = false
+}
+
 /// The transcript as rows. Finished blocks are wrapped once, so a long session costs nothing to redraw.
 pub struct Book {
     pub rows: Vec<Row> = []
@@ -42,6 +51,7 @@ pub struct Book {
     priv done_rows: u64 = 0
     /// Count block wraps (not streamed suffixes), including reflows.
     priv wrapped: u64 = 0
+    priv live: LiveLines = LiveLines {}
 }
 
 /// Makes the next layout start from nothing.
@@ -49,6 +59,7 @@ pub fn Book.reset(mut b: Book) {
     b.rows.clear()
     b.done_blocks = 0
     b.done_rows = 0
+    b.live = LiveLines {}
 }
 
 /// Brings the rows up to date with `state` for a screen of `width` cells.
@@ -58,12 +69,26 @@ pub fn Book.lay(mut b: Book, state: magi.core.State, width: u64, opened: bool) {
 
 /// Layout for front ends with a larger heading face and fewer cells on each heading row.
 pub fn Book.lay_widths(mut b: Book, state: magi.core.State, width: u64, header_width: u64, opened: bool) {
+    // Standalone callers may replace live content between layouts.
+    b.live = LiveLines {}
+    b.lay_stream(state, width, header_width, opened)
+}
+
+fn Book.lay_stream(mut b: Book, state: magi.core.State, width: u64, header_width: u64, opened: bool) {
     if b.width != width || b.header_width != header_width || b.opened != opened {
         b.reset()
         b.width = width
         b.header_width = header_width
         b.opened = opened
     }
+    let prose = state.live_text.trim_view()
+    if b.live.bytes > 0 && b.done_blocks == state.blocks.len() && b.live.bytes < prose.len() {
+        b.rows.truncate(b.live.rows)
+        let start = b.live
+        b.prose(prose[start.bytes..], start)
+        return
+    }
+    b.live = LiveLines {}
     b.rows.truncate(b.done_rows)
     let settled = true
     for i in b.done_blocks..state.blocks.len() {
@@ -76,7 +101,11 @@ pub fn Book.lay_widths(mut b: Book, state: magi.core.State, width: u64, header_w
         }
     }
     if !state.live_thought.is_empty() { b.add("", "~ ", state.live_thought, .Thought) }
-    if !state.live_text.is_empty() { b.add_prose(state.live_text) }
+    if !state.live_text.is_empty() {
+        b.gap()
+        b.prose(prose, LiveLines {})
+        if !settled { b.live = LiveLines {} }
+    }
 }
 
 priv fn Book.gap(mut b: Book) {
@@ -127,9 +156,19 @@ priv fn Book.peek(mut b: Book, text: str, ink: Ink) {
 /// Model text, with headings and fenced code marked.
 priv fn Book.add_prose(mut b: Book, text: str) {
     b.gap()
-    let fenced = false
-    let prose = text.trim()
-    for line in prose.split_views("\n") {
+    b.prose(text.trim_view(), LiveLines {})
+    b.live = LiveLines {}
+}
+
+priv fn Book.prose(mut b: Book, text: str, start: LiveLines) {
+    let at = start.bytes
+    let fenced = start.fenced
+    for line in text.split_views("\n") {
+        // Checkpoint just before rendering the last (unstable) line.
+        if at + line.len() == start.bytes + text.len() {
+            b.live = LiveLines { bytes: at, rows: b.rows.len(), fenced }
+        }
+        at += line.len() + 1
         if line.trim_view().starts_with("```") {
             fenced = !fenced
             continue

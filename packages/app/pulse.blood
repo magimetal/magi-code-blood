@@ -2,14 +2,29 @@ namespace magi.app
 
 /// Scalar events only. Live roots supply no clock, output or storage here.
 @derive(Copy)
-pub enum Pulse { Tick, Wake, BeginDraw, Draw, Enqueue, Start, Delivery, Destination, Job, Counted, Diff, Approved, Poll, Watch, Include }
+pub enum Pulse { Tick, Wake, BeginDraw, Draw, Enqueue, Start, Delivery, Destination, Job, Counted, Diff, Approved, Poll, Watch, Include,
+    Admit, Plan, Planned, Decode, Sent, Forward, Posted, Receive, Layout, Laid, ReviewDraw }
 
 pub shareable service Observer {
+    fn painted(rows: [Row], prompt: [str]);
     fn mark(point: Pulse, value: u64);
 }
 
 pub layer Quiet: Observer {
+    fn painted(_rows: [Row], _prompt: [str]) {}
     fn mark(_point: Pulse, _value: u64) {}
+}
+
+/// Logical bytes, not heap size. Restart is an ordered zero-byte update.
+pub fn observe_stream(beat: Beat, point: Pulse) needs { Observer } {
+    if beat is .Signal { signal: .Stream { flow } } { Observer.mark(point, flow_bytes(flow)) }
+}
+
+fn flow_bytes(flow: magi.core.Flow) -> u64 {
+    match flow {
+        .Text { delta } | .Thought { delta } => delta.len()
+        .Restart => 0
+    }
 }
 
 pub fn observe_beat(beat: Beat) needs { Observer } {

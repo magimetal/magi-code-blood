@@ -15,7 +15,9 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
     magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
         // The window may have closed already.
         magi.app.observe_beat(beat)
+        magi.app.observe_stream(beat, .Forward)
         let _ = inbox.send(beat.clone())
+        magi.app.observe_stream(beat, .Posted)
         let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0)
     })
 }
@@ -27,7 +29,9 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         d.height = info.h
         r.invalidate(ui.app.MAIN)
     }
+    magi.app.Observer.mark(.Layout, d.stage.scene.state.live_text.len() + d.stage.scene.state.live_thought.len())
     arrange(mut d)
+    magi.app.Observer.mark(.Laid, d.stage.scene.book.rows.len())
     let _ = r.with_window(ui.app.MAIN, { mut w => upload_blood(mut d, mut w) })
     let host = r.window_handle(ui.app.MAIN)
     if d.displayed != d.stage.review_id() && r.is_open(ui.app.MAIN) {
@@ -47,6 +51,12 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
             if v.width() != s.width || v.height() != s.height { let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) }
             magi.app.Observer.mark(.BeginDraw, 0)
             draw(s, mut v)
+            if s.stage.scene.picking == .Nothing && !s.stage.reviewing() {
+                let first = (s.prompt.row + 1).saturating_sub(shown_prompt_rows(s))
+                let last = std.num.min(first + shown_prompt_rows(s), s.prompt.rows.len())
+                magi.app.Observer.painted(s.stage.scene.book.rows[s.from..s.to], s.prompt.rows[first..last])
+            }
+            if s.stage.review_id() != 0 { magi.app.Observer.mark(.ReviewDraw, s.stage.review_id()) }
             magi.app.Observer.mark(.Draw, s.stage.wraps())
         },
         { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) },
@@ -109,6 +119,7 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
         let pumper = fork { run_pump(signals, inbox, host) }
         loop {
             while (inbox.try_recv()) is .Ok(beat) {
+                magi.app.observe_stream(beat, .Receive)
                 desk.stage.hear(beat)
                 if beat is .Tick { desk.blood.step(magi.app.TICK_MS, desk.stage.scene.pool.pace()) }
                 r.invalidate(ui.app.MAIN)
