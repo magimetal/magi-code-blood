@@ -107,8 +107,35 @@ priv fn load_tokens(c: Client) -> Tokens needs { std.sys.Fs } fails { Failure } 
 
 /// Snapshot only. A refresh in progress and an interrupted refresh both
 /// have no usable credentials until a writer publishes a replacement.
-@derive(Copy)
-pub enum SignIn { Ready, Pending, Missing, Unavailable }
+@derive(Copy, Eq)
+pub enum SignIn { Ready, Refreshing, Pending, Missing, Unavailable }
+
+/// One nonblocking observation for displays and monitors. Refreshing is
+/// evidence of a busy writer, not permission to start a request or effect.
+pub struct Observation { pub state: SignIn, pub identity: Option<Identity> = .None }
+
+priv fn observe_store(c: Client) -> Observation needs { std.sys.Fs } fails { Failure } {
+    match read_store(c)? {
+        .Ready { tokens } => .{ state: .Ready, identity: .Some(identity_of(tokens)) }
+        .Pending { original } => {
+            let lock = open_lock(c)?
+            defer std.sys.Fs.close_quiet(move lock)
+            if !try_lock(lock)? { return .{ state: .Refreshing, identity: .Some(original) } }
+            // The writer may have finished between the read and lock.
+            match read_store(c)? {
+                .Ready { tokens } => .{ state: .Ready, identity: .Some(identity_of(tokens)) }
+                .Pending { original: current } => .{ state: .Pending, identity: .Some(current) }
+            }
+        }
+    }
+}
+
+pub fn Client.observe(c: Client) -> Observation needs { std.sys.Fs } {
+    observe_store(c) catch {
+        Failure.SignedOut => .{ state: .Missing }
+        _ => .{ state: .Unavailable }
+    }
+}
 
 pub fn Client.sign_in_state(c: Client) -> SignIn needs { std.sys.Fs } {
     match (try read_store(c)) {

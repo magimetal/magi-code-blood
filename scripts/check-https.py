@@ -2278,6 +2278,106 @@ class HTTPS(unittest.TestCase):
         self.assertFalse((self.root/'effects').exists())
         self.assertTrue('Invalid or incomplete' in str(self.case.events()))
 
+    def bounded_result(self, actor, start, command, expected, bound=1.9):
+        actor.stdin.write(command+'\n')
+        actor.stdin.flush()
+        left = max(0, start + bound - time.monotonic())
+        self.assertTrue(select.select([actor.stdout], [], [], left)[0], 'no result while refresh held')
+        result = actor.stdout.readline().strip()
+        elapsed = time.monotonic() - start
+        self.clean(result)
+        self.assertTrue(result.startswith(expected), 'incorrect interruption reason')
+        self.assertLess(elapsed, bound)
+        if expected.startswith('Budget'):
+            self.assertGreaterEqual(elapsed, .95)
+        self.assertFalse(self.release.is_set())
+
+    def test_deadline_held_401_refresh(self):
+        self.speed_setup()
+        self.serve([(401, ECHO), (200, 'stall'), (200, TOKEN), (200, FINAL)])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'set session 0 1000', 'ok')
+        start = time.monotonic()
+        check(a, 'begin', 'sent')
+        self.case.until(lambda: self.paths() == ['/reply', '/token'])
+        self.assertLess(time.monotonic()-start, .7)
+        self.assert_fenced()
+        self.bounded_result(a, start, 'wait', 'Budget: Turn ms')
+        self.assertTrue(self.disconnected.wait(1))
+        self.assert_fenced()
+        self.assertEqual(self.paths(), ['/reply', '/token'])
+        journal, = (self.root/'state/sessions').glob('*.jsonl')
+        self.assertFalse(any(tag in journal.read_bytes() for tag in (b'Used', b'Called', b'ToolStep')))
+        self.assertFalse((self.root/'effects').exists())
+        self.web('models', 'sign in again')
+        self.web('paste')
+        check(a, 'new', 'ok')
+        check(a, 'send', 'done')
+        self.assertEqual(self.paths(), ['/reply', '/token', '/token', '/reply'])
+
+    def held_review_writer(self, action):
+        self.speed_setup()
+        read = action == 'remember'
+        (self.root/'tiny').write_text('local')
+        script = "return read('tiny')" if read else "write('never','x')"
+        call = fixture['stream'](fixture['call']('review', script), fixture['completed']())
+        self.serve([(200, call), (200, ('pause', TOKEN)), (200, MODELS)])
+        a, check = self.case.actor(), self.case.check_actor
+        if read:
+            check(a, 'set session askread', 'ok')
+        if action in ('turn', 'approval', 'remember'):
+            check(a, 'set session '+('0' if action == 'turn' else '7')+' 1000', 'ok')
+        second = self.case.actor() if action == 'revoke' else None
+        start = time.monotonic()
+        check(a, 'send', 'review read' if read else 'review write')
+        self.expire()
+        self.ready.clear()
+        with self.child('web-models') as writer:
+            try:
+                self.assertTrue(self.ready.wait(.6))
+                self.assert_fenced()
+                self.assertLess(time.monotonic()-start, .7)
+                if second:
+                    check(second, 'set workspace readonly', 'ok')
+                if action == 'shutdown':
+                    a.stdin.close()
+                    self.assertEqual(a.wait(timeout=1.5), 0)
+                else:
+                    expected = {'turn': 'Budget: Turn ms', 'revoke': 'cancelled', 'stop': 'cancelled',
+                                'switch': 'ok'}.get(action, 'Budget: Approval ms')
+                    command = {'stop': 'stop', 'remember': 'remember', 'switch': 'new'}.get(action, 'wait')
+                    self.bounded_result(a, start, command, expected)
+                    check(a, 'grant-count', 'grants 0')
+                self.assertFalse((self.root/'never').exists())
+                self.assert_fenced()
+                self.assertIsNone(writer.poll())
+            finally:
+                self.release.set()
+            self.assertTrue('success' in self.finish(writer))
+        self.assertFalse((self.root/'never').exists())
+        self.assertEqual(self.paths(), ['/reply', '/token', '/models'])
+
+    def test_account_writer_shutdown(self):
+        self.held_review_writer('shutdown')
+
+    def test_account_writer_switch(self):
+        self.held_review_writer('switch')
+
+    def test_deadline_writer_approval(self):
+        self.held_review_writer('approval')
+
+    def test_deadline_writer_turn(self):
+        self.held_review_writer('turn')
+
+    def test_deadline_writer_remember(self):
+        self.held_review_writer('remember')
+
+    def test_account_writer_revoke(self):
+        self.held_review_writer('revoke')
+
+    def test_account_writer_stop(self):
+        self.held_review_writer('stop')
+
     def test_deadline(self):
         self.serve([(200, 'stall'), (200, FINAL)])
         a = self.case.actor()

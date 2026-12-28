@@ -765,11 +765,14 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 let left = magi.core.wait_slice(deadline, std.sys.Clock.now(), 200_000_000)
                 if finished.token().wait_timeout(left) { break }
                 if magi.core.due(deadline, std.sys.Clock.now()) { cancel.cancel(); break }
-                if cancel.is_cancelled() || !check_login(e.gate, setup.client, choice.owner, finished.token()) { break }
+                if cancel.is_cancelled() { break }
+                let state = login_state(setup.client, choice.owner)
+                if !(state is .Ready || state is .Refreshing) {
+                    let _ = interrupt(e.gate, .AccountChanged)
+                    break
+                }
                 if !authority_current(setup, cwd, settings, controls) {
-                    e.gate.with_mutex { mut g =>
-                        if !g.source.is_cancelled() { g.interrupted = .Invalidated; g.source.cancel() }
-                    }
+                    let _ = interrupt(e.gate, .Invalidated)
                     break
                 }
             }
@@ -779,7 +782,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {
             magi.core.Journal.File(path)
-            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner)
+            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
             Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings, controls), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
         } {
