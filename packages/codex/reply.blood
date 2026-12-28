@@ -439,8 +439,8 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
         match (try take_event(mut answer, event.data, { (u: Update) -> () => on(u) })) {
             .Err(.Stream { kind: .PartialCall }) => partial_call = true
             .Err(.Provider { source, kind, delay, .. }) => {
-                let body: Advice = if delay is .Some(seconds) { .Wait { seconds } } else { .Absent }
-                fail provider_fault(source, kind, combine(body, http_advice(stream.headers())))
+                let streamed: Advice = if delay is .Some(seconds) { .Wait { seconds } } else { .Absent }
+                fail provider_fault(source, kind, combine(streamed, http_advice(stream.headers())))
             }
             .Err(e) => fail e
             .Ok(true) => {
