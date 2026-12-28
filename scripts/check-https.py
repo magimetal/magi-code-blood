@@ -1773,6 +1773,25 @@ class HTTPS(unittest.TestCase):
             check(actor, 'inspect-current', 'cuts 8')
         self.assertEqual(self.paths(), [])
 
+    def test_library_picker_version_after_storage_retry(self):
+        self.speed_setup()
+        self.serve([])
+        path = self.history(8)
+        actor, check = self.reopen(), self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        # Fail checkpoint append while holding the writer lease, then restore
+        # the very same file. /save must refresh its nonempty cached version.
+        parked = path.with_suffix('.parked')
+        path.rename(parked)
+        path.mkdir()
+        check(actor, 'apply', 'unsaved')
+        path.rmdir()
+        parked.rename(path)
+        check(actor, 'save-journal', 'saved')
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        check(actor, 'inspect-current', 'cuts 8')
+        self.assertEqual(self.paths(), [])
+
     def test_library_local_leases_deletion(self):
         self.speed_setup()
         self.serve([])
