@@ -153,7 +153,7 @@ class Capture(http.server.BaseHTTPRequestHandler):
         require(request == route, 'route/order')
         if callable(data):
             data = data(body)
-        if isinstance(data, Burst):
+        if isinstance(data, (Burst, AttemptReplay)):
             data.send(self)
             return
         if data in ('stop', 'pressure'):
@@ -299,6 +299,7 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                     return False
                 proc.returncode = os.waitstatus_to_exitcode(status)
                 server.peak_bytes = usage.ru_maxrss
+                server.process_cpu_ms = round(1000*(usage.ru_utime+usage.ru_stime), 3)
                 return True
 
             def wait(phase, test, send=b'', timeout=8):
@@ -391,7 +392,7 @@ TOKEN = ('POST', '/token')
 REPLY = ('POST', '/reply')
 
 
-PULSE = re.compile(rb'@m:(\w+):(\d+):(\d+);\r?\n')
+PULSE = re.compile(rb'@m:(?:(?:Tool)?Phase\.)?(\w+):(\d+):(\d+);\r?\n')
 
 
 def snapshot(mode, phase, buf):
@@ -627,6 +628,46 @@ def idle_login(root, server, trap, mode, speed, abandoned=False):
     print(mode, 'idle login', speed, 'stranded' if abandoned else 'ready', 'captures 0', flush=True)
 
 
+class AttemptReplay:
+    """The failed and accepted answers must each reach a distinct frame."""
+    def __init__(self):
+        self.seen = [threading.Event(), threading.Event()]
+        self.shown = [None, None]
+        self.received = []
+        self.sent = []
+        self.observer = bytearray()
+        self.screen = bytearray()
+
+    def send(self, handler):
+        i = len(self.received)
+        self.received.append(time.monotonic())
+        marker = ('A14lost', 'A14first')[i]
+        delta = F['stream'](dict(type='response.output_text.delta', delta=marker)).encode()
+        tail = F['FINAL'].replace('final', marker).encode() if i else b''
+        handler.send_response(200)
+        handler.send_header('Content-Type', 'text/event-stream')
+        handler.send_header('Content-Length', str(len(delta)+len(tail)))
+        handler.end_headers()
+        time.sleep(.03)
+        self.sent.append(time.monotonic())
+        handler.wfile.write(delta)
+        require(self.seen[i].wait(3), 'missing attempt frame')
+        if tail:
+            handler.wfile.write(tail)
+
+    def capture(self, screen, data):
+        now = time.monotonic()
+        dest = self.screen if screen else self.observer
+        dest.extend(data)
+        require(len(dest) <= 2**20, 'attempt trace limit')
+        for i, marker in enumerate((b'A14lost', b'A14first')):
+            if self.shown[i] is not None:
+                continue
+            if marker in self.screen or any(int(n) & (16, 1)[i] for n in re.findall(rb'@paint:(\d+);', self.observer)):
+                self.shown[i] = now
+                self.seen[i].set()
+
+
 class Burst:
     """Same 16 blocks, either one or 64 events per block. No split code points."""
     def __init__(self, count):
@@ -717,6 +758,9 @@ def stream_stats(observer, count, size, slow, attempts=1):
 
 def stream_trial(root, server, trap, mode, turns, count, slow, repeat):
     (root/'trace').touch()
+    quiet = getattr(server, 'quiet', False)
+    if quiet:
+        (root/'quiet').touch()
     if slow:
         (root/'slow').touch()
     directory = root/'state/sessions'
@@ -806,7 +850,7 @@ def stream_trial(root, server, trap, mode, turns, count, slow, repeat):
              'final' in times)
         after, end_rss = resources(proc.pid)
         require(edit < times.get('edit', 0) < burst.end, 'late input')
-        require(b'cursor:3 ' in buf and 'count' in times and 'draw' in times, 'lost edit or startup')
+        require(b'cursor:3 ' in buf and 'count' in times and (quiet or 'draw' in times), 'lost edit or startup')
         for name, at in [('answer', burst.first), ('edit', edit), ('final', submit)]:
             require(times.get(name, 0) > at, 'missing or stale '+name)
             times[name] = (times[name]-at)*1000
@@ -833,7 +877,12 @@ def stream_trial(root, server, trap, mode, turns, count, slow, repeat):
                     sum('Used' in e for e in events) == turn+1, 'repeated output')
             warm.append([round((time.monotonic()-started)*1000, 2), resources(proc.pid)[1]])
     require(not server.failed and not server.replies and server.connections == 4+len(warm), 'stream routes')
-    trace = stream_stats(observer, count, len(burst.answer.encode()), slow, 1+len(warm))
+    if quiet:
+        require(b'@m:' not in observer and b'@edge:' not in observer, 'instrumented control')
+        (root/'quiet').unlink()
+        trace = None
+    else:
+        trace = stream_stats(observer, count, len(burst.answer.encode()), slow, 1+len(warm))
     shutil.rmtree(directory)
     if (root/'previous').exists():
         (root/'previous').rename(directory)
@@ -842,7 +891,8 @@ def stream_trial(root, server, trap, mode, turns, count, slow, repeat):
         (root/'slow').unlink()
     print(json.dumps(dict(mode=mode, scenario='stream', turns=turns, events=count, wire=burst.size, trace=trace,
               output=len(burst.answer.encode()), request=len(server.seen[2][1]), rss=[rss, end_rss],
-              peak_bytes=server.peak_bytes, warm=warm,
+              peak_bytes=server.peak_bytes, warm=warm, stderr_bytes=len(observer),
+              process_cpu_ms=server.process_cpu_ms,
               cpu_ms=round((after-cpu)*1000), dispatch_ms=round(1000*(burst.received-submit), 2),
               ms={k: round(v, 3) for k,v in times.items()})), flush=True)
 
@@ -856,15 +906,112 @@ def footprint(pid):
     return [resources(pid)[1], fds, len(children.stdout.split())]
 
 
-def daily(mode, wait, buf, proc, source, server, previous):
+def attempt_stats(points):
+    # One worker. Only the fourth logical request retries. Reject truncated,
+    # crossed and additional attempts, including a second accepted response.
+    http = 'Serialize Serialized Attempt Prepared Dial TlsStart Handshake Written Data Text Failed Accepted Backoff Resumed'.split()
+    rows = [(tag, n, at) for tag,n,at in points if tag in http]
+    require(all(a[2] <= b[2] for a,b in zip(rows,rows[1:])), 'attempt clock')
+    require([tag for tag,_,_ in rows[:2]] == ['Serialize','Serialized'], 'missing request')
+    result = []
+    def take(tag, ordinal=0):
+        require(rows and rows[0][:2] == (tag, ordinal), 'expected '+tag+' '+str(ordinal))
+        return rows.pop(0)[2]
+    for request in range(1,7):
+        start = take('Serialize')
+        serialized = take('Serialized')
+        for number in range(1, 3 if request == 4 else 2):
+            begin = take('Attempt', number)
+            prepared = take('Prepared', number)
+            dial = take('Dial')
+            tls = take('TlsStart')
+            connected = take('Handshake')
+            sent = take('Written')
+            while rows and rows[0][0] == 'Written':
+                sent = take('Written')
+            first = take('Data')
+            text = None
+            while rows and rows[0][0] in ('Data', 'Text'):
+                if rows[0][0] == 'Text':
+                    require(request == 4 and text is None, 'crossed text')
+                    text = take('Text', number)
+                else:
+                    take('Data')
+            failed = request == 4 and number == 1
+            end = take('Failed' if failed else 'Accepted', number)
+            row = dict(request=request, attempt=number, prepare=prepared-begin, preflight=dial-prepared,
+                       tcp=tls-dial, tls=connected-tls, write=sent-connected, first=first-sent,
+                       response=end-first, total=end-begin)
+            if number == 1:
+                row.update(serialize=serialized-start, credentials=begin-serialized)
+            else:
+                row.update(resubmit=begin-resumed)
+            if request == 4:
+                require(text and first <= text <= end, 'missing useful text')
+                hops = [text]
+                for tag in ('Decode', 'Forward', 'Receive'):
+                    at, = [t for name,n,t in points if name == tag and n == 6+number]
+                    hops.append(at)
+                require(hops == sorted(hops) and hops[1] <= end, 'attempt delivery order')
+                row.update(text=text-first, model=hops[1]-text, pump=hops[2]-hops[1], ui=hops[3]-hops[2])
+            if failed:
+                wait = take('Backoff', number)
+                resumed = take('Resumed', number)
+                row.update(backoff=resumed-wait)
+            result.append({k: v if k in ('request','attempt') else round(v/1e6, 5) for k,v in row.items()})
+    require(not rows, 'extra attempts')
+    return result
+
+
+def phase_stats(mode, replay):
+    points = [(tag.decode(),int(n),int(t)) for tag,n,t in PULSE.findall(replay.observer)]
+    # Refresh and discovery precede the first queued command.
+    first = next(i for i,v in enumerate(points) if v[0]=='Queued')
+    points = points[max(i for i in range(first) if points[i][0]=='Enter'):]
+    def stamps(tag):
+        return [t for name,_,t in points if tag == name]
+    def pairs(a, b, count):
+        series = [(name,n,t) for name,n,t in points if name in (a,b)]
+        require([v[0] for v in series] == [a,b]*count, 'missing or crossed '+a)
+        require(all(n == m and x <= y for (_,n,x),(_,m,y) in zip(series[::2],series[1::2])), 'bad '+a)
+        return [round((y-x)/1e6, 5) for x,y in zip(stamps(a),stamps(b))]
+    attempts = attempt_stats(points)
+    metrics = {a:pairs(a,b,n) for a,b,n in [('Enter','Queued',3), ('Rules','ReadyRules',3),
+               ('Plan','Planned',6), ('Project','Projected',6), ('Review','Approved',4),
+               ('Execute','Executed',7), ('Replace','Committed',1), ('ShellSpawn','ShellSpawned',3),
+               ('Spawn','Spawned',4), ('Append','Saved', replay.lines)]}
+    require(len(stamps('Host')) == 7 and len(stamps('Finished')) == 3 and
+            len(stamps('ScriptEnd')) == 4 and len(stamps('Admit')) == 3, 'tool or command count')
+    metrics['bootstrap'] = [round((stamps('Host')[i]-s)/1e6, 5) for i,s in zip((0,4,5,6),stamps('Spawned'))]
+    metrics['queue_to_admit'] = [round((b-a)/1e6, 5) for a,b in zip(stamps('Enter'),stamps('Admit'))]
+    returns = [t for name,n,t in points if name=='Saved' and n==1]
+    require(len(returns)==len(stamps('Result'))==4, 'missing results')
+    metrics['saved_to_ui'] = [round((b-a)/1e6,5) for a,b in zip(returns,stamps('Result'))]
+    require(min(metrics['saved_to_ui']) >= 0, 'result before journal')
+    metrics['script_to_saved'] = [round((b-a)/1e6,5) for a,b in zip(stamps('ScriptEnd'),returns)]
+    for i in range(2):
+        require(replay.received[i] < replay.sent[i] < replay.shown[i], 'stale paint')
+        attempts[i+3].update(hold=round((replay.sent[i]-replay.received[i])*1000,3),
+                             visible=round((replay.shown[i]-replay.sent[i])*1000,3))
+    print(json.dumps(dict(mode=mode, scenario='phases', ms=metrics, attempts_ms=attempts,
+                          observer_bytes=len(replay.observer))))
+
+
+def daily(mode, wait, buf, proc, source, server, previous, replay):
     wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
     samples = [footprint(proc.pid)]
     elapsed = []
     painted = {}
     delays = []
+    decisions = []
+    previous_step = None
     def step(name, keys, seen):
+        nonlocal previous_step
         start = time.monotonic()
+        if keys == approve:
+            decisions.append(round((start-previous_step)*1000, 3))
         wait(name, seen, keys)
+        previous_step = time.monotonic()
         elapsed.append(round((time.monotonic()-start)*1000, 2))
         if len(painted) > len(delays):
             delays.append(round((time.monotonic()-painted[len(painted)])*1000, 2))
@@ -881,18 +1028,19 @@ def daily(mode, wait, buf, proc, source, server, previous):
     require(source.read_text() == 'old', 'unapproved edit')
     step('test', approve, review(3))
     require(source.read_text() == 'new', 'wrong replacement')
-    step('test saved', approve, lambda: len(server.seen) == 6 and b'running:false counted:true' in buf)
+    extra = int(bool(replay))
+    step('test saved', approve, lambda: len(server.seen) == 6+extra and b'running:false counted:true' in buf)
     result = call_output(server.seen[3][1], 'mixed')
     require('bad-check' in result and result.count('old') == 3 and 'passed-check' in
             call_output(server.seen[5][1], 'test'), 'tool output')
     samples.append(footprint(proc.pid))
     ready = source.parent/'shell-pid'
     step('long shell', b'hold\r', review(4))
-    step('child ready', approve, lambda: ready.exists() and ready.stat().st_size)
+    step('child ready', approve, lambda: ready.exists() and ready.stat().st_size and b'review:0 ' in buf)
     shell = int(ready.read_text())
     samples.append(footprint(proc.pid))
     step('queued', b'after\r', lambda: b'waiting:1 running:true' in buf)
-    step('stop to next request', b'\x03', lambda: len(server.seen) == 8)
+    step('stop to next request', b'\x03', lambda: len(server.seen) == 8+extra)
     step('next edit', b'x', lambda: b'cursor:1 ' in buf and b'running:false counted:true' in buf)
     samples.append(footprint(proc.pid))
     require(samples[2][2] and not samples[-1][2] and not (source.parent/'late').exists(), 'child cleanup')
@@ -913,7 +1061,14 @@ def daily(mode, wait, buf, proc, source, server, previous):
             [e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e] ==
             ['Failed']+['Completed']*5+['Cancelled'], 'mixed outcomes')
     require(b'after' in server.seen[-1][1] and source.read_text() == 'new', 'healthy follow-up')
-    print(json.dumps(dict(mode=mode, scenario='daily', steps_ms=elapsed, fence_ms=delays, samples=samples)))
+    if replay:
+        replay.lines = len(events)
+        require(replay.shown[0] < replay.received[1], 'overlapping attempt frames')
+        require(len(set(body for _, body in server.seen[2:])) == 6 and server.seen[5] == server.seen[6] and all(b'A14lost' not in body for _,body in server.seen), 'retry drift')
+        require([e['Used']['output'] for e in events if 'Used' in e] == [3,3,3,2,3,2] and
+                [e['Said']['text'] for e in events if 'Said' in e and e['Said']['role']=='Assistant'] ==
+                ['A14first', 'final'], 'attempt accounting')
+    print(json.dumps(dict(mode=mode, scenario='daily', steps_ms=elapsed, fence_ms=delays, decision_ms=decisions, samples=samples)))
 
 
 def journey(root, server, trap, mode, case, duration=0):
@@ -965,7 +1120,8 @@ def journey(root, server, trap, mode, case, duration=0):
     source.write_text(prefix+'old')
     # Extra inspection decision is a test override, not Supervised's default.
     rules = {} if case in ('defaults', 'trust', 'session') else dict(permissions=[dict(key='Read', value='Ask')])
-    if case == 'daily':
+    replay = AttemptReplay() if case == 'phases' else None
+    if case in ('daily', 'phases'):
         rules = {}
         def tool(name, code):
             return REPLY, F['stream'](F['call'](name, code), F['completed']())
@@ -975,6 +1131,10 @@ def journey(root, server, trap, mode, case, duration=0):
                     tool('test', "return bash('grep -qx new src && printf passed-check')"),
                     (REPLY, F['FINAL']), tool('long', "return bash('echo $$ > shell-pid; sleep 8; touch late')"),
                     (REPLY, F['FINAL'])]
+        if replay:
+            (root/'trace').touch()
+            (root/'phases').touch()
+            replies[5:6] = [(REPLY, replay)]*2
     if case == 'selective':
         rules = dict(context=[dict(key='Mode', value=2), dict(key='Ceiling', value=7000)])
         replies += [(REPLY, HTTPS['dependent']), (REPLY, F['FINAL']), (REPLY, F['FINAL'])]
@@ -1071,7 +1231,7 @@ def journey(root, server, trap, mode, case, duration=0):
                   'TurnStarted', call, result, call, dict(Returned=dict(id='repeat', output='two', ok=True))]
         original = ''.join(json.dumps(e)+'\n' for e in events).encode()
         parent.write_bytes(original)
-    with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
+    with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None) as (wait, buf, proc, slave):
         if case == 'selective':
             def step(data, marker):
                 wait('selective '+marker.decode(), lambda: marker in buf, data)
@@ -1305,8 +1465,8 @@ def journey(root, server, trap, mode, case, duration=0):
             saved = json.loads(settings.read_text())
             require((saved['model'], saved['effort'], saved['speed']) == ('both', 'high', 'Standard'), 'speed persistence')
             print(mode, case, 'verified', flush=True)
-        elif case == 'daily':
-            daily(mode, wait, buf, proc, source, server, previous)
+        elif case in ('daily', 'phases'):
+            daily(mode, wait, buf, proc, source, server, previous, replay)
         elif case == 'unicode':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             draft = b''
@@ -1714,6 +1874,10 @@ def journey(root, server, trap, mode, case, duration=0):
             require(server.seen[-1][1].count(b'healthy') == 1, 'wrong next request')
         if case != 'pressure-exit':
             time.sleep(.2)
+    if replay:
+        (root/'trace').unlink()
+        (root/'phases').unlink()
+        phase_stats(mode, replay)
     if case == 'pressure-exit':
         (root/'trace').unlink()
         (root/'slow').unlink()
@@ -1788,7 +1952,7 @@ GROUPS = (
     (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other')),
     (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)), (BOTH, ('switch',)),
     (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
-    (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('pressure-exit',)), (BOTH, ('daily',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
+    (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('pressure-exit',)), (BOTH, ('daily',)), (BOTH, ('phases',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
     (BOTH, ('relaunch',)), (BOTH, ('idle-login', 'idle-fast', 'idle-abandoned')),
 )
 
@@ -1862,7 +2026,7 @@ def dispatch(root, server, trap, options):
                     journey(root, server, trap, mode, case)
 
 
-def main(argv=None, trials=None):
+def main(argv=None, trials=None, observer_pair=False):
     options = parse_args(argv)
     binary = trials[0][2] if trials else Path('dist/interactive').resolve(strict=True)
     python = developer_python()
@@ -1909,6 +2073,7 @@ def main(argv=None, trials=None):
                     (root/'interactive').unlink()
                     shutil.copy2(path, root/'interactive')
                     identify(root)
+                    server.quiet = observer_pair and side == 0
                     dispatch(root, server, trap, options)
 
             finally:

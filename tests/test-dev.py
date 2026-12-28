@@ -65,6 +65,28 @@ class Feedback(unittest.TestCase):
         self.assertFalse(ready('terminal', state+watch+frame[:-1]))
         self.assertTrue(ready('terminal', state+watch+frame))
 
+    def test_attempt_identity(self):
+        points = []
+        def emit(tags, n=0):
+            for tag in tags.split():
+                points.append((tag,n,len(points)))
+        for request in range(1,7):
+            emit('Serialize Serialized')
+            for attempt in range(1, 3 if request == 4 else 2):
+                emit('Attempt Prepared', attempt)
+                emit('Dial TlsStart Handshake Written Data')
+                if request == 4:
+                    emit('Text', attempt)
+                    emit('Decode Forward Receive', 6+attempt)
+                emit('Failed Backoff Resumed' if (request,attempt)==(4,1) else 'Accepted', attempt)
+        stats = ui['attempt_stats']
+        self.assertEqual(len(stats(points)), 7)
+        for tag in ('Attempt','Text','Handshake','Forward','Resumed','Accepted'):
+            i = next(i for i,v in enumerate(points) if v[0]==tag)
+            for wrong in ([], [points[i]]*2, [(tag,42,i)]):
+                with self.subTest(tag=tag), self.assertRaises((RuntimeError, ValueError)):
+                    stats(points[:i]+wrong+points[i+1:])
+
     def test_stream_accounting(self):
         check = ui['stream_stats']
         sample = (b'@m:Admit:0:1;\n@m:Plan:0:2;\n@m:Planned:0:3;\n'
@@ -87,7 +109,7 @@ class Feedback(unittest.TestCase):
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
             cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '
-                      'isolated queue selection selective switch recovery review stale authority stream pressure pressure-exit daily stop-review run redirect logout relaunch')
+                      'isolated queue selection selective switch recovery review stale authority stream pressure pressure-exit daily phases stop-review run redirect logout relaunch')
             expected.extend(('journey', mode, case) for case in cases.split())
             expected.extend([('login', mode, 'Standard', False), ('login', mode, 'Fast', False),
                              ('login', mode, 'Standard', True)])

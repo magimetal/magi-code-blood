@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import select
 from pathlib import Path
 from statistics import median
 import sys
@@ -13,7 +14,7 @@ watchdog = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watchdog)
 
 
-def run(workload, phases=None):
+def run(workload, phases=None, offset=None):
     case = watchdog.Integrity()
     case.setUp()
     try:
@@ -21,7 +22,7 @@ def run(workload, phases=None):
         (root/'tiny').write_text('ok')
         review = workload.startswith(('stop', 'revoke'))
         if workload == 'many' or workload.endswith('-many'):
-            seed = case.actor()
+            seed = case.actor(program=watchdog.EXE)
             case.check_actor(seed, 'set workspace readonly', 'ok readonly')
             case.check_actor(seed, 'set workspace 4 50', 'ok readonly 50')
             seed.stdin.close()
@@ -37,18 +38,34 @@ def run(workload, phases=None):
         case.serve([(200, watchdog.stream(watchdog.call('measure', code), watchdog.completed())),
                     (200, watchdog.FINAL)])
         file = case.session('A')
-        proc = case.actor()
+        if offset is not None:
+            case.env['FIXTURE_PHASE'] = 'review-clock'
+        proc = case.actor(program=watchdog.EXE)
+        case.env.pop('FIXTURE_PHASE', None)
         check = case.check_actor
         check(proc, 'open A', 'ok')
         if workload.startswith('revoke'):
-            second = case.actor()
+            second = case.actor(program=watchdog.EXE)
         if not review:
             check(proc, 'set session workspace', 'ok')
             check(proc, 'set session 2 500', 'ok')
         start = time.monotonic()
         if review:
             check(proc, 'send', 'review write')
-            time.sleep(2)  # measurement window after readiness; not a race barrier
+            if offset is None:
+                time.sleep(2)  # measurement window after readiness; not a race barrier
+            else:
+                # Anchor to the first successful authority check, not process start.
+                start = time.monotonic()
+                markers = b''
+                while markers.count(b'\n') < 2:
+                    case.assertLess(time.monotonic()-start, 3)
+                    case.assertTrue(select.select([proc.stderr], [], [], 3)[0])
+                    data = os.read(proc.stderr.fileno(), 4096)
+                    case.assertTrue(data)
+                    markers += data
+                case.assertTrue(markers.startswith(b'poll ') and b'\nchecked ' in markers)
+                time.sleep(offset/1000)
             start = time.monotonic()
             if workload.startswith('revoke'):
                 check(second, 'set global readonly', 'ok readonly')
@@ -70,6 +87,14 @@ def run(workload, phases=None):
             time.sleep(.01)
         proc.returncode = os.waitstatus_to_exitcode(status)
         case.assertEqual(proc.returncode, 0)
+        if offset is not None:
+            result = (markers.decode()+proc.stderr.read()).splitlines()[2:]
+            case.assertTrue(result and result[-1].startswith('invalid '))
+            case.assertTrue(result[-2].startswith('poll '))
+            phases['later_checks'] = len(result)//2-1
+            phases['invalid_check_ms'] = round((int(result[-1].split()[1])-int(result[-2].split()[1]))/1e6, 3)
+        if review:
+            case.assertFalse((root/'never').exists())
         rows = [e['ToolOutcome'] for e in case.events(file) if 'ToolOutcome' in e]
         case.assertEqual(len(rows), 1 if review else count)
         for r in rows:
@@ -83,6 +108,15 @@ def run(workload, phases=None):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--offsets']:
+        watchdog.EXE = Path(sys.argv[2]).resolve()
+        for i in range(3):
+            for name in ('revoke', 'revoke-many'):
+                for delay in (0, 10, 20, 30):
+                    row = dict(trial=i, workload=name, after_check_ms=delay)
+                    row['elapsed_ms'] = round(run(name, row, delay)[0], 2)
+                    print(json.dumps(row), flush=True)
+        sys.exit(0)
     if sys.argv[1:2] == ['--paired']:
         baseline, candidate = sys.argv[2:]
         for i in range(4):

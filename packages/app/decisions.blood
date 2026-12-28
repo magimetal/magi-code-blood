@@ -65,6 +65,7 @@ priv fn host_check(gate: std.sync.Shared<std.sync.Mutex<Gate>>, setup: Setup, cw
 }
 
 priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str, owner: Option<codex.Identity>, deadline: Option<u64>): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn phase(point: magi.tools.ToolPhase) { Observer.mark(.Tool { point }, 0) }
     fn compared() { Observer.mark(.Diff, 0) }
     fn interruption() -> Option<magi.core.Status> {
         // Recheck the gate after the filesystem read. A local revoke or switch
@@ -89,12 +90,17 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         defer { gate.with_mutex { mut g => g.awaiting = 0; g.answer = .None } }
         let shown = proposal.clone()
         shown.id = id
+        Observer.mark(.Review, id)
         if out.send(.Review { proposal: move shown }).is_err() { cancel.cancel(); return .Interrupted { status: .Disconnected } }
         defer { let _ = out.send(.Dismiss { id }) }
         loop {
             if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             Observer.mark(.Poll, 0)
-            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) { return .Interrupted { status } }
+            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) {
+                if status == .Invalidated { Observer.mark(.Invalid, id) }
+                return .Interrupted { status }
+            }
+            Observer.mark(.Checked, id)
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
                 if choice == .Remember && !grantable { return .Deny }

@@ -1,6 +1,10 @@
 namespace magi.tools
 
+@derive(Copy, Show)
+pub enum ToolPhase { Spawn, Spawned, Host, Execute, Executed, Replace, Committed, ShellSpawn, ShellSpawned, ScriptEnd }
+
 pub shareable service Approval {
+    fn phase(point: ToolPhase);
     fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken, mut committed: Option<u64>) -> magi.core.Decision;
     fn compared();
     fn interruption() -> Option<magi.core.Status>;
@@ -105,12 +109,12 @@ priv fn recovery_directory(t: Target, root: std.sys.FileId, data: std.sys.FileId
     std.os.DirFd.from_raw(std.os.into_raw(move parent))
 }
 
-priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken, inspected: Option<Inspection>, mut restored: bool) -> (codemode.Reply, magi.core.Status)
+priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken, inspected: Option<Inspection>, mut restored: bool, mark: |ToolPhase| -> () from { mark }) -> (codemode.Reply, magi.core.Status)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
         let start = std.sys.Clock.now()
         defer { m.finish_shell(start, std.sys.Clock.now()) }
-        let ran = run_bash(cwd, r.path, timeout, cancel, m.shell_until(start))?
+        let ran = observed_bash(cwd, r.path, timeout, cancel, m.shell_until(start), { point => mark(point) })?
         let status: magi.core.Status = if ran.timed_out { .TimedOut } else if ran.code != 0 { .Failed } else { .Completed }
         return (codemode.Reply.value(std.json.encode(ran)), status)
     }
@@ -156,7 +160,9 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
         if m.expired(std.sys.Clock.now()) { return (codemode.Reply.error("Timed out"), .TimedOut) }
         return stale_target()
     }
+    mark(.Replace)
     let status = replace_contents(move fd, original.view_of(), next.body, t.file.is_some())
+    if status == .Completed { mark(.Committed) }
     retain = status == .Unknown
     restored = status == .Failed
     let reply = match status {
@@ -251,11 +257,13 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         else if m.expired(std.sys.Clock.now()) { status = .TimedOut }
         else {
             let start = std.sys.Clock.now()
-            let pair = try { perform(r, cwd, mut m, cancel, inspected, mut restored)? } catch {
+            Approval.phase(.Execute)
+            let pair = try { perform(r, cwd, mut m, cancel, inspected, mut restored, { point => Approval.phase(point) })? } catch {
                 std.sys.IoError { .. } | std.os.Errno { .. } => io_failure(r)
                 Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
             }
             elapsed = std.sys.Clock.now().saturating_sub(start)
+            Approval.phase(.Executed)
             reply = move pair.0
             status = pair.1
             if r.access == .Shell && cancel.is_cancelled() {
