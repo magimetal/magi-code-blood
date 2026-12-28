@@ -181,9 +181,71 @@ The private observer emits numeric event markers only on existing work. Shipping
 
 For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
 
+## M14 closeout replay
+
+For M15, start with `./dev ui stream`. Use the existing guarded prerequisites above. The [report](frontend-measurements.md#m14-closeout-after-pr-93) separates the daily task from its provider and approval waits. A failure or a missing sample invalidates the comparison. Do not set a CI speed threshold.
+
+~~~sh
+./dev ui stream
+./dev ui --run-only phases
+./dev ui --run-only pressure-exit
+./dev ui --run-only --idle 5
+~~~
+
+Keep the binary current between commands. Stream uses the M14 seed below. Phases uses the daily mixed shell and three reads, one reviewed replacement and grep. It adds a transient error on the request containing the test result. The private handler waits for the visible marker on each attempt. It never needs a real credential. Confirm three complete turns (Done, Cancelled, Done), six accepted replies and seven Responses attempts. Run three times for the local series. Pressure-exit uses a complete finite response, closes with the pump paused and then reopens the same journal. Terminal loss is intentional only in this case.
+
+Read the JSON rows together:
+
+- Daily steps are elapsed driver intervals. Approval follows acknowledgement, never just ReviewDraw. Decision time starts at acknowledgement and ends before sending approval. A separate fence measures D draw observation to acknowledgement.
+- In phases, Enter brackets the submitting key handler. Rules, Plan, Project, Append, Spawn, ShellSpawn, Review, Execute and Replace give durations to the matching end. The third command waits behind work. Finished ends worker execution, not presentation. Compare the next edit to idle separately.
+- Each attempts_ms row identifies a logical request and its attempt. Only attempt one serializes. Connect ends at TLS setup. Write ends at the last successful write. First measures the wait for TLS data. Text starts at that first read. Model, pump and ui are consecutive internal hops. Hold and visible use the fixture clock, split at the first text write. The retry carries the same body but a different attempt number. Don't add those spans to the internal clock.
+
+### Rebuilding the pairs
+
+Use separate clean checkouts. BASE is e1a71b995d85c5441a64cfdffffcb52c5549c9e3. Use c6ac021e4d423fd16f9bf4c11d3acd06f9715ee1 for the final driver (same Blood sources as 4f05d4d1a4b1da17b890baa82e124b19c2d5535d). In each checkout, verify Blood 0.0.25, the committed tokenizer 0.2.0 and lock. Leave caches alone. The wrapper checks before building each target with --release --frozen and the repository OpenSSL wrapper. Finish all builds before timing.
+
+~~~sh
+blood --version
+blood pkg fetch
+git diff --exit-code HEAD -- package.lock
+./dev build integrity
+./dev build tui
+./dev build desktop
+./dev build interactive
+~~~
+
+From the candidate with BASE set to the absolute baseline directory:
+
+~~~sh
+python3 -B scripts/probe-frontend.py --stream 4096 --processes 3 . .
+python3 -B scripts/probe-frontend.py --stream 4096 --processes 6 "$BASE" .
+python3 -B scripts/probe-frontend.py --observer --stream 4096 --processes 6 .
+python3 -B scripts/probe-frontend.py --processes 4 "$BASE" .
+python3 -B scripts/measure-controls.py --paired "$BASE/dist/integrity" dist/integrity
+python3 -B scripts/measure-controls.py --offsets dist/integrity
+BLOOD_CC="$PWD/scripts/openssl-cc" blood test tests/interactive --release --show-output
+~~~
+
+Pair by trial index and mode, subtract side 0 from side 1. Observer pairs use one executable. Side 0 bypasses pulse recording and queue accounting, not the security guard or visible-answer and state checks. Compare stderr_bytes, process_cpu_ms (wait4 including startup), cpu_ms (ps over submit to idle), peak_bytes, rss and ms. The interactive test times uncontended queue accounting and counts allocations on its own thread. The offset sweep starts the writer at four offsets after an acknowledged review check. Do not compare those offsets to the ordinary two-second hold as if they used the same phase.
+
+### Parallel distribution work
+
+Paused. The future distribution owner can use the same BASE build recipe above in a fresh checkout. Run the signed-out shipping PTY and the release launcher checks, not the authenticated fixture. For a local launch, set app to the absolute path to either dist/magi-code-blood or dist/magi-code-blood-desktop before changing directory. Use a new sample for each launch. Do not sign in.
+
+~~~sh
+python3 -B scripts/check-context-ui.py dist/magi-code-blood
+python3 -B scripts/check-seatbelt.py dist/magi-code-blood
+python3 -B scripts/check-seatbelt.py dist/magi-code-blood-desktop
+sample=$(mktemp -d)
+mkdir -p "$sample/home/.agents/skills" "$sample/state" "$sample/project/.agents/skills"
+( cd "$sample/project" && env -i PATH=/usr/bin:/bin TERM=xterm-256color HOME="$sample/home" MAGI_CODE_BLOOD_HOME="$sample/state" "$app" )
+~~~
+
+Record the first setup failure, OS, hardware, toolchain, launch path and within-host comparison. Recheck affected launchers after integration. Keep setup, real interaction and live-provider evidence separate.
+
 ## Daily performance replay
 
-For M15 start with `./dev ui stream`. Follow the interactive prerequisites above. Use `./dev ui daily` for mixed results, a supervised change and Stop, or `./dev ui pressure` for Stop behind a blocked pump. All three run in the existing interactive lane. No speed threshold. For more shapes on that same build:
+Follow the interactive prerequisites above. Use `./dev ui daily` for mixed results, a supervised change and Stop, or `./dev ui pressure` for Stop behind a blocked pump. All three run in the existing interactive lane. No speed threshold. For more shapes on that same build:
 
 ~~~sh
 ./dev ui --run-only stream --turns 2 --events 16
@@ -200,7 +262,7 @@ For M15 start with `./dev ui stream`. Follow the interactive prerequisites above
 
 Seed M14 is fixed in [Burst and stream_trial](../scripts/check-interactive.py). Default 200 turns and 1024 text deltas. The split write in block two crosses a UTF-8 scalar, not an SSE event boundary. The first block waits for the actual marker before scrolling it away. Slow holds the pump after the first block until the Unicode edit. Repeat adds two submissions. Only the first has unique paint markers. Read warm pairs as submit to observed journal and counted state (ms), then parent RSS (KiB). Layout and plan triples are count, total and max ms. Live is input offered to layout, not bytes necessarily rewrapped. Edge triples are high outstanding updates, high logical bytes and longest send interval (ms). See [the report](frontend-measurements.md#daily-performance-2026-12-28) for clock and scope limits.
 
-For the paired run use three clean worktrees: BASE at d2044af, TRACE at 0aec12e and the candidate. In each run Quick start through fetch, resetting BLOOD_CC. Build integrity and tui in BASE and candidate, interactive in TRACE and candidate. Use `./dev build` with one target at a time. Do not substitute the shipping apps for interactive. From the candidate with absolute paths in BASE and TRACE:
+For the historical #93 layout comparison only, use three clean worktrees: BASE at d2044af, TRACE at 0aec12e and the candidate. In each run Quick start through fetch, resetting BLOOD_CC. Build integrity and tui in BASE and candidate, interactive in TRACE and candidate. Use `./dev build` with one target at a time. Do not substitute the shipping apps for interactive. From the candidate with absolute paths in BASE and TRACE:
 
 ~~~sh
 python3 -B scripts/probe-frontend.py --stream 4096 --processes 3 "$TRACE" "$TRACE"

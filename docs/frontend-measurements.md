@@ -1,5 +1,150 @@
 # Frontend measurements and limits
 
+## M14 closeout after PR 93
+
+**Keep the layout change. Leave scheduling, cancellation and buffering alone.** Local planning took tenths of a millisecond in the small daily task. The script child took about 10 ms to make its first host call. Review dominated the elapsed time. The largest delay, about two seconds per desktop decision, came from waiting for a headless turn to return after drawing. It did not measure the time to draw the proposal.
+
+[Replay](development.md#m14-closeout-replay) · [#57](https://github.com/magimetal/magi-code-blood/issues/57) · [#39](https://github.com/magimetal/magi-code-blood/issues/39). The earlier section below records #93's **different baseline** and the profile that justified reusing completed Unicode lines. This comparison starts with that work already on main.
+
+- A: e1a71b995d85c5441a64cfdffffcb52c5549c9e3, fetched main. B: 4f05d4d1a4b1da17b890baa82e124b19c2d5535d. Final retry driver: c6ac021e4d423fd16f9bf4c11d3acd06f9715ee1, same binaries. Separate release outputs, same locked inputs. Blood 0.0.25 e480e909, magi_tokenizer 0.2.0, OpenSSL 4.1.1, default CPU and threads. Existing developer caches, no flush or concurrent build during trials.
+- Apple M5 Pro, 18 CPUs, 64 GiB, arm64 macOS 27.0.1 (26A434). Load 9.35/7.51/5.53 before the stream series. Background load not controlled. Each pair alternated order by index. No discarded cold launches or failed pairs.
+- T = 120×40 xterm-256color PTY bytes. D = headless 980×720 logical units, matching visible rows in draw. Neither proves physical display. Unless noted, cells are **minimum / median / slowest, milliseconds**, not percentiles. Paired changes use each B minus its own A.
+
+### Where the daily task waits
+
+Three fresh guarded processes per adapter, all six complete. Each sends check, hold and after. Direct + Supervised, GPT-5.5, default tier. The first script checks a shell failure and reads the same file three times. The next two change old to new and check it with grep. The fourth script runs a long shell. Enqueue after, Stop the shell and type again. Each step still requires the expected review, file, result, journal and request. Only the fixture records times and scalar markers.
+
+| Interval | n each | T | D |
+|---|---:|---:|---:|
+| Enter handler through actual enqueue | 9 | .003/.004/.005 | .006/.009/.020 |
+| First Enter to worker admission | 3 | .032/.044/.049 | .041/.041/.050 |
+| Build turn instructions | 9 | .021/.027/.048 | .035/.039/.078 |
+| Mandatory plan | 18 | .085/.104/.361 | .080/.138/.773 |
+| Project selected history | 18 | .002/.002/.004 | .002/.004/.008 |
+| Serialize body once | 18 | .003/.005/.017 | .003/.005/.021 |
+| Local identity and token lookup | 18 | .009/.011/.013 | .010/.013/.029 |
+| First Enter to last request write | 3 | 1.499/1.552/1.587 | 1.540/1.553/1.572 |
+| Script spawn call | 12 | .147/.174/.289 | .164/.211/.720 |
+| Spawn return to first host call | 12 | 8.792/9.783/10.692 | 8.822/10.433/21.655 |
+| Review offer to observed approval | 12 | 40.27/41.11/41.16 | 2010.55/2013.53/2052.53 |
+| Of that, review draw to turn acknowledgement | 12 D | n/a | 2004.65/2007.95/2009.79 |
+| Driver decision after acknowledgement | 12 | .005/.036/.127 | .012/.050/.291 |
+| Shell spawn call | 9 | .178/.249/.353 | .197/.301/1.113 |
+| Failing shell, including spawn | 3 | 2.566/2.888/2.955 | 3.018/6.252/9.527 |
+| First read | 3 | .037/.040/.047 | .043/.087/.100 |
+| Edit execution after approval | 3 | 1.199/1.314/1.716 | 2.006/2.555/3.640 |
+| Of that, replace through confirmed completion | 3 | .288/.349/.464 | .458/.465/.494 |
+| Local test, including spawn | 3 | 5.019/5.597/5.814 | 4.974/5.843/13.677 |
+| Journal append per event | 123 | .015/.032/.286 | .015/.045/.560 |
+| Script return to saved result | 12 | .026/.036/.054 | .026/.053/.146 |
+| Saved result to adapter receipt | 12 | .015/.020/.035 | .110/1.146/1.969 |
+| First Enter through worker execution | 3 | 295.57/296.77/297.23 | 6249.80/6266.62/6293.27 |
+| Check through counted idle, driver | 3 | 296.43/297.90/298.13 | 6287.60/6327.65/6338.84 |
+| Queued Enter to admission behind the shell | 3 | 2.13/3.38/4.07 | 33.34/38.73/43.42 |
+| Stop to queued request observed | 3 | 3.73/5.14/5.75 | 35.39/40.49/45.18 |
+| Next edit to idle with caret | 3 | .48/.51/.52 | 63.52/64.98/65.02 |
+
+Don't add overlapping rows. Enter brackets Stage.press only when waiting increases. Admission is the worker's Send case, not preview Enqueue/Start. The consumer can run before the handler returns. Planning includes the local count. Spawn is Blood's spawn_io around the OS call. Bootstrap includes exec, interpreter initialization, script setup and IPC, not just kernel time. Execution times exclude the decision and journal. Replacement includes the write and its success checks. Journal covers encoding and append through close, **not fsync**. Worker execution ends before timer join. Ready means the driver observed a matching idle state and a fresh edit, not just an open socket.
+
+The driver approves immediately after the turn fence, apart from local checks. A person could wait indefinitely. The worker checks the gate in 40 ms slices. On desktop, Blood's Runner.next draws and then polls before returning. Review suspends animation, so the harness can wait for the idle poll while the harness itself withholds input. A diagnostic headless-only set_idle_wait_ms(100) moved four gaps to 105.42–109.69 ms (median 107.09). Restored the default. Never approve on the draw alone.
+
+### Attempts after the edit
+
+Six logical requests per process. Request four contains the test result. Its first attempt emits A14lost, waits for its frame, then returns the existing server_error signal. Its second emits A14first and completes after its own frame. The fixture sends headers first and waits 30 ms before each text write. Both paths use the verified TLS implementation and existing retry loop. One serial worker, exactly seven attempts, six different bodies, byte equality on the retry and exactly six accepted usage tuples. The three edges see lengths 7, 0 (Restart), 8 in order. No speculative text from the failed attempt appears in history or later requests. One edit, no replay. The separate selective control checked byte-identical post-edit retry and a reduced follow-up (6,428 / 11,791 / 40,428 bytes reduced / selected / full). Terminal refusal after edit, DNS, TCP, backoff cancellation and explicit deadlines passed separately.
+
+| Interval | n each | T | D |
+|---|---:|---:|---:|
+| HTTP preparation | 21 | .003/.004/.006 | .003/.005/.016 |
+| Prepared to dial | 21 | .003/.004/.005 | .004/.004/.014 |
+| Connect start to TLS start | 21 | .136/.161/.190 | .140/.176/.313 |
+| TLS start through handshake | 21 | .696/.746/.990 | .713/.814/2.938 |
+| Handshake to last successful write | 21 | .032/.038/.049 | .033/.043/.137 |
+| Write to first nonempty TLS read, other requests | 15 | .334/.366/.408 | .314/.426/.720 |
+| Other attempts through acceptance | 15 | 1.324/1.381/1.494 | 1.299/1.477/2.914 |
+| 4.1 write to first data | 3 | .426/.434/.454 | .369/.415/.951 |
+| 4.1 server receipt to text write | 3 | 35.07/35.09/35.09 | 30.25/31.14/35.07 |
+| 4.1 first data to decoded text | 3 | 35.09/35.10/35.13 | 30.19/31.16/35.08 |
+| 4.1 text write to visible proxy | 3 | .242/.249/.311 | .168/.171/.354 |
+| 4.1 attempt through failure | 3 | 36.70/36.74/36.98 | 32.81/33.52/36.59 |
+| Cancellable backoff (fixture sets 50 ms) | 3 | 51.01/51.02/51.03 | 51.01/51.02/51.02 |
+| Backoff end to next attempt | 3 | .049/.053/.057 | .052/.072/.180 |
+| 4.2 write to first data | 3 | .371/.426/.450 | .296/.365/.721 |
+| 4.2 server receipt to text write | 3 | 33.80/33.92/34.23 | 30.88/35.05/35.12 |
+| 4.2 first data to decoded text | 3 | 33.91/33.95/34.25 | 30.90/35.08/35.16 |
+| 4.2 decoded to model send boundary | 3 | .002/.002/.003 | .001/.004/.010 |
+| 4.2 model to pump | 3 | .012/.013/.014 | .011/.012/.023 |
+| 4.2 pump to adapter | 3 | .008/.009/.011 | .013/.026/.037 |
+| 4.2 text write to visible proxy | 3 | .239/.283/.304 | .160/.176/.334 |
+| 4.2 attempt through acceptance | 3 | 35.51/35.75/36.29 | 32.67/36.52/39.86 |
+
+First data can be headers. Connect includes local socket setup, TLS includes OpenSSL verification, and writes measure return to the client, not delivery on the wire. Blood Clock measures internal spans. Python monotonic measures receipt, fixture holds, PTY reads and desktop paint notifications. No subtraction across clock epochs. The fixture and scheduler explain most of the text wait. The two visible samples deliberately gate the server. No live-provider speed inference.
+
+### Streams and observation cost
+
+Same M14 seed and pacing as [#93](#daily-performance-2026-12-28). Page two past 51 neighbors, 200 closed turns, 36,464 identical request bytes within each series, 4,096 text events, 61,200 answer bytes. Six pairs per adapter A/B, three B/B and six quiet/traced B. All 60 guarded processes passed. Parent CPU in this table is the submit-to-counted ps sample (10 ms resolution). First answer starts at the server text write, not Enter.
+
+| Interval | A | B | Median paired change |
+|---|---:|---:|---:|
+| T launch to usable key | 133.01/135.38/136.49 | 132.08/136.09/145.57 | +.45 |
+| D launch to usable key | 162.59/167.53/253.01 | 163.33/166.26/168.83 | −2.73 |
+| T Enter to fixture receipt | 1.64/1.81/1.99 | 1.76/1.82/2.25 | +.01 |
+| D Enter to fixture receipt | 1.96/2.17/2.83 | 2.12/2.29/2.83 | +.025 |
+| T first answer | .243/.277/.299 | .258/.297/.336 | +.042 |
+| D first answer | .186/.208/.272 | .186/.235/.320 | −.005 |
+| T active edit | .180/.200/.212 | .220/.244/.326 | +.045 |
+| D active edit | 1.083/2.164/2.501 | 1.236/2.260/3.638 | +.051 |
+| T live layout total | 2.11/3.51/4.46 | 1.41/2.69/4.47 | −.44 |
+| D live layout total | 2.46/5.05/7.06 | 5.06/6.33/6.67 | +1.23 |
+| T parent CPU | 60/95/120 | 40/75/120 | −20 |
+| D parent CPU | 100/195/240 | 180/215/240 | +10 |
+| T end RSS KiB | 46128/46328/46576 | 46112/46384/46656 | −16 |
+| D end RSS KiB | 76896/77488/77952 | 77520/77720/77872 | +64 |
+| T peak RSS KiB | 46144/46344/46592 | 46128/46400/46672 | −16 |
+| D peak RSS KiB | 76912/77488/77952 | 77536/77736/77872 | +88 |
+
+**Observer control.** Same B binary with pulse accounting off, then on, alternating. Keep the guard, fixture, state callbacks, D row checks and independent T bytes on both sides. These are paired differences, not absolute shipping costs. Whole-process wait4 CPU includes guard startup, setup and cleanup. Stderr includes state markers. The quiet side must produce no pulse or edge records.
+
+| Traced minus quiet | T min/median/max | D min/median/max |
+|---|---:|---:|
+| Whole-process CPU | −21.39/+5.34/+33.29 | −10.74/+21.26/+127.84 |
+| Submit interval CPU | 0/+10/+30 | −10/+20/+140 |
+| Stderr bytes | 37518/38278.5/39678 | 39990/40893.5/41820 |
+| Peak RSS KiB | −544/−112/+192 | −240/+176/+1008 |
+| First answer | −.872/−.018/+.091 | −.074/+.007/+.029 |
+| Active edit | −.121/+.043/+.072 | −.654/+.410/+1.395 |
+| Enter to last fragment | −43.69/−17.61/−1.45 | −22.17/−19.24/+6.79 |
+
+A release microprobe ran 20,485 clock and mutex observations (five per update) in .355 ms with zero Blood heap allocations on one thread. One Layout line took two allocations, 128 bytes. This excludes contention, OS buffers, the Python reader and frame assembly. The full control captures their scheduling effects, not the driver's CPU. Don't subtract one constant from measured latencies or apply this overhead to the separate TLS trace.
+
+The T edit slowed in all six pairs. The observer-only median was similar but A also has observers. This does not establish the cause or a shipping regression. D showed a slower edit maximum and more layout time. B/B alone gave paired edit changes −2.01/−1.72/−.76 ms D and −.027/0/+.032 T. D B/B included a 4.135 ms first answer and 1,192 ms final fragment. A separate 1,024-event pilot had a 35.916 ms D edit alongside a 35.97 ms longest send. That tail warrants continued measurement, not a drain change. B/B end RSS changes reached 688 KiB T and 1,040 KiB D in magnitude, larger than the A/B medians. No consistent memory win or attribution to the three line-reuse fields.
+
+One repeat each, parent KiB before and after three retained answers: T 45360/46608/47248/47648, D 73456/77744/78592/78944. This adds history, not fixed-state leakage. At 16 and 1,024 events, two and 200 turns, one per cell, the same shorter answer passed in all eight processes. Active edits .233–.324 T and 2.22–2.51 D. One delayed pump each reached 18 outstanding signal updates and 270/272 bytes, longest sends 69.59/63.48 ms. The queues still have 16 slots plus in-flight work.
+
+**Shipping control.** Four alternating context-probe and signed-out PTY pairs, no missing rows. Median/max only from this older collector. Warm plan, 24 per size A → B: two turns .434/.477 → .445/.491, 40 turns 1.049/1.111 → 1.038/1.143, 200 turns 13.436/14.450 → 13.218/14.340. PTY login 6.43/205.46 → 6.23/7.79, count 41.47/250.21 → 41.17/45.79. These markers are not usable input. The known combined-read limitation (#89) still applies. The guarded launch also includes Python, Seatbelt and a connection probe. No shipping desktop startup estimate from headless timing. Both shipping launchers passed Seatbelt checks.
+
+### Stop, revocation and shutdown
+
+Four alternating integrity pairs per row. The older control driver switched a module variable but Python had already bound the actor's default executable. The revised driver passes the executable explicitly, including the seed and writer. Do not treat the old paired revoke numbers as proof of a revision difference.
+
+| After two seconds at review | A | B |
+|---|---:|---:|
+| Stop | .98/1.73/3.06 | .87/2.21/2.61 |
+| Stop, 256 neighbors | .72/1.07/1.72 | .92/2.08/2.31 |
+| Revoke | 6.99/8.19/13.87 | 8.48/9.96/11.05 |
+| Revoke, 256 neighbors | 33.93/38.14/48.67 | 29.23/29.58/31.83 |
+
+On B, start the writer 0, 10, 20 or 30 ms after observing the first successful review check (three each). Median revoke elapsed fell 41.65/29.16/16.70/9.19 ordinary and 41.93/30.15/16.94/6.90 with neighbors. Across 12 each, writer acknowledgement .28/.39/.56 vs 1.17/1.39/1.78, final invalidating check including login observation and settings .064/.114/.175 vs .296/.343/.404. No intervening successful check. Neighbor settings cost time but **poll phase** explains a roughly 40 ms swing even without neighbors. No competing credential writer in this sweep. Separate held-writer deadline controls passed. Don't shorten the poll or skip authority checks.
+
+One Stop per shape and adapter. Network withholding: journal / editable / next receipt 3.97/4.35/8.52 T and 40.36/42.98/51.18 D. Held review: dismissal / editable / next receipt .78/.95/2.43 and 34.73/38.45/46.03. Pump pressure: cancellation to disconnect and editable .71/34.25. Parent FDs 12 → 11 T, 8 → 7 D, no children. Daily held shell had two children then none, no late file. Recovered FDs 11/7, same as before the shell.
+
+Shutdown is a separate case. Send a complete finite response with an unaccepted edit behind 128 text events. Hold Forward 66 through Decode 83. Close the PTY master or post desktop Quit. Only after engine and inbox closure does the fixture release the pump. Require release before watchdog, both task joins, successful save, cancelled journal without speculative facts or usage, unchanged file, no child or stale review, then reopen that session, authorize and finish a healthy request. Dedicated and shared-state runs: T 1.27 and 23.70 ms (expected terminal loss, status 1), D 28.81 and 28.64 ms (status 0). This checks graceful cleanup with blocked forwarding, not forced process death or a child already executing during shutdown.
+
+### Idle and failed experiments
+
+On clean A a normal terminal interval passed. Forcing the observer descriptor ahead of the second PTY diff reproduced **busy panel**, zero draws and 1,966 bytes (1,024 + 942). The turn callback runs inside draw before the runtime flushes. Waiting for the last changed cells of the counted footer at the fixed dimensions passed that same ordering. This is a driver correction, not a product idle improvement. No change to Watch, quiet duration, zero-output rule or negative controls.
+
+One B idle journey each, nine seconds to settle. Empty 2.2 s, draft 5 s, panel 3 s. Start and end KiB identical: T 44880, 45136, 45152 and D 72624, 72704, 72912. CPU rounded to zero. Both panels had one Watch, zero draws and zero non-observer bytes. The deliberate no-op cursor detected one T and two D draws. The first long A idle driver and a diagnostic run hit external command limits after the panel, not a passing full baseline. The first 100 ms desktop diagnostic missed queued submission after child startup. The driver now waits for review dismissal as well as the PID before typing. Early retry trials used EOF, not the final explicit error behind the frame barrier. None of those pilots enter the tables. No public traffic, real account, physical window, second host, allocator-wide bound or nested positive isolation result. The host refused nested sandbox installation (71).
+
 ## Daily performance 2026-12-28
 
 **Keep the completed lines.** During a 61 KB response the terminal and desktop each handed roughly 8 MB of growing text to layout. The terminal spent a median 164 ms laying it out, the desktop 144 ms. Reusing lines cut those totals to 5 and 7 ms. Both processes used less CPU in every pair. The fixture still took about a second to deliver the answer. No general speedup in typing, startup or delivery follows from this result.
