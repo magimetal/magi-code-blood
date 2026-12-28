@@ -127,7 +127,17 @@ You can also type `/effort high` to set a supported level directly, or `/effort 
 
 ## Sessions
 
-magi-code saves a session when you send its first prompt. `/sessions` lists the newest 50. Choose one with Up, Down and Enter, or click it in the desktop app. An old session continues in the directory where it started.
+Use **Ctrl-B** with a draft in the editor, or enter `/sessions`. Up and Down select a row. Right goes to older entries, Left to newer ones and R refreshes from the newest page. Each page covers 50 filenames in reverse order. The time in a generated ID is the creation time. **Modified** is the journal's file modification time, not necessarily the last exchange. Repair and compaction can change it.
+
+- **I** reads the highlighted conversation locally, even while signed out. Check the full directory and journal path, especially for similar titles. Use Up, Down, Page Up and Page Down to scroll. Esc goes back. Reading doesn't switch projects, repair the file or run recorded commands. A busy journal needs the other writer to release it first.
+- **Enter** on a list row (or a desktop click) opens it in its original directory. Opening can discard an incomplete last line or record an interrupted turn. If the file changed, refresh and check it again.
+- **F** while reading previews a fork, starting with the latest eligible turn. Left and Right select earlier or later completed turns. Check the turn number, directory and parent ID. Ctrl-Y creates and opens the copy; Esc cancels. It includes the local history through that turn, not later turns or compaction choices. **Both sessions use the files as they are now.** This does not restore files, create a Git branch or copy permissions. Use `/continue` before deliberately sending history from the child.
+- **N** while reading previews `/new`. Check the displayed launch directory, which may differ from the one you inspected. Ctrl-Y starts empty without sending anything. Esc cancels. This works without a completed turn.
+- **D** while reading previews deletion. Esc cancels. Ctrl-Y removes **only that local JSONL file**, without a trash copy or undo. This isn't secure erasure. The lock file, project files, recovery copies, settings, credentials and independent conversations stay in place. Switch away from the active session first. Resolve unsaved events and use `/restore` in the originating session for text still waiting there. Another running app can't see your unsent queue.
+
+A session normally appears after its first saved prompt. A `(no words)` opening can be the way back to unsent prompts before quitting. Only the opening survives restart. The picker samples the first 16 KiB, so a long prompt may show as `(long entry)`. Files without a readable matching opening may not appear.
+
+If an old turn reused a tool ID, read its recorded results with I. Separate calls keep their own results. Overlapping calls show unassigned results in recorded order. The app won't repair or continue unsafe history. You can still fork at a safe earlier turn or use N. For damaged records, keep the original and use `/new`.
 
 While a session opens or `/new` starts, you can edit your draft. Enter keeps it in place. Check the directory and press Enter again after the switch. If the switch fails, choose another session or press Ctrl-S to confirm the directory still on screen. Confirmation never sends the draft.
 
@@ -239,7 +249,7 @@ A turn deadline includes retries, backoff, reviews and operations. An approval t
 | `~/.magi-code-blood/settings.json` | Model, effort, skills, global and workspace execution controls |
 | `~/.magi-code-blood/sessions/*.jsonl` | One file for each session |
 
-Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain prompts, scripts and results in plain text. New `ToolStep` events retain operation and target class, not file names, bodies or shell text. `ToolOutcome` adds call ID, ordinal, status and elapsed milliseconds excluding approval. Nonzero shell exits are failures, not proof of no effects. Missing completion means unknown. Legacy steps can still contain paths and commands. Reopening never repeats an operation. Do not share journals as redacted logs. An unsaved intent blocks dispatch. A failed outcome append blocks later actions but preserves the known result for storage recovery.
+Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain prompts, scripts, results and usage in plain text. Compaction leaves local originals in place. Unsent drafts, rejected text that never entered a turn, live review patches and sharing consent stay in memory. A prompt already saved before a provider refusal remains on disk. New `ToolStep` events retain operation and target class, not file names, bodies or shell text. `ToolOutcome` adds call ID, ordinal, status and elapsed milliseconds excluding approval. Nonzero shell exits are failures, not proof of no effects. Missing completion means unknown. Legacy steps can still contain paths and commands. Reopening never repeats an operation. Do not share journals as redacted logs. An unsaved intent blocks dispatch. A failed outcome append blocks later actions but preserves the known result for storage recovery.
 
 For example, to find file reads across saved sessions:
 
