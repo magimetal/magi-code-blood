@@ -186,6 +186,10 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
         }
         .SpeedStatus => s.state.receive(.Problem { text: s.speed_detail.clone() })
         .Run { command } => {
+            if command is .SignOut { .. } {
+                engine.send(.SignOut { generation: s.generation })
+                return .Stay
+            }
             if command is .Speed { .. } {
                 if s.state.running || s.waiting > 0 || s.requested != s.acknowledged || s.confirm || !engine.admit_speed(command) {
                     s.state.receive(.Problem { text: "Speed can change when idle. Try again after work finishes." })

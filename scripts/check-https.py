@@ -1157,6 +1157,59 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.paths(), ['/reply', '/token', '/reply'])
         self.assertEqual(len(json.loads(self.requests[-1][1])['input']), 1)
 
+    def delayed_logout(self, replacement):
+        self.speed_setup()
+        self.env['FIXTURE_PHASE'] = 'approved'
+        call = fixture['stream'](fixture['call']('one', "write('never','x')"), fixture['completed']())
+        self.serve([(200, ('pause', call)), (200, replacement), (200, MODELS)])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'begin', 'sent')
+        self.assertTrue(self.ready.wait(3))
+        check(a, 'enqueue-pair', 'queued')
+        self.release.set()
+        check(a, 'wait', 'review write')
+        check(a, 'hold-approved', 'submitted')
+        self.case.until((self.root/'held').exists)
+        try:
+            check(a, 'logout-intent', 'requested')
+            self.web('paste')
+            winner = self.store.read_bytes()
+        finally:
+            (self.root/'released').touch()
+        check(a, 'wait', 'Signed-in account changed')
+        for _ in range(2):
+            check(a, 'wait', 'rejected')
+        check(a, 'check-pair', 'ordered')
+        # The new destination acknowledgement is behind logout in FIFO.
+        check(a, 'new', 'ok')
+        self.assertTrue(self.store.exists() and self.store.read_bytes() == winner, 'replacement lost')
+        self.assertFalse((self.root/'never').exists())
+        self.assertEqual(self.paths(), ['/reply', '/token'])
+        self.web('models')
+        self.assertEqual(self.paths(), ['/reply', '/token', '/models'])
+
+    def test_account_logout_writer_busy(self):
+        self.speed_setup()
+        self.expire()
+        self.serve([(200, ('pause', TOKEN)), (200, MODELS), (200, MODELS)])
+        a, check = self.case.actor(), self.case.check_actor
+        with self.child('web-models') as writer:
+            try:
+                self.assertTrue(self.ready.wait(3))
+                check(a, 'logout', 'busy')
+                self.assert_fenced()
+            finally:
+                self.release.set()
+            self.assertTrue('success' in self.finish(writer))
+        self.web('models')
+        self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated', '/models-rotated'])
+
+    def test_account_delayed_logout_replacement(self):
+        self.delayed_logout(self.other)
+
+    def test_account_delayed_logout_same_account(self):
+        self.delayed_logout(TOKEN)
+
     def test_account_late_remember(self):
         self.speed_setup()
         (self.root/'readable').write_text('result-only')

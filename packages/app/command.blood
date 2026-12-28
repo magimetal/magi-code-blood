@@ -17,7 +17,7 @@ pub enum Command {
     Abandon,
     Open { id: str },
     SignIn,
-    SignOut,
+    SignOut { generation: u64 },
     /// Asks the server which models it offers.
     ListModels,
     /// Changes the model when the server offers it.
@@ -105,7 +105,7 @@ pub fn read_entry(line: str) -> Entry {
         "/sessions" => .ShowSessions
         "/login" => .Run { command: .SignIn }
         "/continue" if words.len() == 1 => .Continue
-        "/logout" => .Run { command: .SignOut }
+        "/logout" => .Run { command: .SignOut { generation: 0 } }
         "/quit" => .Quit
         "/skills" => if words.len() == 1 { .ShowSkills } else { .Wrong { text: "Use /skills to choose which skills the agent sees." } }
         "/settings" => if words.len() == 1 { .ShowSettings } else { .Wrong { text: "Use /settings to open settings." } }

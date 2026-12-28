@@ -305,7 +305,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     if s.review.is_some() {
         if code == 'l' && (mods & ui.tokens.MOD_CTRL) != 0 && s.armed && !repeat {
             s.armed = false
-            engine.send(.SignOut)
+            let _ = s.scene.submit("/logout", engine)
             return .Stay
         }
         let ctrl = (mods & ui.tokens.MOD_CTRL) != 0

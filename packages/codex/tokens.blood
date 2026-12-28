@@ -218,10 +218,27 @@ priv fn fence(c: Client, original: Identity) needs { std.sys.Fs } fails { Failur
     provide { Disk } { publish(c, std.json.encode(original))? }
 }
 
+/// Immediate standalone logout. A caller deferring a user action should
+/// instead pass the originally observed identity to sign_out_if.
 pub fn Client.sign_out(c: Client) needs { std.sys.Fs } fails { Failure } {
+    let target = match (try read_store(c)) {
+        .Ok(.Ready { tokens }) => identity_of(tokens)
+        .Ok(.Pending { original }) => original
+        .Err(.SignedOut) => return
+        .Err(error) => fail error.clone()
+    }
+    c.sign_out_if(target)?
+}
+
+pub fn Client.sign_out_if(c: Client, expected: Identity) needs { std.sys.Fs } fails { Failure } {
     let lock = open_lock(c)?
     defer std.sys.Fs.close_quiet(move lock)
     if !try_lock(lock)? { fail Failure.Storage { stage: .Busy } }
+    let actual = match read_store(c)? {
+        .Ready { tokens } => identity_of(tokens)
+        .Pending { original } => original
+    }
+    if actual != expected { fail Failure.AccountChanged }
     provide { Disk } { remove_store(c)? }
 }
 

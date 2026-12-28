@@ -20,6 +20,7 @@ priv struct Gate {
     // Worker-owned login generation, independent of catalog revisions. Logout
     // invalidates the queue synchronously, even if removal later fails.
     priv generation: u64 = 1
+    priv logouts: Map<u64, codex.Identity> = Map.new()
     priv catalog: Catalog = Catalog {}
     priv awaiting: u64 = 0
     /// Count every requested destination until the worker reaches it, even if it fails.
@@ -74,8 +75,13 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.awaiting != 0 { g.source.cancel() }
         }
     }
-    if command is .SignOut {
+    if command is .SignOut { generation } {
         e.gate.with_mutex { mut g =>
+            // Capture only the presented generation. A stale UI must never
+            // authorize deleting a login already discovered by the worker.
+            if generation == g.generation && g.catalog.owner is .Some(pin) {
+                g.logouts.insert(generation, pin.clone())
+            }
             g.generation += 1
             g.grants.clear()
             if g.active.is_some() && !g.source.is_cancelled() {
@@ -602,8 +608,22 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.speed_status(e.selection(settings), settings.speed, out)
                 e.rest()
             }
-            .SignOut => {
-                if (try setup.client.sign_out()) is .Err(failure) { tell(out, .Problem { text: failure.text() }) }
+            .SignOut { generation } => {
+                let target = e.gate.with_mutex { mut g => g.logouts.remove(generation) }
+                let result: Result<(), codex.Failure> = if target is .Some(pin) { try setup.client.sign_out_if(pin) }
+                    else { match setup.client.sign_in_state() {
+                        .Missing => .Err(.SignedOut)
+                        .Unavailable => .Err(.Storage { stage: .Invalid })
+                        _ => .Err(.AccountChanged)
+                    } }
+                if result is .Err(failure) {
+                    let text = match failure {
+                        .AccountChanged => "Sign-in changed. Current sign-in preserved. Review it before retrying /logout."
+                        .SignedOut => "Already signed out."
+                        _ => failure.text()
+                    }
+                    tell(out, .Problem { text })
+                }
                 let _ = e.sync_login(setup.client, true, out)
                 e.speed_status(e.selection(settings), settings.speed, out)
             }

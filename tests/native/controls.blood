@@ -69,6 +69,16 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = "continue"
                 let _ = stage.press(engine, 'y', ui.tokens.MOD_CTRL)
             }
+            else if msg == "logout" { let _ = stage.scene.submit("/logout", engine) }
+            else if msg == "hold-approved" {
+                engine.send(.Decide { id: last, answer: .Once })
+                report("submitted")?; pending = ""; continue
+            }
+            else if msg == "logout-intent" {
+                let _ = stage.press(engine, 'r', ui.tokens.MOD_CTRL)
+                let _ = stage.press(engine, 'l', ui.tokens.MOD_CTRL)
+                report("requested")?; pending = ""; continue
+            }
             else if msg == "logout-review" {
                 let _ = stage.press(engine, 'r', ui.tokens.MOD_CTRL)
                 let _ = stage.press(engine, 'l', ui.tokens.MOD_CTRL)
@@ -231,6 +241,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 rows[1].clone()
             }
             .Sessions { .. } if pending == "settled" => "idle"
+            .Problem { text } if pending == "logout" && text.contains("writer busy") => "busy"
             .Problem { text } if pending == "continue" && (text.starts_with("History sharing") || text.starts_with("Signed-in") || text.starts_with("Not signed") || text.starts_with("No matching")) => text.clone()
             .Problem { text } if pending.starts_with("/") => text.clone()
             .Problem { text } if pending == "apply" || pending == "restore" => text.clone()

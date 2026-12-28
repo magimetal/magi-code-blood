@@ -245,3 +245,32 @@ test "each private commit stage preserves the visible winner without rollback" {
         }
     }
 }
+
+test "conditional logout compares the store under lock, including a stranded marker" {
+    provide { std.sys.MemFs } {
+        let c = Client { store: "/auth" }
+        let t = Tokens { access: "a", refresh: "b", account_id: "c", expires_at_ms: 1 }
+        let legacy = identity_of(t)
+        save_tokens(c, t)?
+        c.sign_out_if(legacy)?
+        t.login_id = "first"
+        let first = identity_of(t)
+        t.login_id = "next"
+        save_tokens(c, t)?
+        assert (try c.sign_out_if(first)) is .Err(.AccountChanged)
+        assert c.is_signed_in()
+        let next = identity_of(t)
+        t.access = "renewed"
+        save_tokens(c, t)?
+        c.sign_out_if(next)?
+        assert c.sign_in_state() is .Missing
+        fence(c, next)?
+        assert (try c.sign_out_if(first)) is .Err(.AccountChanged)
+        assert c.sign_in_state() is .Pending
+        c.sign_out_if(next)?
+        assert (try c.sign_out_if(next)) is .Err(.SignedOut)
+        std.sys.write_text(c.store, "{")?
+        assert (try c.sign_out_if(first)) is .Err(.Storage { stage: .Invalid })
+        assert std.sys.Fs.exists(c.store)?
+    }
+}
