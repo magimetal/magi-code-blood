@@ -749,6 +749,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: "Unsaved work. Use /save or /abandon first." })
                     continue
                 }
+                if wanted.model.is_empty() {
+                    tell(out, .Problem { text: "Choose a nonempty model with /model." })
+                    continue
+                }
                 let unchecked = ""
                 let offered = !source.is_cancelled() && (reset || e.is_offered(setup, wanted, source.token(), out, mut unchecked))
                 if e.sync_login(setup.client, false, out) || source.is_cancelled() {
@@ -781,6 +785,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     committed
                 }
                 if !committed {
+                    // Refresh only the write baseline. Never replay the rejected command.
+                    if result is .Ok(.Some(latest)) && shared_inputs(latest.clone()) == shared_inputs(settings.clone()) {
+                        settings = latest.clone()
+                        error = "Settings changed in another window. Choice unchanged. Choose the model or effort again to retry here."
+                    }
                     if !desk.pending.is_empty() {
                         tell(out, .Unsaved { text: "Session choice unconfirmed. /save retries session storage only. Default unchanged." })
                     } else { tell(out, .Problem { text: error }) }
@@ -849,6 +858,7 @@ priv fn include_origin(setup: Setup, id: str, mut list: Vec<magi.core.Saved>) ->
 /// Under the session lease and settings lock. The journal commits first, so a
 /// failed local write never changes the starting default for other desks.
 priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.Fs } fails { magi.core.SaveError } {
+    if wanted.model.is_empty() { fail magi.core.SaveError { message: "Empty model name" } }
     if !d.saved {
         d.needs_listing = true
         d.pending.push(d.history[0].clone())
@@ -1047,6 +1057,23 @@ pub layer NativeBrowser: Browser needs { BrowserSys } {
 
 pub shareable extern service BrowserSys {
     fn authorize(url: [u8]) = "magi_open_authorization"
+}
+
+test "an empty model never enters a selection write" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let desk = Desk.fresh(setup.cwd)
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        let invalid = Choice { model: "" }
+        assert (try desk.select(setup, invalid)).is_err()
+        assert desk.pending.is_empty() && !desk.saved && !std.sys.Fs.exists(path)?
+        let valid = Choice { model: "offline", effort: "" }
+        desk.select(setup, valid)?
+        let before = std.sys.Fs.read(path)?
+        assert (try desk.select(setup, invalid)).is_err()
+        assert desk.pending.is_empty() && desk.choice == valid && std.sys.Fs.read(path)? == before
+    }
 }
 
 test "failed fresh origin save keeps the opening pending for storage-only recovery" {

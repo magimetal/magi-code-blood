@@ -88,8 +88,12 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
         else if status.contains("context ?") { row.push(" footer:idle") }
     }
     if !s.scene.state.running && footer == "gpt-6.3-astra high Ultrafast Req 20 in 75% cached Sess 76553 out" { row.push(" footer:healthy") }
+    if footer.starts_with("gpt-5.5 high ") { row.push(" footer:high") }
+    if footer.starts_with("gpt-5.5 medium ") { row.push(" footer:medium") }
     if s.scene.picking == .Context {
         let rows = s.scene.listing().rows
+        if rows.contains("gpt-5.5 (high)") { row.push(" context:high") }
+        if rows.contains("gpt-5.5 (medium)") { row.push(" context:medium") }
         if rows.contains("Last request: 302561 in, 299535 cached (99%), 76551 out") &&
            rows.contains("Last turn: 302561 in, 76551 out · Session: 76551 out") &&
            rows.contains("Next turn: Input tokens · 2000000 · Workspace") { row.push(" scopes:measured") }
@@ -110,6 +114,7 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
         if text.contains("Request: ultrafast") { row.push(" speed:status") }
         if text.contains("Using Standard") { row.push(" speed:fallback") }
         if text.contains("No service tier requested") { row.push(" speed:standard") }
+        if text.contains("retry here") { row.push(" selection:retry") }
         if text.contains("Check settings.json") { row.push(" speed:conflict") }
     }
     if s.scene.picking == .Settings && s.settings.section == .Budgets {

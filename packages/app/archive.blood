@@ -46,7 +46,8 @@ priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.cor
     let current = snapshot(magi.core.session_path(setup.sessions(), id), id, "", cancel)?
     if current.token != token || !magi.core.analyze(current.events).cuts.contains(cut) { fail LocalError { text: CHANGED.clone() } }
     let .Opened { cwd, .. } = current.events[0] else { fail LocalError { text: CHANGED.clone() } }
-    let choice = remembered(current.events) ?? {
+    // Validate the complete snapshot above, but inherit only through this turn.
+    let choice = remembered(current.events.view_of()[..cut.count]) ?? {
         let .Ok(settings) = try checked_settings(setup) else { fail LocalError { text: CONFLICT.clone() } }
         starting(settings)
     }

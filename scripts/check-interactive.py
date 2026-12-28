@@ -644,6 +644,11 @@ def journey(root, server, trap, mode, case, duration=0):
         replies += [(REPLY, F['FINAL'])]*2
     if case == 'unicode':
         replies.append((REPLY, F['FINAL']))
+    if case == 'selection':
+        levels = [dict(effort=name) for name in ('high', 'medium')]
+        catalog = json.dumps(dict(models=[dict(slug='gpt-5.5', visibility='list', supported_reasoning_levels=levels)]))
+        replies[1] = (MODELS, catalog)
+        replies += [(MODELS, catalog), (REPLY, F['FINAL'])]
     if case == 'switch':
         offer = dict(slug='gpt-5.5', visibility='list', supported_reasoning_levels=[dict(effort='high')])
         replies.append((MODELS, json.dumps(dict(models=[offer]))))
@@ -942,6 +947,35 @@ def journey(root, server, trap, mode, case, duration=0):
             require(result['call_id'] == 'prior' and 'Host 1: Completed' in result['output']
                     and 'Host 2: Completion unknown' in result['output'], 'missing recovery evidence')
             wait('new turn committed', lambda: recovered.read_bytes().count(b'TurnEnded') == 2)
+        elif case == 'selection':
+            down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+            wait('close catalog', lambda: b'pick:none' in buf, b'\x1b')
+            wait('initial choice', lambda: b'footer:high' in buf, b'/model gpt-5.5 high\r')
+            directory = root/'state/sessions'
+            journal, = set(directory.glob('*.jsonl')) - previous
+            before = journal.read_bytes()
+            changed = json.loads(settings.read_text())
+            changed.update(generation=changed['generation']+1, model='single', effort='low')
+            settings.write_text(json.dumps(changed))
+            wait('default conflict', lambda: b'selection:retry' in buf and b'footer:high' in buf, b'/effort medium\r')
+            wait('keep cursor', lambda: b'bytes:5 ' in buf and b'cursor:0 ' in buf, b'draft\x01')
+            wait('session picker', lambda: b'library:I read' in buf, b'\x02')
+            for i in range(sorted(directory.glob('*.jsonl'), reverse=True).index(journal)):
+                wait('find current', lambda: f'selected:{i+1} '.encode() in buf, down)
+            wait('same session', lambda: re.search(rb'pick:none bytes:5 .*history:false .*cursor:0 .*footer:high', buf), b'\r')
+            wait('inspect draft', lambda: b'context:high' in buf and b'cursor:0 ' in buf, b'\x0b')
+            require(journal.read_bytes() == before and json.loads(settings.read_text()) == changed, 'recovery wrote files')
+            wait('close context', lambda: b'pick:none bytes:5' in buf, b'\x1b')
+            wait('effort retry', lambda: b'pick:effort' in buf and len(server.seen) == 3, b'\x03/effort \r')
+            wait('mark medium', lambda: b'selected:2 ' in buf, down)
+            wait('confirm medium', lambda: b'footer:medium' in buf, b'\r')
+            wait('inspect retry', lambda: b'context:medium' in buf, b'\x0b')
+            require(len(server.seen) == 3, 'recovery dispatched a prompt')
+            wait('close retry context', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('send explicitly', lambda: len(server.seen) == 4 and b'history:true' in buf, b'go\r')
+            body = json.loads(server.seen[-1][1])
+            require((body['prompt_cache_key'], body['model'], body['reasoning']['effort']) ==
+                    (journal.stem, 'gpt-5.5', 'medium'), 'wrong retry route')
         elif case == 'switch':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('settings', lambda: b'pick:settings' in buf, b'/settings \r')
@@ -1286,7 +1320,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
+                    for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'selection', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
                     idle_login(root, server, trap, mode, 'Standard')

@@ -74,6 +74,11 @@ test "a failed reply gives the reason" {
     assert e == Failure.Reply { message: "incomplete response" }
 }
 
+test "a listed empty slug is not a model" {
+    let offered = parse_models("{\"models\":[{\"slug\":\"\",\"visibility\":\"list\"},{\"slug\":\"ok\",\"visibility\":\"list\"}]}")?
+    assert offered == [Model { name: "ok" }]
+}
+
 test "the model list keeps visible models and their efforts" {
     let got = parse_models("{\"models\":[{\"slug\":\"a\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},{\"slug\":\"b\",\"visibility\":\"hide\"},{\"slug\":\"c\",\"visibility\":\"list\"}]}")?
     assert got == [Model { name: "a", efforts: ["low", "high"] }, Model { name: "c" }]

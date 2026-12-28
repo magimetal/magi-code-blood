@@ -81,7 +81,7 @@ One event per line. State is rebuilt by replaying events through the same reduce
 
 Opening a session validates the first record, identifier and absolute directory. Missing call results get an unsuccessful interruption record with unknown completion before any further requests. Recovery never replays side effects. Exactly-once dispatch applies only to accepted calls within a provider retry, not across crashes or independent requests.
 
-The desk takes its starting model and effort from settings once. Its first write includes a local `Selected` event. A verified Open adds one to a legacy journal after recovery. Forks take the parent's latest pair and omit earlier choices. These records never become provider items and don't count as history for consent. The worker resolves speed and sign-in separately for each turn.
+The desk takes its starting model and effort from settings once. Its first write includes a local `Selected` event. A verified Open adds one to a legacy journal after recovery. Forks take the last pair in the selected prefix, or the current default if that prefix has none. They write one initial choice. These records never become provider items and don't count as history for consent. The worker resolves speed and sign-in separately for each turn.
 
 A deliberate choice takes the settings lock, checks the previous settings and extensions, then commits the session choice under the journal lease before publishing the new default. These files aren't one atomic transaction. A failed journal write leaves the default alone. If settings publication fails after the journal commits, the worker reports the saved session choice and warns about the default.
 

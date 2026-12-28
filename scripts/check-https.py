@@ -690,6 +690,9 @@ class HTTPS(unittest.TestCase):
         check(a, '/effort default', 'selected fixture')
         path = self.root/'state/sessions'/(key+'.jsonl')
         before, saved = path.read_bytes(), settings.read_bytes()
+        check(a, 'empty-model', 'Choose a nonempty model')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(settings.read_bytes(), saved)
         check(b, '/effort default', 'Settings changed')
         check(a, '/model absent', 'The server does not offer')
         self.assertEqual(path.read_bytes(), before)
@@ -703,6 +706,188 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(body['model'], 'fixture')
         self.assertNotIn('effort', body['reasoning'])
         self.assertEqual(json.loads(settings.read_text())['model'], 'single')
+
+    def selection_wire(self, key, model, effort, users):
+        route, raw, headers = self.requests[-1]
+        body = json.loads(raw)
+        tier = 'ultrafast' if model == 'fixture' else None
+        self.assertEqual(route, '/reply')
+        self.assertEqual((body['model'], body['reasoning']['effort'], body.get('service_tier')),
+                         (model, effort, tier))
+        self.assertEqual(headers['x-codex-routing-hint'], 'model='+model+(';tier='+tier if tier else ''))
+        self.assertEqual([headers['session-id'], headers['thread-id'], body['prompt_cache_key']], [key]*3)
+        self.assertEqual([x for x in body['input'] if x.get('role') == 'user'], list(map(self.user_item, users)))
+        self.assertNotIn('Selected', str(body['input']))
+
+    def test_selection_fork_at_each_turn(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog), (200, FINAL), (200, FINAL), (200, catalog),
+                    (200, catalog), (200, FINAL), (200, FINAL)])
+        a, check = self.case.actor(), self.case.check_actor
+        parent = self.root/'state/sessions'/(check(a, 'session-id', '')+'.jsonl')
+        check(a, 'say first-marker', 'done')
+        check(a, '/model single low', 'selected single low')
+        check(a, 'say second-marker', 'done')
+        self.finish_actor(a)
+        before = parent.read_bytes()
+        b = self.case.actor()
+        check(b, '/model fixture medium', 'selected fixture medium')
+        default = settings.read_bytes()
+        children = []
+        for cut, pair in enumerate([('fixture', 'high'), ('single', 'low')]):
+            check(b, 'inspect '+parent.stem, 'cuts 2')
+            check(b, 'fork '+str(cut), 'ok')
+            key = check(b, 'session-id', '')
+            self.assertNotIn(key, [parent.stem, *children])
+            children.append(key)
+            rows = self.case.events(parent.with_name(key+'.jsonl'))
+            self.assertEqual([r['Selected'] for r in rows if 'Selected' in r],
+                             [dict(model=pair[0], effort=pair[1])])
+            self.assertFalse(any('Checkpoint' in r for r in rows))
+            self.assertEqual(settings.read_bytes(), default)
+        self.finish_actor(b)
+        b = self.case.actor()
+        for i, key in enumerate(children):
+            check(b, 'open '+key, 'ok')
+            check(b, 'send', 'rejected')
+            check(b, 'refusal', 'History is local')
+            check(b, 'continue', 'History sharing')
+            self.assertEqual(self.paths().count('/reply'), 2+i)
+            check(b, 'send', 'done')
+            self.selection_wire(key, 'single' if i else 'fixture', 'low' if i else 'high',
+                                ['first-marker', 'second-marker'][:i+1]+['go'])
+        self.assertEqual(settings.read_bytes(), default)
+        check(b, '/effort default', 'selected single')
+        self.assertEqual(parent.read_bytes(), before)
+
+    def test_selection_fork_ignores_invalid_later_choice(self):
+        settings, _ = self.selection_setup()
+        parent = self.history(1)
+        with parent.open('a') as out:
+            print(json.dumps(dict(Selected=dict(model='', effort='bad'))), file=out)
+        before = parent.read_bytes()
+        self.serve([])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'inspect long', 'cuts 1')
+        settings.write_text('{"model":""}')
+        check(a, 'fork 0', 'busy Settings changed')
+        self.assertEqual(list(parent.parent.glob('*.jsonl')), [parent])
+        settings.write_text('{"model":"offline"}')
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'ok')
+        child = parent.with_name(check(a, 'session-id', '')+'.jsonl')
+        self.assertEqual(self.case.events(child)[1], dict(Selected=dict(model='offline', effort='')))
+        self.assertEqual(parent.read_bytes(), before)
+        self.assertEqual(self.paths(), [])
+
+    def test_selection_bad_default_legacy_open(self):
+        settings, _ = self.selection_setup()
+        path = self.history(1)
+        original = path.read_bytes()
+        self.serve([])
+        a, check = self.case.actor(), self.case.check_actor
+        settings.write_text('{"model":""}')
+        check(a, 'inspect long', 'cuts 1')
+        self.assertEqual(path.read_bytes(), original)
+        reply = check(a, 'open long', '')
+        self.assertEqual(path.read_bytes(), original, 'bad default changed legacy journal')
+        self.assertIn('settings.json', reply)
+        settings.write_text('{}')  # omitted model and effort still valid
+        for _ in range(2):
+            check(a, 'open long', 'ok')
+            check(a, 'inspect long', 'cuts 1')
+        self.assertTrue(path.read_bytes().startswith(original))
+        self.assertEqual(json.loads(path.read_bytes()[len(original):]),
+                         dict(Selected=dict(model='gpt-6.2-sol', effort='')))
+        self.assertEqual(self.paths(), [])
+
+    def recover_selection(self, saved):
+        settings, catalog = self.selection_setup()
+        replies = [(200, catalog), (200, catalog)]
+        if saved:
+            (self.root/'note').write_text('grant marker')
+            call = fixture['call']('read', "return read('note')")
+            replies[1:1] = [(200, fixture['stream'](call, fixture['completed']())), (200, FINAL)]
+        self.serve(replies + [(200, FINAL)]*2)
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        key = check(b, 'session-id', '')
+        path = self.root/'state/sessions'/(key+'.jsonl')
+        if saved:
+            check(b, 'set session askread', 'ok custom')
+            check(b, 'say B-marker', 'review read')
+            check(b, 'remember', 'done')
+            check(b, 'settled', 'idle')
+            check(b, 'grant-count', 'grants 1')
+        check(b, 'set session 5 2000000', 'ok')
+        check(b, 'draft go', 'cost')
+        check(a, '/model single low', 'selected single low')
+        original = path.read_bytes() if saved else None
+        default = settings.read_bytes()
+        self.assertIn('retry here', check(b, '/effort medium', 'Settings changed'))
+        self.assertEqual(settings.read_bytes(), default)
+        self.assertEqual(path.read_bytes() if path.exists() else None, original)
+        check(b, 'draft-status', 'go:2 fixture high Ultrafast')
+        if saved:
+            check(b, 'pick-current', 'ok')
+            self.assertEqual(check(b, 'session-id', ''), key)
+            check(b, 'draft-status', 'go:2 fixture high Ultrafast')
+        else:
+            # Even the retry must compare under the lock against another writer.
+            c = self.case.actor()
+            check(c, '/effort default', 'selected single')
+            default = settings.read_bytes()
+            check(b, '/effort medium', 'Settings changed')
+            self.assertEqual(settings.read_bytes(), default)
+            self.assertFalse(path.exists())
+        check(b, '/effort medium', 'selected fixture medium')
+        check(b, 'input', '2000000 Session')
+        check(b, 'draft-status', 'go:2 fixture medium Ultrafast')
+        self.assertEqual(self.paths().count('/reply'), 2 if saved else 0)
+        current = json.loads(settings.read_text())
+        self.assertEqual((current['model'], current['effort'], current['extension']), ('fixture', 'medium', 17))
+        if saved:
+            check(b, 'grant-count', 'grants 1')
+            check(b, 'continue', 'History sharing')
+        check(b, 'submit', 'done')
+        self.selection_wire(key, 'fixture', 'medium', ['B-marker', 'go'] if saved else ['go'])
+        check(a, 'send', 'done')
+        self.selection_wire(check(a, 'session-id', ''), 'single', 'low', ['go'])
+        self.finish_actor(b)
+        d = self.case.actor()
+        check(d, 'draft-status', ':0 fixture medium')
+        check(d, 'open '+key, 'ok')
+        check(d, 'draft-status', ':0 fixture medium')
+
+    def test_selection_retry_same_id(self):
+        self.recover_selection(True)
+
+    def test_selection_retry_draft_only(self):
+        self.recover_selection(False)
+
+    def test_selection_compact_default_only(self):
+        settings, catalog = self.selection_setup()
+        path = self.history(8)
+        self.serve([(200, catalog), (200, catalog)])
+        a, b, check = self.case.actor(), self.reopen(), self.case.check_actor
+        check(b, 'catalog', 'resolved')
+        check(b, 'preview', 'Wire:')
+        check(a, '/model single low', 'selected single low')
+        check(b, 'apply', 'Context reduced')
+        check(b, 'apply', 'Context changed')  # ticket predates the new checkpoint
+        check(b, 'preview', 'Wire:')
+        check(a, '/model fixture medium', 'selected fixture medium')
+        check(b, 'restore', 'Original context')
+        points = [r['Checkpoint']['point'] for r in self.case.events(path) if 'Checkpoint' in r]
+        self.assertEqual([p['model'] for p in points], ['fixture', 'fixture'])
+        self.assertEqual(points[1]['cut'], 0)
+        self.assertEqual(json.loads(settings.read_text())['effort'], 'medium')
+        check(b, 'preview', 'Wire:')
+        check(a, '/fast off', 'Standard')
+        check(b, 'apply', 'Context changed')  # actual tier changed
+        check(b, 'preview', 'Wire:')
+        self.store.write_text(json.dumps(dict(json.loads(self.store.read_text()), login_id='other')))
+        check(b, 'apply', 'Context changed')
+        self.assertEqual(self.paths(), ['/models', '/models'])
 
     def test_selection_legacy_compact_fork_and_effort_only(self):
         settings, catalog = self.selection_setup()
@@ -719,10 +904,13 @@ class HTTPS(unittest.TestCase):
         check(a, 'inspect long', 'cuts 9')
         check(a, 'fork 7', 'ok')
         child = parent.with_name(check(a, 'session-id', '')+'.jsonl')
-        self.assertEqual(self.case.events(child)[1], dict(Selected=dict(model='fixture', effort='high')))
+        self.assertEqual(self.case.events(child)[1], dict(Selected=dict(model='fixture', effort='medium')))
         check(a, 'continue', 'History sharing')
         check(a, 'send', 'done')
-        first, second = self.speed_wire(['ultrafast']*2)
+        first, second = [raw for route, raw, _ in self.requests if route == '/reply']
+        self.assertEqual(json.loads(first)['reasoning']['effort'], 'high')
+        self.assertEqual(json.loads(first)['service_tier'], 'ultrafast')
+        self.selection_wire(child.stem, 'fixture', 'medium', ['retain constraint %d' % n for n in range(8)]+['go'])
         self.assertIn(b'context_omission', first)
         self.assertNotIn(b'context_omission', second)
         self.assertEqual(json.loads(settings.read_text())['effort'], 'medium')
@@ -748,6 +936,33 @@ class HTTPS(unittest.TestCase):
         check(a, 'send', 'done')
         self.speed_wire(['ultrafast'])
         self.assertEqual(settings.read_bytes(), saved)
+
+    def test_selection_default_publication_failure(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog)])
+        actor, check = self.case.actor(), self.case.check_actor
+        check(actor, '/model fixture high', 'selected fixture high')
+        key = check(actor, 'session-id', '')
+        path = settings.parent/'sessions'/(key+'.jsonl')
+        before, saved = path.read_bytes(), settings.read_bytes()
+        # The lock exists and the session remains writable; only creation of the
+        # temporary settings file in the parent directory is prevented.
+        mode = settings.parent.stat().st_mode & 0o777
+        try:
+            settings.parent.chmod(0o500)
+            check(actor, '/model single low', 'selected single low')
+            check(actor, 'refusal', 'Session choice saved. Could not confirm the new default.')
+            self.assertEqual(json.loads(path.read_bytes()[len(before):]),
+                             dict(Selected=dict(model='single', effort='low')))
+        finally:
+            settings.parent.chmod(mode)
+        self.finish_actor(actor)
+        other = self.case.actor()
+        check(other, 'draft-status', ':0 fixture high')
+        check(other, 'open '+key, 'ok')
+        check(other, 'draft-status', ':0 single (low)')
+        self.assertEqual(settings.read_bytes(), saved)
+        self.assertEqual(self.paths(), ['/models'])
 
     def test_selection_storage_failure_and_retry(self):
         settings, catalog = self.selection_setup()
