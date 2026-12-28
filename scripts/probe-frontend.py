@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import statistics
 import subprocess
 import sys
@@ -48,8 +49,17 @@ def main():
     cli.add_argument('checkout', nargs='+', type=Path)
     cli.add_argument('--processes', type=int, default=3)
     cli.add_argument('--terminal', type=Path, help='absolute shipping binary for one CI checkout')
+    cli.add_argument('--stream', type=int, choices=(16, 1024, 4096), help='pair guarded UI trials instead of context')
     args = cli.parse_args()
     require(args.processes > 0, 'empty workload')
+    if args.stream:
+        require(len(args.checkout) == 2 and not args.terminal, 'expected two guarded builds')
+        builds = [(i, (path/'dist/interactive').resolve(strict=True)) for i,path in enumerate(args.checkout)]
+        trials = [(iteration, side, path) for iteration in range(args.processes)
+                  for side,path in (builds if iteration%2 == 0 else reversed(builds))]
+        driver = runpy.run_path(str(Path(__file__).with_name('check-interactive.py')))
+        driver['main'](['stream', '--events', str(args.stream)], trials)
+        return
     if args.terminal:
         require(len(args.checkout) == 1 and args.terminal.is_absolute(), 'single absolute CI binary')
     sides = {p.resolve(): {} for p in args.checkout}

@@ -1,5 +1,89 @@
 # Frontend measurements and limits
 
+## Daily performance 2026-12-28
+
+**Keep the completed lines.** During a 61 KB response the terminal and desktop each handed roughly 8 MB of growing text to layout. The terminal spent a median 164 ms laying it out, the desktop 144 ms. Reusing lines cut those totals to 5 and 7 ms. Both processes used less CPU in every pair. The fixture still took about a second to deliver the answer. No general speedup in typing, startup or delivery follows from this result.
+
+[Replay and field definitions](development.md#daily-performance-replay) · [#57](https://github.com/magimetal/magi-code-blood/issues/57) · [#39](https://github.com/magimetal/magi-code-blood/issues/39). Apple M5 Pro, 64 GiB, arm64 macOS 27.0.1 (26A434), power mode 0, initial load 2.30/2.24/2.58. Blood 0.0.25 e480e909, default threads and CPU, OpenSSL 4.1.1, magi_tokenizer 0.2.0, same lock, grants and frozen releases. No cache flush or concurrent builds. Existing developer machine, not a clean installation. No second host or distribution result (#18, #27).
+
+- Main after #90: d2044aff992009ba89aba237bb419d9b6527a186. Built and ran before adding markers. T = xterm-256color PTY 120×40. D = headless desktop, initial 980×720 logical units, no physical scale. Guarded processes use the real client and a disposable HTTPS provider, not shipping credentials.
+- A = 0aec12ee16596979643519b455e61200d610408e, measurement baseline. B = 1a4903c50ea7430f6e02f9dd56ab34782db7fd61. Only the layout change at 5ec8f0cd65eb7462e8d0568bdf8d089ebbc444aa affects this path. The later review marker requires an active decision. Both sides use B's driver. No timing gate in CI.
+- Seed M14, 51 newer neighbors, 200 closed user/assistant turns, GPT-5.5 high, default tier, Verified only, Direct. Explicit sharing before Enter. Same 36,464-byte request within the paired run. One thought, 4,096 text events across 64 blocks, message and completion. 61,200 answer bytes, 366,480 SSE body bytes. Transport writes aren't reads. Split a write inside 東. Wait 30 ms after the thought, wait for first text visibility, then 40 ms after block one and 12 ms after subsequent blocks. Type 鍵 after block five. Check active input, caret, exact journal prefix and answer, one usage, Done, no extra HTTP and clean exit.
+
+### Matched releases
+
+Ten fresh-process pairs per adapter, alternating AB then BA, all 40 complete. Min / median / max in ms unless noted. Delta is median paired B minus A. No percentile extrapolation. CPU is parent process time sampled by ps (10 ms granularity), including work between submit and completed counted state. Peak from wait4 in bytes, excluding driver and descendants.
+
+| Adapter and interval | A | B | Delta | Decision |
+|---|---:|---:|---:|---|
+| T live window total | 132.29 / 163.82 / 207.72 | 4.23 / 4.75 / 5.38 | −159.46 | Keep |
+| D live arrange total | 130.35 / 144.34 / 167.83 | 4.67 / 6.56 / 6.96 | −137.63 | Keep |
+| T CPU | 230 / 275 / 340 | 110 / 125 / 130 | −150 | Less work |
+| D CPU | 320 / 355 / 400 | 200 / 245 / 250 | −120 | Less work |
+| T first write → visible | .214 / .276 / .347 | .195 / .264 / .595 | −.021 | Slower maximum |
+| D first write → visible | .217 / .255 / .307 | .216 / .248 / .331 | −.009 | No claim |
+| T active edit → visible | .297 / .432 / .473 | .269 / .336 / .373 | −.085 | Small |
+| D active edit → visible | 1.98 / 2.86 / 3.13 | 2.06 / 2.74 / 4.27 | +.11 | Slower in six pairs |
+| T Enter → final fragment | 959 / 979 / 988 | 963 / 978 / 995 | +.49 | Paced |
+| D Enter → final fragment | 964 / 978 / 996 | 957 / 977 / 988 | −6.79 | Paced |
+| T longest growing layout gap | 14.46 / 14.64 / 14.94 | 14.68 / 14.87 / 19.34 | +.18 | Investigate if recurrent |
+| D longest growing layout gap | 14.96 / 22.15 / 23.80 | 15.36 / 21.83 / 23.28 | −.46 | No drain change |
+| T end RSS, KiB | 46176 / 46432 / 46512 | 46416 / 46560 / 46592 | +104 | No memory win |
+| D end RSS, KiB | 77200 / 77728 / 77936 | 77408 / 77864 / 78096 | +216 | No memory win |
+
+A/A, three pairs per adapter, 12/12 complete. Layout delta min/median/max −2.38/+1.20/+52.78 T and −1.34/+1.48/+9.18 D. CPU 0/0/+90 T and 0/+10/+30 D. Even the smallest A/B layout savings (127.38 T, 124.64 D) exceeded that variation. Earlier ten pairs against 5ec8f0c, 40/40 complete, gave median layout deltas −178.74/−123.93 and CPU −185/−100. D edit delta then went the other way (−.50). Don't optimize scheduling from that evidence.
+
+Peak bytes median / max: T 47,562,752 / 47,644,672 → 47,693,824 / 47,726,592. D 79,593,472 / 79,806,464 → 79,732,736 / 80,003,072. One B repeat run each: before stream, after one, two and three answers T 45264/46336/46912/47312 KiB, D 73392/77792/78624/79024 KiB. Peaks 48,463,872 and 80,920,576 bytes. Warm submit → journal and counted state 1005/1012 and 1066/1035 ms. These retain more history each time, not a leak test.
+
+### Attribution and controls
+
+The pure Blood profile grew four transcripts by 256 Unicode and fenced-code parts each. Six runs after one warmup: 151.05 → 4.24 ms median, 791.6k → 8.3k allocations. Only 16 baseline samples mapped, including grapheme lookup and cluster width. Candidate too short for a readable line sample. No worker allocation inference. The existing block counter missed this work. On A the median offered live bytes including thought were 7,607,019 / 7,855,254. B sees similar input but keeps an offset, row boundary and fence bit, not another transcript. A newline inside trimmed prose seals a line. The last line can still gain whitespace, a combining mark or a closing fence. Change of width, details, thought, restart or settlement invalidates reuse. Unresolved cards and a single long line can still be expensive. The committed message gets ordinary layout. D median of worst live arrangements rose 1.23 → 1.51 ms. Undo the optimization independently by reverting 5ec8f0c.
+
+Unmodified first experiment, then B diagnostics, one per cell per side. Same 15,312 answer bytes; 32,448 / 91,920 SSE bytes. Main used 12 ms after the first block, before the visibility barrier and split-write control. Not a matched speed comparison. D on main only reported semantic state, **not** paint. All eight per revision completed. Main T first answer .22–.30 ms and edit .35–.41 ms. Main D edit to state 2.09–3.76 ms. Main CPU T/D at 200 turns 20/50 → 40/70 ms as events rose. The additional events cost CPU even without a longer answer. New observer overhead isn't isolated; take the A/B results as instrumented, not quiet shipping latency.
+
+| B history / text events | T answer / edit ms | D answer / edit ms | CPU T / D ms |
+|---|---:|---:|---:|
+| 2 / 16 | .227 / .316 | .199 / 2.886 | 20 / 50 |
+| 2 / 1024 | .244 / .355 | .304 / 2.808 | 30 / 70 |
+| 200 / 16 | .275 / .313 | .227 / 4.549 | 20 / 50 |
+| 200 / 1024 | .185 / .351 | .232 / 2.362 | 30 / 60 |
+
+Python monotonic times include observation and scheduling. PTY markers come from the terminal stream alone. D checks visible assistant rows and prompt rows inside the draw callback, not the outer turn. Neither measures pixels or IME (#52). First answer excludes the thought and connection. Final fragment is not journal completion. Layout intervals use Blood Clock only: T window, D arrangement before drawing. Gaps compare adjacent layouts with increasing text, not guaranteed network availability. Markers and mutex accounting cost work. No new production I/O. No subtraction across clock epochs.
+
+The model callback observes decoded updates. Each edge counts logical bytes from before send until receiver observation, including up to one sender and one receiver outside 16 slots. Only Stream, not ticks or other signals. High water reached 18 updates, about 272 bytes for these small deltas. Longest send intervals include scheduling, observation and deliberate holds, not pure channel sleep. A → B medians of maxima, signals/inbox: T 1.95/1.99 → .58/.58 ms, D 6.72/6.79 → 5.40/6.66. First text callback → pump → UI medians on B .011/.011 T and .016/.027 D. Both edges drain to zero for completed streams.
+
+Slow replay paused the pump on text 65 until the edit. One run each, T/D longest signal send 50.19/46.13 ms, edit visible .19/.25 ms. Both observed a seventeenth outstanding signal and released without watchdog help. Separate pressure cancellation sent Stop and a release edit together. Disconnect and editable state .45/37.59 ms. Parent descriptors at pressure → after successful next turn 12 → 11 / 8 → 7, no children. No abandoned output or usage. With the provider instead withholding data, Stop → journal / editable / next capture 51.98/53.07/58.92 T and 39.39/41.29/48.99 D. Held inspection → dismissal / editable / next capture .84/1.02/2.60 and 34.71/39.13/47.45. One each. Separate HTTPS dial stop, shutdown, backoff and deadline controls passed, as did explicit control deadlines.
+
+### Starting, reopening and working
+
+Guarded series above, B median / max ms (A median in parentheses). Launch includes Seatbelt and Python guard. First usable means a fresh K14type appeared with the caret checked, not just a login banner. Count is the first observed counted state and can follow input.
+
+| Phase | T | D |
+|---|---:|---:|
+| Launch → Draw | 130.27 / 133.95 (130.16) | 155.85 / 160.27 (153.72) |
+| Launch → usable | 131.07 / 134.74 (131.04) | 178.17 / 183.72 (176.17) |
+| Launch → count | 160.20 / 164.48 (160.35) | 237.36 / 241.95 (235.61) |
+| First key → visible | 1.30 / 1.41 (1.39) | 8.25 / 9.56 (8.25) |
+| Page two | .38 / .39 (.38) | 23.86 / 25.97 (23.42) |
+| Open → local history | .28 / .29 (.29) | 31.27 / 32.33 (31.18) |
+| Draft → caret | .08 / .10 (.08) | 2.55 / 2.99 (2.74) |
+| Enter → provider receipt | 1.58 / 1.69 (1.59) | 2.95 / 3.13 (2.94) |
+| Mandatory plan | .225 / .238 (.234) | .396 / .414 (.388) |
+
+Picker opens in .18/2.04 ms median. Page and select, not a text filter. Main and 5ec8f0c context probe: ten alternating processes each, 42 series each, 60 warm iterations per size. Warm plan median / max 2 turns .467/.520 → .464/.586, 40 turns 1.024/1.070 → 1.033/1.131, 200 turns 13.10/13.38 → 13.17/13.70. First 200-turn plan 21.44/22.03 → 21.61/22.64. Same actor across sizes. Candidate warm 200 projection/reference/components/draft tail/changed result medians .216/1.594/3.670/.163/3.688 ms. Separate paste probe queued 1 MiB at the bound and zero above it. No change to counting or cancellation policy. All 20 shipping PTYs completed, but #89 still loses a combined login and count read. Injected combined, stale and missing reads failed at count, fragmented reads advanced. Exclude this shipping startup comparison.
+
+One guarded daily journey per adapter. A shell exit 1 and three reads returned successfully as a script. Then one supervised old → new edit and a passing shell test. Four approvals including the later long shell. T submit to first review 11.59 ms, approval to edit review 56.83, then 54.25 to test review and 50.51 to counted completion. D 2020.66, 2055.60, 2045.00 and 76.04. **The headless acknowledgement lagged the first three review draws by 2008.45, 2008.37 and 2006.38 ms.** The harness waits for that turn before approving. Do not count this as child time or relax the stale-input guard. No physical-window conclusion.
+
+During the long shell, enqueue → waiting state .19/.30 ms. Stop → queued request 6.76/48.37 ms. Next edit → counted idle .34/61.46 ms. Exact user order, cancelled shell, no late file or surviving shell. Numeric parent descriptors before / saved / shell / recovered T 10/11/15/11, D 6/7/11/7. Child counts 0/0/2/0 each. lsof, pgrep and ps snapshots are outside these step times, not continuous peaks.
+
+Idle after nine seconds, one five-second draft window plus 2.2 s empty and 3 s inspector per adapter. No ticks, wakes, draws or jobs. Monitoring continued. Draft RSS remained 45232 / 72736 KiB, panel 45280 / 72912. CPU rounded to zero; in a separate 15 s draft sample D used .01 s. Real settings invalidation and restoration delivered once. The earlier 15 s journey failed at the D panel due to 236 non-pulse bytes despite zero draws. Now require the counted draft and watch before sampling.
+
+Controls, main vs candidate, four alternating pairs, two-second review hold excluded. Median / max ms. Ordinary Stop 2.37/2.64 → 2.37/2.41, 256 neighbors 2.56/2.62 → 2.35/2.43. Revoke 11.70/14.74 → 11.04/13.01, 256 neighbors 48.16/48.89 → 27.16/45.54. The spike recurred on both sides. Writer acknowledgement took 1.29–1.63 ordinary and 4.73–5.52 ms with neighbors. The remaining spread is consistent with the 40 ms review check slice. No isolated credential or filesystem attribution. Leave polling intact.
+
+Fresh selective HTTPS control (bytes / ordinary / adjusted): reduced 6428/1363/2403, event 10 only 11791/3336/4376, full 40428/10504/11544. Exact substitutions, diagnostic preserved, event 15 still omitted for selective. One edit for each expanded request, none reduced. Undo and offline inspection had no effects. Post-tool transient retry reused the request, with one effect and accepted usage only. Separate terminal refusal and recovery passed. No provider calibration (#43, #44).
+
+**Limits and failed development trials.** First pilot scrolled the first marker away. The first two accounting runs exposed receiver overlap beyond 17. An early review approval timed out and an extra Ctrl-C exited warm turn two. The first idle panel attempt is detailed above. Corrected fixtures preceded the corresponding reported cohorts. No missing samples in the matched stream tables. Not measured separately: exact prompt enqueue, request serialization, TLS, per-attempt retry delay, child startup, journal latency, credential contention, child peak RSS, or shutdown while the pump itself is held. No general memory bound, public provider test or physical usability claim. Revisit those questions before closing the broader tickets.
+
 ## Frontend reset: 745ff7b against c1be328
 
 G3: terminal PTY and headless desktop passed Direct review. Refresh and discovery → 2 HTTP requests. Inspect and deny → 4, unchanged bytes. Fresh Inspect and Allow once → 6, one edit. Completed navigation and healthy follow-up → 7. Each run had one separate guard connection. Journal checks matched outcomes to turns, calls and operation ordinals. No saved grant or private comparison sentinel in requests. A separate run without permission overrides took six requests per adapter: ordinary read, then one mutation approval.

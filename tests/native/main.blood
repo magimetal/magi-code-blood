@@ -136,6 +136,7 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 // Only the private driver can hold a worker at these existing observation points.
 priv layer Barrier(phase: str): magi.app.Observer needs { std.sys.Fs, std.tasks.Tasks } {
+    fn painted(_rows: [magi.app.Row], _prompt: [str]) {}
     fn mark(point: magi.app.Pulse, _value: u64) {
         if phase.is_empty() { return }
         if !((phase == "plan" && point is .Job) || (phase == "inspect" && point is .Diff) ||

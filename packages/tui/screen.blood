@@ -152,7 +152,7 @@ priv fn draw_slash(mut v: tui.View<magi.app.Beat>, picker: magi.app.SlashPicker,
     }
 }
 
-priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) {
+priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) needs { magi.app.Observer } {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     s.scene.lay_library((width * 80 / 100).saturating_sub(7))
@@ -168,7 +168,9 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
     v.col(tui.Box { width: .Fill, height: .Fill, background: ink(magi.app.NIGHT) }) { mut v =>
         draw_blood(mut v, mut blood, s.scene.pool, width, blood_rows)
         v.col(tui.Box { width: .Fill, height: .Fixed { cells: room.to_u16() }, clip: true }) { mut v =>
+            magi.app.Observer.mark(.Layout, s.scene.state.live_text.len() + s.scene.state.live_thought.len())
             let (from, to) = s.scene.window(width, room)
+            magi.app.Observer.mark(.Laid, s.scene.book.rows.len())
             if to == 0 { draw_welcome(mut v, s.scene, width) }
             for i in from..to {
                 let row = s.scene.book.rows[i]

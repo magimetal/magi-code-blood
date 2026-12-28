@@ -529,6 +529,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 tell(out, .Problem { text })
             }
             .Send { text, generation } => {
+                Observer.mark(.Admit, 0)
                 let included = std.mem.take(mut desk.included)
                 if !desk.saved { desk.needs_listing = true }
                 let .Some(source) = e.begin() else {

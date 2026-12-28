@@ -4,7 +4,9 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
     magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
         // The screen may have closed already.
         magi.app.observe_beat(beat)
+        magi.app.observe_stream(beat, .Forward)
         let _ = inbox.send(beat.clone())
+        magi.app.observe_stream(beat, .Posted)
         let _ = waker.wake()
     })
 }
@@ -43,6 +45,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
                 presented(s.stage)
             },
             { mut s, move beat =>
+                magi.app.observe_stream(beat, .Receive)
                 if beat is .Click { action, id } { s.stage.click(engine, action, id) }
                 else { s.stage.hear(beat) }
                 s.stage.schedule(engine)

@@ -81,6 +81,25 @@ test "two hundred turns agree with fresh layout during late results and independ
     assert s.back == 0 && s.state.id == "B"
 }
 
+test "live lines reuse only complete rows and restart before a draw" {
+    let s = Scene.new(14, 0)
+    s.hear(.Signal { signal: .Stream { flow: .Thought { delta: "lead" } } })
+    for part in ["   # Wide 界\n ", "  ", "`", "``js\ne", "́", " 🩸\n    let x", "\n``", "`\nplain ", "text"] {
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        compare_rows(mut s, 12, 9)
+    }
+    assert s.book.live.bytes > 0 && !s.book.live.fenced
+    s.hear(.Signal { signal: .Stream { flow: .Thought { delta: " changed" } } })
+    compare_rows(mut s, 12, 9)
+    s.hear(.Signal { signal: .Stream { flow: .Restart } })
+    s.hear(.Signal { signal: .Stream { flow: .Text { delta: "other 界\n".repeat(12) } } })
+    compare_rows(mut s, 12, 9)
+    s.opened = true
+    compare_rows(mut s, 8, 6)
+    s.hear(.Signal { signal: .Fact { event: .Said { role: .Assistant, text: "committed" } } })
+    compare_rows(mut s, 8, 6)
+}
+
 test "multibyte model uses cells not bytes at status threshold" {
     let s = Scene.new(73, 1)
     s.state.model = "界🩸"

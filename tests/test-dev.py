@@ -54,6 +54,21 @@ class Feedback(unittest.TestCase):
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
 
+    def test_stream_accounting(self):
+        check = ui['stream_stats']
+        sample = (b'@m:Admit:0:1;\n@m:Plan:0:2;\n@m:Planned:0:3;\n'
+                  b'@m:Layout:10:4;\n@m:Laid:1:5;\n@m:Draw:0:6;\n'
+                  b'@m:Layout:12:7;\n@m:Laid:2:8;\n'
+                  b'@edge:signals:17:24:17:24:30:4:0:0;@edge:inbox:17:24:1:8:10:5:0:0;'
+                  b'@received:17:6;')
+        self.assertEqual(check(sample, 16, 16, False)['live'], 22)
+        for old, new in [(b'Laid', b'Lost'), (b'received:17', b'received:16'), (b':6;', b':2;'),
+                         (b'24:17:', b'24:19:'), (b'0:0;', b'1:0;'), (b'17:24:', b'17:23:')]:
+            with self.subTest(old=old), self.assertRaises((ValueError, RuntimeError)):
+                check(sample.replace(old, new), 16, 16, False)
+        with self.assertRaises(RuntimeError):
+            check(sample, 16, 16, True)
+
     def test_default_order(self):
         expected = []
         for mode in ('terminal', 'desktop'):
@@ -61,7 +76,7 @@ class Feedback(unittest.TestCase):
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
             cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '
-                      'isolated queue selection selective switch recovery review stale authority stop-review run redirect logout relaunch')
+                      'isolated queue selection selective switch recovery review stale authority stream pressure daily stop-review run redirect logout relaunch')
             expected.extend(('journey', mode, case) for case in cases.split())
             expected.extend([('login', mode, 'Standard', False), ('login', mode, 'Fast', False),
                              ('login', mode, 'Standard', True)])

@@ -14,7 +14,7 @@ test "decoded Unicode paste and slash completion survive repeated status and hei
     for cols in [67u16, 68u16, 69u16, 119u16] {
         for rows in [13u16, 14u16, 23u16, 24u16] {
             h.resize(cols, rows)
-            let _ = h.draw({ mut v => draw(mut stage, mut canvas, mut v) })
+            provide { magi.app.Quiet } { let _ = h.draw({ mut v => draw(mut stage, mut canvas, mut v) }) }
             assert h.text().contains("draft")
         }
     }

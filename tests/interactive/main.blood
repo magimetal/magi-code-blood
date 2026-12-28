@@ -1,6 +1,74 @@
 namespace interactive
 
-priv layer Events(release: std.sync.Channel<bool>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
+// Start accounting before send: the receiver may run before send returns.
+// Includes a producer and a receiver in flight per edge. Never wait or print under this lock.
+priv struct Edge {
+    items: u64 = 0
+    bytes: u64 = 0
+    high: u64 = 0
+    peak: u64 = 0
+    total: u64 = 0
+    count: u64 = 0
+    start: u64 = 0
+    first: u64 = 0
+    longest: u64 = 0
+}
+
+priv fn Edge.begin(mut e: Edge, n: u64, now: u64) {
+    e.items += 1
+    e.bytes += n
+    e.total += n
+    e.count += 1
+    e.high = std.num.max(e.high, e.items)
+    e.peak = std.num.max(e.peak, e.bytes)
+    e.start = now
+    if e.count == 2 { e.first = now } // one thought before first text
+}
+
+priv fn Edge.end(mut e: Edge, now: u64) { e.longest = std.num.max(e.longest, now - e.start) }
+priv fn Edge.take(mut e: Edge, n: u64) { e.items -= 1; e.bytes -= n }
+
+priv fn Edge.report(e: Edge, tag: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("@edge:$tag:${e.count}:${e.total}:${e.high}:${e.peak}:${e.longest}:${e.first}:${e.items}:${e.bytes};")
+}
+
+priv struct Traffic {
+    signals: Edge = Edge {}
+    inbox: Edge = Edge {}
+    first: u64 = 0
+    received: u64 = 0
+}
+
+priv fn Traffic.note(mut t: Traffic, point: magi.app.Pulse, n: u64, now: u64) -> bool {
+    match point {
+        .Decode => t.signals.begin(n, now)
+        .Sent => t.signals.end(now)
+        .Forward => { t.signals.take(n); t.inbox.begin(n, now) }
+        .Posted => t.inbox.end(now)
+        .Receive => {
+            t.inbox.take(n)
+            t.received += 1
+            if t.received == 2 { t.first = now }
+        }
+        _ => {}
+    }
+    // One thought and the first 64 text deltas have already passed.
+    (point is .Forward && t.inbox.count == 66) || (point is .Decode && t.signals.count == 83)
+}
+
+priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
+    fn painted(rows: [magi.app.Row], prompt: [str]) {
+        if !trace { return }
+        let flags = 0u64
+        for row in rows {
+            if row.ink != .Assistant { continue }
+            if row.text.starts_with("A14first") { flags |= 1 }
+            if row.text.ends_with("Z14last") { flags |= 2 }
+        }
+        if prompt.len() == 1 && prompt[0] == "鍵" { flags |= 4 }
+        if prompt.len() == 1 && prompt[0] == "K14type" { flags |= 8 }
+        std.sys.Stdio.eprintln("@paint:$flags;")
+    }
     fn mark(point: magi.app.Pulse, value: u64) {
         // First return from New. Hold only the pump, never the UI thread.
         if point is .Destination && value == 2 {
@@ -13,10 +81,29 @@ priv layer Events(release: std.sync.Channel<bool>): magi.app.Observer needs { st
         }
         let at = std.sys.Clock.now()
         let tag = match point {
+            .Decode | .Sent | .Forward | .Posted | .Receive => {
+                if trace {
+                    let first = traffic.with_mutex { mut t => t.note(point, value, at) }
+                    if slow && first && point is .Decode { std.sys.Stdio.eprintln("pressure-ready") }
+                    if slow && first && point is .Forward {
+                        std.sys.Stdio.eprintln("pump-held")
+                        if release.recv_timeout(3_000_000_000).is_ok() { std.sys.Stdio.eprintln("pump-released") }
+                    }
+                }
+                return
+            }
+            .Layout | .Laid | .Plan | .Planned | .Admit if !trace => return
+            .Wake if trace => return
+            .Layout => "Layout"
+            .Laid => "Laid"
+            .Plan => "Plan"
+            .Planned => "Planned"
+            .Admit => "Admit"
             .Tick => "Tick"
             .Wake => "Wake"
             .BeginDraw => "BeginDraw"
             .Draw => "Draw"
+            .ReviewDraw => "ReviewDraw"
             .Enqueue => "Enqueue"
             .Start => "Start"
             .Delivery => "Delivery"
@@ -171,7 +258,7 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
         let _ = release.try_send(true)
     }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
-    if s.input.text() == "from-B" { let _ = release.try_send(true) }
+    if s.input.text() == "from-B" || s.input.text() == "鍵" { let _ = release.try_send(true) }
 }
 
 priv fn valid(c: codex.Client, origin: str) -> bool {
@@ -311,7 +398,19 @@ pub fn main() -> u8 {
         let .Ok(allowed) = try std.sys.SocketAddr.parse("127.0.0.1:$port") else { return 64 }
         let release: std.sync.Channel<bool> = std.sync.Channel.new(1)
         defer std.sync.Channel.release(move release)
-        provide { Events(release), Connections(allowed), Local(origin, "$root/fixture-ca.pem") } {
+        let traffic = std.sync.Shared.new_mutex(Traffic {})
+        defer std.sync.Shared.release_mutex(move traffic)
+        let trace = std.sys.Fs.exists("$root/trace") ?? false
+        let slow = std.sys.Fs.exists("$root/slow") ?? false
+        defer {
+            if trace {
+                let result = traffic.with_mutex { mut t => t.clone() }
+                result.signals.report("signals")
+                result.inbox.report("inbox")
+                std.sys.Stdio.eprintln("@received:${result.received}:${result.first};")
+            }
+        }
+        provide { Events(release, trace, slow, traffic), Connections(allowed), Local(origin, "$root/fixture-ca.pem") } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }
