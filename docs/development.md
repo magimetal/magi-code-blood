@@ -4,18 +4,50 @@ Read [the architecture](architecture.md) first. Its rules decide where code belo
 
 ## Commands
 
-Run these in the root of the repository. The toolchain version is pinned in `workspace.blood`.
+Run `./dev help` from the repository root. Help and `./dev ui --list` need only Python 3 on the development Mac. Follow [Quick start](../README.md#quick-start) once per checkout through `blood pkg fetch`. Check `git diff --exit-code -- package.lock`. The wrapper disables automatic toolchain downloads and sets `BLOOD_CC` to the repository's OpenSSL wrapper. It respects `OPENSSL_PREFIX`.
 
-```sh
-blood test packages          # every test of our packages
-blood test gore              # tests of one package
-blood check                 # finish gate: types and capabilities, including untested code
-blood lint                  # finish gate: lint the workspace
-```
+Reproduce one problem first. For a session picker regression:
 
-`blood lint` also reports findings in downloaded packages. Fix only those in `packages/`.
+~~~sh
+./dev test packages/app/engine.blood -k 'an empty model'
+./dev ui --list
+./dev ui selection --frontend both
+./dev quick
+~~~
 
-Run the narrowest relevant tests as you edit. Before you finish, run the workspace check and lint, then build and start the affected binaries. For a fresh optimized test run, use `BLOOD_NO_VERDICT_CACHE=1 blood test packages --release --guard`; rerun any deterministic fiber tests it refuses with `blood test --engine vm`. The tests need no network and no sign-in.
+`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.22 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
+
+| Change | While editing | Before pushing |
+| --- | --- | --- |
+| Documentation only | Check links and changed examples | `python3 -B scripts/check-markdown.py` and diff checks, no routine builds |
+| Package | File or name filter, rerun failures | Quick, wider reach and affected examples |
+| Native or provider | Filter the offline suite | Quick, affected regression and release smoke |
+| Shared UI or sessions | Pick a group with its restarts | Quick and affected groups on both adapters |
+| One adapter | Select its frontend | Quick and smoke the affected release |
+| Tooling, workflow or broad refactor | Exercise changed commands and failures | Quick, targeted integration and compare coverage in CI |
+
+Run `./dev quick` once on the candidate. It runs `blood test packages`, `blood check`, a lock diff against HEAD, `blood lint packages`, `git diff --check` and `git diff --cached --check`. Check committed whitespace separately with `git diff --check origin/main...HEAD`. Investigate failures and repeat the smallest useful case.
+
+### Focused builds and journeys
+
+`./dev build tui` checks the workspace and builds only `dist/magi-code-blood` with `--release --frozen`. Other targets are `desktop` (`dist/magi-code-blood-desktop`), `integrity` and `interactive`. Smoke affected apps with disposable HOME, MAGI_CODE_BLOOD_HOME, skill roots and project. Do not sign in.
+
+Native and UI commands normally check and build first. Repeat with `--run-only` **only if you know the executable is current**. This skips all freshness checks. Rebuild after changes to Blood, C, manifests, compiler settings or other inputs, even at the same commit. Never run callback tests concurrently on port 1455, including in another worktree. If busy, report the conflict or run independent work. Leave the listener alone.
+
+~~~sh
+./dev native https test_selection_retry_same_id
+./dev native --run-only integrity test_route_held_catalog
+./dev ui library --frontend terminal
+./dev ui --run-only library --frontend desktop
+~~~
+
+Both native suites use `dist/integrity`. Give each command one unittest filter. Multiple raw `-k` patterns are alternatives and can hide a typo. The UI harness uses `dist/interactive`. Each invocation runs guard and refusal checks first. `library` exercises signed-out history, `selection` checks stale choices and draft recovery, and `session` checks permissions through expiry. Linked cases run in the listed order. Both adapters run by default. Desktop-only groups require `--frontend desktop`. Omit the group to run all journeys for the chosen adapters.
+
+### Full reproduction and diagnosis
+
+Skip the full local baseline. GitHub runs [three independent macOS jobs](../.github/workflows/ci.yml): Blood and consumers, native and release apps, and interactive verification. Report the exact PR head, what passed locally, the run link and pending results. Do not poll. Before merge, verify all three workers and **Blood checks** on the current merge candidate.
+
+For diagnosis on a supported Mac, `./dev full` fetches dependencies and runs the same stages serially. It reports HEAD and local edits. Only the standalone consumers read committed files instead of the working tree. For just the fresh optimized tests use `BLOOD_NO_VERDICT_CACHE=1 blood test packages --release --guard`. Report refusals separately and use the VM instructions below. The following sections include raw commands for individual checks.
 
 ## Where a change belongs
 
@@ -54,7 +86,8 @@ Use the Quick start compiler setting for every build, including standalone consu
 ~~~sh
 export BLOOD_CC="$PWD/scripts/openssl-cc"
 mkdir -p dist
-blood build integrity.main --release -o dist/integrity
+blood check
+blood build integrity.main --release -o dist/integrity --frozen
 python3 -B scripts/check-https.py -v
 python3 -B scripts/check-integrity.py -v
 ~~~
@@ -65,7 +98,7 @@ The regular package tests inject journal failures with MemFs. Run only the fiber
 
 ## Local session checks
 
-After building the native harness above, run `python3 -B scripts/check-https.py -v -k library`. These private loopback cases cover the second page, competing leases, substitutions, duplicate IDs, child request order, login changes and independent removal. The full interactive suite below runs the signed-out journey through the PTY and headless desktop. The staging fault tests use MemFs.
+After building the native harness above, run `python3 -B scripts/check-https.py -v -k library`. These private loopback cases cover the second page, competing leases, substitutions, duplicate IDs, child request order, login changes and independent removal. Run `./dev ui library` for signed-out checks through the PTY and headless desktop. The staging fault tests use MemFs.
 
 For a manual demonstration, point `candidate` at an absolute path to the terminal build. This creates a disposable project and a synthetic two-turn journal. It doesn't read your sessions.
 
@@ -119,7 +152,7 @@ Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scrip
 
 ## Guard checks
 
-CI checks the workspace before frozen builds. One job runs the default driver on both adapters. Its test-only guard denies wrong-port IPv4 and same-port IPv6 in both parent and descendant. Preflight reports startup, denials, child exit and the final TCP attempt. Only connection refusal or a two-second socket timeout on the reserved, non-listening port counts. Missing evidence or the 18-second harness timeout fails. The live fixture then requires a successful guard connection before the actor starts. Count it separately from HTTP.
+Each CI worker checks its workspace. The interactive worker runs the default driver on both adapters. Its test-only guard denies wrong-port IPv4 and same-port IPv6 in both parent and descendant. Preflight reports startup, denials, child exit and the final TCP attempt. Only connection refusal or a two-second socket timeout on the reserved, non-listening port counts. Missing evidence or the 18-second harness timeout fails. The live fixture then requires a successful guard connection before the actor starts. Count it separately from HTTP.
 
 Use `--isolated refusal` or `--isolated positive` only for local diagnosis. They require opposite host capabilities. The ordinary suite also tests default project reads and one mutation prompt. The review fixture uses Read = Ask to exercise Inspect before mutation. It checks turn and call identity, derived ordinal, outcomes and private comparison data.
 
@@ -150,7 +183,7 @@ For a manual foreground check, run `python3 -B scripts/check-interactive.py --wi
 
 Blood 0.0.22 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
 
-After frozen release builds, run `python3 -B scripts/check-integrity.py -v -k test_review -k test_isolation`, `python3 -B scripts/check-https.py -v -k test_context_review_control` and both full suites. Run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
+Run `./dev native integrity test_review`, then `./dev native --run-only integrity test_isolation` and `./dev native --run-only https test_context_review_control` on that build. Leave both full suites to CI. For release measurements run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
 
 Never put synthetic authentication in a shipping launcher environment. `serve_live` restores production endpoints regardless of the setup client. For interactive loopback tests, use a separate test-only build that explicitly runs `serve` under the fixture CA and a verified loopback-only client. Confirm loopback capture before interaction. Do not modify system trust.
 

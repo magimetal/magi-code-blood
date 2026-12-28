@@ -27,13 +27,15 @@ from urllib.parse import parse_qs
 HTTPS = runpy.run_path(str(Path(__file__).with_name('check-https.py')))
 F = HTTPS['fixture']
 HOST = '127.0.0.1'
-BINARY = Path('dist/interactive').resolve(strict=True)
-# Resolve the developer tool before applying the /Users and network denials.
-# Invoking the xcrun shim inside each guard may start other tools or touch
-# developer caches. The actual interpreter and every child stay restricted.
-PYTHON = subprocess.check_output(['/usr/bin/xcrun', '--find', 'python3'], text=True, timeout=15).strip()
-if not PYTHON.startswith(('/Applications/', '/Library/Developer/')) or not Path(PYTHON).is_file():
-    raise RuntimeError('expected system developer Python')
+
+
+def developer_python():
+    # Resolve before applying the /Users and network denials. Calling the xcrun
+    # shim inside each guard can start other tools or touch developer caches.
+    path = subprocess.check_output(['/usr/bin/xcrun', '--find', 'python3'], text=True, timeout=15).strip()
+    if not path.startswith(('/Applications/', '/Library/Developer/')) or not Path(path).is_file():
+        raise RuntimeError('expected system developer Python')
+    return path
 
 
 def require(ok, phase):
@@ -80,11 +82,11 @@ os.execv(sys.argv[2], sys.argv[2:])
 '''
 
 
-def preflight(root, trap, port):
+def preflight(root, trap, port, python):
     # A reserved but non-listening Darwin socket can drop the SYN rather
     # than send RST. Accept only that connect's specific negative result.
     phases = ('start', 'denied', 'child-start', 'child-denied', 'child-exit')
-    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), PYTHON, '-I', '-S',
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), python, '-I', '-S',
            str(root/'guard.py'), str(trap.getsockname()[1]), '/usr/bin/true', 'preflight', str(port)]
     start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     try:
@@ -212,7 +214,7 @@ def capability(root, port):
 def refusal(root, server, trap, fault):
     port = server.server_address[1]
     server.connections, server.failed, server.seen, server.replies = 0, False, [], []
-    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), PYTHON, '-I', '-S',
+    cmd = ['/usr/bin/sandbox-exec', '-p', restriction(port), server.python, '-I', '-S',
            str(root/'guard.py'), str(trap.getsockname()[1]), str(root/'interactive'),
            'refuse-'+fault, str(port), str(root)]
     check = subprocess.run(cmd, cwd=root/'work', env=dict(PATH='/usr/bin:/bin', HOME=str(root/'home'),
@@ -231,7 +233,7 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
     profile = restriction(port)
     env = dict(PATH='/usr/bin:/bin', HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
-    cmd = ['/usr/bin/sandbox-exec', '-p', profile, PYTHON, '-I', '-S', str(root/'guard.py'),
+    cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
     master, slave = pty.openpty()
     try:
@@ -571,6 +573,7 @@ def idle_login(root, server, trap, mode, speed, abandoned=False):
 
 
 def journey(root, server, trap, mode, case, duration=0):
+    print(mode, 'dispatch', case, flush=True)
     server.connections = 0
     server.failed = False
     server.seen = []
@@ -1215,6 +1218,7 @@ def journey(root, server, trap, mode, case, duration=0):
                     continue
                 raise RuntimeError('file worker not reaped')
         else:
+            require(exit_case or case in ('redirect', 'relaunch'), 'unexpected journey')
             wait('dismiss', lambda: server.connections == 3, b'\x1b')
         if case in ('review', 'isolated'):
             wanted = 2 if case == 'isolated' and not server.nested else 3
@@ -1256,23 +1260,93 @@ def journey(root, server, trap, mode, case, duration=0):
     print(mode, case, 'captures', len(replies), 'guard 1', flush=True)
 
 
+BOTH = ('terminal', 'desktop')
+DESKTOP = ('desktop',)
+# A group's first case names it. Keep settings-dependent restarts together.
+GROUPS = (
+    (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
+    (DESKTOP, ('unicode',)), (DESKTOP, ('quit',)), (DESKTOP, ('pending',)),
+    (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
+    (BOTH, ('combined', 'combined-restart')), (BOTH, ('speed', 'speed-restart')),
+    (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other')),
+    (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('switch',)),
+    (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
+    (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
+    (BOTH, ('relaunch',)), (BOTH, ('idle-login', 'idle-fast', 'idle-abandoned')),
+)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog='check-interactive.py' if argv is None else './dev ui', allow_abbrev=False)
+    parser.add_argument('group', nargs='?', help='see --list; library is signed out, session tests permissions')
+    parser.add_argument('--frontend', choices=(*BOTH, 'both'), help='default: both')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--list', action='store_true', help='list groups in execution order')
+    mode.add_argument('--idle', type=int, help='only run settled wake probe, in seconds')
+    mode.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
+    mode.add_argument('--isolated', choices=('positive', 'refusal'), help='require one specific outcome on both adapters')
+    args = parser.parse_args(argv)
+    if args.list or args.window or args.isolated or args.idle is not None:
+        if args.group is not None or args.frontend:
+            parser.error('special modes cannot take a group or frontend')
+    if args.idle is not None and args.idle <= 0:
+        parser.error('--idle requires a positive duration')
+    if args.list:
+        print('group            frontends          cases')
+        for modes, cases in GROUPS:
+            print(f"{cases[0]:16} {','.join(modes):18} {' -> '.join(cases)}")
+        parser.exit()
+    args.modes = (args.frontend,) if args.frontend in BOTH else BOTH
+    args.groups = [(modes, cases) for modes, cases in GROUPS if args.group is None or args.group == cases[0]]
+    if not args.groups:
+        parser.error('unknown group; see --list')
+    if args.group and any(not set(args.modes).issubset(modes) for modes, _ in args.groups):
+        parser.error(f'{args.group} requires --frontend desktop')
+    return args
+
+
+def dispatch(root, server, trap, options):
+    for fault in ('factory', 'missing', 'port', 'browser'):
+        refusal(root, server, trap, fault)
+    if options.window:
+        journey(root, server, trap, 'window', 'manual')
+        return
+    for mode in options.modes:
+        if options.isolated:
+            journey(root, server, trap, mode, 'isolated')
+            continue
+        if options.idle:
+            journey(root, server, trap, mode, 'idle', options.idle)
+            continue
+        for modes, cases in options.groups:
+            if mode not in modes:
+                continue
+            for case in cases:
+                if case == 'wrong-ca':
+                    server.ctx.load_cert_chain(root/'unknown.pem', root/'server.key')
+                    journey(root, server, trap, mode, case)
+                    require(not server.seen and server.connections == 2, 'wrong CA disclosure')
+                    server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
+                    print(mode, 'wrong CA, zero requests', flush=True)
+                elif case.startswith('idle-'):
+                    print(mode, 'dispatch', case, flush=True)
+                    speed = 'Fast' if case == 'idle-fast' else 'Standard'
+                    idle_login(root, server, trap, mode, speed, abandoned=case == 'idle-abandoned')
+                else:
+                    journey(root, server, trap, mode, case)
+
+
 def main():
-    args = argparse.ArgumentParser()
-    args.add_argument('--idle', type=int, default=0, help='only run settled wake probe, in seconds')
-    args.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
-    args.add_argument('--isolated', choices=('positive', 'refusal'), help='require one specific outcome on both adapters')
-    options = args.parse_args()
-    require(not options.isolated or not (options.idle or options.window), 'choose one mode')
-    duration = options.idle
-    require(not (options.window and duration), 'choose one mode')
-    require(duration >= 0, 'duration')
+    options = parse_args()
+    binary = Path('dist/interactive').resolve(strict=True)
+    python = developer_python()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='m7-ui-') as tmp, socket.socket() as trap:
         root = Path(tmp)
         for name in ('home/.agents/skills', 'state', 'work', '東京', 'other', 'tmp'):
             (root/name).mkdir(parents=True)
         (root/'guard.py').write_text(GUARD)
-        shutil.copy2(BINARY, root/'interactive')
+        shutil.copy2(binary, root/'interactive')
         identify(root)
         HTTPS['certificates'](root)
         trap.bind((HOST, 0))
@@ -1284,11 +1358,12 @@ def main():
         require(failed.returncode != 0, 'restriction installation')
         with socket.socket() as unbound:
             unbound.bind((HOST, 0))
-            preflight(root, trap, unbound.getsockname()[1])
+            preflight(root, trap, unbound.getsockname()[1], python)
         with Listener((HOST, 0), Capture) as server, socket.socket(socket.AF_INET6) as other:
             other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             other.bind(('::1', server.server_address[1]))
             other.listen()
+            server.python = python
             server.nested = capability(root, server.server_address[1])
             if options.isolated:
                 require(server.nested == (options.isolated == 'positive'), 'required Isolated lane unavailable')
@@ -1297,35 +1372,7 @@ def main():
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
-                for fault in ('factory', 'missing', 'port', 'browser'):
-                    refusal(root, server, trap, fault)
-                if options.window:
-                    journey(root, server, trap, 'window', 'manual')
-                    return
-                for mode in ('terminal', 'desktop'):
-                    if options.isolated:
-                        journey(root, server, trap, mode, 'isolated')
-                        continue
-                    if duration:
-                        journey(root, server, trap, mode, 'idle', duration)
-                        continue
-                    server.ctx.load_cert_chain(root/'unknown.pem', root/'server.key')
-                    journey(root, server, trap, mode, 'wrong-ca')
-                    require(not server.seen and server.connections == 2, 'wrong CA disclosure')
-                    server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
-                    print(mode, 'wrong CA, zero requests', flush=True)
-                    journey(root, server, trap, mode, 'library')
-                    journey(root, server, trap, mode, 'restore')
-                    journey(root, server, trap, mode, 'grant')
-                    if mode == 'desktop':
-                        for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
-                            journey(root, server, trap, mode, case)
-                    for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'selection', 'switch', 'recovery', 'review', 'stale', 'authority',
-                                 'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
-                        journey(root, server, trap, mode, case)
-                    idle_login(root, server, trap, mode, 'Standard')
-                    idle_login(root, server, trap, mode, 'Fast')
-                    idle_login(root, server, trap, mode, 'Standard', abandoned=True)
+                dispatch(root, server, trap, options)
             finally:
                 server.shutdown()
                 worker.join(3)

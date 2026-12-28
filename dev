@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Run from the repository root after blood pkg fetch. See docs/development.md.
+
+  ./dev test packages/app/engine.blood -k 'an empty model'
+  ./dev test <blood test arguments...>      # normal Blood cache and selectors
+  ./dev quick                               # package tests, check, package lint, diffs
+  ./dev build tui|desktop|integrity|interactive  # one frozen release in dist/
+  ./dev native [--run-only] https library   # one unittest filter, builds integrity
+  ./dev native [--run-only] integrity route
+  ./dev ui --list                           # groups and frontends, no build
+  ./dev ui [--run-only] selection --frontend both  # builds interactive
+  ./dev full                                # serial CI, consumers from committed HEAD
+
+Repeat on a known current fixture with --run-only. It does NOT check freshness.
+Run quick once before push, plus affected cases. Leave exhaustive checks to CI.
+"""
+import os
+from pathlib import Path
+import runpy
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+
+TARGETS = {
+    'tui': ('magi.tui.main', 'dist/magi-code-blood'),
+    'desktop': ('magi.desktop.main', 'dist/magi-code-blood-desktop'),
+    'integrity': ('integrity.main', 'dist/integrity'),
+    'interactive': ('interactive.main', 'dist/interactive'),
+}
+
+
+def usage(message):
+    print(f'{message}. See ./dev help', file=sys.stderr)
+    raise SystemExit(2)
+
+
+def run(*command, **env):
+    prefix = 'BLOOD_NO_VERDICT_CACHE=1 ' if env.get('BLOOD_NO_VERDICT_CACHE') else ''
+    print('+', prefix + shlex.join(command), flush=True)
+    start = time.monotonic()
+    result = subprocess.run(command, env={**os.environ, **env})
+    print(f'  {time.monotonic()-start:.2f}s exit={result.returncode}', flush=True)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
+def check():
+    run('blood', 'check')
+    run('git', 'diff', '--exit-code', 'HEAD', '--', 'package.lock')
+
+
+def build(target):
+    entry, path = TARGETS[target]
+    Path('dist').mkdir(exist_ok=True)
+    run('blood', 'build', entry, '--release', '-o', path, '--frozen')
+    return str(Path(path).resolve())
+
+
+def focused(command, args):
+    reuse = args[:1] == ['--run-only']
+    if reuse:
+        args = args[1:]
+    if command == 'native':
+        if len(args) != 2 or args[0] not in ('https', 'integrity') or not args[1].strip() or args[1].startswith('-'):
+            usage('Expected https or integrity and one nonempty filter')
+        fixture = 'integrity'
+        script = f'scripts/check-{args[0]}.py'
+        args = ['-v', '-k', args[1]]
+    else:
+        fixture = 'interactive'
+        script = 'scripts/check-interactive.py'
+        # Use the harness parser before spending time on a release build.
+        runpy.run_path(script)['parse_args'](args)
+    if reuse:
+        path = Path(TARGETS[fixture][1])
+        print(f'Run only: {path.absolute()} (freshness NOT checked)', flush=True)
+        if not path.is_file() or not os.access(path, os.X_OK):
+            usage(f'Missing executable: run ./dev build {fixture}')
+    else:
+        check()
+        build(fixture)
+    run('python3', '-B', script, *args)
+
+
+def openssl():
+    return os.environ.get('OPENSSL_PREFIX') or subprocess.check_output(
+        ['brew', '--prefix', 'openssl'], text=True).strip()
+
+
+def blood_checks():
+    run('python3', '-B', 'scripts/check-markdown.py')
+    run('python3', '-B', 'tests/test-dev.py')
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = tmp + '/readiness'
+        run('cc', '-std=c11', 'tests/secure-unavailable.c', '-o', probe)
+        run(probe)
+        prefix = openssl()
+        real = prefix + '/lib/libssl.dylib'
+        for lib in (real, tmp + '/missing.dylib', '/usr/lib/libSystem.B.dylib'):
+            run('cc', '-std=c11', '-I' + prefix + '/include', f'-DCODEX_SSL_LIBRARY="{lib}"',
+                'tests/secure-readiness.c', '-o', probe)
+            run(probe, real)
+    run('blood', 'test', 'packages')
+    run('blood', 'check')
+    run('blood', 'lint', 'packages')
+    run('blood', 'lint', 'tests/native')
+    run('blood', 'test', 'tests/interactive')
+    run('blood', 'lint', 'tests/interactive')
+    run('git', 'diff', '--exit-code', 'HEAD', '--', 'package.lock')
+    run('blood', 'test', 'packages', '--release', '--guard', BLOOD_NO_VERDICT_CACHE='1')
+    run('sh', 'scripts/check-package-distribution.sh', 'HEAD')
+
+
+def native_checks():
+    check()
+    build('integrity')
+    run(openssl() + '/bin/openssl', 'version')
+    run('python3', '-B', 'scripts/check-https.py', '-v')
+    run('python3', '-B', 'scripts/check-seatbelt.py')
+    run('python3', '-B', 'scripts/check-integrity.py', '-v')
+
+
+def app_checks():
+    terminal = build('tui')
+    desktop = build('desktop')
+    run('python3', '-B', 'scripts/check-seatbelt.py', terminal)
+    run('python3', '-B', 'scripts/check-seatbelt.py', desktop)
+    run('python3', '-B', 'scripts/check-context-ui.py', terminal)
+    run('python3', '-B', 'scripts/probe-frontend.py', '--terminal', terminal, '--processes', '1', '.')
+
+
+def interactive_checks():
+    check()
+    build('interactive')
+    run('python3', '-B', 'scripts/check-interactive.py')
+    run('python3', '-B', 'scripts/check-interactive.py', '--idle', '5')
+
+
+STAGES = {'blood': blood_checks, 'native': native_checks, 'apps': app_checks, 'interactive': interactive_checks}
+
+
+def main(command='help', *rest):
+    args = list(rest)
+    if command in ('help', '--help', '-h') and not args:
+        print(__doc__)
+    elif command == 'test':
+        run('blood', 'test', *args)
+    elif command == 'quick' and not args:
+        run('blood', 'test', 'packages')
+        check()
+        run('blood', 'lint', 'packages')
+        run('git', 'diff', '--check')
+        run('git', 'diff', '--cached', '--check')
+    elif command == 'build' and len(args) == 1 and args[0] in TARGETS:
+        check()
+        build(args[0])
+    elif command in ('native', 'ui'):
+        focused(command, args)
+    elif command == 'ci' and len(args) == 1 and args[0] in STAGES:
+        STAGES[args[0]]()
+    elif command == 'full' and not args:
+        print('Checking the working tree. Standalone consumers ignore dirty files and use HEAD:', flush=True)
+        run('git', 'rev-parse', 'HEAD')
+        run('git', 'status', '--short')
+        run('blood', 'pkg', 'fetch')
+        for stage in STAGES.values():
+            stage()
+    else:
+        usage('Invalid command or arguments')
+
+
+if __name__ == '__main__':
+    os.chdir(Path(__file__).resolve().parent)
+    os.environ.update(BLOOD_TOOLCHAIN_AUTO='0', BLOOD_CC=str(Path.cwd()/'scripts/openssl-cc'))
+    try:
+        main(*sys.argv[1:])
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
