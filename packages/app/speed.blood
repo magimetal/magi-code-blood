@@ -38,14 +38,14 @@ fn Engine.sync_login(e: Engine, client: codex.Client, reset: bool, out: std.sync
     changed
 }
 
-fn Engine.selection(e: Engine, settings: Settings) -> Choice {
+fn Engine.selection(e: Engine, local: Choice, speed: codex.Speed) -> Choice {
     e.gate.with_mutex { mut g =>
-        let selected = Choice { model: settings.model.clone(), effort: settings.effort.clone(), owner: g.catalog.owner.clone() }
+        let selected = Choice { model: local.model.clone(), effort: local.effort.clone(), owner: g.catalog.owner.clone() }
         selected.revision = g.generation
-        if settings.speed != .Standard {
+        if speed != .Standard {
             selected.revision = g.catalog.revision
             if selected.owner is .Some(owner) && owner.bound() {
-                if g.catalog.loaded { selected.tier = codex.resolve_tier(settings.speed, settings.model, g.catalog.models) }
+                if g.catalog.loaded { selected.tier = codex.resolve_tier(speed, local.model, g.catalog.models) }
                 else { selected.pending = true }
             }
         }
@@ -97,7 +97,7 @@ fn observed(choice: Choice, answer: codex.Answer) -> str {
     " Reported: $id."
 }
 
-fn Engine.set_speed(e: Engine, setup: Setup, mut settings: Settings, speed: codex.Speed, toggle: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { Machine } {
+fn Engine.set_speed(e: Engine, setup: Setup, local: Choice, mut settings: Settings, speed: codex.Speed, toggle: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { Machine } {
     let target = if toggle && settings.speed == speed { codex.Speed.Standard } else { speed }
     let changed = target != settings.speed
     let next = settings.clone()
@@ -106,19 +106,19 @@ fn Engine.set_speed(e: Engine, setup: Setup, mut settings: Settings, speed: code
     if changed {
         if (try save_settings(setup, settings, mut next)).is_err() { return CONFLICT.clone() }
         settings = move next
-        e.speed_status(e.selection(settings), target, out)
+        e.speed_status(e.selection(local, target), target, out)
     } else if (try checked_settings(setup)) != .Ok(settings.clone()) {
         return CONFLICT.clone()
     }
-    if e.selection(settings).pending {
+    if e.selection(local, target).pending {
         // A response to discovery is also a UI barrier. Publish the new
         // generation first so a prompt entered after the notice can use it.
         let discovery = try e.ask_offers(setup, cancel, out)
         let _ = e.sync_login(setup.client, false, out)
-        e.speed_status(e.selection(settings), target, out)
+        e.speed_status(e.selection(local, target), target, out)
         if discovery is .Err(err) { return "No model list. ${err.text()}" }
     }
-    let (_, message) = describe(e.selection(settings), target)
+    let (_, message) = describe(e.selection(local, target), target)
     let warning = if changed && target != .Standard { " Faster processing may consume more allowance or credits." } else { "" }
     "$message$warning"
 }

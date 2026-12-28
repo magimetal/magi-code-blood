@@ -30,10 +30,11 @@ pub fn analyze(events: [Event]) -> Analysis {
     let framed = true
     for i in 0..events.len() {
         let fault: Option<HistoryFault> = .None
-        if !facts.running && !(events[i] is .Opened { .. } || events[i] is .Checkpoint { .. } || events[i] is .TurnStarted) {
+        if !facts.running && !(events[i] is .Opened { .. } || events[i] is .Selected { .. } || events[i] is .Checkpoint { .. } || events[i] is .TurnStarted) {
             framed = false
         }
         match events[i] {
+            .Selected { model, .. } if facts.running || model.is_empty() => fault = .Some(.Turn)
             .TurnStarted => {
                 if facts.running || facts.pending { fault = .Some(.Turn) }
                 else { turn += 1; facts.running = true; seen.clear(); calls.clear(); next = 0 }

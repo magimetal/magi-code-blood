@@ -21,7 +21,7 @@ pub fn parse_models(body: str) -> Vec<Model> fails { Failure } {
     for i in 0..list.len() {
         let .Some(entry) = list.at_view(i) else { continue }
         let .Some(name) = text_at(entry, "slug") else { continue }
-        if text_at(entry, "visibility") != .Some("list") { continue }
+        if name.is_empty() || text_at(entry, "visibility") != .Some("list") { continue }
         let efforts: Vec<str> = []
         if entry.get_view("supported_reasoning_levels") is .Some(levels) {
             for j in 0..levels.len() {

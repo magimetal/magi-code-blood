@@ -63,7 +63,10 @@ def run(binary, baseline):
                 wait('🩸'.encode(), '\x1b[200~🩸 pasted\x1b[201~'.encode())
                 wait(b'ordinary', b'\x7f\x0b')
                 (root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
-                wait(b'usable')
+                wait(b'/login', b'\x1b')
+                # Only a new conversation inherits the external default.
+                wait(b'gpt-5.5', b'\x03/new \r')
+                wait(b'usable', b'\x0b')
                 wait(b'/login', b'\x1b')
             print('render_ms', render, 'count_ms', first)
         finally:

@@ -595,6 +595,401 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.paths(), ['/reply'])
         self.speed_wire([None])
 
+    def selection_setup(self):
+        self.speed_setup()
+        settings = self.root/'state/settings.json'
+        settings.write_text(json.dumps(dict(model='fixture', effort='high', speed='Ultrafast', extension=17)))
+        def offer(name, levels, tiers):
+            return dict(slug=name, visibility='list', additional_speed_tiers=tiers,
+                        supported_reasoning_levels=[dict(effort=x) for x in levels])
+        catalog = json.dumps(dict(models=[offer('fixture', ['high', 'medium'], ['ultrafast']),
+                                          offer('single', ['low'], ['fast'])]))
+        return settings, catalog
+
+    def test_selection_instances_draft_switch_restart(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog), (200, FINAL), (200, catalog), (200, FINAL),
+                    (200, FINAL), (200, catalog)] + [(200, FINAL)]*7)
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        first, second = check(a, 'session-id', ''), check(b, 'session-id', '')
+        self.assertNotEqual(first, second)
+        check(a, 'say mark-A', 'done')
+        check(b, 'draft go', 'cost')
+        check(a, '/model single low', 'selected single low')
+        check(b, 'say mark-B', 'done')  # first submit after a different default
+        check(a, 'send', 'done')
+        self.finish_actor(a)
+        self.finish_actor(b)
+        actor = self.case.actor()
+        saved = settings.read_bytes()
+        def resume(key):
+            check(actor, 'open '+key, 'ok')
+            check(actor, 'continue', 'History sharing')
+            check(actor, 'send', 'done')
+        resume(first)
+        resume(second)
+        resume(first)
+        resume(second)
+        self.assertEqual(settings.read_bytes(), saved)
+        check(actor, 'new', 'ok')
+        third = check(actor, 'session-id', '')
+        check(actor, 'say mark-C', 'done')
+        check(actor, 'open '+second, 'ok')
+        check(actor, '/effort medium', 'selected fixture medium')
+        self.assertEqual(json.loads(settings.read_text())['extension'], 17)
+        resume(third)
+        check(actor, 'new', 'ok')
+        fourth = check(actor, 'session-id', '')
+        check(actor, 'say mark-D', 'done')
+        replies = [(json.loads(raw), headers) for path, raw, headers in self.requests if path == '/reply']
+        self.assertEqual(len(replies), 10)
+        for i, (body, headers) in enumerate(replies):
+            label = 'ABAABABCCD'[i]
+            key = dict(A=first, B=second, C=third, D=fourth)[label]
+            self.assertEqual([headers['session-id'], headers['thread-id'], body['prompt_cache_key']], [key]*3)
+            single = i != 0 and label in 'AC'
+            model, effort = ('single', 'low') if single else ('fixture', 'medium' if label == 'D' else 'high')
+            self.assertEqual((body['model'], body['reasoning']['effort']), (model, effort))
+            self.assertEqual(body.get('service_tier'), None if single else 'ultrafast')
+            self.assertEqual(headers['x-codex-routing-hint'], 'model='+model+('' if single else ';tier=ultrafast'))
+            users = [x for x in body['input'] if x.get('role') == 'user']
+            self.assertEqual(users[0], self.user_item('mark-'+label))
+            self.assertTrue(all(x == self.user_item('go') for x in users[1:]))
+            self.assertNotIn('Selected', str(body['input']))
+
+    def test_selection_mid_turn_retry_tool_and_preview(self):
+        settings, catalog = self.selection_setup()
+        call = fixture['call']('step', "return read('note')")
+        (self.root/'note').write_text('tool-marker')
+        result = fixture['stream'](call, fixture['completed']())
+        self.serve([(200, catalog), (200, ('pause', result)), (200, catalog),
+                    (200, 'abort'), (200, FINAL), (200, FINAL)])
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        check(b, 'begin', 'sent')
+        self.case.until(lambda: self.paths() == ['/models', '/reply'])
+        check(b, 'begin', 'sent')  # queued behind the held response
+        check(a, '/model single low', 'selected single low')
+        self.release.set()
+        check(b, 'wait', 'done')
+        check(b, 'settled', 'idle')
+        check(b, 'wait', 'ok')  # refreshed shared controls before the queued turn
+        check(b, 'wait', 'done')
+        bodies = self.speed_wire(['ultrafast']*4)
+        self.assertEqual(bodies[1], bodies[2])
+        self.assertIn(b'tool-marker', bodies[2])
+        panel = json.loads(check(b, 'context', '['))
+        self.assertIn('fixture high Ultrafast', panel[0])
+        self.assertEqual(panel[3], 'fixture (high)')
+        self.assertEqual(json.loads(settings.read_text())['model'], 'single')
+
+    def test_selection_empty_default_conflict_and_refusal(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog), (200, catalog), (200, FINAL)])
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        key = check(a, 'session-id', '')
+        check(a, '/effort default', 'selected fixture')
+        path = self.root/'state/sessions'/(key+'.jsonl')
+        before, saved = path.read_bytes(), settings.read_bytes()
+        check(a, 'empty-model', 'Choose a nonempty model')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(settings.read_bytes(), saved)
+        check(b, '/effort default', 'Settings changed')
+        check(a, '/model absent', 'The server does not offer')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(settings.read_bytes(), saved)
+        self.finish_actor(a)
+        check(b, 'new', 'ok')
+        check(b, '/model single low', 'selected single low')
+        check(b, 'open '+key, 'ok')
+        check(b, 'send', 'done')  # no /continue needed for a choice alone
+        body = json.loads(self.requests[-1][1])
+        self.assertEqual(body['model'], 'fixture')
+        self.assertNotIn('effort', body['reasoning'])
+        self.assertEqual(json.loads(settings.read_text())['model'], 'single')
+
+    def selection_wire(self, key, model, effort, users):
+        route, raw, headers = self.requests[-1]
+        body = json.loads(raw)
+        tier = 'ultrafast' if model == 'fixture' else None
+        self.assertEqual(route, '/reply')
+        self.assertEqual((body['model'], body['reasoning']['effort'], body.get('service_tier')),
+                         (model, effort, tier))
+        self.assertEqual(headers['x-codex-routing-hint'], 'model='+model+(';tier='+tier if tier else ''))
+        self.assertEqual([headers['session-id'], headers['thread-id'], body['prompt_cache_key']], [key]*3)
+        self.assertEqual([x for x in body['input'] if x.get('role') == 'user'], list(map(self.user_item, users)))
+        self.assertNotIn('Selected', str(body['input']))
+
+    def test_selection_fork_at_each_turn(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog), (200, FINAL), (200, FINAL), (200, catalog),
+                    (200, catalog), (200, FINAL), (200, FINAL)])
+        a, check = self.case.actor(), self.case.check_actor
+        parent = self.root/'state/sessions'/(check(a, 'session-id', '')+'.jsonl')
+        check(a, 'say first-marker', 'done')
+        check(a, '/model single low', 'selected single low')
+        check(a, 'say second-marker', 'done')
+        self.finish_actor(a)
+        before = parent.read_bytes()
+        b = self.case.actor()
+        check(b, '/model fixture medium', 'selected fixture medium')
+        default = settings.read_bytes()
+        children = []
+        for cut, pair in enumerate([('fixture', 'high'), ('single', 'low')]):
+            check(b, 'inspect '+parent.stem, 'cuts 2')
+            check(b, 'fork '+str(cut), 'ok')
+            key = check(b, 'session-id', '')
+            self.assertNotIn(key, [parent.stem, *children])
+            children.append(key)
+            rows = self.case.events(parent.with_name(key+'.jsonl'))
+            self.assertEqual([r['Selected'] for r in rows if 'Selected' in r],
+                             [dict(model=pair[0], effort=pair[1])])
+            self.assertFalse(any('Checkpoint' in r for r in rows))
+            self.assertEqual(settings.read_bytes(), default)
+        self.finish_actor(b)
+        b = self.case.actor()
+        for i, key in enumerate(children):
+            check(b, 'open '+key, 'ok')
+            check(b, 'send', 'rejected')
+            check(b, 'refusal', 'History is local')
+            check(b, 'continue', 'History sharing')
+            self.assertEqual(self.paths().count('/reply'), 2+i)
+            check(b, 'send', 'done')
+            self.selection_wire(key, 'single' if i else 'fixture', 'low' if i else 'high',
+                                ['first-marker', 'second-marker'][:i+1]+['go'])
+        self.assertEqual(settings.read_bytes(), default)
+        check(b, '/effort default', 'selected single')
+        self.assertEqual(parent.read_bytes(), before)
+
+    def test_selection_fork_ignores_invalid_later_choice(self):
+        settings, _ = self.selection_setup()
+        parent = self.history(1)
+        with parent.open('a') as out:
+            print(json.dumps(dict(Selected=dict(model='', effort='bad'))), file=out)
+        before = parent.read_bytes()
+        self.serve([])
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'inspect long', 'cuts 1')
+        settings.write_text('{"model":""}')
+        check(a, 'fork 0', 'busy Settings changed')
+        self.assertEqual(list(parent.parent.glob('*.jsonl')), [parent])
+        settings.write_text('{"model":"offline"}')
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'ok')
+        child = parent.with_name(check(a, 'session-id', '')+'.jsonl')
+        self.assertEqual(self.case.events(child)[1], dict(Selected=dict(model='offline', effort='')))
+        self.assertEqual(parent.read_bytes(), before)
+        self.assertEqual(self.paths(), [])
+
+    def test_selection_bad_default_legacy_open(self):
+        settings, _ = self.selection_setup()
+        path = self.history(1)
+        original = path.read_bytes()
+        self.serve([])
+        a, check = self.case.actor(), self.case.check_actor
+        settings.write_text('{"model":""}')
+        check(a, 'inspect long', 'cuts 1')
+        self.assertEqual(path.read_bytes(), original)
+        reply = check(a, 'open long', '')
+        self.assertEqual(path.read_bytes(), original, 'bad default changed legacy journal')
+        self.assertIn('settings.json', reply)
+        settings.write_text('{}')  # omitted model and effort still valid
+        for _ in range(2):
+            check(a, 'open long', 'ok')
+            check(a, 'inspect long', 'cuts 1')
+        self.assertTrue(path.read_bytes().startswith(original))
+        self.assertEqual(json.loads(path.read_bytes()[len(original):]),
+                         dict(Selected=dict(model='gpt-6.2-sol', effort='')))
+        self.assertEqual(self.paths(), [])
+
+    def recover_selection(self, saved):
+        settings, catalog = self.selection_setup()
+        replies = [(200, catalog), (200, catalog)]
+        if saved:
+            (self.root/'note').write_text('grant marker')
+            call = fixture['call']('read', "return read('note')")
+            replies[1:1] = [(200, fixture['stream'](call, fixture['completed']())), (200, FINAL)]
+        self.serve(replies + [(200, FINAL)]*2)
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        key = check(b, 'session-id', '')
+        path = self.root/'state/sessions'/(key+'.jsonl')
+        if saved:
+            check(b, 'set session askread', 'ok custom')
+            check(b, 'say B-marker', 'review read')
+            check(b, 'remember', 'done')
+            check(b, 'settled', 'idle')
+            check(b, 'grant-count', 'grants 1')
+        check(b, 'set session 5 2000000', 'ok')
+        check(b, 'draft go', 'cost')
+        check(a, '/model single low', 'selected single low')
+        original = path.read_bytes() if saved else None
+        default = settings.read_bytes()
+        self.assertIn('retry here', check(b, '/effort medium', 'Settings changed'))
+        self.assertEqual(settings.read_bytes(), default)
+        self.assertEqual(path.read_bytes() if path.exists() else None, original)
+        check(b, 'draft-status', 'go:2 fixture high Ultrafast')
+        if saved:
+            check(b, 'pick-current', 'ok')
+            self.assertEqual(check(b, 'session-id', ''), key)
+            check(b, 'draft-status', 'go:2 fixture high Ultrafast')
+        else:
+            # Even the retry must compare under the lock against another writer.
+            c = self.case.actor()
+            check(c, '/effort default', 'selected single')
+            default = settings.read_bytes()
+            check(b, '/effort medium', 'Settings changed')
+            self.assertEqual(settings.read_bytes(), default)
+            self.assertFalse(path.exists())
+        check(b, '/effort medium', 'selected fixture medium')
+        check(b, 'input', '2000000 Session')
+        check(b, 'draft-status', 'go:2 fixture medium Ultrafast')
+        self.assertEqual(self.paths().count('/reply'), 2 if saved else 0)
+        current = json.loads(settings.read_text())
+        self.assertEqual((current['model'], current['effort'], current['extension']), ('fixture', 'medium', 17))
+        if saved:
+            check(b, 'grant-count', 'grants 1')
+            check(b, 'continue', 'History sharing')
+        check(b, 'submit', 'done')
+        self.selection_wire(key, 'fixture', 'medium', ['B-marker', 'go'] if saved else ['go'])
+        check(a, 'send', 'done')
+        self.selection_wire(check(a, 'session-id', ''), 'single', 'low', ['go'])
+        self.finish_actor(b)
+        d = self.case.actor()
+        check(d, 'draft-status', ':0 fixture medium')
+        check(d, 'open '+key, 'ok')
+        check(d, 'draft-status', ':0 fixture medium')
+
+    def test_selection_retry_same_id(self):
+        self.recover_selection(True)
+
+    def test_selection_retry_draft_only(self):
+        self.recover_selection(False)
+
+    def test_selection_compact_default_only(self):
+        settings, catalog = self.selection_setup()
+        path = self.history(8)
+        self.serve([(200, catalog), (200, catalog)])
+        a, b, check = self.case.actor(), self.reopen(), self.case.check_actor
+        check(b, 'catalog', 'resolved')
+        check(b, 'preview', 'Wire:')
+        check(a, '/model single low', 'selected single low')
+        check(b, 'apply', 'Context reduced')
+        check(b, 'apply', 'Context changed')  # ticket predates the new checkpoint
+        check(b, 'preview', 'Wire:')
+        check(a, '/model fixture medium', 'selected fixture medium')
+        check(b, 'restore', 'Original context')
+        points = [r['Checkpoint']['point'] for r in self.case.events(path) if 'Checkpoint' in r]
+        self.assertEqual([p['model'] for p in points], ['fixture', 'fixture'])
+        self.assertEqual(points[1]['cut'], 0)
+        self.assertEqual(json.loads(settings.read_text())['effort'], 'medium')
+        check(b, 'preview', 'Wire:')
+        check(a, '/fast off', 'Standard')
+        check(b, 'apply', 'Context changed')  # actual tier changed
+        check(b, 'preview', 'Wire:')
+        self.store.write_text(json.dumps(dict(json.loads(self.store.read_text()), login_id='other')))
+        check(b, 'apply', 'Context changed')
+        self.assertEqual(self.paths(), ['/models', '/models'])
+
+    def test_selection_legacy_compact_fork_and_effort_only(self):
+        settings, catalog = self.selection_setup()
+        parent = self.history(8)
+        self.serve([(200, catalog), (200, catalog), (200, FINAL), (200, FINAL)])
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        check(a, 'open long', 'ok')
+        check(a, 'catalog', 'resolved')
+        check(b, '/effort medium', 'selected fixture medium')
+        check(a, 'preview', 'Wire:')
+        check(a, 'apply', 'Context reduced')
+        check(a, 'continue', 'History sharing')
+        check(a, 'send', 'done')
+        check(a, 'inspect long', 'cuts 9')
+        check(a, 'fork 7', 'ok')
+        child = parent.with_name(check(a, 'session-id', '')+'.jsonl')
+        self.assertEqual(self.case.events(child)[1], dict(Selected=dict(model='fixture', effort='medium')))
+        check(a, 'continue', 'History sharing')
+        check(a, 'send', 'done')
+        first, second = [raw for route, raw, _ in self.requests if route == '/reply']
+        self.assertEqual(json.loads(first)['reasoning']['effort'], 'high')
+        self.assertEqual(json.loads(first)['service_tier'], 'ultrafast')
+        self.selection_wire(child.stem, 'fixture', 'medium', ['retain constraint %d' % n for n in range(8)]+['go'])
+        self.assertIn(b'context_omission', first)
+        self.assertNotIn(b'context_omission', second)
+        self.assertEqual(json.loads(settings.read_text())['effort'], 'medium')
+        before = parent.read_bytes()
+        check(a, '/model single low', 'selected single low')
+        self.assertEqual(parent.read_bytes(), before)
+        check(a, 'open long', 'ok')
+        self.assertIn('fixture (high)', json.loads(check(a, 'context', '[')))
+
+    def test_selection_conflict_during_discovery(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, ('pause', catalog)), (200, FINAL)])
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        key = check(a, 'session-id', '')
+        a.stdin.write('/model single low\n')
+        a.stdin.flush()
+        self.assertTrue(self.ready.wait(3))
+        check(b, '/effort default', 'selected fixture')
+        saved = settings.read_bytes()
+        self.release.set()
+        check(a, None, 'Settings changed')
+        self.assertFalse((self.root/'state/sessions'/(key+'.jsonl')).exists())
+        check(a, 'send', 'done')
+        self.speed_wire(['ultrafast'])
+        self.assertEqual(settings.read_bytes(), saved)
+
+    def test_selection_default_publication_failure(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog)])
+        actor, check = self.case.actor(), self.case.check_actor
+        check(actor, '/model fixture high', 'selected fixture high')
+        key = check(actor, 'session-id', '')
+        path = settings.parent/'sessions'/(key+'.jsonl')
+        before, saved = path.read_bytes(), settings.read_bytes()
+        # The lock exists and the session remains writable; only creation of the
+        # temporary settings file in the parent directory is prevented.
+        mode = settings.parent.stat().st_mode & 0o777
+        try:
+            settings.parent.chmod(0o500)
+            check(actor, '/model single low', 'selected single low')
+            check(actor, 'refusal', 'Session choice saved. Could not confirm the new default.')
+            self.assertEqual(json.loads(path.read_bytes()[len(before):]),
+                             dict(Selected=dict(model='single', effort='low')))
+        finally:
+            settings.parent.chmod(mode)
+        self.finish_actor(actor)
+        other = self.case.actor()
+        check(other, 'draft-status', ':0 fixture high')
+        check(other, 'open '+key, 'ok')
+        check(other, 'draft-status', ':0 single (low)')
+        self.assertEqual(settings.read_bytes(), saved)
+        self.assertEqual(self.paths(), ['/models'])
+
+    def test_selection_storage_failure_and_retry(self):
+        settings, catalog = self.selection_setup()
+        self.serve([(200, catalog)])
+        actor, check = self.case.actor(), self.case.check_actor
+        key = check(actor, 'session-id', '')
+        saved = settings.read_bytes()
+        path = self.case.session(key)
+        original = path.read_bytes()
+        check(actor, '/effort default', 'Cannot save the session')
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(settings.read_bytes(), saved)
+        path.unlink()
+        check(actor, '/model single low', 'selected single low')
+        self.assertEqual(self.case.events(path)[1], dict(Selected=dict(model='single', effort='low')))
+        saved = settings.read_bytes()
+        mode = path.stat().st_mode & 0o777
+        try:
+            path.chmod(0o400)
+            check(actor, '/effort default', 'unsaved')
+            self.assertEqual(settings.read_bytes(), saved)
+        finally:
+            path.chmod(mode)
+        check(actor, 'save-journal', 'saved')
+        self.assertEqual(self.case.events(path)[-1], dict(Selected=dict(model='single', effort='')))
+        self.assertEqual(settings.read_bytes(), saved)
+
     def test_speed_pending_context_after_restart(self):
         catalog = self.speed_setup()
         journal = self.history(2, size=1)
@@ -1632,10 +2027,11 @@ class HTTPS(unittest.TestCase):
         check(a, 'inspect long', 'cuts 1')
         check(a, 'fork 0', 'ok readonly')
         self.assertTrue(origin.exists(), 'rejected origin missing after fork')
-        opening, = self.case.events(origin)
+        opening, selection = self.case.events(origin)
+        self.assertEqual(selection, dict(Selected=dict(model='fixture', effort='high')))
         self.assertEqual(opening['Opened']['id'], origin.stem)
         child, = set(parent.parent.glob('*.jsonl')) - {parent, origin, *newer}
-        self.assertEqual(self.case.events(child)[1:], self.case.events(parent)[1:])
+        self.assertEqual(self.case.events(child)[1:], [selection]+self.case.events(parent)[1:])
         self.assertEqual(check(a, 'session-id', ''), child.stem)
         check(a, 'empty', 'empty')
         check(a, 'pick-origin '+origin.stem, 'ok readonly')
@@ -1666,7 +2062,8 @@ class HTTPS(unittest.TestCase):
         origin.unlink()
         check(a, 'inspect long', 'cuts 1')
         check(a, 'fork 0', 'ok supervised')
-        opening, = self.case.events(origin)
+        opening, selection = self.case.events(origin)
+        self.assertEqual(selection, dict(Selected=dict(model='fixture', effort='high')))
         self.assertEqual(opening['Opened']['cwd'], str(self.root))
         check(a, 'empty', 'empty')
         check(a, 'open '+origin.stem, 'ok')
@@ -1698,7 +2095,8 @@ class HTTPS(unittest.TestCase):
         check(a, 'inspect long', 'cuts 1')
         check(a, 'fork 0', 'busy Use /save')
         check(a, 'save-journal', 'saved')
-        opening, = self.case.events(origin)
+        opening, selection = self.case.events(origin)
+        self.assertEqual(selection, dict(Selected=dict(model='fixture', effort='high')))
         self.assertEqual(opening['Opened']['id'], origin.stem)
         self.assertEqual(set(parent.parent.glob('*.jsonl')), {parent, origin})
         check(a, 'pick-origin '+origin.stem, 'ok readonly')
@@ -1752,6 +2150,7 @@ class HTTPS(unittest.TestCase):
         before = path.read_bytes()
         path.write_bytes(before + b'{')
         actor, check = self.reopen(), self.case.check_actor
+        before += b'{"Selected":{"model":"fixture","effort":"high"}}\n'
         self.assertEqual(path.read_bytes(), before)
         check(actor, 'inspect-current', 'cuts 1')
         replacement = path.with_suffix('.new')
@@ -1813,7 +2212,7 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(old.read_bytes(), before)
         check(b, 'open long', 'ok')  # repairs only on explicit open
         repaired = old.read_bytes()
-        self.assertEqual(repaired, before[:before.rindex(b'\n') + 1])
+        self.assertEqual(repaired, before[:before.rindex(b'\n') + 1] + b'{"Selected":{"model":"fixture","effort":"high"}}\n')
         check(a, 'delete', 'cuts 0 Session busy')
         check(b, 'inspect long', 'cuts 2')
         check(b, 'delete', 'cuts 0 Active')
@@ -2000,7 +2399,7 @@ class HTTPS(unittest.TestCase):
             opening, *rest = self.case.events(child)
             self.assertEqual(opening['Opened']['id'], child.stem)
             self.assertEqual(opening['Opened']['cwd'], str(self.root))
-            self.assertEqual(rest, expected[i])
+            self.assertEqual(rest, [dict(Selected=dict(model='fixture', effort='high'))]+expected[i])
             untouched = child.read_bytes()
             check(a, 'send', 'rejected')
             check(a, 'continue', 'History sharing')
@@ -2034,9 +2433,9 @@ class HTTPS(unittest.TestCase):
         self.serve([(200, FINAL)])
         for action in ('apply', 'restore'):
             for phase in ('torn', 'full'):
-                prefix = path.read_bytes()
                 actor = self.case.journal_fault('Checkpoint', phase)
                 self.case.check_actor(actor, 'open long', 'ok')
+                prefix = path.read_bytes()
                 self.case.check_actor(actor, 'preview', 'Wire:')
                 self.case.kill_at_append(actor, action)
                 actual = path.read_bytes()
@@ -2057,9 +2456,9 @@ class HTTPS(unittest.TestCase):
 
     def test_context_manual(self):
         path = self.history(8)
-        prefix = path.read_bytes()
         self.serve([(200, FINAL)]*3)
         actor = self.reopen()
+        prefix = path.read_bytes()
         check = self.case.check_actor
         check(actor, 'preview', 'Wire:')
         self.assertTrue(path.read_bytes() == prefix)
@@ -2136,9 +2535,9 @@ class HTTPS(unittest.TestCase):
 
     def test_context_repetition_only(self):
         path, _ = self.repeated(1)
-        original = path.read_bytes()
         self.serve([])
         actor = self.reopen()
+        original = path.read_bytes()
         self.case.check_actor(actor, 'preview', 'Wire:')
         self.case.check_actor(actor, 'apply', 'No useful')
         self.assertTrue(path.read_bytes() == original)
@@ -2146,10 +2545,10 @@ class HTTPS(unittest.TestCase):
 
     def test_context_auto(self):
         path = self.history(200, 450)
-        prefix = path.read_bytes()
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
         self.serve([(200, 'abort'), (200, FINAL)])
         actor = self.reopen()
+        prefix = path.read_bytes()
         preview = self.case.check_actor(actor, 'preview', 'Wire:')
         print('stress', preview if all(c in 'Wire: ->bytes;odnay0123456789' for c in preview) else 'checked')
         self.assertTrue(path.read_bytes() == prefix)

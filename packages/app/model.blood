@@ -53,7 +53,7 @@ priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex
                 } else { output.clone() }
                 items.push(.Output { id: id.clone(), text })
             }
-            .Checkpoint { .. } => {}
+            .Selected { .. } | .Checkpoint { .. } => {}
             .Opened { .. } | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } => {}
         }
     }
@@ -108,14 +108,14 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
         if source is .Some(snapshot) {
             let .Some(pin) = initial.owner else { fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." } }
             verify_login(client, pin, cancel)?
-            choice = engine.selection(snapshot.1)
+            choice = engine.selection(initial, snapshot.1.speed)
             if choice.pending {
                 match (try engine.ask_offers(snapshot.0, cancel, out)) {
                     .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
                     .Err(err) => fail magi.core.ModelError.Failed { message: "Cannot verify speed. ${err.text()} Use /fast off for Standard." }
                     .Ok(_) => {}
                 }
-                choice = engine.selection(snapshot.1)
+                choice = engine.selection(initial, snapshot.1.speed)
                 engine.speed_status(choice, snapshot.1.speed, out)
             }
         }
@@ -138,8 +138,8 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
                 if source is .Some(snapshot) {
                     let setup = snapshot.0
                     let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }
-                    if current.speed != snapshot.1.speed || engine.selection(current) != choice || client.identity() != choice.owner ||
-                        policy(current.model, current_controls(current, controls)) != w ||
+                    if current.speed != snapshot.1.speed || engine.selection(initial, current.speed) != choice || client.identity() != choice.owner ||
+                        policy(choice.model, current_controls(current, controls)) != w ||
                         !same_rules(setup, current, controls, instructions) || engine.gate.with_mutex({ mut g => g.destinations != 0 || g.closing }) {
                         fail magi.core.ModelError.Failed { message: "Context changed. Review /context before retrying." }
                     }

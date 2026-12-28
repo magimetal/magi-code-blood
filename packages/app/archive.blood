@@ -46,11 +46,16 @@ priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.cor
     let current = snapshot(magi.core.session_path(setup.sessions(), id), id, "", cancel)?
     if current.token != token || !magi.core.analyze(current.events).cuts.contains(cut) { fail LocalError { text: CHANGED.clone() } }
     let .Opened { cwd, .. } = current.events[0] else { fail LocalError { text: CHANGED.clone() } }
-    let child = Desk.fresh(cwd)
+    // Validate the complete snapshot above, but inherit only through this turn.
+    let choice = remembered(current.events.view_of()[..cut.count]) ?? {
+        let .Ok(settings) = try checked_settings(setup) else { fail LocalError { text: CONFLICT.clone() } }
+        starting(settings)
+    }
+    let child = Desk.fresh(cwd, choice)
     let .Ok(fd) = try claim(setup, child.id, true) else { fail LocalError { text: "Cannot reserve a fresh journal. Try again." } }
     release_lease(std.mem.replace(mut lease, .Some(move fd)))
     for i in 1..cut.count {
-        if !(current.events[i] is .Checkpoint { .. }) { child.history.push(current.events[i].clone()) }
+        if !(current.events[i] is .Checkpoint { .. } || current.events[i] is .Selected { .. }) { child.history.push(current.events[i].clone()) }
     }
     let path = magi.core.session_path(setup.sessions(), child.id)
     let result = provide { LocalDisk } { try publish_child(path, child.history, cancel) }

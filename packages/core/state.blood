@@ -86,8 +86,10 @@ pub fn State.receive(mut s: State, signal: Signal) {
             next.sign_in_url = s.sign_in_url.clone()
             next.sessions = s.sessions.clone()
             next.models = s.models.clone()
-            next.model = s.model.clone()
-            next.effort = s.effort.clone()
+            if next.model.is_empty() {
+                next.model = s.model.clone()
+                next.effort = s.effort.clone()
+            }
             s = move next
         }
         .Account { signed_in, url, .. } => {
@@ -124,6 +126,7 @@ priv fn State.owner(s: State, id: str) -> Option<u64> {
 
 pub fn State.apply(mut s: State, event: Event) {
     match event {
+        .Selected { model, effort } => { s.model = model.clone(); s.effort = effort.clone() }
         .Checkpoint { .. } => {}
         .Opened { id, cwd, .. } => {
             s.id = id.clone()

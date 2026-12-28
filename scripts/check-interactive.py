@@ -449,7 +449,7 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
 
     changed = json.dumps(dict(json.loads(original), generation=1, effort='high')).encode()
     comma = b'\x1b[44;5u' if mode == 'terminal' else b'\x1d'
-    expected = None
+    rules = root/'work/AGENTS.md'
     for action in ('revoke', 'conflict'):
         wait('open Skills '+action, lambda: b'pick:settings bytes:13' in buf, comma)
         if action == 'revoke':
@@ -465,9 +465,13 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
         settings.write_bytes(changed)
         wait('changed projection '+action, lambda: re.search(rb'cursor:13 estimate:[1-9]\d* ', buf))
         current = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
-        require(current != estimate and current == (expected or current), 'incorrect changed projection')
+        require(current == estimate, 'external effort changed this draft')
         require(snapshot(mode, action, buf)['Delivery'] == 1 and len(server.seen) == 3, 'rearm ownership')
-        expected = current
+        rules.write_text('shared project instruction ' * 30)
+        wait('shared rules', lambda: re.search(rb'cursor:13 estimate:[1-9]\d* ', buf))
+        require(int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1]) > estimate and
+                snapshot(mode, 'shared rules', buf)['Delivery'] == 1, 'missed shared change')
+        rules.unlink()
         settings.write_bytes(original)
         wait('original projection', lambda: f'cursor:13 estimate:{estimate} '.encode() in buf)
         require(len(server.seen) == 3, 'unexpected provider work')
@@ -640,7 +644,14 @@ def journey(root, server, trap, mode, case, duration=0):
         replies += [(REPLY, F['FINAL'])]*2
     if case == 'unicode':
         replies.append((REPLY, F['FINAL']))
+    if case == 'selection':
+        levels = [dict(effort=name) for name in ('high', 'medium')]
+        catalog = json.dumps(dict(models=[dict(slug='gpt-5.5', visibility='list', supported_reasoning_levels=levels)]))
+        replies[1] = (MODELS, catalog)
+        replies += [(MODELS, catalog), (REPLY, F['FINAL'])]
     if case == 'switch':
+        offer = dict(slug='gpt-5.5', visibility='list', supported_reasoning_levels=[dict(effort='high')])
+        replies.append((MODELS, json.dumps(dict(models=[offer]))))
         replies += [(REPLY, F['FINAL'])]*2
     if case == 'queue':
         skill = root/'work/.agents/skills/example'
@@ -701,9 +712,11 @@ def journey(root, server, trap, mode, case, duration=0):
             key(b'\x1b', b'pick:none bytes:4')
             require(not parent.exists() and source.read_text() == 'old', 'wrong deletion')
             added = set(directory.glob('*.jsonl')) - previous
-            origin, = [p for p in added if len(p.read_bytes().splitlines()) == 1]
+            origin, = [p for p in added if len(p.read_bytes().splitlines()) == 2]
             child, = added - {origin}
-            require(json.loads(origin.read_bytes())['Opened']['id'] == origin.stem, 'wrong origin')
+            opening, selection = map(json.loads, origin.read_bytes().splitlines())
+            require(opening['Opened']['id'] == origin.stem and
+                    selection == dict(Selected=dict(model='gpt-5.5', effort='')), 'wrong origin')
             key(b'\x03', b'cursor:0 ')
             key(b'/restore \r', b'restore:empty')
             key(b'\x02', b'library:I read')
@@ -716,7 +729,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 key(b'/restore \r', marker)
                 key(b'\x03', b'cursor:0 ')
             key(b'/restore \r', b'restore:empty')
-            require([json.loads(x) for x in child.read_bytes().splitlines()][1:] == events[1:4], 'wrong fork')
+            require([json.loads(x) for x in child.read_bytes().splitlines()][1:] == [selection]+events[1:4], 'wrong fork')
             require(not server.seen and server.connections == 1, 'local activity sent requests')
             print(mode, 'local history, fork, deletion: zero requests', flush=True)
             return
@@ -934,6 +947,35 @@ def journey(root, server, trap, mode, case, duration=0):
             require(result['call_id'] == 'prior' and 'Host 1: Completed' in result['output']
                     and 'Host 2: Completion unknown' in result['output'], 'missing recovery evidence')
             wait('new turn committed', lambda: recovered.read_bytes().count(b'TurnEnded') == 2)
+        elif case == 'selection':
+            down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+            wait('close catalog', lambda: b'pick:none' in buf, b'\x1b')
+            wait('initial choice', lambda: b'footer:high' in buf, b'/model gpt-5.5 high\r')
+            directory = root/'state/sessions'
+            journal, = set(directory.glob('*.jsonl')) - previous
+            before = journal.read_bytes()
+            changed = json.loads(settings.read_text())
+            changed.update(generation=changed['generation']+1, model='single', effort='low')
+            settings.write_text(json.dumps(changed))
+            wait('default conflict', lambda: b'selection:retry' in buf and b'footer:high' in buf, b'/effort medium\r')
+            wait('keep cursor', lambda: b'bytes:5 ' in buf and b'cursor:0 ' in buf, b'draft\x01')
+            wait('session picker', lambda: b'library:I read' in buf, b'\x02')
+            for i in range(sorted(directory.glob('*.jsonl'), reverse=True).index(journal)):
+                wait('find current', lambda: f'selected:{i+1} '.encode() in buf, down)
+            wait('same session', lambda: re.search(rb'pick:none bytes:5 .*history:false .*cursor:0 .*footer:high', buf), b'\r')
+            wait('inspect draft', lambda: b'context:high' in buf and b'cursor:0 ' in buf, b'\x0b')
+            require(journal.read_bytes() == before and json.loads(settings.read_text()) == changed, 'recovery wrote files')
+            wait('close context', lambda: b'pick:none bytes:5' in buf, b'\x1b')
+            wait('effort retry', lambda: b'pick:effort' in buf and len(server.seen) == 3, b'\x03/effort \r')
+            wait('mark medium', lambda: b'selected:2 ' in buf, down)
+            wait('confirm medium', lambda: b'footer:medium' in buf, b'\r')
+            wait('inspect retry', lambda: b'context:medium' in buf, b'\x0b')
+            require(len(server.seen) == 3, 'recovery dispatched a prompt')
+            wait('close retry context', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('send explicitly', lambda: len(server.seen) == 4 and b'history:true' in buf, b'go\r')
+            body = json.loads(server.seen[-1][1])
+            require((body['prompt_cache_key'], body['model'], body['reasoning']['effort']) ==
+                    (journal.stem, 'gpt-5.5', 'medium'), 'wrong retry route')
         elif case == 'switch':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('settings', lambda: b'pick:settings' in buf, b'/settings \r')
@@ -941,11 +983,18 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('save', lambda: b'pick:none bytes:0' in buf, b'~/extra\x13')
             require(b'extra' in (root/'state/settings.json').read_bytes(), 'missing save')
             print(json.dumps(dict(mode=mode, scenario='save', ack_ms=round((time.monotonic()-start)*1000, 2))))
+            wait('effort picker', lambda: b'offer:high' in buf and len(server.seen) == 3, b'/effort \r')
+            wait('mark high', lambda: b'selected:1' in buf, b'\x1b[B' if mode == 'terminal' else b'\x0e')
+            wait('choose high', lambda: b'high:true' in buf, b'\r')
             wait('first saved turn', lambda: re.search(rb'running:false counted:true [^\n]*history:true saved:true', buf),
                  b'from-A\r')
+            require(json.loads(server.seen[3][1])['reasoning']['effort'] == 'high', 'picker not applied')
+            changed = dict(json.loads(settings.read_bytes()), effort='')
+            settings.write_text(json.dumps(changed))
             for i in range(5):
                 start = time.monotonic()
                 wait('new session', lambda: re.search(rb'bytes:0 [^\n]*counted:true [^\n]*history:false', buf), b'/new \r')
+                require(b'high:true' not in buf.split(b'history:false')[-1], 'new inherited old effort')
                 opened = time.monotonic()
                 wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
                 chosen = time.monotonic()
@@ -958,15 +1007,17 @@ def journey(root, server, trap, mode, case, duration=0):
                 print(json.dumps(dict(mode=mode, scenario='switch', iteration=i,
                                       new_ms=round((opened-start)*1000, 2),
                                       restored_ms=round((time.monotonic()-chosen)*1000, 2))))
-                require(len(server.seen) == 3, 'switch submitted draft')
+                require(b'high:true' in buf and len(server.seen) == 4, 'switch lost effort or submitted draft')
                 if i != 4:
                     wait('clear draft', lambda: b'pick:none bytes:0' in buf, b'\x03')
             wait('history with draft', lambda: b'share:ask' in buf, bytes([16]))
             wait('cancel with draft', lambda: b'share:cancel' in buf and b'cursor:6 ' in buf, bytes([27]))
             wait('offer again', lambda: b'share:ask' in buf, bytes([16]))
             wait('share with draft', lambda: b'share:yes' in buf and b'cursor:6 ' in buf, bytes([25]))
-            wait('submit restored', lambda: len(server.seen) == 4, b'\r')
-            require(all(server.seen[3][1].count(value) == 1 for value in (b'from-A', b'from-B')), 'wrong history')
+            wait('submit restored', lambda: len(server.seen) == 5, b'\r')
+            require(json.loads(server.seen[4][1])['reasoning']['effort'] == 'high', 'resumed effort')
+            require(json.loads(settings.read_text()) == changed, 'switch rewrote default')
+            require(all(server.seen[4][1].count(value) == 1 for value in (b'from-A', b'from-B')), 'wrong history')
         elif case == 'idle':
             rest(mode, wait, proc, buf, slave, duration, server, root, previous)
             start = time.monotonic()
@@ -1102,7 +1153,13 @@ def journey(root, server, trap, mode, case, duration=0):
             settings.write_bytes(json.dumps(dict(json.loads(original), effort='high')).encode())
             wait('pointer recovery', lambda: re.search(rb'grants:0 offset:0 cursor:13 estimate:[1-9]', buf))
             after = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
-            require(before != after and snapshot(mode, 'pointer', buf)['Delivery'] == 1, 'pointer rearm')
+            require(before == after and snapshot(mode, 'pointer', buf)['Delivery'] == 1, 'pointer rearm')
+            rules = source.parent/'AGENTS.md'
+            rules.write_text('shared instruction ' * 30)
+            wait('pointer rules', lambda: re.search(rb'cursor:13 estimate:[1-9]\d* ', buf))
+            require(int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1]) > before and
+                    snapshot(mode, 'pointer rules', buf)['Delivery'] == 1, 'missed pointer refresh')
+            rules.unlink()
             require(len(server.seen) == 4, 'pointer dispatch')
         elif case == 'logout':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
@@ -1263,7 +1320,7 @@ def main():
                     if mode == 'desktop':
                         for case in ('unicode', 'quit', 'pending', 'eof', 'invalid', 'partial'):
                             journey(root, server, trap, mode, case)
-                    for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
+                    for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'selection', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
                     idle_login(root, server, trap, mode, 'Standard')

@@ -28,11 +28,18 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             }
             else if msg == "save-journal" { engine.send(.Save) }
             else if msg == "healthy-origin" { engine.send(.Send { text: "healthy" }) }
-            else if msg.starts_with("pick-origin ") {
+            else if msg == "draft-status" {
+                report("${stage.input.text()}:${stage.input.caret()} ${stage.scene.status_for(120)}")?
+                pending = ""
+                continue
+            }
+            else if msg.starts_with("pick-origin ") || msg == "pick-current" {
                 let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
                 let index = 0u64
                 for row in stage.scene.state.sessions {
-                    if row.id == msg[12..] && row.title.is_empty() && !row.version.is_empty() { break }
+                    let matches = if msg == "pick-current" { row.id == stage.scene.state.id }
+                        else { row.id == msg[12..] && row.title.is_empty() }
+                    if matches && !row.version.is_empty() { break }
                     index += 1
                 }
                 if index == stage.scene.state.sessions.len() { report("origin missing")?; pending = ""; continue }
@@ -201,6 +208,9 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             else if msg == "stale" { engine.send(.Decide { id: last.saturating_sub(1), answer: .Once }); report("sent")?; pending = ""; continue }
             else if msg == "wait" || msg == "settled" || msg == "refusal" {}
             else if msg == "dirs" { engine.send(.SaveSkillDirs { dirs: ["/fixture"] }) }
+            else if msg.starts_with("/model ") || msg.starts_with("/effort ") { let _ = stage.scene.submit(msg, engine) }
+            else if msg.starts_with("say ") { engine.send(.Send { text: msg[4..].clone() }) }
+            else if msg == "empty-model" { engine.send(.Use { model: "", effort: "" }) }
             else if msg == "model" { engine.send(.Use { model: "next", effort: "high" }) }
             else if msg == "effort" { engine.send(.SetEffort { effort: "" }) }
             else if msg == "skills" { engine.send(.ConfigureSkills { change: .Default { enabled: false } }) }
@@ -300,14 +310,14 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 result
             }
             .Sessions { .. } if pending == "settled" => "idle"
-            .Problem { text } if pending == "refusal" => text.clone()
+            .Problem { text } if pending == "refusal" || pending == "empty-model" => text.clone()
             .Problem { text } if pending == "logout" && text.contains("writer busy") => "busy"
             .Problem { text } if pending == "continue" && (text.starts_with("History sharing") || text.starts_with("Signed-in") || text.starts_with("Not signed") || text.starts_with("No matching")) => text.clone()
             .Problem { text } if pending.starts_with("/") => text.clone()
             .Problem { text } if pending == "apply" || pending == "restore" => text.clone()
             .ControlsChanged { controls: c, error, ack } => {
                 controls = c.clone()
-                if pending == "send" || pending == "allow" || pending == "huge" { continue }
+                if pending == "send" || pending.starts_with("say ") || pending == "allow" || pending == "huge" { continue }
                 if ack && !pending.starts_with("set ") && pending != "wait" { continue }
                 let mutations = if c.limit(.Mutations).0 is .Some(n) { "$n" } else { "uncapped" }
                 if error.is_empty() { "ok ${c.profile()} $mutations ${magi.app.mode(c)}" } else { "conflict" }
@@ -318,6 +328,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             }
             .SkillDirs { saved: true, .. } => "saved"
             .SkillDirsFailed { .. } => "conflict"
+            .Using { model, effort } if pending.starts_with("/model ") || pending.starts_with("/effort ") => "selected $model $effort"
             .Using { .. } if pending == "model" || pending == "effort" => "saved"
             .Skills { .. } if pending == "skills" => "saved"
             .Problem { .. } if pending == "model" => "conflict"
