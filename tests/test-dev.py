@@ -3,12 +3,43 @@ from contextlib import redirect_stdout, redirect_stderr
 import io
 from pathlib import Path
 import runpy
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 
 dev = runpy.run_path('dev')['main']
 ui = runpy.run_path('scripts/check-interactive.py')
+
+
+class OpenSSLCompiler(unittest.TestCase):
+    def test_setup_errors(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            root = Path(tmp)
+            header = root / 'include/openssl/ssl.h'
+            library = root / 'lib/libssl.dylib'
+            header.parent.mkdir(parents=True)
+            library.parent.mkdir()
+            library.touch()
+
+            def reject(prefix, reason):
+                with self.subTest(prefix=prefix, reason=reason):
+                    result = subprocess.run(
+                        ['scripts/openssl-cc', '-c', 'packages/codex/secure.c', '-o', root/'unused.o'],
+                        env={'PATH': tmp, 'OPENSSL_PREFIX': prefix}, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertIn('OPENSSL_PREFIX', result.stderr)
+                    self.assertEqual(len(result.stderr.splitlines()), 1)
+
+            reject('', 'brew install openssl')
+            reject('relative', 'absolute')
+            reject(tmp + '/bad path', 'character')
+            reject(tmp, 'ssl.h')
+            library.unlink()
+            header.touch()
+            reject(tmp, 'libssl.dylib')
 
 
 class Feedback(unittest.TestCase):

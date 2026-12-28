@@ -81,7 +81,7 @@ pub fn Failure.text(f: Failure) -> str {
                 .Remove => "cannot remove sign-in"
                 .Busy => "writer busy; wait for sign-in or refresh and retry"
                 .Invalid => "invalid record; use /login"
-                .Lock => "cannot use private lock; check permissions"
+                .Lock => "cannot use private lock. Stop all clients and check ownership, permissions, links and file size"
             }
             "Sign-in storage: $detail."
         }

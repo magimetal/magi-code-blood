@@ -4,18 +4,24 @@ set -eu
 for arg do
     case "$arg" in
         */secure.c|secure.c)
-            prefix=${OPENSSL_PREFIX:-$(brew --prefix openssl)}
-            case "$prefix" in
-                /*) ;;
-                *) echo 'Expected absolute OpenSSL installation prefix' >&2; exit 1 ;;
-            esac
-            case "$prefix" in
-                *[!A-Za-z0-9_./@+-]*) echo 'Unsupported character in OpenSSL prefix' >&2; exit 1 ;;
-            esac
-            if ! test -r "$prefix/include/openssl/ssl.h" || ! test -r "$prefix/lib/libssl.dylib"; then
-                echo 'Install OpenSSL with brew install openssl or set OPENSSL_PREFIX before building' >&2
-                exit 1
+            prefix=${OPENSSL_PREFIX:-}
+            if [ -z "$prefix" ]; then
+                if ! prefix=$(brew --prefix openssl 2>/dev/null) || [ -z "$prefix" ]; then
+                    echo 'Cannot locate OpenSSL. Run brew install openssl or set OPENSSL_PREFIX to a trusted installation.' >&2
+                    exit 1
+                fi
             fi
+            case "$prefix" in
+                *[!A-Za-z0-9_./@+-]*) echo 'Unsupported character in OPENSSL_PREFIX. Use letters, digits or _./@+- only.' >&2; exit 1 ;;
+                /*) ;;
+                *) echo 'Set OPENSSL_PREFIX to an absolute installation path.' >&2; exit 1 ;;
+            esac
+            for file in include/openssl/ssl.h lib/libssl.dylib; do
+                if [ ! -f "$prefix/$file" ] || [ ! -r "$prefix/$file" ]; then
+                    echo "Cannot read $prefix/$file. Run brew install openssl or correct OPENSSL_PREFIX." >&2
+                    exit 1
+                fi
+            done
             exec /usr/bin/clang -I"$prefix/include" '-DCODEX_SSL_LIBRARY="'"$prefix"'/lib/libssl.dylib"' "$@" ;;
     esac
 done

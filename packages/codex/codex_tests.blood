@@ -148,6 +148,12 @@ test "callbacks reject duplicate or misplaced credentials" {
     }
 }
 
+test "an unsafe private lock needs inspection rather than a busy writer retry" {
+    let error = Failure.Storage { stage: .Lock }
+    assert error.text().contains("Stop all clients")
+    assert error.text().contains("links")
+}
+
 test "a failed storage operation never reports a sign-in" {
     provide { std.sys.MemFs } {
         let c = Client { store: "/missing/auth.json" }
