@@ -18,6 +18,7 @@ pub struct Scene {
     pub state: magi.core.State
     priv sharing: Option<Command> = .None
     priv generation: u64 = 1
+    priv account_hint: str = ""
     priv revision: u64 = 0
     priv compact: bool = false
     priv ticket: str = ""
@@ -71,7 +72,10 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
-                .Account { generation, .. } if generation != 0 => s.generation = generation
+                .Account { generation, hint, .. } => {
+                    if generation != 0 { s.generation = generation }
+                    s.account_hint = hint.clone()
+                }
                 .Speed { label, detail } => {
                     s.speed = label.clone()
                     s.speed_detail = detail.clone()
@@ -425,6 +429,7 @@ pub fn Scene.whisper(s: Scene) -> str {
     if s.requested != s.acknowledged { return "Switch pending. Check destination before sending." }
     if s.confirm { return "Switch failed. Ctrl-S confirms ${t.cwd} or choose another session." }
     if !t.sign_in_url.is_empty() { return "waiting for your mark in the browser" }
+    if !t.running && !s.account_hint.is_empty() { return s.account_hint.clone() }
     if !t.running { return if t.signed_in { "the altar waits" } else { "no pact yet: type /login" } }
     if !t.calls.is_empty() {
         let call = t.calls[t.calls.len() - 1]

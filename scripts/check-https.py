@@ -1250,6 +1250,40 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(self.traffic(), ['login', 'login', '/reply-rotated'])
         self.assertGreater(len(json.loads(self.requests[-1][1])['input']), 1)
 
+    def observed_writer(self, speed, abandoned=False):
+        self.speed_setup()
+        settings = self.root/'state/settings.json'
+        settings.write_text(json.dumps(dict(json.loads(settings.read_text()), speed=speed)))
+        self.expire()
+        self.serve([(200, ('pause', TOKEN)), (200, MODELS)])
+        with self.child('web-models') as writer:
+            try:
+                self.assertTrue(self.ready.wait(3))
+                self.assert_fenced()
+                a, check = self.case.actor(), self.case.check_actor
+                initial = check(a, 'watch-login', 'waiting:')
+                if abandoned:
+                    writer.kill()
+                    writer.wait(timeout=2)
+                self.release.set()
+                if not abandoned:
+                    self.assertTrue('success' in self.finish(writer))
+                self.assertTrue(select.select([a.stdout], [], [], 2.6)[0], 'no idle transition')
+                check(a, None, 'stranded' if abandoned else 'ready')
+                self.assertEqual(initial, 'waiting:refreshing')
+                self.assertEqual(self.paths(), ['/token'] if abandoned else ['/token', '/models'])
+            finally:
+                self.release.set()
+
+    def test_account_idle_standard(self):
+        self.observed_writer('Standard')
+
+    def test_account_idle_fast(self):
+        self.observed_writer('Fast')
+
+    def test_account_idle_abandoned(self):
+        self.observed_writer('Standard', True)
+
     def test_account_active_writer_at_admission(self):
         self.speed_setup()
         self.expire()

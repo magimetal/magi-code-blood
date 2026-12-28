@@ -121,7 +121,7 @@ pub enum Signal {
     Recover { session: str, turn: u64, prompt: str },
     Unsaved { text: str },
     /// `url` is the page to open while a sign-in waits, or empty.
-    Account { signed_in: bool, url: str, generation: u64 = 0 },
+    Account { signed_in: bool, url: str, generation: u64 = 0, hint: str = "" },
     Sessions { list: Vec<Saved> },
     /// The models that the provider offers.
     Models { list: Vec<Offer> },

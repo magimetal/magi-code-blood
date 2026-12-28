@@ -10,18 +10,30 @@ priv struct Catalog {
 }
 
 fn Engine.sync_login(e: Engine, client: codex.Client, reset: bool, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs } {
-    let owner = client.identity()
-    let changed = e.gate.with_mutex { mut g =>
-        if !reset && g.catalog.owner == owner { return false }
-        g.generation += 1
-        g.grants.clear()
-        g.catalog = Catalog { owner: owner.clone(), revision: g.catalog.revision + 1 }
-        true
+    let observed = client.observe()
+    let (changed, notify, generation) = e.gate.with_mutex { mut g =>
+        let changed = reset || g.catalog.owner != observed.identity
+        let notify = changed || g.readiness != .Some(observed.state)
+        g.readiness = .Some(observed.state)
+        if changed {
+            g.generation += 1
+            g.grants.clear()
+            g.catalog = Catalog { owner: observed.identity.clone(), revision: g.catalog.revision + 1 }
+        }
+        (changed, notify, g.generation)
     }
     if changed {
         tell(out, .Models { list: [] })
         tell(out, .Grants { list: [] })
-        e.report_account(client, out)
+    }
+    if notify {
+        let hint = match observed.state {
+            .Ready | .Missing => ""
+            .Refreshing => "Refreshing sign-in…"
+            .Pending => "Refresh incomplete. Sign in again with /login."
+            .Unavailable => "Cannot read sign-in storage. Check permissions or use /login."
+        }
+        tell(out, .Account { signed_in: observed.state is .Ready, url: "", generation, hint })
     }
     changed
 }

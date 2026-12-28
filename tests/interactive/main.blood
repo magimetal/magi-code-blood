@@ -112,6 +112,15 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
             if line.ink == .CallHint && line.text.contains(".magi-recover-") { row.push(" hint:true") }
         }
     }
+    let whisper = s.scene.whisper()
+    if whisper.contains("Refreshing sign-in") { row.push(" login:refreshing") }
+    if whisper.contains("Refresh incomplete") && whisper.contains("/login") { row.push(" login:stranded") }
+    if s.scene.state.signed_in && !whisper.contains("/login") { row.push(" login:ready") }
+    // A frame also changes when the draft estimate settles. Count login
+    // transitions separately from those unrelated paints.
+    for marker in ["login:refreshing", "login:stranded", "login:ready"] {
+        if row.contains(marker) && !last.contains(marker) { std.sys.Stdio.eprintln("transition:$marker") }
+    }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
     if s.input.text() == "from-B" { let _ = release.try_send(true) }
 }

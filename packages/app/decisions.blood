@@ -28,7 +28,7 @@ priv fn login_state(client: codex.Client, owner: Option<codex.Identity>) -> code
     observed.state
 }
 
-priv fn interrupt(gate: std.sync.Shared<std.sync.Mutex<Gate>>, reason: magi.core.Status) -> magi.core.Status needs { std.tasks.Tasks } {
+priv fn interrupt(gate: std.sync.Shared<std.sync.Mutex<Gate>>, reason: magi.core.Status) -> magi.core.Status {
     gate.with_mutex { mut g =>
         if !g.source.is_cancelled() {
             g.interrupted = reason

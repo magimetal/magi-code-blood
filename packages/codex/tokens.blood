@@ -131,10 +131,10 @@ priv fn observe_store(c: Client) -> Observation needs { std.sys.Fs } fails { Fai
 }
 
 pub fn Client.observe(c: Client) -> Observation needs { std.sys.Fs } {
-    observe_store(c) catch {
-        Failure.SignedOut => .{ state: .Missing }
-        _ => .{ state: .Unavailable }
-    }
+    let result = try observe_store(c)
+    if result is .Err(.SignedOut) { return Observation { state: .Missing } }
+    let .Ok(observed) = move result else { return Observation { state: .Unavailable } }
+    move observed
 }
 
 pub fn Client.sign_in_state(c: Client) -> SignIn needs { std.sys.Fs } {

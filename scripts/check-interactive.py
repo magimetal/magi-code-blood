@@ -534,6 +534,38 @@ def call_output(body, key):
     return result
 
 
+def idle_login(root, server, trap, mode, speed, abandoned=False):
+    # Act as a cooperating writer; the guarded child should use no network.
+    server.connections, server.failed, server.seen, server.replies = 0, False, [], []
+    store = root/'state/auth.json'
+    (store.parent/'settings.json').write_text(json.dumps(dict(speed=speed)))
+    with Path(str(store)+'.lock').open('a+') as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        store.write_text(json.dumps(dict(account='synthetic-account', login='guarded')))
+        with launch(root, server, trap, mode) as (wait, buf, proc, slave):
+            if b'transition:login:refreshing' not in buf:
+                wait('active writer', lambda: b'transition:login:refreshing' in buf)
+            require(not server.seen, 'provider work during refresh')
+            if not abandoned:
+                staging = store.with_suffix('.new')
+                staging.write_text(json.dumps(dict(account_id='synthetic-account', login_id='guarded',
+                                                  access='synthetic', refresh='unused', expires_at_ms=9000000000000)))
+                staging.replace(store)
+            fcntl.flock(writer, fcntl.LOCK_UN)
+            marker = b'transition:login:stranded' if abandoned else b'transition:login:ready'
+            wait('idle login transition', lambda: marker in buf)
+            # Older startup frames can precede the transition in the same read.
+            require(buf.rfind(b'transition:login:refreshing') < buf.find(marker) and buf.count(marker) == 1,
+                    'stale or duplicate refresh hint')
+            # No keyboard input. Cover a full fast-preference watch cycle.
+            until = time.monotonic()+2.3
+            wait('idle login settled', lambda: time.monotonic() >= until)
+            require(b'transition:login:' not in buf, 'repeated account transition')
+    require(server.connections == 1 and not server.seen and not server.failed, 'idle login traffic')
+    require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    print(mode, 'idle login', speed, 'stranded' if abandoned else 'ready', 'captures 0', flush=True)
+
+
 def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
@@ -1176,6 +1208,9 @@ def main():
                     for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
+                    idle_login(root, server, trap, mode, 'Standard')
+                    idle_login(root, server, trap, mode, 'Fast')
+                    idle_login(root, server, trap, mode, 'Standard', abandoned=True)
             finally:
                 server.shutdown()
                 worker.join(3)

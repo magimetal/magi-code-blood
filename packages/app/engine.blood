@@ -20,6 +20,7 @@ priv struct Gate {
     // Worker-owned login generation, independent of catalog revisions. Logout
     // invalidates the queue synchronously, even if removal later fails.
     priv generation: u64 = 1
+    priv readiness: Option<codex.SignIn> = .None
     priv logouts: Map<u64, codex.Identity> = Map.new()
     priv catalog: Catalog = Catalog {}
     priv awaiting: u64 = 0
@@ -292,17 +293,6 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 
 priv fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
-fn Engine.report_account(e: Engine, client: codex.Client, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
-    let status = client.sign_in_state()
-    tell(out, .Account { signed_in: status is .Ready, url: "", generation: e.generation() })
-    if status is .Unavailable {
-        tell(out, .Problem { text: "Cannot read sign-in storage. Check permissions or use /login." })
-    }
-    if status is .Pending {
-        tell(out, .Problem { text: "Refresh not confirmed. If no refresh is running, sign in again with /login." })
-    }
-}
-
 priv const SHARE: str = "History is local. /continue allows prior messages and tool output to be shared on your next send. /new starts fresh. Otherwise stay local."
 
 priv fn Engine.admission(e: Engine, client: codex.Client, generation: u64, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { codex.Failure } {
@@ -373,7 +363,6 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
-    e.report_account(setup.client, out)
     if !setup.client.allow_loopback {
         let notice = codex.live_notice()
         if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
@@ -385,7 +374,14 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let warm: Option<Warm> = .None
     let monitor = false
     loop {
-        let command = match e.commands.recv_timeout(if watching.is_some() || monitor || settings.speed != .Standard { 2_000_000_000 } else { 3_600_000_000_000 }) {
+        // Only a live credential writer arms the short wake. A readiness
+        // transition publishes no preview, catalog or history work by itself.
+        let refreshing = e.gate.with_mutex { mut g => g.readiness == .Some(.Refreshing) }
+        let interval = if watching.is_some() || monitor { 2_000_000_000u64 }
+            else if refreshing { 200_000_000 }
+            else if settings.speed != .Standard { 2_000_000_000 }
+            else { 3_600_000_000_000 }
+        let command = match e.commands.recv_timeout(interval) {
             .Ok(cmd) => cmd
             .Err(.Closed) => break
             .Err(.Timeout) => Command.Preview { epoch: 0 }
@@ -518,7 +514,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if e.sync_login(setup.client, false, out) {
                     e.speed_status(e.selection(settings), settings.speed, out)
                     tell(out, .Problem { text: SHARE.clone() })
-                } else { e.report_account(setup.client, out) }
+                }
                 monitor = authority_current(setup, desk.cwd, settings, controls)
                 if !monitor {
                     e.gate.with_mutex { mut g => g.grants.clear() }
@@ -604,7 +600,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 sign_in(setup, source.token(), out)
-                if !e.sync_login(setup.client, false, out) { e.report_account(setup.client, out) }
+                // Clear the browser URL even when sign-in was cancelled.
+                e.gate.with_mutex { mut g => g.readiness = .None }
+                let _ = e.sync_login(setup.client, false, out)
                 e.speed_status(e.selection(settings), settings.speed, out)
                 e.rest()
             }
@@ -815,7 +813,6 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
 
 /// Asks the server for its models. After a failure the old list stays.
 fn Engine.ask_offers(e: Engine, setup: Setup, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { http.Tls, codex.Secure, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { codex.Failure } {
-    defer e.report_account(setup.client, out)
     let pin = e.gate.with_mutex { mut g => g.catalog.owner.clone() }
     if pin.is_none() { fail codex.Failure.SignedOut }
     let models = setup.client.models(cancel, pin)?

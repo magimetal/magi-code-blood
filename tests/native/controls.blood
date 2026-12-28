@@ -35,6 +35,10 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.update_context(engine)
             }
             else if msg == "watch-context" {}
+            else if msg == "watch-login" {
+                // Observe the inbox only. No command or input to the app.
+                report(if stage.scene.whisper().contains("Refreshing") { "waiting:refreshing" } else { "waiting:other" })?
+            }
             else if msg == "catalog" {
                 let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
                 let _ = stage.scene.submit("/model", engine)
@@ -218,6 +222,9 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         }
         stage.hear(.Signal { signal: signal.clone() })
         let response = match signal {
+            .Account { signed_in, .. } if pending == "watch-login" => {
+                if signed_in { "ready" } else if stage.scene.whisper().contains("incomplete") { "stranded" } else { "other" }
+            }
             .Speed { .. } if pending == "catalog" => "resolved"
             .Context { ticket: key, rows, .. } if pending == "context" || pending == "watch-context" || pending == "pending-compact" => {
                 if stage.scene.picking != .Context || stage.scene.listing().rows != rows { continue }
