@@ -187,6 +187,7 @@ For M15, start with `./dev ui stream`. Use the existing guarded prerequisites ab
 
 ~~~sh
 ./dev ui stream
+./dev ui --run-only daily
 ./dev ui --run-only phases
 ./dev ui --run-only pressure-exit
 ./dev ui --run-only --idle 5
@@ -196,13 +197,14 @@ Keep the binary current between commands. Stream uses the M14 seed below. Phases
 
 Read the JSON rows together:
 
+- In daily and phases, `queued_dispatch_ms` measures the driver write of after plus Return through the matching handler’s full body read. Both use Python monotonic time. Keep the Stop observation (step eight) and Blood admission (third enter_to_Admit in phases) separate.
 - Daily steps are elapsed driver intervals. Approval follows acknowledgement, never just ReviewDraw. Decision time starts at acknowledgement and ends before sending approval. A separate fence measures D draw observation to acknowledgement.
 - In phases, Enter brackets the submitting key handler. Rules, Plan, Project, Append, Spawn, ShellSpawn, Review, Execute and Replace give durations to the matching end. The third command waits behind work. Finished ends worker execution, not presentation. Compare the next edit to idle separately.
 - Each attempts_ms row identifies a logical request and its attempt. Only attempt one serializes. Connect ends at TLS setup. Write ends at the last successful write. First measures the wait for TLS data. Text starts at that first read. Model, pump and ui are consecutive internal hops. Hold and visible use the fixture clock, split at the first text write. The retry carries the same body but a different attempt number. Don't add those spans to the internal clock.
 
 ### Rebuilding the pairs
 
-Use separate clean checkouts. BASE is e1a71b995d85c5441a64cfdffffcb52c5549c9e3. Use c6ac021e4d423fd16f9bf4c11d3acd06f9715ee1 for the final driver (same Blood sources as 4f05d4d1a4b1da17b890baa82e124b19c2d5535d). In each checkout, verify Blood 0.0.25, the committed tokenizer 0.2.0 and lock. Leave caches alone. The wrapper checks before building each target with --release --frozen and the repository OpenSSL wrapper. Finish all builds before timing.
+Use separate clean checkouts. BASE is e1a71b995d85c5441a64cfdffffcb52c5549c9e3. The original retry series used c6ac021e4d423fd16f9bf4c11d3acd06f9715ee1 (same Blood sources as 4f05d4d1a4b1da17b890baa82e124b19c2d5535d). For the queued dispatch and relaunch recheck use 78f205ce5b8c7eac13974e0ddfff26cc899f61b3. Rebuild interactive. Run daily then phases, reverse that order, then repeat the first order. In each checkout, verify Blood 0.0.25, the committed tokenizer 0.2.0 and lock. Leave caches alone. The wrapper checks before building each target with --release --frozen and the repository OpenSSL wrapper. Finish all builds before timing.
 
 ~~~sh
 blood --version

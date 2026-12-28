@@ -6,9 +6,27 @@
 
 [Replay](development.md#m14-closeout-replay) · [#57](https://github.com/magimetal/magi-code-blood/issues/57) · [#39](https://github.com/magimetal/magi-code-blood/issues/39). The earlier section below records #93's **different baseline** and the profile that justified reusing completed Unicode lines. This comparison starts with that work already on main.
 
-- A: e1a71b995d85c5441a64cfdffffcb52c5549c9e3, fetched main. B: 4f05d4d1a4b1da17b890baa82e124b19c2d5535d. Final retry driver: c6ac021e4d423fd16f9bf4c11d3acd06f9715ee1, same binaries. Separate release outputs, same locked inputs. Blood 0.0.25 e480e909, magi_tokenizer 0.2.0, OpenSSL 4.1.1, default CPU and threads. Existing developer caches, no flush or concurrent build during trials.
+- A: e1a71b995d85c5441a64cfdffffcb52c5549c9e3, fetched main. B: 4f05d4d1a4b1da17b890baa82e124b19c2d5535d. Original retry series driver: c6ac021e4d423fd16f9bf4c11d3acd06f9715ee1, same binaries. Separate release outputs, same locked inputs. Blood 0.0.25 e480e909, magi_tokenizer 0.2.0, OpenSSL 4.1.1, default CPU and threads. Existing developer caches, no flush or concurrent build during trials.
 - Apple M5 Pro, 18 CPUs, 64 GiB, arm64 macOS 27.0.1 (26A434). Load 9.35/7.51/5.53 before the stream series. Background load not controlled. Each pair alternated order by index. No discarded cold launches or failed pairs.
 - T = 120×40 xterm-256color PTY bytes. D = headless 980×720 logical units, matching visible rows in draw. Neither proves physical display. Unless noted, cells are **minimum / median / slowest, milliseconds**, not percentiles. Paired changes use each B minus its own A.
+
+### Queued dispatch and shutdown recheck
+
+Review follow-up on 78f205ce5b8c7eac13974e0ddfff26cc899f61b3, same host and inputs as above. Three fresh runs of each journey per adapter, alternating daily and phases first. Initial load 2.01/4.41/4.77. All 12 completed. No competing builds or exclusions. These are additional samples, not replacements for the earlier phase tables.
+
+| Interval (ms, min / median / max) | Terminal | Headless desktop |
+|---|---:|---:|
+| Daily: queued submission to fixture receipt | 54.143/54.267/54.294 | 20.789/31.778/39.772 |
+| Daily: Stop to driver observation | 54.19/54.22/54.29 | 20.73/31.91/39.81 |
+| Phases: queued submission to fixture receipt | 3.676/4.820/4.939 | 23.276/30.424/31.999 |
+| Phases: Stop to driver observation | 3.55/4.71/4.82 | 23.16/30.29/31.88 |
+| Phases: queued Enter handler to worker admission | 2.006/3.060/3.093 | 20.894/27.951/29.559 |
+
+The new interval starts just before the driver sends **after plus Return** while the shell is running. It ends when the HTTPS handler reads the full matching request. Both endpoints use Python monotonic time. It includes the wait for queued state, Stop, cancellation, planning and dispatch. The separate Stop span ends later, when the driver observes the capture. Admission uses Blood Clock. Do not subtract the three intervals. The terminal daily and phases medians differ by about 49 ms. These short runs do not isolate why or show a speedup.
+
+The fixture checks the session, model, prior input, long call and result, and the exact final user item. It rejects missing, duplicate, premature and crossed samples. Both retry texts must reach the adapter before their respective tails. Restart must leave the model after backoff and before attempt two. Its forwarding may overlap attempt two. Six invalid synthetic histories passed the earlier validator and now fail. A valid overlap passes. This gap did not establish errors in the earlier timings.
+
+With initial session delivery delayed 500 ms in a detached diagnostic checkout, the reviewed driver (47d15d469bb4577e8835718ff7bfec97237f2d74) timed out on both relaunches with no follow-up request. The corrected driver waits for the **specific journal row and selection in one frame**. Both adapters passed with the same delay at index zero and behind a newer neighbor. No delay ships. After a normal rebuild, pressure-exit took 21.724 ms T and 28.817 ms D (one each). The original process group was gone before emergency cleanup, and both journals reopened for a healthy turn. This check cannot detect a descendant that left the group.
 
 ### Where the daily task waits
 
