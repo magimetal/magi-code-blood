@@ -1,0 +1,115 @@
+name: Watch Blood releases
+
+on:
+  schedule:
+    - cron: '23 13 * * *'
+  workflow_dispatch: {}  # Manual runs are always previews.
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: blood-release-watch
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.repository == 'magimetal/magi-code-blood' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare the workspace pin with published Blood releases
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          root = "repos/" + os.environ["GITHUB_REPOSITORY"]
+          releases = "https://github.com/anomalyco/blood/releases/tag/v"
+          bot = "github-actions[bot]"
+          reviewed = (0, 0, 25)  # Already covered by #83 and #84
+          version = r"([0-9]+[.][0-9]+[.][0-9]+)"
+          marker = r"^<!-- magi-blood-watch:v" + version + r" -->$"
+
+          def api(path, *args, data=None):
+              return subprocess.check_output(["gh", "api", path, *args], text=True, input=data)
+
+          def rows(path):
+              path += ("&" if "?" in path else "?") + "per_page=100"
+              pages = json.loads(api(path, "--paginate", "--slurp"))
+              if not pages or not all(isinstance(page, list) for page in pages):
+                  raise ValueError("Unexpected GitHub response")
+              return [row for page in pages for row in page]
+
+          def number(s):
+              return tuple(map(int, s.split(".")))
+
+          def show(v):
+              return ".".join(map(str, v))
+
+          def recorded(item):
+              if item["user"]["login"] == bot:
+                  match = re.search(marker, item["body"] or "", re.M)
+                  if match:
+                      return number(match[1])
+
+          manifest = api(root + "/contents/workspace.blood", "-H", "Accept: application/vnd.github.raw+json")
+          pin, = re.findall(r'(?m)^\s*toolchain:\s*"' + version + r'"\s*,?\s*$', manifest)
+          published = set()
+          for release in rows("repos/anomalyco/blood/releases"):
+              match = re.fullmatch("v" + version, release["tag_name"])
+              if match and not release["draft"] and not release["prerelease"] and release["published_at"]:
+                  published.add(number(match[1]))
+          if not published:
+              raise ValueError("No published Blood releases found")
+          latest = max(published)
+          gap = sorted(v for v in published if v > number(pin))
+          lag = "1 release behind" if len(gap) == 1 else f"{len(gap)} releases behind"
+          print(f"Pin {pin}, latest {show(latest)}, {lag}")
+          if latest <= max(number(pin), reviewed):
+              raise SystemExit(0)
+
+          issues = [i for i in rows(root + "/issues?state=all&creator=github-actions%5Bbot%5D")
+                    if "pull_request" not in i and recorded(i)]
+          current = [i for i in issues if i["state"] == "open"]
+          if len(current) > 1:
+              raise ValueError("Resolve duplicate Blood tracking issues first")
+          seen = [reviewed]
+          for issue in issues:
+              seen.append(recorded(issue))
+              if issue["comments"]:
+                  comments = rows(root + f"/issues/{issue['number']}/comments")
+                  seen.extend(v for item in comments if (v := recorded(item)))
+          if latest <= max(seen):
+              print("Already reported")
+              raise SystemExit(0)
+
+          target = show(latest)
+          priority = "Prioritize catch-up before new features" if len(gap) >= 3 else "Review the release"
+          links = [f"- [v{show(v)}]({releases}{show(v)})" for v in gap if v > max(seen)]
+          body = "\n".join([
+              f"<!-- magi-blood-watch:v{target} -->",
+              f"**{priority}** · Blood {pin} → {target} · {lag}",
+              "", "### Newly published versions to review", "", *links, "",
+              f"[Upgrade guide](https://github.com/anomalyco/blood/blob/v{target}/docs/guide/upgrading.md) · #21",
+              "", "Review correctness, ownership, package, cache and build changes. "
+              "Record the upgrade PR or a reason and date to revisit. "
+              "Use the latest report in this thread and close when triaged."
+          ])
+          path = root + "/issues"
+          payload = {"body": body}
+          if current:
+              path += f"/{current[0]['number']}/comments"
+          else:
+              payload["title"] = f"Toolchain · Review Blood releases since {pin}"
+          if os.environ["EVENT"] != "schedule":
+              print("Would post to", path, body, sep="\n")
+          else:
+              result = json.loads(api(path, "--method", "POST", "--input", "-", data=json.dumps(payload)))
+              print(result["html_url"])
