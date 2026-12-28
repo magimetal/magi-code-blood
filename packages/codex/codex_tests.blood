@@ -374,3 +374,26 @@ test "ambiguous signals and out of bounds advice cannot restart a stream" {
         assert !is_passing(error) && !error.text().contains("sk-synthetic-secret")
     }
 }
+
+test "retry advice accepts integral JSON seconds" {
+    let answer = Answer {}
+    let data = r#"{"type":"error","error":{"code":"policy_capacity_unavailable","headers":{"retry-after":3}}}"#
+    let .Err(error) = try take_event(mut answer, data, { (_u: Update) -> () => () }) else { assert false; return }
+    assert error is .Provider { delay: .Some(3), .. } && is_passing(error)
+}
+
+test "retry advice cannot silently fall back to a shorter wait" {
+    for data in [
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error","headers":{"RETRY-AFTER":"120"}}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","headers":{"retry-after":120}}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error","headers":{"retry-after":"120","Retry-After":"5"}}}}"#,
+        r#"{"type":"error","code":"slow_down","headers":{"Retry-After":"Wed, 21 Oct 2037 07:28:00 GMT"}}"#,
+        r#"{"type":"error","code":"slow_down","headers":{"retry-after":1.5}}"#,
+        r#"{"type":"error","code":"slow_down","headers":{"retry-after":false}}"#,
+        r#"{"type":"error","code":"slow_down","headers":{"retry-after":"bad","retry-after":"1"}}"#,
+    ] {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, data, { (_u: Update) -> () => () }) else { assert false; return }
+        assert !is_passing(error)
+    }
+}

@@ -203,33 +203,57 @@ priv fn provider_error(error: std.json.Value, source: Source, flat: bool) -> Str
     }
 }
 
-// Accept only decimal Retry-After seconds. Never shorten a long server wait.
-priv fn retry_delay(value: std.json.Value) -> Option<u64> {
-    let .Some(headers) = value.get_view("headers") else { return .None }
-    if headers.get_first_view("retry-after") != headers.get_view("retry-after") ||
-        headers.get_first_view("Retry-After") != headers.get_view("Retry-After") ||
-        (present(headers, "retry-after") && present(headers, "Retry-After")) { return .None }
-    let delay = text_at(headers, "retry-after") ?? text_at(headers, "Retry-After") ?? ""
-    let text = delay.trim()
-    if text.starts_with("+") { return .None }
-    let seconds = std.num.parse_u64(text) catch {
-        std.Malformed { .. } => return .None
-        std.Overflow { .. } => return .Some(std.u64.MAX)
-    }
-    .Some(seconds)
+// Absence permits local backoff; unusable advice never does.
+@derive(Copy, Eq)
+priv enum Advice { Absent, Wait { seconds: u64 }, Stop }
+
+priv fn bounded(seconds: u64) -> Advice {
+    if seconds > 30 { .Stop } else { .Wait { seconds } }
 }
 
-priv fn classify(event: std.json.Value, source: Source, mut delay: Option<u64>) -> StreamFault {
+priv fn decimal(value: str) -> Advice {
+    let text = value.trim_view()
+    if text.starts_with("+") { return .Stop }
+    bounded(std.num.parse_u64(text) ?? std.u64.MAX)
+}
+
+priv fn combine(a: Advice, b: Advice) -> Advice {
+    if a is .Absent { return b }
+    if b is .Absent || a == b { return a }
+    .Stop
+}
+
+priv fn retry_delay(value: std.json.Value) -> Advice {
+    let .Some(headers) = value.get_view("headers") else { return .Absent }
+    let .Object { keys, values } = headers else { return .Stop }
+    let advice: Advice = .Absent
+    for i in 0..keys.len() {
+        if !std.text.eq_ignore_ascii_case(keys.get(i), "retry-after") { continue }
+        let field = values.get(i)
+        let next = if field.as_str_view() is .Some(text) { decimal(text) } else { bounded(field.as_u64() ?? std.u64.MAX) }
+        advice = combine(advice, next)
+    }
+    advice
+}
+
+// Inspect every occurrence, including non-UTF8 values skipped by get_all.
+priv fn http_advice(headers: http.ClientHeaders) -> Advice {
+    let advice: Advice = .Absent
+    for entry in headers.entries() {
+        if std.text.eq_ignore_ascii_case(entry.name, "retry-after") {
+            advice = combine(advice, decimal(std.text.from_utf8(entry.value) ?? ""))
+        }
+    }
+    advice
+}
+
+priv fn classify(event: std.json.Value, source: Source, mut delay: Advice) -> StreamFault {
     if !envelope(event) || present(event, "status") || present(event, "incomplete_details") || present(event, "reason") { return .InvalidEvent }
     if source is .Error || source is .Http { .. } {
         if present(event, "response") { return .InvalidEvent }
         if event.get_view("error") is .Some(error) {
             if event.get_view("code").is_some() || (source is .Http { .. } && present(event, "type")) { return .InvalidEvent }
-            delay = retry_delay(error)
-            if source is .Error && retry_delay(event) is .Some(seconds) {
-                if delay.is_some() && delay != .Some(seconds) { return .InvalidEvent }
-                delay = .Some(seconds)
-            }
+            delay = combine(retry_delay(error), retry_delay(event))
             return provider_error(error, source, false)
         }
         delay = retry_delay(event)
@@ -263,10 +287,23 @@ priv fn classify(event: std.json.Value, source: Source, mut delay: Option<u64>) 
     .Incomplete
 }
 
-priv fn stream_error(event: std.json.Value, source: Source) -> Failure {
+priv fn provider_fault(source: Source, kind: StreamFault, advice: Advice) -> Failure {
     let delay: Option<u64> = .None
-    let kind = classify(event, source, mut delay)
+    match advice {
+        .Absent => {}
+        .Wait { seconds } => delay = .Some(seconds)
+        .Stop => match kind {
+            .Server | .Rate | .Overload | .Capacity | .Interrupted => return .Provider { source, kind: .InvalidEvent, delay, attempts: 1 }
+            _ => {}
+        }
+    }
     .Provider { source, kind, delay, attempts: 1 }
+}
+
+priv fn stream_error(event: std.json.Value, source: Source, transport: Advice = .Absent) -> Failure {
+    let advice: Advice = .Absent
+    let kind = classify(event, source, mut advice)
+    provider_fault(source, kind, combine(transport, advice))
 }
 
 /// Reads one stream event. Returns true when the reply is complete.
@@ -338,12 +375,13 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
         let refusal = body_text(mut stream, cancel)?
         if status == 400 || status == 429 || status >= 500 {
             if (try std.json.Value.parse(refusal)) is .Ok(root) && (present(root, "error") || present(root, "code") || present(root, "type") || status == 429) {
-                let fault = stream_error(root, .Http { status })
+                let fault = stream_error(root, .Http { status }, http_advice(stream.headers()))
                 if status == 400 && (fault is .Provider { kind: .Missing, .. } || fault is .Provider { kind: .Unknown, .. }) {
                     fail Failure.Refused { status, message: "" }
                 }
                 fail fault
             }
+            if status >= 500 { fail provider_fault(.Http { status }, .Server, http_advice(stream.headers())) }
             if status == 429 { fail Failure.Provider { source: .Http { status }, kind: .Missing, delay: .None, attempts: 1 } }
         }
         fail Failure.Refused { status, message: "" }
@@ -366,6 +404,10 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
         // An incomplete item can precede the terminal reason. Never accept its batch.
         match (try take_event(mut answer, event.data, { (u: Update) -> () => on(u) })) {
             .Err(.Stream { kind: .PartialCall }) => partial_call = true
+            .Err(.Provider { source, kind, delay, .. }) => {
+                let body: Advice = if delay is .Some(seconds) { .Wait { seconds } } else { .Absent }
+                fail provider_fault(source, kind, combine(body, http_advice(stream.headers())))
+            }
             .Err(e) => fail e
             .Ok(true) => {
                 if partial_call { fail Failure.Stream { kind: .PartialCall } }
@@ -383,7 +425,6 @@ const MAX_ATTEMPTS: u64 = 4
 priv fn is_passing(f: Failure) -> bool {
     match f {
         .Network { .. } => true
-        .Provider { delay: .Some(seconds), .. } if seconds > 30 => false
         .Provider { source: .Http { status }, kind: .Server, .. } => status >= 500
         .Provider { source: .Http { status }, kind: .Rate, .. } => status == 429
         .Provider { source: .Http { .. }, .. } => false

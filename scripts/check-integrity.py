@@ -2336,8 +2336,10 @@ open('late', 'x').close()
                     owner.reply_bodies.append(body)
                 owner.requests.append((self.path, json.loads(body) if self.path == '/reply' else None))
                 reply = replies.pop(0) if replies else (400, 'unexpected request')
-                status, payload = reply(json.loads(body)) if callable(reply) else reply
+                status, payload, *headers = reply(json.loads(body)) if callable(reply) else reply
                 self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Connection', 'close')
                 self.end_headers()
@@ -2456,6 +2458,49 @@ open('late', 'x').close()
 
     def test_provider_unknown_after_edit(self):
         self.provider_after_edit(False)
+
+    def http_advice_stop(self, status, body, *headers):
+        self.serve([(status, body, *headers), (200, FINAL)])
+        self.run_fixture('reply', timeout=3)
+        self.counts(1)
+        self.assertIn('Failed', str(self.events()))
+        self.assertNotIn('final', str(self.events()))
+
+    def test_http_advice_rate(self):
+        body = json.dumps(dict(error=dict(code='rate_limit_exceeded')))
+        self.http_advice_stop(429, body, ('Retry-After', '120'))
+
+    def test_http_advice_busy(self):
+        self.http_advice_stop(503, 'busy', ('Retry-After', '120'))
+
+    def test_http_advice_conflict(self):
+        self.http_advice_stop(503, 'busy', ('Retry-After', '1'), ('retry-after', '0'))
+
+    def test_http_advice_body_conflict(self):
+        body = json.dumps(dict(error=dict(code='slow_down', headers={'retry-after': 1})))
+        self.http_advice_stop(429, body, ('Retry-After', '0'))
+
+    def test_http_advice_stream(self):
+        body = stream(dict(type='response.failed', response=dict(error=dict(code='server_error'))))
+        self.http_advice_stop(200, body, ('Retry-After', '120'))
+
+    def test_http_advice_terminal(self):
+        body = json.dumps(dict(error=dict(code='insufficient_quota')))
+        self.http_advice_stop(429, body, ('Retry-After', '0'))
+
+    def test_http_advice_short(self):
+        self.serve([(503, 'busy', ('ReTrY-AfTeR', '1')), (200, FINAL)])
+        start = time.monotonic()
+        self.run_fixture('reply')
+        self.counts(2)
+        self.assertGreaterEqual(time.monotonic() - start, 1)
+        self.assertIn('final', str(self.events()))
+
+    def test_http_advice_cancel(self):
+        self.serve([(503, 'busy', ('Retry-After', '30')), (200, FINAL)])
+        self.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
+        self.counts(1)
+        self.assertIn('Cancelled', str(self.events()))
 
     def test_provider_advised_wait_stop(self):
         error = dict(code='policy_capacity_unavailable', headers={'retry-after': '30'})
