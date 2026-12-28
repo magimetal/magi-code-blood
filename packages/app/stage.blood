@@ -314,12 +314,14 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
             else if code == ui.tokens.KEY_ENTER { .Reduce }
             else if code == 'r' || code == 'R' { .Restore }
             else { return .Stay }
+        if s.scene.state.running || s.scene.waiting > 0 || s.scene.requested != s.scene.acknowledged { return .Stay }
         let draft = if action == .Undo { "" } else { context_draft(s.input.text()) }
-        s.scene.local_serial += 1
-        let serial = s.scene.local_serial
+        let serial = s.scene.local_serial + 1
+        // Applying gives Esc the right to stop work. Reserve the idle worker first.
+        if !engine.admit_idle(.Compact { session: s.scene.state.id.clone(), serial, ticket: s.scene.ticket.clone(), action, draft }) { return .Stay }
+        s.scene.local_serial = serial
         s.scene.view_review = .Applying { serial }
         s.scene.picked = 0
-        engine.send(.Compact { session: s.scene.state.id.clone(), serial, ticket: s.scene.ticket.clone(), action, draft })
         s.invalidate_context()
         return .Stay
     }
@@ -473,6 +475,68 @@ pub fn Stage.write(mut s: Stage, text: str) {
     } else if s.scene.picking == .Nothing && s.input.paste(text) { s.invalidate_context(); s.refresh_slash() }
 }
 
+// A refused Undo must leave the inspector dismissible, not turn Esc into Stop.
+priv fn dismiss_busy_undo(mut s: Stage, engine: Engine) {
+    s.write("unfinished draft")
+    let _ = s.press(engine, ui.tokens.KEY_LEFT, 0)
+    let caret = s.input.caret()
+    let _ = s.press(engine, 'k', ui.tokens.MOD_CTRL)
+    if s.scene.waiting > 0 || s.scene.state.running { s.update_context(engine) }
+    assert s.scene.picking == .Context
+    let _ = s.press(engine, 'u', 0)
+    let _ = s.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    assert s.scene.picking == .Nothing && s.scene.view_review is .Idle
+    assert s.input.text() == "unfinished draft" && s.input.caret() == caret
+}
+
+test "context Undo then Escape leaves the active turn alone" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("run the tests")
+    let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert engine.commands.try_recv() is .Ok(.Send { .. })
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    s.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+    assert s.scene.state.running && s.scene.waiting == 0
+    dismiss_busy_undo(mut s, engine)
+    assert !source.is_cancelled() && engine.commands.try_recv().is_err()
+    let _ = s.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    assert source.is_cancelled()
+}
+
+test "context Undo then Escape leaves the queued prompt alone" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("run the tests")
+    let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert s.scene.waiting == 1
+    dismiss_busy_undo(mut s, engine)
+    assert engine.commands.try_recv() is .Ok(.Send { text: "run the tests", .. })
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    assert !source.is_cancelled() && engine.commands.try_recv().is_err()
+}
+
+test "context Undo then Escape leaves sign-in alone even without a visible turn" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    engine.send(.SignIn)
+    dismiss_busy_undo(mut s, engine)
+    assert engine.commands.try_recv() is .Ok(.SignIn)
+    let .Some(source) = engine.begin(.Global) else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    s.input.clear()
+    dismiss_busy_undo(mut s, engine)
+    assert !source.is_cancelled() && engine.commands.try_recv().is_err()
+}
+
 test "context decisions discard held and rapid Enter until explicit exit" {
     for manual in [false, true] {
         let e = Engine.new()
@@ -527,8 +591,16 @@ test "context decisions retire across skipped work, failed switches and replacem
     s.hear(.Signal { signal: .ViewResult { session: "A", serial, text: "skipped" } })
     let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
     assert s.scene.picking == .Nothing && s.scene.view_review is .Idle
+    assert e.commands.try_recv() is .Ok(.New)
+    e.gate.with_mutex { mut g => g.destinations -= 1 }
+    s.scene.requested += 1
     let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
     let _ = s.press(e, 'u', 0)
+    assert s.scene.view_review is .Idle && e.commands.try_recv().is_err()
+    s.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "busy", storage_only: false } })
+    let _ = s.press(e, 'u', 0)
+    assert e.commands.try_recv() is .Ok(.Compact { serial: next, action: .Undo, .. }) && next != serial
+    assert e.gate.with_mutex({ mut g => g.unbegun == 1 }) && e.commands.try_recv().is_err()
     s.hear(.Signal { signal: .ViewResult { session: "A", serial, text: "duplicate" } })
     assert s.scene.view_review is .Applying { .. }
     s.hear(.Signal { signal: .Switched { events: [.Opened { id: "B", cwd: "/b", at_ms: 1 }] } })

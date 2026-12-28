@@ -52,7 +52,7 @@ pub fn Engine.new() -> Engine {
 
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
-    if command is .Speed { .. } { let _ = e.admit_speed(command); return }
+    if command is .Speed { .. } { let _ = e.admit_idle(command); return }
     if command is .Decide { id, answer } {
         if answer is .Interrupted { .. } { return }
         e.gate.with_mutex { mut g =>
@@ -116,7 +116,7 @@ pub fn Engine.send(e: Engine, command: Command) {
 }
 
 /// Reserve idle work now, not when a queued command eventually reaches the worker.
-fn Engine.admit_speed(e: Engine, command: Command) -> bool {
+fn Engine.admit_idle(e: Engine, command: Command) -> bool {
     e.gate.with_mutex { mut g =>
         if g.closing || g.active.is_some() || g.unbegun != 0 || g.destinations != 0 || g.awaiting != 0 { return false }
         g.unbegun += 1
@@ -509,7 +509,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     defer std.tasks.CancelSource.close(move source)
                     defer e.rest()
                     if action is .Include { .. } { Observer.mark(.Include, operation) }
-                    if session != desk.id || lease.is_none() || !desk.pending.is_empty() { "No matching saved idle session to compact." }
+                    if session != desk.id || lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
                     else { compact(e, setup, mut desk, settings, controls, counter, ticket, action, draft, source.token(), out) }
                 } else { "Switching sessions. View unchanged." }
                 tell(out, .ViewResult { session: session.clone(), serial: operation, text })

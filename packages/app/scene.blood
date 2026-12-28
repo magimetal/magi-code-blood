@@ -229,7 +229,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
                 return .Stay
             }
             if command is .Speed { .. } {
-                if s.state.running || s.waiting > 0 || s.requested != s.acknowledged || s.confirm || !engine.admit_speed(command) {
+                if s.state.running || s.waiting > 0 || s.requested != s.acknowledged || s.confirm || !engine.admit_idle(command) {
                     s.state.receive(.Problem { text: "Speed can change when idle. Try again after work finishes." })
                 }
                 return .Stay
