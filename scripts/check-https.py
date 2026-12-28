@@ -1008,6 +1008,20 @@ class HTTPS(unittest.TestCase):
         self.migrated(lock, before)
         self.assertEqual(self.traffic(), ['refresh-original', '/models-rotated'])
 
+    def test_recovery_busy_first_login(self):
+        self.store.unlink()
+        self.serve([(200, ('pause', TOKEN)), (200, MODELS)])
+        with self.child('web-paste') as writer:
+            try:
+                self.assertTrue(self.ready.wait(3))
+                self.web('out', 'writer busy')
+                self.assertFalse(self.store.exists())
+            finally:
+                self.release.set()
+            self.assertTrue('success' in self.finish(writer))
+        self.web('models')
+        self.assertEqual(self.traffic(), ['login', '/models-rotated'])
+
     def test_recovery_unsafe_locks(self):
         self.serve([])
         saved = self.store.read_bytes()

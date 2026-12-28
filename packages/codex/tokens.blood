@@ -221,24 +221,25 @@ priv fn fence(c: Client, original: Identity) needs { std.sys.Fs } fails { Failur
 /// Immediate standalone logout. A caller deferring a user action should
 /// instead pass the originally observed identity to sign_out_if.
 pub fn Client.sign_out(c: Client) needs { std.sys.Fs } fails { Failure } {
-    let target = match (try read_store(c)) {
-        .Ok(.Ready { tokens }) => identity_of(tokens)
-        .Ok(.Pending { original }) => original
-        .Err(.SignedOut) => return
-        .Err(error) => fail error.clone()
-    }
-    c.sign_out_if(target)?
+    conditional_remove(c, c.identity())?
 }
 
 pub fn Client.sign_out_if(c: Client, expected: Identity) needs { std.sys.Fs } fails { Failure } {
+    conditional_remove(c, .Some(expected.clone()))?
+}
+
+priv fn conditional_remove(c: Client, expected: Option<Identity>) needs { std.sys.Fs } fails { Failure } {
     let lock = open_lock(c)?
     defer std.sys.Fs.close_quiet(move lock)
     if !try_lock(lock)? { fail Failure.Storage { stage: .Busy } }
-    let actual = match read_store(c)? {
-        .Ready { tokens } => identity_of(tokens)
-        .Pending { original } => original
+    let actual = match (try read_store(c)) {
+        .Ok(.Ready { tokens }) => identity_of(tokens)
+        .Ok(.Pending { original }) => original
+        // An already absent store is a no-op, never authority to remove.
+        .Err(.SignedOut) if expected.is_none() => return
+        .Err(error) => fail error.clone()
     }
-    if actual != expected { fail Failure.AccountChanged }
+    if expected != .Some(actual) { fail Failure.AccountChanged }
     provide { Disk } { remove_store(c)? }
 }
 
