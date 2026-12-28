@@ -32,7 +32,17 @@ pub fn run(
     cancel: std.tasks.CancelToken,
     serve: |str, str| -> Reply from { serve },
 ) -> End needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    try { run_child(code, options, cancel, { (name: str, args: str) -> Reply => serve(name, args) })? } catch {
+    run_observed(code, options, cancel, { _ => () }, { name, args => serve(name, args) })
+}
+
+/// Spawn return is not interpreter readiness. The first host call arrives later.
+@derive(Copy, Show)
+pub enum Phase { Spawn, Spawned }
+
+pub fn run_observed(code: str, options: Options, cancel: std.tasks.CancelToken,
+    mark: |Phase| -> () from { mark }, serve: |str, str| -> Reply from { serve },
+) -> End needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    try { run_child(code, options, cancel, { phase => mark(phase) }, { (name: str, args: str) -> Reply => serve(name, args) })? } catch {
         std.sys.IoError { .. } => failed("the script process could not run")
     }
 }
@@ -41,6 +51,7 @@ priv fn run_child(
     code: str,
     options: Options,
     cancel: std.tasks.CancelToken,
+    mark: |Phase| -> () from { mark },
     serve: |str, str| -> Reply from { serve },
 ) -> End needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if cancel.is_cancelled() { return .Cancelled }
@@ -52,7 +63,9 @@ priv fn run_child(
     cmd.env = .Some([])
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stderr = .Null
+    mark(.Spawn)
     let child = std.sys.spawn_io(cmd, pipes)?
+    mark(.Spawned)
     defer std.sys.IoChild.abort(move child)
 
     let job = std.json.encode(Job { code: code.clone(), functions: options.functions.clone(), max_heap_bytes: options.max_heap_bytes })

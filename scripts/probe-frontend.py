@@ -50,7 +50,11 @@ def main():
     cli.add_argument('--processes', type=int, default=3)
     cli.add_argument('--terminal', type=Path, help='absolute shipping binary for one CI checkout')
     cli.add_argument('--stream', type=int, choices=(16, 1024, 4096), help='pair guarded UI trials instead of context')
+    cli.add_argument('--observer', action='store_true', help='stream: same binary without and with pulse accounting')
     args = cli.parse_args()
+    if args.observer:
+        require(args.stream and len(args.checkout) == 1, 'observer needs one guarded build and --stream')
+        args.checkout *= 2
     require(args.processes > 0, 'empty workload')
     if args.stream:
         require(len(args.checkout) == 2 and not args.terminal, 'expected two guarded builds')
@@ -58,7 +62,7 @@ def main():
         trials = [(iteration, side, path) for iteration in range(args.processes)
                   for side,path in (builds if iteration%2 == 0 else reversed(builds))]
         driver = runpy.run_path(str(Path(__file__).with_name('check-interactive.py')))
-        driver['main'](['stream', '--events', str(args.stream)], trials)
+        driver['main'](['stream', '--events', str(args.stream)], trials, observer_pair=args.observer)
         return
     if args.terminal:
         require(len(args.checkout) == 1 and args.terminal.is_absolute(), 'single absolute CI binary')

@@ -128,7 +128,7 @@ priv fn arrange(mut d: Desk) {
     d.to = to
 }
 
-priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { magi.app.Observer } {
     match move msg {
         .Focus => cmds.focus(ui.key("root"))
         .Key { code, mods, repeat } => {
@@ -138,7 +138,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
                 d.clip = .Paste
             } else if cmd && code == 'c' {
                 d.clip = .Copy
-            } else if d.stage.press(engine, code, mods, repeat) == .Quit {
+            } else if d.stage.key(engine, code, mods, repeat) == .Quit {
                 cmds.quit()
             }
         }

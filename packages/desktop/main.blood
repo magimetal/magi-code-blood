@@ -134,9 +134,11 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
         }
         engine.close()
         inbox.close()
+        magi.app.Observer.mark(.Closing, 0)
         let saved = std.tasks.Task.join_ok(move worker)
         signals.close()
         std.tasks.Task.join_ok(move pumper)
+        if saved { magi.app.Observer.mark(.Joined, 0) }
         if !saved { std.sys.Stdio.eprintln("Session not saved on exit. Check for changes before repeating work."); return 1 }
     }
     0

@@ -1,6 +1,7 @@
 """Cheap dispatch checks. No compiler, fixture executable or sockets required."""
 from contextlib import redirect_stdout, redirect_stderr
 import io
+import json
 from pathlib import Path
 import runpy
 import unittest
@@ -54,6 +55,91 @@ class Feedback(unittest.TestCase):
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
 
+    def test_panel_presentation(self):
+        ready = ui['panel_ready']
+        state = b'pick:context bytes:13 cursor:13 estimate:880\n'
+        watch = b'@m:Watch:0:123;\n'
+        self.assertTrue(ready('desktop', state+watch))
+        self.assertFalse(ready('terminal', state+watch))
+        frame = b'75% cached Sess'
+        self.assertFalse(ready('terminal', state+frame))
+        self.assertFalse(ready('terminal', state+watch+frame[:-1]))
+        self.assertTrue(ready('terminal', state+watch+frame))
+
+    def test_cancelled_picker(self):
+        target = ui['picker_target']
+        empty = b'pick:session bytes:0 selected:0 library:I read saved:false\n'
+        self.assertIsNone(target(empty))
+        self.assertIsNone(target(empty+b'target:0 library:I read '))
+        self.assertEqual(target(empty+b'pick:session bytes:0 selected:0 target:0 library:I read '), (0,0))
+        self.assertEqual(target(b'pick:session bytes:0 selected:0 target:2 library:I read '), (0,2))
+        self.assertEqual(target(b'pick:session bytes:0 selected:2 target:2 library:I read '), (2,2))
+
+    def test_queued_dispatch(self):
+        def request(items, session='test'):
+            return ui['REPLY'], json.dumps(dict(model='gpt-5.5', prompt_cache_key=session, input=items)).encode()
+        prompt = dict(type='message', role='user', content=[dict(type='input_text', text='after')])
+        items = [dict(type='function_call', call_id='long'), dict(type='function_call_output', call_id='long'), prompt]
+        seen = [(ui['TOKEN'], b''), (ui['MODELS'], b'')] + [request([])]*5 + [request(items)]
+        receipts = [(i, body) for i, (_, body) in enumerate(seen)]
+        check = ui['queued_dispatch_ms']
+        self.assertEqual(check(6.5, 6.75, 8, receipts, seen, 'test'), 500)
+        for invalid in (receipts[:-1], receipts[::-1], receipts+receipts[-1:],
+                        receipts[:-1]+[(6.6, receipts[-1][1])], receipts[:-1]+[(9, receipts[-1][1])]):
+            with self.assertRaises(RuntimeError):
+                check(6.5, 6.75, 8, invalid, seen, 'test')
+        for wrong in (request(items, 'other'), request(items[1:]), request(items+[prompt]),
+                      request(items[:-1]+[dict(prompt, role='assistant')])):
+            with self.assertRaises(RuntimeError):
+                check(6.5, 6.75, 8, receipts[:-1]+[(7, wrong[1])], seen[:-1]+[wrong], 'test')
+
+    def test_attempt_identity(self):
+        points = []
+        def emit(tags, n=0):
+            for tag in tags.split():
+                points.append((tag,n,len(points)))
+        for request in range(1,7):
+            emit('Serialize Serialized')
+            for attempt in range(1, 3 if request == 4 else 2):
+                if attempt == 2:
+                    emit('Decode Forward Receive')
+                emit('Attempt Prepared', attempt)
+                emit('Dial TlsStart Handshake Written Data')
+                if request == 4:
+                    emit('Text', attempt)
+                    emit('Decode Forward Receive', 6+attempt)
+                emit('Failed Backoff Resumed' if (request,attempt)==(4,1) else 'Accepted', attempt)
+        stats = ui['attempt_stats']
+        self.assertEqual(len(stats(points)), 7)
+
+        def move_before(events, boundary):
+            # Rebuild a monotonic clock: these are impossible causal histories,
+            # not out-of-order timestamps in the observer pipe.
+            keys = [(tag, n) for tag, n, _ in points]
+            for event in events:
+                keys.remove(event)
+            i = len(keys) if boundary is None else keys.index(boundary)
+            keys[i:i] = events
+            return [(tag, n, at) for at, (tag, n) in enumerate(keys)]
+
+        restart = [('Decode', 0), ('Forward', 0), ('Receive', 0)]
+        overlap = move_before(restart[1:], ('Forward', 8))
+        self.assertEqual(len(stats(overlap)), 7)
+        for name, events, boundary in [
+                ('early restart', restart, ('Failed', 1)),
+                ('early decode', restart, ('Resumed', 1)),
+                ('late decode', restart, ('Prepared', 2)),
+                ('late failed text', [('Receive', 7), ('Receive', 0)], ('Prepared', 2)),
+                ('late accepted text', [('Receive', 8)], None),
+                ('restart received before forward', [('Receive', 0)], ('Forward', 0))]:
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                stats(move_before(events, boundary))
+        for tag in ('Attempt','Text','Handshake','Forward','Resumed','Accepted'):
+            i = next(i for i,v in enumerate(points) if v[0]==tag)
+            for wrong in ([], [points[i]]*2, [(tag,42,i)]):
+                with self.subTest(tag=tag), self.assertRaises((RuntimeError, ValueError)):
+                    stats(points[:i]+wrong+points[i+1:])
+
     def test_stream_accounting(self):
         check = ui['stream_stats']
         sample = (b'@m:Admit:0:1;\n@m:Plan:0:2;\n@m:Planned:0:3;\n'
@@ -76,7 +162,7 @@ class Feedback(unittest.TestCase):
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
             cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '
-                      'isolated queue selection selective switch recovery review stale authority stream pressure daily stop-review run redirect logout relaunch')
+                      'isolated queue selection selective switch recovery review stale authority stream pressure pressure-exit daily phases stop-review run redirect logout relaunch')
             expected.extend(('journey', mode, case) for case in cases.split())
             expected.extend([('login', mode, 'Standard', False), ('login', mode, 'Fast', False),
                              ('login', mode, 'Standard', True)])

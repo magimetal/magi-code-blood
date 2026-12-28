@@ -589,7 +589,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: "$reason Prompt stayed here. Use /restore to review or /new to start fresh." })
                     continue
                 }
+                Observer.mark(.Rules, 0)
                 let rules = instructions(desk.cwd, setup.user_home, settings, controls)
+                Observer.mark(.ReadyRules, 0)
                 if included is .Some(pin) {
                     if pin.stamp != view_ticket(desk, shared_inputs(settings.clone()), rules, controls, route.route_key()) {
                         e.rest()
@@ -960,6 +962,15 @@ fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Met
     }
 }
 
+priv layer ObserveAppend: magi.core.Journal needs { Observer, magi.core.Journal } {
+    fn append(event: magi.core.Event) fails { magi.core.SaveError } {
+        let kind = match event { .Returned { .. } => 1u64, .TurnEnded { .. } => 2u64, _ => 0u64 }
+        Observer.mark(.Append, kind)
+        magi.core.Journal.append(event)?
+        Observer.mark(.Saved, kind)
+    }
+}
+
 priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, rules: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
@@ -993,7 +1004,8 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
             Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
         } {
-            desk.execute(e, text, mut meter, cancel, out)
+            provide { ObserveAppend } { desk.execute(e, text, mut meter, cancel, out) }
+            Observer.mark(.Finished, 0)
         }
         finished.cancel()
         std.tasks.Task.join_ok(move timer)

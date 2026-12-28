@@ -213,11 +213,11 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
     }
 }
 
-priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal.Event, raw: [u8]) -> tui.Action {
+priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal.Event, raw: [u8]) -> tui.Action needs { magi.app.Observer } {
     match event {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
-            if s.press(engine, code, mods, kind == terminal.KEY_REPEAT) == .Quit { .Quit } else { .Redraw }
+            if s.key(engine, code, mods, kind == terminal.KEY_REPEAT) == .Quit { .Quit } else { .Redraw }
         }
         .Paste { span } => {
             let from = span.off.to_u64()
@@ -242,7 +242,7 @@ test "terminal Enter restores a refused prompt for editing only" {
     stage.scene.state.id = "fixture"
     stage.hear(.Signal { signal: .Recover { session: "fixture", turn: 1, prompt: "revise 🩸" } })
     stage.write("/restore ")
-    let _ = on_event(mut stage, engine, .Key { code: ui.tokens.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, [])
+    provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: ui.tokens.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, []) }
     assert stage.input.text() == "revise 🩸"
 }
 
@@ -255,7 +255,7 @@ test "terminal review pages with arrow keys and preserves an edited draft" {
     let proposal = magi.core.Proposal { id: 5, operation: "edit", target: "file", cwd: "/", summary: "fixture", remember: false, change: .Some(patch) }
     stage.hear(.Signal { signal: .Review { proposal } })
     for code in [ui.tokens.KEY_ENTER, ui.tokens.KEY_RIGHT] {
-        let _ = on_event(mut stage, engine, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, [])
+        provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, []) }
     }
     assert stage.lines(16).contains("+new") && stage.review_id() == 5 && stage.input.text() == "draft"
 }
@@ -270,18 +270,18 @@ test "terminal repeated approvals cannot cross a displayed decision" {
         let proposal = magi.core.Proposal { id, cwd: "/", target: if id < 3 { "src" } else { "file$id" }, operation, summary: "fixture", remember: reading }
         stage.hear(.Signal { signal: .Review { proposal } })
         let key = if reading { 'g' } else { 'y' }
-        let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_REPEAT }, [])
-        let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+        provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_REPEAT }, []) }
+        provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, []) }
         assert stage.lines(40)[1].starts_with("Keys:")
-        let _ = on_event(mut stage, engine, .Key { code: 'r', mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
-        let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_REPEAT }, [])
+        provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: 'r', mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, []) }
+        provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_REPEAT }, []) }
         assert stage.lines(40)[1].starts_with("Armed:")
         if id == 1 {
-            let _ = on_event(mut stage, engine, .Key { code: 'g', mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+            provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: 'g', mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, []) }
             assert stage.lines(40)[1].starts_with("Armed:")
         }
         if id != 6 {
-            let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+            provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, .Key { code: key, mods: ui.tokens.MOD_CTRL, kind: terminal.KEY_PRESS }, []) }
             assert stage.lines(40)[1] == if reading { "Sent: session read" } else { "Sent: allow once" }
         }
         stage.hear(.Signal { signal: .Dismiss { id } })

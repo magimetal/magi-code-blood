@@ -56,7 +56,7 @@ priv fn Traffic.note(mut t: Traffic, point: magi.app.Pulse, n: u64, now: u64) ->
     (point is .Forward && t.inbox.count == 66) || (point is .Decode && t.signals.count == 83)
 }
 
-priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
+priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phases: bool, quiet: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
     fn painted(rows: [magi.app.Row], prompt: [str]) {
         if !trace { return }
         let flags = 0u64
@@ -67,9 +67,15 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
         }
         if prompt.len() == 1 && prompt[0] == "鍵" { flags |= 4 }
         if prompt.len() == 1 && prompt[0] == "K14type" { flags |= 8 }
+        if phases {
+            for row in rows {
+                if row.ink == .Assistant && row.text.starts_with("A14lost") { flags |= 16 }
+            }
+        }
         std.sys.Stdio.eprintln("@paint:$flags;")
     }
     fn mark(point: magi.app.Pulse, value: u64) {
+        if quiet { return }
         // First return from New. Hold only the pump, never the UI thread.
         if point is .Destination && value == 2 {
             std.sys.Stdio.eprintln("ack-held")
@@ -79,9 +85,15 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             std.sys.Stdio.eprintln("include-held")
             if release.recv_timeout(5_000_000_000).is_ok() { std.sys.Stdio.eprintln("include-released") }
         }
+        if point is .Closing && slow { std.sys.Stdio.eprintln("closing") }
         let at = std.sys.Clock.now()
         let tag = match point {
             .Decode | .Sent | .Forward | .Posted | .Receive => {
+                if phases {
+                    let hop = match point { .Decode => "Decode", .Forward => "Forward", .Receive => "Receive", _ => return }
+                    std.sys.Stdio.eprintln("@m:$hop:$value:$at;")
+                    return
+                }
                 if trace {
                     let first = traffic.with_mutex { mut t => t.note(point, value, at) }
                     if slow && first && point is .Decode { std.sys.Stdio.eprintln("pressure-ready") }
@@ -94,6 +106,25 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             }
             .Layout | .Laid | .Plan | .Planned | .Admit if !trace => return
             .Wake if trace => return
+            .Closing => {
+                if slow { let _ = release.try_send(true) }
+                return
+            }
+            .Joined if !slow => return
+            .Joined => "Joined"
+            .Transport { point: phase } if trace => std.text.show(phase)
+            .Tool { point: phase } if trace => std.text.show(phase)
+            .Enter if trace => "Enter"
+            .Queued if trace => "Queued"
+            .Rules if trace => "Rules"
+            .ReadyRules if trace => "ReadyRules"
+            .Project if trace => "Project"
+            .Projected if trace => "Projected"
+            .Append if trace => "Append"
+            .Saved if trace => "Saved"
+            .Review if trace => "Review"
+            .Finished if trace => "Finished"
+            .Result if trace => "Result"
             .Layout => "Layout"
             .Laid => "Laid"
             .Plan => "Plan"
@@ -115,6 +146,7 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             .Poll => "Poll"
             .Watch => "Watch"
             .Include => "Include"
+            _ => return
         }
         std.sys.Stdio.eprintln("@m:$tag:$value:$at;")
     }
@@ -122,7 +154,7 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
 
 // The test pipe carries only enum names, scalar counts and booleans.
 // Nothing from prompts, stored sessions or provider responses is printed.
-priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, release: std.sync.Channel<bool>) needs { std.sys.Stdio } {
     turns += 1
     let id = s.review_id()
     let picked = match s.scene.picking {
@@ -140,6 +172,13 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if s.input.text() == "second-unsent" { row.push(" restore:second") }
     if s.scene.picking == .Session {
         let list = s.scene.listing(12)
+        // On relaunch identify the requested first-page row without printing its ID.
+        if !target.is_empty() && list.hint.contains("I read") {
+            for i in 0..list.rows.len() {
+                if s.scene.state.sessions.get_view(i) is .Some(saved) && saved.id == target &&
+                    list.rows[i].contains("  $target  modified ") { row.push(" target:$i") }
+            }
+        }
         for marker in ["I read", "F fork", "Ctrl-Y confirm", "Ctrl-Y fork", "Removed local"] {
             if list.hint.contains(marker) { row.push(" library:$marker") }
         }
@@ -265,9 +304,10 @@ priv fn valid(c: codex.Client, origin: str) -> bool {
 
 // Never log credentials, bearer headers or the requested URL. Count actual
 // socket attempts before delegation; deny all but the configured IPv4 origin.
-priv layer Connections(allowed: std.sys.SocketAddr): std.sys.Net needs { std.sys.Net, std.sys.Stdio } {
+priv layer Connections(allowed: std.sys.SocketAddr, phases: bool): std.sys.Net needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         if addr != allowed { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
+        if phases { stamp("Dial") }
         std.sys.Stdio.eprintln("fixture-connect")
         std.sys.Net.connect_start(addr)?
     }
@@ -306,10 +346,45 @@ priv layer NoBrowser: magi.app.Browser needs { std.sys.Stdio } {
     fn authorize(_url: [u8]) { std.sys.Stdio.eprintln("blocked-browser") }
 }
 
-priv layer Local(origin: str, ca: str): magi.app.SessionTask needs { magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+// Forward every operation to the verified provider, including partial writes.
+priv layer Timing: http.Tls needs { http.Tls, std.sys.Clock, std.sys.Stdio } {
+    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        http.Tls.connect(fd, config)?
+    }
+    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        stamp("TlsStart")
+        http.Tls.connect_start(fd, config)?
+    }
+    fn handshake_within(s: http.TlsStream, timeout: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let result = http.Tls.handshake_within(s, timeout)?
+        if result.is_some() { stamp("Handshake") }
+        result
+    }
+    fn read_within(s: http.TlsStream, max: u64, timeout: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let result = http.Tls.read_within(s, max, timeout)?
+        if result is .Some(data) && !data.is_empty() { stamp("Data") }
+        move result
+    }
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let result = http.Tls.write_some_within(s, data, timeout)?
+        if result.is_some() { stamp("Written") }
+        result
+    }
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } { http.Tls.peer_info(s)? }
+    fn close(move s: http.TlsStream) { http.Tls.close(move s) }
+}
+
+priv fn stamp(tag: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("@m:$tag:0:${std.sys.Clock.now()};")
+}
+
+priv layer Local(origin: str, ca: str, phases: bool): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     pub fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         if setup.open_browser || !valid(setup.client, origin) { return false }
-        provide { codex.Verified(ca) } { engine.serve(setup, out) }
+        provide { codex.Verified(ca) } {
+            if phases { provide { Timing } { engine.serve(setup, out) } }
+            else { engine.serve(setup, out) }
+        }
     }
 }
 
@@ -398,16 +473,18 @@ pub fn main() -> u8 {
         let traffic = std.sync.Shared.new_mutex(Traffic {})
         defer std.sync.Shared.release_mutex(move traffic)
         let trace = std.sys.Fs.exists("$root/trace") ?? false
+        let quiet = std.sys.Fs.exists("$root/quiet") ?? false
+        let phases = std.sys.Fs.exists("$root/phases") ?? false
         let slow = std.sys.Fs.exists("$root/slow") ?? false
         defer {
-            if trace {
+            if trace && !quiet && !phases {
                 let result = traffic.with_mutex { mut t => t.clone() }
                 result.signals.report("signals")
                 result.inbox.report("inbox")
                 std.sys.Stdio.eprintln("@received:${result.received}:${result.first};")
             }
         }
-        provide { Events(release, trace, slow, traffic), Connections(allowed), Local(origin, "$root/fixture-ca.pem") } {
+        provide { Events(release, trace, slow, phases, quiet, traffic), Connections(allowed, phases), Local(origin, "$root/fixture-ca.pem", phases) } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }
@@ -425,9 +502,10 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("refused-before-engine")
                 return 64
             }
+            let target = std.sys.Env.arg(3) ?? ""
             let last = ""
             let turns: u64 = 0
-            if mode == "terminal" { return magi.tui.run(setup, { s => frame(s, mut last, mut turns, release) }) }
+            if mode == "terminal" { return magi.tui.run(setup, { s => frame(s, target, mut last, mut turns, release) }) }
             if mode == "window" {
                 let r = ui.app.Runner.open<ui.app.Main, magi.desktop.Msg>()
                 defer r.close()
@@ -440,11 +518,44 @@ pub fn main() -> u8 {
             defer std.sync.Channel.release(move handles)
             scope {
                 let input = fork { feed(handles) }
-                let status = magi.desktop.run(setup, mut r, { h => let _ = handles.send(h) }, { s => frame(s, mut last, mut turns, release) })
+                let status = magi.desktop.run(setup, mut r, { h => let _ = handles.send(h) }, { s => frame(s, target, mut last, mut turns, release) })
                 handles.close()
                 if !std.tasks.Task.join_ok(move input) { return 65 }
                 return status
             }
+        }
+    }
+}
+
+test "stream observer accounts five handoffs without allocating per delta" {
+    provide { std.sys.Host } {
+        let release = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move release)
+        let traffic = std.sync.Shared.new_mutex(Traffic {})
+        defer std.sync.Shared.release_mutex(move traffic)
+        provide { Events(release, true, false, false, false, traffic) } {
+            let start = std.sys.Clock.now()
+            let allocs = std.perf.heap_allocs()
+            let bytes = std.perf.heap_bytes()
+            for _ in 0..4097 {
+                magi.app.Observer.mark(.Decode, 16)
+                magi.app.Observer.mark(.Sent, 0)
+                magi.app.Observer.mark(.Forward, 16)
+                magi.app.Observer.mark(.Posted, 16)
+                magi.app.Observer.mark(.Receive, 16)
+            }
+            let elapsed = std.sys.Clock.now() - start
+            let total = std.perf.heap_allocs() - allocs
+            let size = std.perf.heap_bytes() - bytes
+            assert traffic.with_mutex({ mut t => t.received }) == 4097
+            assert total == 0 && size == 0
+            std.sys.Stdio.eprintln("observer handoffs ns:$elapsed allocations:$total bytes:$size")
+            let calls = std.perf.heap_allocs()
+            let before = std.perf.heap_bytes()
+            magi.app.Observer.mark(.Layout, 61200)
+            let marker = std.perf.heap_bytes() - before
+            let count = std.perf.heap_allocs() - calls
+            std.sys.Stdio.eprintln("layout marker allocations:$count bytes:$marker")
         }
     }
 }

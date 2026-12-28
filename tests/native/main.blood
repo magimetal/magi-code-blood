@@ -4,6 +4,7 @@ priv layer AllowFixture: magi.tools.Approval {
     fn ask(p: magi.core.Proposal, _until: Option<u64>, _cancel: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision {
         match p.operation { "write" | "edit" | "bash" => .Once, _ => .Deny }
     }
+    fn phase(_point: magi.tools.ToolPhase) {}
     fn compared() {}
     fn interruption() -> Option<magi.core.Status> { .None }
 }
@@ -133,10 +134,15 @@ priv fn wait_key() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 // Only the private driver can hold a worker at these existing observation points.
-priv layer Barrier(phase: str): magi.app.Observer needs { std.sys.Fs, std.tasks.Tasks } {
+priv layer Barrier(phase: str): magi.app.Observer needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     fn painted(_rows: [magi.app.Row], _prompt: [str]) {}
     fn mark(point: magi.app.Pulse, _value: u64) {
         if phase.is_empty() { return }
+        if phase == "review-clock" {
+            let tag = match point { .Poll => "poll", .Checked => "checked", .Invalid => "invalid", _ => return }
+            std.sys.Stdio.eprintln("$tag ${std.sys.Clock.now()}")
+            return
+        }
         if !((phase == "plan" && point is .Job) || (phase == "inspect" && point is .Diff) ||
             (phase == "approved" && point is .Approved)) { return }
         if std.sys.Fs.exists("released") ?? false { return }

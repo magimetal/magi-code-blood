@@ -35,17 +35,23 @@ priv fn keep_tail(mut out: std.bytes.Bytes, limit: u64) -> u64 {
 }
 
 /// Runs `command` in its own process group. Ending the call ends the whole group.
-pub fn run_bash(
+pub fn run_bash(cwd: str, command: str, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken, until: Option<u64> = .None)
+    -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    observed_bash(cwd, command, timeout_ms, cancel, until, { _ => () })?
+}
+
+priv fn observed_bash(
     cwd: str,
     command: str,
     timeout_ms: Option<u64>,
     cancel: std.tasks.CancelToken,
-    until: Option<u64> = .None,
+    until: Option<u64>,
+    mark: |ToolPhase| -> () from { mark },
 ) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let cmd = std.sys.command("/bin/bash")
     cmd.args = ["-c", command.clone()]
     cmd.cwd = cwd.clone()
-    let ran = run_command(cmd, timeout_ms, cancel, until)?
+    let ran = run_command(cmd, timeout_ms, cancel, until, { point => mark(point) })?
     move ran.result
 }
 
@@ -85,7 +91,7 @@ priv fn command_deadline(start: u64, timeout_ms: Option<u64>, until: Option<u64>
     start.saturating_add(magi.core.wait_slice(until, start, command_ns))
 }
 
-priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken, until: Option<u64>) -> CommandResult
+priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken, until: Option<u64>, mark: |ToolPhase| -> () from { mark }) -> CommandResult
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stdin = .Null
@@ -95,7 +101,9 @@ priv fn run_command(cmd: std.sys.Command, timeout_ms: Option<u64>, cancel: std.t
     if deadline == start || cancel.is_cancelled() {
         return CommandResult { ready: false, result: Ran { code: -1, output: "", timed_out: deadline == start, dropped: 0 } }
     }
+    mark(.ShellSpawn)
     let child = std.sys.spawn_io(cmd, pipes)?
+    mark(.ShellSpawned)
     defer std.sys.IoChild.abort(move child)
 
     let out = std.bytes.Bytes.new()

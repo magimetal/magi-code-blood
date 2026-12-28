@@ -159,12 +159,18 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
             }
             .Original => {}
         }
+        Observer.mark(.Project, 0)
         let request = projection(choice, instructions, thread, history, "", decision.selected)
         if source is .Some(snapshot) {
             if initial.owner.is_none() { fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." } }
             if choice.tier.is_some() { tell(out, speed_notice(choice, snapshot.1.speed, " No accepted report for this request.")) }
         }
-        let got = try client.respond(request, cancel, { (update: codex.Update) -> () =>
+        Observer.mark(.Projected, 0)
+        let attempt = 0u64
+        let got = try client.respond_observed(request, cancel, { point =>
+            if point is .Attempt { attempt += 1 }
+            Observer.mark(.Transport { point }, attempt)
+        }, { (update: codex.Update) -> () =>
             let flow: magi.core.Flow = match update {
                 .Text { delta } => .Text { delta: delta.clone() }
                 .Thought { delta } => .Thought { delta: delta.clone() }
