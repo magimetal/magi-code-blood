@@ -51,23 +51,45 @@ priv fn Client.stream_config(c: Client) -> http.StreamConfig {
     http.StreamConfig { max_head_bytes: 65_534, read_chunk_bytes: 16_384, max_body_bytes: .Some(16_777_216), allow_http: c.allow_loopback, allow_private_ips: c.allow_loopback }
 }
 
-priv fn open(c: Client, move req: http.ClientRequest, cancel: std.tasks.CancelToken) -> http.HttpStream needs { Web } fails { Failure } {
+priv enum Submission { Login, Refresh { original: Identity }, Request { original: Identity } }
+
+// No HTTP bytes are possible before this point. On TLS failure the caller
+// still owns the stream; on success the HTTP library consumes it, even on error.
+priv fn before_submit(c: Client, kind: Submission, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+    match kind {
+        .Login => {}
+        .Request { original } => c.confirm(original, cancel)?
+        .Refresh { original } => fence(c, original)?
+    }
+}
+
+priv fn open(c: Client, move req: http.ClientRequest, cancel: std.tasks.CancelToken, kind: Submission) -> http.HttpStream needs { Web, std.sys.Fs } fails { Failure } {
     let host = destination(c, req)?
     if cancel.is_cancelled() { fail Failure.Cancelled }
     if !c.allow_loopback && !live_ready() { fail Failure.Unavailable }
     let opened = if host == "127.0.0.1" {
+        before_submit(c, kind, cancel)?
         provide { Resolved(host, host) } { try http.HttpStream.open_with_cancel(req, c.stream_config(), cancel) }
     } else {
         let stream = connect_verified(host, mut req, cancel)?
+        before_submit(c, kind, cancel) catch {
+            e => { http.Tls.close(move stream); fail e }
+        }
         try http.HttpStream.open_tls_with_cancel(move stream, req, c.stream_config(), cancel)
     }
     match move opened {
         .Ok(stream) => {
-            if stream.status() >= 300 && stream.status() < 400 { http.HttpStream.close(move stream); fail Failure.Destination }
+            if stream.status() >= 300 && stream.status() < 400 { http.HttpStream.close(move stream); fail submitted(kind, .Destination) }
             stream
         }
-        .Err(e) => fail from_client(e)
+        .Err(e) => fail submitted(kind, from_client(e))
     }
+}
+
+priv fn submitted(kind: Submission, error: Failure) -> Failure {
+    if kind is .Refresh { .. } && !(error is .Cancelled) { return .Reauthenticate }
+    error.clone()
 }
 
 priv fn body_text(mut stream: http.HttpStream, cancel: std.tasks.CancelToken) -> str needs { Web } fails { Failure } {

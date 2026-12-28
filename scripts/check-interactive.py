@@ -141,8 +141,10 @@ class Capture(http.server.BaseHTTPRequestHandler):
             require(parse_qs(body.decode()).get('refresh_token') == [server.canary], 'refresh identity')
             require('Authorization' not in self.headers, 'bearer on refresh')
         else:
-            require(self.headers.get('Authorization') == 'Bearer '+HTTPS['JWT'], 'unexpected bearer')
-            require(self.headers.get('chatgpt-account-id') == 'synthetic-account', 'unexpected account')
+            require(self.headers.get('Authorization') == 'Bearer '+server.bearer, 'unexpected bearer')
+            require(self.headers.get('chatgpt-account-id') == server.account, 'unexpected account')
+            if request == REPLY and server.account != 'synthetic-account':
+                require(self.headers.get_all('x-codex-routing-hint') == ['model=gpt-6.3-astra'], 'fallback hint')
         server.seen.append((request, body))
         require(server.replies, 'extra request')
         route, data = server.replies.pop(0)
@@ -238,29 +240,38 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
         terminal = mode == 'terminal'
         io = slave if terminal else subprocess.PIPE
         proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=io, stdout=io,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True)
         try:
             source = master if terminal else proc.stdout.fileno()
             dest = master if terminal else proc.stdin.fileno()
             buf = bytearray()
-            tail = b''
+            # Keep guard and observer writes off the PTY. Terminal output may
+            # be flushed or interleaved with a frame. Drain both channels in
+            # each wait; never join a partial guard marker across channels.
+            sources = [source, proc.stderr.fileno()]
+            tails = {fd: b'' for fd in sources}
             attempts = 0
 
-            def collect(chunk):
-                nonlocal attempts, tail
-                data = tail + chunk
+            def collect(fd):
+                nonlocal attempts
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    sources.remove(fd)
+                    return
+                data = tails[fd] + chunk
                 require(b'blocked-connect' not in data and b'blocked-browser' not in data, 'forbidden attempt')
                 attempts += data.count(b'fixture-connect')
-                tail = data[-14:]  # One less than the shortest marker.
+                tails[fd] = data[-14:]  # One less than the shortest marker.
                 buf.extend(chunk)
                 require(len(buf) <= 8*1024*1024, 'phase output limit')
 
             def check_attempts():
-                while select.select([source], [], [], 0)[0]:
-                    chunk = os.read(source, 65536)
-                    if not chunk:
+                while sources:
+                    ready = select.select(sources, [], [], 0)[0]
+                    if not ready:
                         break
-                    collect(chunk)
+                    for fd in ready:
+                        collect(fd)
                 require(attempts == server.connections-1,
                         f'connection observer: {attempts} vs {server.connections-1}')
 
@@ -275,8 +286,8 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
                         break
                     if test():
                         return
-                    if select.select([source], [], [], .02)[0]:
-                        collect(os.read(source, 65536))
+                    for fd in select.select(sources, [], [], .02)[0]:
+                        collect(fd)
                 if phase in ('shutdown', 'manual close') or phase.startswith('open writer '):
                     if test():
                         return
@@ -288,6 +299,11 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
             wait('start', lambda: b'guard-ready' in buf and (mode == 'window' or (
                 b'window-ready' in buf if not terminal else b'\x1b[' in buf)), timeout=20)
             yield wait, buf, proc, slave
+            # Capture, observer delivery and PTY shutdown are independent.
+            # Drain the final connection marker before sending exit keys;
+            # collect() handles split markers and the exit check stays exact.
+            if mode != 'window' and attempts < server.connections - 1:
+                wait('connection observer before shutdown', lambda: attempts == server.connections - 1)
             if mode == 'window':
                 require(proc.wait(5) == 0, 'window exit')
                 return
@@ -321,6 +337,7 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(3)
+            proc.stderr.close()
             if not terminal:
                 proc.stdin.close()
                 proc.stdout.close()
@@ -517,10 +534,43 @@ def call_output(body, key):
     return result
 
 
+def idle_login(root, server, trap, mode, speed, abandoned=False):
+    # Act as a cooperating writer; the guarded child should use no network.
+    server.connections, server.failed, server.seen, server.replies = 0, False, [], []
+    store = root/'state/auth.json'
+    (store.parent/'settings.json').write_text(json.dumps(dict(speed=speed)))
+    with Path(str(store)+'.lock').open('a+') as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        store.write_text(json.dumps(dict(account='synthetic-account', login='guarded')))
+        with launch(root, server, trap, mode) as (wait, buf, proc, slave):
+            if b'transition:login:refreshing' not in buf:
+                wait('active writer', lambda: b'transition:login:refreshing' in buf)
+            require(not server.seen, 'provider work during refresh')
+            if not abandoned:
+                staging = store.with_suffix('.new')
+                staging.write_text(json.dumps(dict(account_id='synthetic-account', login_id='guarded',
+                                                  access='synthetic', refresh='unused', expires_at_ms=9000000000000)))
+                staging.replace(store)
+            fcntl.flock(writer, fcntl.LOCK_UN)
+            marker = b'transition:login:stranded' if abandoned else b'transition:login:ready'
+            wait('idle login transition', lambda: marker in buf)
+            # Older startup frames can precede the transition in the same read.
+            require(buf.rfind(b'transition:login:refreshing') < buf.find(marker) and buf.count(marker) == 1,
+                    'stale or duplicate refresh hint')
+            # No keyboard input. Cover a full fast-preference watch cycle.
+            until = time.monotonic()+2.3
+            wait('idle login settled', lambda: time.monotonic() >= until)
+            require(b'transition:login:' not in buf, 'repeated account transition')
+    require(server.connections == 1 and not server.seen and not server.failed, 'idle login traffic')
+    require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    print(mode, 'idle login', speed, 'stranded' if abandoned else 'ready', 'captures 0', flush=True)
+
+
 def journey(root, server, trap, mode, case, duration=0):
     server.connections = 0
     server.failed = False
     server.seen = []
+    server.account, server.bearer = 'synthetic-account', HTTPS['JWT']
     server.streaming = threading.Event()
     server.stopped = threading.Event()
     server.canary = os.urandom(24).hex()
@@ -538,6 +588,8 @@ def journey(root, server, trap, mode, case, duration=0):
             replies.append((REPLY, F['stream'](measured)))
         if case != 'combined-restart':
             replies += [(REPLY, 'stop'), (REPLY, F['FINAL'])]
+    if case == 'combined':
+        replies += [(MODELS, json.dumps(dict(models=[offer('gpt-6.3-astra', ['fast'])]))), (REPLY, F['FINAL'])]
     if case == 'redirect':
         replies[1] = (MODELS, 'redirect')
     if case == 'run':
@@ -696,6 +748,28 @@ def journey(root, server, trap, mode, case, duration=0):
                     require(body['model'] == 'gpt-6.3-astra' and body['reasoning']['effort'] == 'high'
                             and body['service_tier'] == 'ultrafast' and body['input'][-1]['content'][0]['text'] == last,
                             'wrong queued speed dispatch')
+                # Synthetic replacement after a normal renewal. No account lookup
+                # on the input thread: the first stale prompt must come back.
+                server.account, server.bearer = os.urandom(12).hex(), os.urandom(16).hex()
+                replacement = dict(json.loads(store.read_text()), account_id=server.account,
+                                   login_id=os.urandom(12).hex(), access=server.bearer)
+                staging = store.with_suffix('.new')
+                staging.write_text(json.dumps(replacement))
+                staging.replace(store)
+                key('never-share', b'share:held')
+                key('/continue ', b'share:ask')
+                wait('cancel history', lambda: b'share:cancel' in buf, esc)
+                key('/continue ', b'share:ask')
+                wait('share history', lambda: b'share:yes' in buf, bytes([25]))
+                require(len(server.seen) == 5, 'choice sent work')
+                wait('deliberate continuation', lambda: len(server.seen) == 7 and b'speed:unsupported' in buf
+                     and b'running:false' in buf, b'after-switch'+enter)
+                projected = server.seen[-1][1]
+                require(b'never-share' not in projected and projected.count(b'after-switch') == 1
+                        and b'sample' in projected and b'healthy' in projected
+                        and 'service_tier' not in json.loads(projected), 'shared history or fallback')
+                journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+                require(b'never-share' not in journal.read_bytes(), 'rejected prompt persisted')
             saved = json.loads(settings.read_text())
             want = 'Ultrafast' if case == 'combined' else 'Standard'
             require((saved['model'], saved['effort'], saved['speed']) == ('gpt-6.3-astra', 'high', want), 'combined persistence')
@@ -794,6 +868,8 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
             wait('recovery rows', lambda: b'known:true unknown:true hint:true missing:true' in buf, b'\r')
             require(len(server.seen) == 2, 'recovery requested model work')
+            wait('history choice', lambda: b'share:ask' in buf, b'/continue \r')
+            wait('allow history', lambda: b'share:yes' in buf, bytes([25]))
             wait('explicit new turn', lambda: len(server.seen) == 3, b'continue\r')
             require(b'.magi-recover-' not in server.seen[-1][1], 'local hint escaped')
             sent = json.loads(server.seen[-1][1])['input']
@@ -828,6 +904,10 @@ def journey(root, server, trap, mode, case, duration=0):
                 require(len(server.seen) == 3, 'switch submitted draft')
                 if i != 4:
                     wait('clear draft', lambda: b'pick:none bytes:0' in buf, b'\x03')
+            wait('history with draft', lambda: b'share:ask' in buf, bytes([16]))
+            wait('cancel with draft', lambda: b'share:cancel' in buf and b'cursor:6 ' in buf, bytes([27]))
+            wait('offer again', lambda: b'share:ask' in buf, bytes([16]))
+            wait('share with draft', lambda: b'share:yes' in buf and b'cursor:6 ' in buf, bytes([25]))
             wait('submit restored', lambda: len(server.seen) == 4, b'\r')
             require(all(server.seen[3][1].count(value) == 1 for value in (b'from-A', b'from-B')), 'wrong history')
         elif case == 'idle':
@@ -1128,6 +1208,9 @@ def main():
                     for case in ('combined', 'combined-restart', 'speed', 'speed-restart', 'defaults', 'session', 'expired', 'trust', 'restart', 'other', 'isolated', 'queue', 'switch', 'recovery', 'review', 'stale', 'authority',
                                  'stop-review', 'run', 'redirect', 'logout', 'relaunch'):
                         journey(root, server, trap, mode, case)
+                    idle_login(root, server, trap, mode, 'Standard')
+                    idle_login(root, server, trap, mode, 'Fast')
+                    idle_login(root, server, trap, mode, 'Standard', abandoned=True)
             finally:
                 server.shutdown()
                 worker.join(3)

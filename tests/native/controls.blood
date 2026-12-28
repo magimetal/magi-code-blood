@@ -35,6 +35,10 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.update_context(engine)
             }
             else if msg == "watch-context" {}
+            else if msg == "watch-login" {
+                // Observe the inbox only. No command or input to the app.
+                report(if stage.scene.whisper().contains("Refreshing") { "waiting:refreshing" } else { "waiting:other" })?
+            }
             else if msg == "catalog" {
                 let _ = stage.press(engine, ui.tokens.KEY_ESCAPE, 0)
                 let _ = stage.scene.submit("/model", engine)
@@ -63,6 +67,46 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
             }
             else if msg == "submit" { let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0) }
             else if msg == "huge" { engine.send(.Send { text: "bulk 🩸 ".repeat(70000) }) }
+            else if msg == "offer" || msg == "continue" || msg == "confirm" {
+                if msg != "confirm" { stage.scene.picking = .Nothing; let _ = stage.scene.submit("/continue", engine) }
+                if msg == "offer" { report("offered")?; pending = ""; continue }
+                pending = "continue"
+                let _ = stage.press(engine, 'y', ui.tokens.MOD_CTRL)
+            }
+            else if msg == "logout" { let _ = stage.scene.submit("/logout", engine) }
+            else if msg == "hold-approved" {
+                engine.send(.Decide { id: last, answer: .Once })
+                report("submitted")?; pending = ""; continue
+            }
+            else if msg == "logout-intent" {
+                let _ = stage.press(engine, 'r', ui.tokens.MOD_CTRL)
+                let _ = stage.press(engine, 'l', ui.tokens.MOD_CTRL)
+                report("requested")?; pending = ""; continue
+            }
+            else if msg == "logout-review" {
+                let _ = stage.press(engine, 'r', ui.tokens.MOD_CTRL)
+                let _ = stage.press(engine, 'l', ui.tokens.MOD_CTRL)
+            }
+            else if msg == "enqueue-pair" {
+                for word in ["queued-one", "queued-two"] { let _ = stage.scene.submit(word, engine) }
+                stage.write("draft-only")
+                let _ = stage.press(engine, ui.tokens.KEY_LEFT, 0)
+                report("queued")?
+                pending = ""
+                continue
+            }
+            else if msg == "check-pair" {
+                if stage.input.text() != "draft-only" || stage.input.caret() != 9 { return false }
+                for expected in ["queued-one", "queued-two", ""] {
+                    stage.input.clear()
+                    stage.write("/restore ")
+                    let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+                    if stage.input.text() != expected { return false }
+                }
+                report("ordered")?
+                pending = ""
+                continue
+            }
             else if msg == "recover" {
                 stage.write("/restore ")
                 let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
@@ -86,6 +130,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = ""
                 continue
             }
+            else if msg == "send-ui" { let _ = stage.scene.submit("go", engine) }
             else if msg == "send" { engine.send(.Send { text: "go" }) }
             else if msg == "begin" { engine.send(.Send { text: "go" }); report("sent")?; pending = ""; continue }
             else if msg == "keyallow" || msg == "keyremember" {
@@ -177,6 +222,9 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
         }
         stage.hear(.Signal { signal: signal.clone() })
         let response = match signal {
+            .Account { signed_in, .. } if pending == "watch-login" => {
+                if signed_in { "ready" } else if stage.scene.whisper().contains("incomplete") { "stranded" } else { "other" }
+            }
             .Speed { .. } if pending == "catalog" => "resolved"
             .Context { ticket: key, rows, .. } if pending == "context" || pending == "watch-context" || pending == "pending-compact" => {
                 if stage.scene.picking != .Context || stage.scene.listing().rows != rows { continue }
@@ -200,6 +248,8 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 rows[1].clone()
             }
             .Sessions { .. } if pending == "settled" => "idle"
+            .Problem { text } if pending == "logout" && text.contains("writer busy") => "busy"
+            .Problem { text } if pending == "continue" && (text.starts_with("History sharing") || text.starts_with("Signed-in") || text.starts_with("Not signed") || text.starts_with("No matching")) => text.clone()
             .Problem { text } if pending.starts_with("/") => text.clone()
             .Problem { text } if pending == "apply" || pending == "restore" => text.clone()
             .ControlsChanged { controls: c, error, ack } => {

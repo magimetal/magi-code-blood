@@ -215,10 +215,10 @@ priv fn request(c: Client, tokens: Tokens, r: Request, body: str) -> http.Client
         .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
 }
 
-priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web } fails { Failure } {
+priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.tasks.CancelToken, on: |Update| -> () from { on }) -> Answer needs { Web, std.sys.Fs } fails { Failure } {
     let built = try request(c, tokens, r, body)
     let .Ok(req) = move built else { fail Failure.Destination }
-    let stream = open(c, req, cancel)?
+    let stream = open(c, req, cancel, .Request { original: identity_of(tokens) })?
     defer http.HttpStream.close(move stream)
     if !stream.is_ok() {
         let status = stream.status()
@@ -276,7 +276,7 @@ pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: 
         let failure = match (try attempt(c, tokens, r, body, cancel, { (u: Update) -> () => on(u) })) {
             .Ok(answer) => {
                 if cancel.is_cancelled() { fail Failure.Cancelled }
-                if c.identity() != .Some(original) { fail Failure.AccountChanged }
+                c.confirm(original, cancel)?
                 return answer
             }
             .Err(e) => e.clone()

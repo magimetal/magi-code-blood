@@ -31,6 +31,12 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 3. `Engine` answers with `Signal` values. The pump joins them into beats and drives the animation.
 4. The front end gives each beat to `Scene.hear` and draws again. With no work and no animation, nothing is drawn.
 
+## Login and session ownership
+
+The worker maps an opaque Codex login to a process-local generation. Scene echoes the generation it has actually received when submitting text or confirming history. This counter is independent of catalog revisions. Neither commands nor signals need an account ID. The worker compares the generation and confirms the store before accepting the prompt. Only the worker waits for credential writers.
+
+A fresh desk binds on first use. Loading a transcript restores no sharing permission. A continuation names one desk and one generation. Logout cancels active work and retires queued authority at the gate, then the worker attempts removal. A change drops grants, offers, tier reports and preview validity, not preferences or project history. The turn watcher and host approval checks use the same expectation as discovery, planning and Responses. Core records known outcomes before resolving interruption status.
+
 ## Decisions
 
 ### Code mode runs in a child process

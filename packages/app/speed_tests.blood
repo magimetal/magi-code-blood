@@ -130,3 +130,35 @@ test "speed and budget editors reject stale saves both ways without changing per
         assert current_controls(saved, c).limit(.Input) == (Option<u64>.Some(2000000), magi.core.Scope.Workspace)
     }
 }
+
+test "readiness alone notifies once without retiring login authority" {
+    provide { std.sys.MemFs } {
+        let c = codex.Client { store: "/auth" }
+        let tokens = codex.Tokens { access: "a", refresh: "r", account_id: "local", login_id: "one", expires_at_ms: 1 }
+        std.sys.write_text(c.store, std.json.encode(tokens))?
+        let .Some(owner) = c.identity() else { assert false; return }
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        assert e.sync_login(c, false, out)
+        while ch.try_recv().is_ok() {}
+        let generation = e.gate.with_mutex { mut g =>
+            g.grants.push("path")
+            g.catalog.loaded = true
+            g.catalog.summary = "offer"
+            g.generation
+        }
+        std.sys.write_text(c.store, std.json.encode(owner))?
+        assert !e.sync_login(c, false, out)
+        assert ch.try_recv() is .Ok(.Account { signed_in: false, hint, .. }) && hint.contains("incomplete")
+        assert !e.sync_login(c, false, out) && ch.try_recv().is_err()
+        std.sys.write_text(c.store, std.json.encode(tokens))?
+        assert !e.sync_login(c, false, out)
+        assert ch.try_recv() is .Ok(.Account { signed_in: true, generation: current, .. }) && current == generation
+        assert !e.sync_login(c, false, out) && ch.try_recv().is_err()
+        assert e.gate.with_mutex({ mut g => g.catalog.loaded && g.catalog.summary == "offer" && g.grants.len() == 1 })
+    }
+}

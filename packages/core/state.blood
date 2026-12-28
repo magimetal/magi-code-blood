@@ -88,7 +88,7 @@ pub fn State.receive(mut s: State, signal: Signal) {
             next.effort = s.effort.clone()
             s = move next
         }
-        .Account { signed_in, url } => {
+        .Account { signed_in, url, .. } => {
             s.signed_in = signed_in
             s.sign_in_url = url.clone()
         }

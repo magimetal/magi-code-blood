@@ -10,19 +10,38 @@ priv struct Catalog {
 }
 
 fn Engine.sync_login(e: Engine, client: codex.Client, reset: bool, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs } {
-    let owner = client.identity()
-    let changed = e.gate.with_mutex { mut g =>
-        if !reset && g.catalog.owner == owner { return false }
-        g.catalog = Catalog { owner: owner.clone(), revision: g.catalog.revision + 1 }
-        true
+    let observed = client.observe()
+    let (changed, notify, generation) = e.gate.with_mutex { mut g =>
+        let changed = reset || g.catalog.owner != observed.identity
+        let notify = changed || g.readiness != .Some(observed.state)
+        g.readiness = .Some(observed.state)
+        if changed {
+            g.generation += 1
+            g.grants.clear()
+            g.catalog = Catalog { owner: observed.identity.clone(), revision: g.catalog.revision + 1 }
+        }
+        (changed, notify, g.generation)
     }
-    if changed { tell(out, .Models { list: [] }) }
+    if changed {
+        tell(out, .Models { list: [] })
+        tell(out, .Grants { list: [] })
+    }
+    if notify {
+        let hint = match observed.state {
+            .Ready | .Missing => ""
+            .Refreshing => "Refreshing sign-in…"
+            .Pending => "Refresh incomplete. Sign in again with /login."
+            .Unavailable => "Cannot read sign-in storage. Check permissions or use /login."
+        }
+        tell(out, .Account { signed_in: observed.state is .Ready, url: "", generation, hint })
+    }
     changed
 }
 
 fn Engine.selection(e: Engine, settings: Settings) -> Choice {
     e.gate.with_mutex { mut g =>
         let selected = Choice { model: settings.model.clone(), effort: settings.effort.clone(), owner: g.catalog.owner.clone() }
+        selected.revision = g.generation
         if settings.speed != .Standard {
             selected.revision = g.catalog.revision
             if selected.owner is .Some(owner) && owner.bound() {
@@ -92,9 +111,12 @@ fn Engine.set_speed(e: Engine, setup: Setup, mut settings: Settings, speed: code
         return CONFLICT.clone()
     }
     if e.selection(settings).pending {
-        if (try e.ask_offers(setup, cancel, out)) is .Err(err) { tell(out, .Problem { text: "No model list. ${err.text()}" }) }
+        // A response to discovery is also a UI barrier. Publish the new
+        // generation first so a prompt entered after the notice can use it.
+        let discovery = try e.ask_offers(setup, cancel, out)
         let _ = e.sync_login(setup.client, false, out)
         e.speed_status(e.selection(settings), target, out)
+        if discovery is .Err(err) { return "No model list. ${err.text()}" }
     }
     let (_, message) = describe(e.selection(settings), target)
     let warning = if changed && target != .Standard { " Faster processing may consume more allowance or credits." } else { "" }

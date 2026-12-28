@@ -21,19 +21,61 @@ priv fn authority_current(setup: Setup, cwd: str, settings: Settings, c: magi.co
     same_authority(settings, actual, c)
 }
 
-priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+// A watcher must not wait for the writer it might need to cancel.
+priv fn login_state(client: codex.Client, owner: Option<codex.Identity>) -> codex.SignIn needs { std.sys.Fs } {
+    let observed = client.observe()
+    if owner.is_none() || observed.identity != owner { return .Missing }
+    observed.state
+}
+
+priv fn interrupt(gate: std.sync.Shared<std.sync.Mutex<Gate>>, reason: magi.core.Status) -> magi.core.Status {
+    gate.with_mutex { mut g =>
+        if !g.source.is_cancelled() {
+            g.interrupted = reason
+            g.grants.clear()
+            g.source.cancel()
+        }
+        g.interrupted
+    }
+}
+
+// Reviews and final dispatch require Ready. Repeat the *whole* authority
+// check after a wait, including the gate and the earlier absolute deadline.
+priv fn host_check(gate: std.sync.Shared<std.sync.Mutex<Gate>>, setup: Setup, cwd: str, settings: Settings,
+    controls: magi.core.Controls, owner: Option<codex.Identity>, cancel: std.tasks.CancelToken, until: Option<u64>) -> Option<magi.core.Status>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if cancel.is_cancelled() { return .Some(gate.with_mutex({ mut g => g.interrupted })) }
+        if magi.core.due(until, std.sys.Clock.now()) { return .Some(.TimedOut) }
+        let state = login_state(setup.client, owner)
+        if !authority_current(setup, cwd, settings, controls) { return .Some(interrupt(gate, .Invalidated)) }
+        let stopped = gate.with_mutex { mut g =>
+            if g.destinations != 0 || g.closing || g.source.is_cancelled() { return Option<magi.core.Status>.Some(g.interrupted) }
+            .None
+        }
+        if stopped.is_some() { return stopped }
+        let left = magi.core.wait_slice(until, std.sys.Clock.now(), 40_000_000)
+        if left == 0 { return .Some(.TimedOut) }
+        match state {
+            .Ready => return .None
+            .Refreshing => { let _ = cancel.wait_timeout(left) }
+            .Pending | .Missing | .Unavailable => return .Some(interrupt(gate, .AccountChanged))
+        }
+    }
+}
+
+priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str, owner: Option<codex.Identity>, deadline: Option<u64>): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     fn compared() { Observer.mark(.Diff, 0) }
     fn interruption() -> Option<magi.core.Status> {
         // Recheck the gate after the filesystem read. A local revoke or switch
         // during validation takes precedence over a conflicting settings file.
-        let current = authority_current(setup, cwd, settings, controls)
-        gate.with_mutex { mut g =>
-            if g.destinations != 0 || g.closing || g.source.is_cancelled() { return .Some(g.interrupted) }
-            if current { .None } else { .Some(.Invalidated) }
-        }
+        let source = gate.with_mutex { mut g => g.source.share() }
+        defer std.tasks.CancelSource.close(move source)
+        host_check(gate, setup, cwd, settings, controls, owner, source.token(), deadline)
     }
 
     fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken, mut committed: Option<u64>) -> magi.core.Decision {
+        if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) { return .Interrupted { status } }
         let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
             if g.destinations != 0 { g.source.cancel() }
@@ -52,15 +94,14 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         loop {
             if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             Observer.mark(.Poll, 0)
-            if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
-            let left = magi.core.wait_slice(until, std.sys.Clock.now(), 40_000_000)
-            if left == 0 { return .Interrupted { status: .TimedOut } }
+            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) { return .Interrupted { status } }
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
                 if choice == .Remember && !grantable { return .Deny }
-                if choice != .Deny { Observer.mark(.Approved, id) }
+                if choice == .Deny { return choice }
+                Observer.mark(.Approved, id)
+                if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) { return .Interrupted { status } }
                 if choice == .Remember {
-                    if !authority_current(setup, cwd, settings, controls) { cancel.cancel(); return .Interrupted { status: .Invalidated } }
                     let result: Result<(u64, Vec<str>), magi.core.Status> = gate.with_mutex { mut g =>
                         if g.destinations != 0 || g.closing || g.source.is_cancelled() || cancel.is_cancelled() { return .Err(g.interrupted) }
                         if g.awaiting != id || g.answer != .Some(.Remember) { return .Err(.Invalidated) }
@@ -79,6 +120,8 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
                 }
                 return choice
             }
+            let left = magi.core.wait_slice(until, std.sys.Clock.now(), 40_000_000)
+            if left == 0 { return .Interrupted { status: .TimedOut } }
             let _ = cancel.wait_timeout(left)
         }
     }

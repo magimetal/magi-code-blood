@@ -174,10 +174,11 @@ before waiting for refresh. Every explicit login creates a new random local
 login stamp, even for the same account. Legacy files default to an empty stamp.
 Rotation retains the stamp. A caller checks both values before using a fast
 replacement, after acquiring the lock and on every retry, including after
-backoff. A changed login or sign-out stops that call. A later explicit request
-can use the new login and the existing conversation. There is no permanent
-session binding. The lock does not cover a stream. A change after selection
-cannot retract an in-flight request, but it cannot change its headers either.
+backoff. The client checks again on the prepared connection and before returning
+an answer. The lock doesn't cover the response stream. A later change can't
+retract an in-flight request or change its headers. The apps require a separate
+choice before sharing saved history with a new or unproven login. That choice
+lives in memory, never in the session journal.
 
 Login holds the private store lock through exchange or discard. Sign-out
 removes the store, including a recovery marker, or reports contention.
@@ -186,8 +187,13 @@ and upgrade all clients together. Old writers, hostile processes, restored
 backups and storage that ignores locks or flushes are outside this guarantee.
 
 1. Ready: under the lock, re-read the file. Reuse a usable replacement for
-   the original login. Otherwise keep the refresh credential in memory only.
-2. Pending: replace the file with just the original account and login stamp.
+   the original login. Otherwise build the form and validate the destination.
+   Resolve, connect and verify TLS while Ready is still on disk. Keep that stream.
+   A failure here leaves the previous record available for a later attempt.
+2. Check cancellation, then replace the file with Pending (account and login
+   stamp only). This precedes the first call that can submit the form:
+   `open_tls_with_cancel`, or `open_with_cancel` for the private HTTP fixture,
+   which combines connection setup and sending.
    No access or refresh credential remains in this record. If publication or
    sync fails, do not POST. Readers who see pending wait for the lock and
    re-read. If still pending, require explicit login. The instantaneous status
@@ -199,9 +205,8 @@ backups and storage that ignores locks or flushes are outside this guarantee.
 4. An interrupted, refused, malformed or foreign reply, or failure to publish
    the replacement, leaves pending. No rollback or delayed cleanup writes.
    A crash after publishing pending but before sending also requires login.
-   Cancellation before staging leaves ready intact. Once staged, even a local
-   transport or trust failure can cost a login: the caller does not infer
-   non-delivery from cancellation, timeout or EOF. Successful explicit login
+   A redirect, cancellation, timeout or EOF after the boundary cannot prove
+   non-delivery. Do not retry the old credential. Successful explicit login
    replaces pending. Even a delayed same-account 401 cannot use that login.
 
 Each publication uses an exclusive sibling (0600 less umask), stable file
@@ -211,7 +216,35 @@ publication: the new complete record may already be visible. In particular,
 the marker must pass both syncs before any POST. Process death can strand a
 private staging file, never read for recovery. No secret journal, secure erase,
 power-loss test or guarantee against filesystem rollback. Sign-out is a locked
-unlink, not a guarantee of durable erasure.
+unlink followed by a directory sync, not a guarantee of durable erasure.
+The writer removes its own unpublished file on a handled failure. A name alone
+doesn't prove ownership after a crash. Leftover siblings are inert and can
+contain secrets. Keep the directory private.
+
+New locks start at 0600. The previous release could leave an empty 0644
+lock under umask 022. The first writer opens it without following symlinks,
+checks for a regular empty file with exactly one link and rechecks after
+acquiring the exclusive lock. If still 0644, the writer narrows it to 0600
+and verifies the result on the same descriptor. It never replaces the lock.
+Blood's Stat has no owner UID. This assumes a trusted local store and relies
+on the OS to enforce descriptor permission changes. For an unsupported mode,
+linked or nonempty file, or failed migration, stop all clients and check
+ownership and permissions. Don't delete a live lock.
+
+Logout captures the login the app displayed before cancelling work. Under the
+writer lock, removal requires the same account and login stamp, including for
+an abandoned Pending record. A normal renewal still matches. A fresh explicit
+login does not. Legacy records with empty stamps cannot distinguish two
+unstamped logins to the same account.
+
+| Last confirmed step | What to do |
+| --- | --- |
+| Setup failed or Pending failed before rename | Fix the connection or storage problem and try again. |
+| Writer active | Wait for the winner. Stop cancels a wait. Busy logout did not remove the login. |
+| Pending and no writer | Use `/login`. Don't restore an old file. |
+| Ready replaced | Use the new credentials. The login stamp stays the same on refresh. |
+| Directory sync failed | Check visible state and repair storage. A visible change may not survive power loss. |
+| Removal succeeded | Signed out. Sign in deliberately for more provider work. |
 
 No provider error body in Failure.text. Trust errors suggest clock, hostname or network checks;
 missing transport suggests checking OpenSSL and roots. Settings and local sessions

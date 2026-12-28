@@ -7,13 +7,23 @@
 
 Enter `/login` and submit it. magi-code opens the ChatGPT sign-in page in your browser and also shows its address. The browser returns to port 1455 on your computer, so that port must be free. Press Esc to cancel.
 
-`/logout` deletes the saved sign-in. Stop any active sign-in or refresh before retrying a busy sign-out. Keep the browser address and clipboard private. Do not paste a callback into a prompt.
+`/logout` removes the sign-in you saw when you requested it. A newer login stays in place, even for the same account. If the store is busy, wait for the other operation to finish and check the sign-in before retrying. Keep the browser address and clipboard private. Do not paste a callback into a prompt.
 
 If the account changed, check the active account and conversation before sending again. A new request can send prior conversation history to that account. Use `/new` to start without it. Signing in does not resend a failed prompt or clear a draft.
 
-If refresh was not confirmed, let any active refresh finish. Otherwise use `/login`. An interrupted refresh can require sign-in even if you pressed Stop or no data reached the server. If storage failed, check directory permissions and free space first. Do not restore an old token file. `/logout` also clears pending recovery state.
+If another window is renewing your login, the app shows “Refreshing sign-in” and clears it automatically. If it shows “Refresh incomplete”, use `/login`. An interrupted refresh can require sign-in even if you pressed Stop or no data reached the server. If storage failed, check directory permissions and free space first. Do not restore an old token file. `/logout` can also clear a matching interrupted refresh. An older empty lock file is upgraded automatically. If the app reports a private lock error, see [lock recovery](secure-transport.md#credential-continuity-and-recovery).
 
 If secure transport is unavailable, history and local settings still work. Check the [OpenSSL installation and system roots](secure-transport.md). For certificate failures, check the clock and network. Do not disable verification. No proxy support.
+
+### If the sign-in changes
+
+A normal refresh needs no action. If a different window signs out or signs in again, even to the same account, the app pauses. During a tool review, Ctrl-R then Ctrl-L requests logout. If another writer is busy, check the notice and retry `/logout` after it finishes.
+
+- **Not started:** Use `/restore` to bring back one prompt at a time, oldest first. Finish or copy your current draft before you do. Unsent prompts stay in memory with the original session. Restore them before quitting.
+- **Already started:** Read the session and `/diff`. A completed write stays on disk. If a result is unknown, inspect the project before repeating the action. The app won't replay it.
+- **Saved history:** You can read the transcript and open `/context` without signing in. After reopening a conversation or changing logins, check which login you want to use. Enter `/continue` or press Ctrl-P with your draft in place. Ctrl-Y allows future sends in this session to include prior messages and tool output. Esc cancels without changing the draft. If the login changes again, make a new choice. Use `/new` to start without that history.
+
+Login, confirmation and restoration don't send a prompt. Review the text and submit it yourself.
 
 ## Give it work
 

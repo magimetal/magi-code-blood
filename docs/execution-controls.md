@@ -93,7 +93,13 @@ final Direct check follows path validation, and the gate is read after settings
 I/O. These checks do not lock out another writer after dispatch.
 There is no lock across a review. The worker checks for cancellation and stale policy
 at most 40 ms apart while awaiting a decision, then checks again before dispatch.
-Without a turn deadline the authority monitor still wakes every 200 ms or on completion.
+The turn monitor wakes at most 200 ms apart, sooner for completion or the
+turn deadline. It probes a Pending writer without waiting on the credential
+lock, even during the turn's own 401 recovery. A matching active writer
+keeps the turn alive but cannot authorize a grant or effect. Review and
+host checks wait in cancellable slices of at most 40 ms, bounded by the
+applicable deadline. After a wait they recheck the login, workspace policy,
+gate and time. An interrupted submitted refresh can require a new login.
 A review waits until a decision, interruption or the earlier configured monotonic deadline
 (approval or turn, turn first on ties). Both executors bound commands by the remaining
 turn and shell time when configured. Approval waits do not use shell time. Settings cannot retract an action already dispatched. The timer cancels cooperative
@@ -131,6 +137,10 @@ also blocks later operations.
 A process that leaves the group can survive. Killing the app with SIGKILL can
 leave even an ordinary child running. Check the project and running work before
 retrying. Reopening repairs history, not processes, and does not replay commands.
+
+## Sign-in changes during review
+
+The existing turn watcher and decision loop check the original login as well as workspace authority. Ctrl-R then Ctrl-L requests logout during review. A late Once or Remember cannot authorize the next action under a replacement login. This applies inside a single script too. Cancellation is cooperative: an operation may already have started. Check the recorded outcome and inspect unknown effects before retrying. See [account recovery](usage.md#if-the-sign-in-changes).
 
 ## Verification map
 

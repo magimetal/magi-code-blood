@@ -35,10 +35,10 @@ pub fn parse_models(body: str) -> Vec<Model> fails { Failure } {
     models
 }
 
-priv fn ask_models(c: Client, tokens: Tokens, cancel: std.tasks.CancelToken) -> Vec<Model> needs { Web } fails { Failure } {
+priv fn ask_models(c: Client, tokens: Tokens, cancel: std.tasks.CancelToken) -> Vec<Model> needs { Web, std.sys.Fs } fails { Failure } {
     let built = try identified(http.ClientRequest.get("${c.models_url}?client_version=${c.version}"), c, tokens)
     let .Ok(req) = move built else { fail Failure.Destination }
-    let stream = open(c, req.with_max_response_bytes(MAX_MODELS_BYTES), cancel)?
+    let stream = open(c, req.with_max_response_bytes(MAX_MODELS_BYTES), cancel, .Request { original: identity_of(tokens) })?
     defer http.HttpStream.close(move stream)
     let body = body_text(mut stream, cancel)?
     if !stream.is_ok() { fail Failure.Refused { status: stream.status(), message: "" } }
@@ -54,6 +54,6 @@ pub fn Client.models(c: Client, cancel: std.tasks.CancelToken, identity: Option<
         .Err(e) => fail e.clone()
     }
     if cancel.is_cancelled() { fail Failure.Cancelled }
-    if c.identity() != .Some(identity_of(tokens)) { fail Failure.AccountChanged }
+    c.confirm(identity_of(tokens), cancel)?
     result
 }

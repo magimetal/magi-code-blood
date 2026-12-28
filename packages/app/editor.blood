@@ -368,7 +368,7 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         if s.submitted is .Some(answer) {
             lines.push(match answer { .Once => "Sent: allow once", .Remember => "Sent: session read", .Deny => "Sent: deny", .Interrupted { .. } => "Stop requested" })
         } else {
-            lines.push(if s.armed { if r.remember { "Armed: Ctrl-Y once / Ctrl-G read" } else { "Armed: Ctrl-Y allows once" } } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
+            lines.push(if s.armed { if r.remember { "Armed: Ctrl-Y once / Ctrl-G read / Ctrl-L logout" } else { "Armed: Ctrl-Y once / Ctrl-L logout" } } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
         }
         let start = std.num.min(s.scene.changes.hunk, s.scene.changes.pending.len())
         review_page(s.scene.changes.pending[start..], std.num.max(1u64, cells), s.page, mut lines)

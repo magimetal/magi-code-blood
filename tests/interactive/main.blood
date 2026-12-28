@@ -87,6 +87,10 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if status.contains("Ultrafast ") { row.push(" speed:ultra") }
     if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
     if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.contains("Share prior messages") { row.push(" share:ask") }
+        if text.contains("History stays local") { row.push(" share:cancel") }
+        if text.contains("History sharing enabled") { row.push(" share:yes") }
+        if text.contains("Prompt stayed here") { row.push(" share:held") }
         if text.contains("Speed can change when idle") { row.push(" speed:busy") }
         if text.contains("Request: ultrafast") { row.push(" speed:status") }
         if text.contains("Using Standard") { row.push(" speed:fallback") }
@@ -107,6 +111,15 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
             if line.ink == .Failure && line.text.contains("Script result missing") { row.push(" missing:true") }
             if line.ink == .CallHint && line.text.contains(".magi-recover-") { row.push(" hint:true") }
         }
+    }
+    let whisper = s.scene.whisper()
+    if whisper.contains("Refreshing sign-in") { row.push(" login:refreshing") }
+    if whisper.contains("Refresh incomplete") && whisper.contains("/login") { row.push(" login:stranded") }
+    if s.scene.state.signed_in && !whisper.contains("/login") { row.push(" login:ready") }
+    // A frame also changes when the draft estimate settles. Count login
+    // transitions separately from those unrelated paints.
+    for marker in ["login:refreshing", "login:stranded", "login:ready"] {
+        if row.contains(marker) && !last.contains(marker) { std.sys.Stdio.eprintln("transition:$marker") }
     }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
     if s.input.text() == "from-B" { let _ = release.try_send(true) }

@@ -63,6 +63,23 @@ Keep the compiler's usual environment. The runner gives each test process a disp
 
 The regular package tests inject journal failures with MemFs. Run only the fiber tests refused by the guarded native run with `blood test --engine vm 'fully qualified test name'`. The VM does not run native process fixtures.
 
+## Account continuity checks
+
+Use private loopback fixtures only. Build from the root with the pinned compiler and OpenSSL wrapper as above. Keep port 1455 free. Never use a developer's real home or print request captures.
+
+```sh
+blood test packages/codex
+blood test packages/app
+blood check
+blood build integrity.main --release -o dist/integrity --frozen
+python3 -B scripts/check-https.py -v -k account -k recovery -k concurrent_rotation -k speed_identity
+python3 -B scripts/check-integrity.py -v -k refresh -k route_queued -k route_fresh_origin -k control_grant
+blood build interactive.main --release -o dist/interactive --frozen
+python3 -B scripts/check-interactive.py
+```
+
+The HTTPS fixture checks pre-submit TLS failure, interrupted publication, a second writer, delayed approval, queue order and a stale history choice. Add `-k deadline` for the one-second turn and approval checks against a held writer. Use `-k recovery_legacy -k unsafe_locks` for descriptor migration and `-k delayed_logout -k account_idle` for replacement and idle status. The guarded adapters also observe a writer without submitting any commands. The plain fixture checks the combined send boundary. Both adapters exercise renewal, replacement, explicit continuation, Standard fallback and draft-preserving cancel. These are process and visibility tests, not live-account or power-loss tests.
+
 ## Execution controls verification
 
 Run the native lane above with `-k control` to repeat writer, settings, grant, deadline and recovery tests. Use `-k control_cached` to compare the seventh shell dispatch, request count and saved results with and without an input cap. The fixture reports synthetic usage in small replies; it needs no account. Two independent Engine processes share disposable storage only when testing contention. Commands and acknowledgements on pipes form readiness barriers. See [platform boundaries](execution-controls.md).

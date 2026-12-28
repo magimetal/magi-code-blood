@@ -154,7 +154,7 @@ priv fn disposition(a: Attempt) -> str {
         .Completed => "Completed"
         .Denied | .Refused | .Unavailable | .Restricted | .StartupFailed => "Skipped: ${a.status.label()}"
         .TimedOut | .Switched | .Cancelled | .Disconnected => "Interrupted: ${a.status.label()}"
-        .Failed | .Unknown => a.status.label()
+        .AccountChanged | .Failed | .Unknown => a.status.label()
     }
 }
 
