@@ -48,12 +48,14 @@ The desktop app and the blood are new. Both editions can be installed together, 
 > [!WARNING]
 > **Experimental preview. Not for production.** Work only in trusted projects. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Commands run with your privileges and can bypass file controls. JavaScript runs in a separate process, not a sandbox. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited.
 
-On Apple silicon macOS, install Apple command line tools, [Blood](https://blood-lang.org) 0.0.22 and Homebrew. From repository root:
+On Apple silicon macOS, install Apple command line tools, [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Homebrew. From repository root:
 
 ```sh
 brew install openssl
 export BLOOD_CC="$PWD/scripts/openssl-cc"
+unset BLOOD_TOOLCHAIN
 export BLOOD_TOOLCHAIN_AUTO=0
+blood --version  # expect 0.0.25
 blood pkg fetch
 blood check
 ```
@@ -135,7 +137,7 @@ The script process has no file, network or process access of its own. It asks ma
 
 ## Reusable Blood packages
 
-These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.22 and pin the library to a Git commit from this repository. Each package README has a manifest you can copy, the required capability grants, and an example you can run.
+These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.25 and pin the library to a Git commit from this repository. Each package README has a manifest you can copy, the required capability grants, and an example you can run.
 
 | Package | What it does |
 | --- | --- |

@@ -4,7 +4,9 @@ Read [the architecture](architecture.md) first. Its rules decide where code belo
 
 ## Commands
 
-Run `./dev help` from the repository root. Help and `./dev ui --list` need only Python 3 on the development Mac. Follow [Quick start](../README.md#quick-start) once per checkout through `blood pkg fetch`. Check `git diff --exit-code -- package.lock`. The wrapper disables automatic toolchain downloads and sets `BLOOD_CC` to the repository's OpenSSL wrapper. It respects `OPENSSL_PREFIX`.
+Run `./dev help` from the repository root. Help and `./dev ui --list` need only Python 3 on the development Mac. Follow [Quick start](../README.md#quick-start) once per checkout through `blood pkg fetch`. Check `git diff --exit-code HEAD -- package.lock`. The wrapper disables automatic toolchain downloads and sets `BLOOD_CC` to the repository's OpenSSL wrapper. It respects `OPENSSL_PREFIX`.
+
+Blood 0.0.25 keeps workspace stores and packages in the user cache, not in the checkout. A new worktree need not start cold. After switching from 0.0.22, fetch the committed lock with `blood pkg fetch` rather than updating it. Keep the check before a frozen build: `--frozen` requires locked, offline inputs but still allows cache writes.
 
 Reproduce one problem first. For a session picker regression:
 
@@ -15,7 +17,7 @@ Reproduce one problem first. For a session picker regression:
 ./dev quick
 ~~~
 
-`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.22 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
+`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.25 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
 
 | Change | While editing | Before pushing |
 | --- | --- | --- |
@@ -79,7 +81,7 @@ The check installs each package from a local Git clone into a separate temporary
 
 ## Execution integrity
 
-Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.22 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
+Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.25 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
 
 Use the Quick start compiler setting for every build, including standalone consumers. The offline certificate fixture needs a recent OpenSSL CLI with both `x509 -not_before` and `-not_after`. It checks support before creating certificates. Neither app runs this command.
 
@@ -146,7 +148,7 @@ macOS: after building release binaries, run the [Seatbelt checks and measurement
 
 ## Context verification
 
-Blood 0.0.22 resolves one `magi_tokenizer` dependency from `packages/app`. Use `blood pkg fetch` in a clean checkout, then `blood check`. Add `--frozen` to the three release builds. Check `git diff --exit-code -- package.lock`. The [published tag](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) pins 0.2.0 at path `blood`. Upstream CI owns vocabulary generation and six-encoding tests. App tests cover tokenizer contracts and planner parity. No separate tokenizer checkout or test target here.
+Blood 0.0.25 resolves one `magi_tokenizer` dependency from `packages/app`. Use `blood pkg fetch` in a clean checkout, then `blood check`. Add `--frozen` to the three release builds. Check `git diff --exit-code HEAD -- package.lock`. The [published tag](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) pins 0.2.0 at path `blood`. Upstream CI owns vocabulary generation and six-encoding tests. App tests cover tokenizer contracts and planner parity. No separate tokenizer checkout or test target here.
 
 Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY for scoped Local confirmation, reset, Ctrl-K, paste, deletion and external settings. Check desktop separately with disposable HOME, project and MAGI_CODE_BLOOD_HOME: save a Session Local ceiling, reopen, check the source, reset and confirm. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.
 
@@ -181,7 +183,7 @@ For a manual foreground check, run `python3 -B scripts/check-interactive.py --wi
 
 ## File review verification
 
-Blood 0.0.22 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
+Blood 0.0.25 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
 
 Run `./dev native integrity test_review`, then `./dev native --run-only integrity test_isolation` and `./dev native --run-only https test_context_review_control` on that build. Leave both full suites to CI. For release measurements run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
 

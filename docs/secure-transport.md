@@ -5,7 +5,7 @@ No live account used. No independent audit of this integration.
 
 ## Decision and compiled feasibility
 
-Keep [Blood HTTP](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/http).
+Keep [Blood HTTP](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/http).
 The compiled codex.Verified layer implements http.Tls directly. No second request
 stack. For HTTPS, `connect_verified` resolves the host, dials a checked IPv4 address
 and completes the verified TLS handshake. `HttpStream.open_tls_with_cancel` takes
@@ -42,7 +42,7 @@ Alternatives:
 
 ## Setup and supported paths
 
-On Apple silicon macOS use Blood 0.0.22, Apple command line tools and a patched
+On Apple silicon macOS use Blood 0.0.25, Apple command line tools and a patched
 OpenSSL 3 or 4. Run `brew install openssl`. From the repository root, export
 `BLOOD_CC="$PWD/scripts/openssl-cc"` before running Blood. Blood removes CPATH
 from native compiler jobs. This compiler wrapper calls Apple Clang and supplies
