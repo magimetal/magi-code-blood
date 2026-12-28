@@ -643,7 +643,9 @@ class AttemptReplay:
         self.received.append(time.monotonic())
         marker = ('A14lost', 'A14first')[i]
         delta = F['stream'](dict(type='response.output_text.delta', delta=marker)).encode()
-        tail = F['FINAL'].replace('final', marker).encode() if i else b''
+        # Don't let EOF trigger a retry before the UI can show the first delta.
+        tail = (F['FINAL'].replace('final', marker) if i else
+                F['stream'](dict(type='error', code='server_error'))).encode()
         handler.send_response(200)
         handler.send_header('Content-Type', 'text/event-stream')
         handler.send_header('Content-Length', str(len(delta)+len(tail)))
@@ -652,8 +654,7 @@ class AttemptReplay:
         self.sent.append(time.monotonic())
         handler.wfile.write(delta)
         require(self.seen[i].wait(3), 'missing attempt frame')
-        if tail:
-            handler.wfile.write(tail)
+        handler.wfile.write(tail)
 
     def capture(self, screen, data):
         now = time.monotonic()
@@ -914,6 +915,11 @@ def attempt_stats(points):
     require(all(a[2] <= b[2] for a,b in zip(rows,rows[1:])), 'attempt clock')
     require([tag for tag,_,_ in rows[:2]] == ['Serialize','Serialized'], 'missing request')
     result = []
+    # Only these two text deltas and the intervening Restart may cross each
+    # edge. Their byte lengths distinguish the two fixed markers.
+    for edge in ('Decode', 'Forward', 'Receive'):
+        require([n for name,n,_ in points if name == edge] == [7,0,8], 'unexpected '+edge)
+
     def take(tag, ordinal=0):
         require(rows and rows[0][:2] == (tag, ordinal), 'expected '+tag+' '+str(ordinal))
         return rows.pop(0)[2]
@@ -983,7 +989,12 @@ def phase_stats(mode, replay):
     require(len(stamps('Host')) == 7 and len(stamps('Finished')) == 3 and
             len(stamps('ScriptEnd')) == 4 and len(stamps('Admit')) == 3, 'tool or command count')
     metrics['bootstrap'] = [round((stamps('Host')[i]-s)/1e6, 5) for i,s in zip((0,4,5,6),stamps('Spawned'))]
-    metrics['queue_to_admit'] = [round((b-a)/1e6, 5) for a,b in zip(stamps('Enter'),stamps('Admit'))]
+    for tag in ('Admit', 'Finished'):
+        intervals = [round((b-a)/1e6, 5) for a,b in zip(stamps('Enter'),stamps(tag))]
+        require(min(intervals) >= 0, 'crossed '+tag)
+        metrics['enter_to_'+tag] = intervals
+    writes = [t for name,_,t in points if name == 'Written' and t < stamps('Data')[0]]
+    metrics['first_dispatch'] = round((writes[-1]-stamps('Enter')[0])/1e6, 5)
     returns = [t for name,n,t in points if name=='Saved' and n==1]
     require(len(returns)==len(stamps('Result'))==4, 'missing results')
     metrics['saved_to_ui'] = [round((b-a)/1e6,5) for a,b in zip(returns,stamps('Result'))]
@@ -1065,7 +1076,8 @@ def daily(mode, wait, buf, proc, source, server, previous, replay):
         replay.lines = len(events)
         require(replay.shown[0] < replay.received[1], 'overlapping attempt frames')
         require(len(set(body for _, body in server.seen[2:])) == 6 and server.seen[5] == server.seen[6] and all(b'A14lost' not in body for _,body in server.seen), 'retry drift')
-        require([e['Used']['output'] for e in events if 'Used' in e] == [3,3,3,2,3,2] and
+        usage = [dict(input=20, cached=15, output=n) for n in (3,3,3,2,3,2)]
+        require([e['Used'] for e in events if 'Used' in e] == usage and
                 [e['Said']['text'] for e in events if 'Said' in e and e['Said']['role']=='Assistant'] ==
                 ['A14first', 'final'], 'attempt accounting')
     print(json.dumps(dict(mode=mode, scenario='daily', steps_ms=elapsed, fence_ms=delays, decision_ms=decisions, samples=samples)))

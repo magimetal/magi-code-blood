@@ -73,6 +73,8 @@ class Feedback(unittest.TestCase):
         for request in range(1,7):
             emit('Serialize Serialized')
             for attempt in range(1, 3 if request == 4 else 2):
+                if attempt == 2:
+                    emit('Decode Forward Receive')
                 emit('Attempt Prepared', attempt)
                 emit('Dial TlsStart Handshake Written Data')
                 if request == 4:
