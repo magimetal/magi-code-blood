@@ -110,6 +110,8 @@ priv fn exercise(mode: str, source: std.tasks.CancelSource, out: std.sync.Sink<m
             for row in mut steps { if row.status == .Requested { row.status = .Unknown } }
             if card.steps != steps || results != 1 { return false }
         }
+        if mode == "refused" && (state.output_tokens != 10 || state.calls.len() != 1 ||
+            !(state.blocks[state.blocks.len()-1] is .Notice { text } && text.contains("Tool results saved"))) { return false }
         if mode == "reply" && state.calls.len() > 0 && (state.output_tokens != 12 || state.cached_tokens != 15 || state.input_tokens != 20) { return false }
         if mode == "broken" || mode == "cancel" || mode == "step" {
             if state.calls.len() > 1 { return false }

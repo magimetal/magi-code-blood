@@ -120,6 +120,9 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if status.contains("Ultrafast ") { row.push(" speed:ultra") }
     if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
     if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.contains("sk-synthetic-DO-NOT-DISPLAY") { row.push(" provider:leak") }
+        if text.contains("unknown code") && text.contains("response.failed; 1 attempt, no retry") &&
+            text.contains("No reply accepted this turn") { row.push(" provider:safe") }
         if text.starts_with("Context reduced.") { row.push(" result:reduced") }
         if text.starts_with("Event 10 included") { row.push(" result:included") }
         if text.starts_with("Context changed.") { row.push(" result:stale") }

@@ -6,7 +6,8 @@ pub enum StoreStage { Create, Write, Sync, Close, Rename, Directory, DirectoryUn
 /// Fixed categories only. Provider error text can include the request itself.
 @derive(Copy, Eq, Show)
 pub enum StreamFault {
-    Server, Rate, Interrupted, OutputLimit, Filtered, Failed, Incomplete,
+    Server, Capacity, Overload, Rate, Interrupted, OutputLimit, Filtered, Incomplete,
+    Prompt, Model, Policy, Budget, Quota, ContextFull, Missing, Unknown, TypeOnly,
     InvalidEvent, InvalidCall, PartialCall, InvalidCompletion,
 }
 
@@ -19,8 +20,8 @@ pub enum Failure {
     Trust { kind: http.TlsErrorKind },
     Timeout,
     Limit,
-    Quota,
-    ContextFull,
+    /// Retry-After in whole seconds, when supplied. Attempts include a 401 resend.
+    Provider { source: Source, kind: StreamFault, delay: Option<u64>, attempts: u64 },
     /// There is no usable sign-in. The user must sign in again.
     SignedOut,
     AccountChanged,
@@ -31,6 +32,35 @@ pub enum Failure {
     /// An invalid HTTP or non-streaming reply.
     Reply { message: str },
     Store { message: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source { Error, Failed, Incomplete, Http { status: u16 } }
+
+priv fn StreamFault.text(kind: StreamFault) -> str {
+    match kind {
+        .Server => "Provider server error. Try again later."
+        .Rate => "Provider rate limit reached. Wait before retrying."
+        .Interrupted => "Provider kept interrupting the reply. Try again later."
+        .OutputLimit => "Provider reached its output limit. Ask for a smaller step."
+        .Filtered => "Provider stopped the reply due to a content filter."
+        .Capacity => "Provider capacity unavailable. Try later."
+        .Overload => "Provider overloaded. Try later."
+        .Prompt => "Provider rejected the prompt. Revise it before sending again."
+        .Model => "Selected model unavailable. Check access or switch models."
+        .Policy => "Provider policy blocked this request. Review the input."
+        .Budget => "Provider budget reached. Check spending limits."
+        .Quota => "Account usage limit reached. Check subscription."
+        .ContextFull => "Provider context full."
+        .Missing => "Unknown provider failure (missing code). Review and resume manually."
+        .Unknown => "Provider failure (unknown code). Review and resume manually."
+        .TypeOnly => "Unknown provider failure (type only). Review and resume manually."
+        .Incomplete => "Provider ended the reply without a recognized completion reason."
+        .InvalidEvent => "Invalid provider stream event. Reply discarded."
+        .InvalidCall => "Invalid or duplicate provider tool call. Reply discarded."
+        .PartialCall => "Provider left a tool call unfinished. Reply discarded."
+        .InvalidCompletion => "Inconsistent provider completion. Reply discarded."
+    }
 }
 
 /// Text for the user.
@@ -49,24 +79,20 @@ pub fn Failure.text(f: Failure) -> str {
         }
         .Timeout => "Provider timeout. Check network and retry."
         .Limit => "Provider response exceeds size limit."
-        .Quota => "Account usage limit reached. Check subscription."
-        .ContextFull => "Provider context full. Review /compact, shorten input or start /new."
+        .Provider { source, kind, attempts, .. } => {
+            let event = match source {
+                .Error => "error"
+                .Failed => "response.failed"
+                .Incomplete => "response.incomplete"
+                .Http { status } => "HTTP $status"
+            }
+            let decision = if attempts == 1 { "1 attempt, no retry" } else { "$attempts attempts, stopped" }
+            "${kind.text()} ($event; $decision)"
+        }
         .Refused { status: 401, .. } => "Authentication refused. Use /login."
         .Refused { status, .. } => "Codex refused request ($status)."
         .Network { .. } => "Connection failed. Check network."
-        .Stream { kind } => match kind {
-            .Server => "Provider still unavailable after retries. Try again later."
-            .Rate => "Provider rate limit persisted after retries. Wait before retrying."
-            .Interrupted => "Provider kept interrupting the reply. Try again later."
-            .OutputLimit => "Provider reached its output limit. Ask for a smaller step."
-            .Filtered => "Provider stopped the reply due to a content filter."
-            .Failed => "Provider reported a failure without a recognized recovery code."
-            .Incomplete => "Provider ended the reply without a recognized completion reason."
-            .InvalidEvent => "Invalid provider stream event. Reply discarded."
-            .InvalidCall => "Invalid or duplicate provider tool call. Reply discarded."
-            .PartialCall => "Provider left a tool call unfinished. Reply discarded."
-            .InvalidCompletion => "Inconsistent provider completion. Reply discarded."
-        }
+        .Stream { kind } => kind.text()
         .Reply { .. } => "Invalid provider response."
         .Store { .. } => "Sign-in storage unavailable. Check permissions or other open sessions."
         .Storage { stage } => {

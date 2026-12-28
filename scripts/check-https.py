@@ -599,7 +599,7 @@ class HTTPS(unittest.TestCase):
     def test_speed_refusal_quota_incomplete_and_healthy(self):
         catalog = self.speed_setup()
         incomplete = fixture['stream'](dict(type='response.incomplete', service_tier='ultrafast'))
-        self.serve([(200, catalog), (403, ECHO), (429, 'quota'), (200, incomplete), (200, FINAL)])
+        self.serve([(200, catalog), (403, ECHO), (429, json.dumps(dict(error=dict(code='insufficient_quota')))), (200, incomplete), (200, FINAL)])
         actor = self.case.actor()
         check = self.case.check_actor
         check(actor, '/ultrafast', 'Ultrafast')
@@ -1970,7 +1970,7 @@ class HTTPS(unittest.TestCase):
         self.serve([(503, ECHO), (429, json.dumps(dict(error=dict(code='rate_limit_exceeded',message=ECHO)))),
                     (200, fixture['stream'](dict(type='error',message=ECHO))), (200, FINAL)])
         a = self.case.actor()
-        self.case.check_actor(a, 'send', 'Provider reported a failure')
+        self.assertIn('error; 3 attempts, stopped', self.case.check_actor(a, 'send', 'Unknown provider failure'))
         self.case.check_actor(a, 'send', 'done')
         self.assertEqual(self.connections, 4)
         self.clean(self.requests[-1][1].decode())
@@ -2973,7 +2973,7 @@ class HTTPS(unittest.TestCase):
         check = self.case.check_actor
         self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'review bash')
-        check(actor, 'allow', 'Provider context full after tool work')
+        self.assertIn('Tool results saved', check(actor, 'allow', 'Provider context full'))
         check(actor, 'empty', 'empty')
         self.assertEqual((self.root/'applied').read_text(), 'once\n')
         self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
@@ -3340,8 +3340,15 @@ class HTTPS(unittest.TestCase):
         self.web('models', 'sign in again')
         self.assertEqual(self.traffic(), ['/reply-original', 'refresh-original'])
 
+    def test_provider_refresh_attempts(self):
+        failure = fixture['stream'](dict(type='response.failed', response=dict(error=dict(code='server_error'))))
+        self.serve([(401, ECHO), (200, TOKEN)] + [(200, failure)] * 4)
+        self.case.run_fixture('reply')
+        self.assertEqual(self.paths(), ['/reply', '/token'] + ['/reply'] * 4)
+        self.assertIn('response.failed; 5 attempts, stopped', str(self.case.events()))
+
     def test_mixed_retries(self):
-        self.serve([(503, ECHO), (401, ECHO), (200, TOKEN), (429, 'rate'), (500, ECHO), (503, ECHO)])
+        self.serve([(503, ECHO), (401, ECHO), (200, TOKEN), (429, json.dumps(dict(error=dict(code='slow_down')))), (500, ECHO), (503, ECHO)])
         self.case.run_fixture('reply')
         self.assertEqual(self.paths(), ['/reply']*2 + ['/token'] + ['/reply']*3)
         self.clean(str(self.case.events()))

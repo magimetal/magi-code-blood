@@ -5,7 +5,8 @@ namespace magi.core
 pub enum ModelError {
     Cancelled,
     Oversized,
-    ContextFull,
+    ContextFull { message: str },
+    Provider { message: str },
     Failed { message: str },
     /// No provider request yet. Acknowledge the new view first.
     Prepare { point: Checkpoint },
@@ -163,22 +164,26 @@ priv fn steps(
             if cancel.is_cancelled() { return .Cancelled }
             answer = try Model.reply(history, cancel, out)
         }
-        let refused = answer is .Err(.ContextFull)
+        if step == 0 && (answer is .Err(.Oversized) || answer is .Err(.ContextFull { .. })) {
+            if history[0] is .Opened { id, .. } {
+                let _ = out.send(.Recover { session: id.clone(), turn, prompt: prompt.clone() })
+            }
+        }
+        // Another step is reachable only after every prior result was recorded.
+        let saved = if step == 0 { "No reply accepted this turn." } else { "Tool results saved. Check effects before resuming." }
         let Reply { events, on_accept } = match move answer {
-            .Err(.Oversized) | .Err(.ContextFull) => {
-                if step == 0 {
-                    if history[0] is .Opened { id, .. } {
-                        let _ = out.send(.Recover { session: id.clone(), turn, prompt: prompt.clone() })
-                    }
-                    if refused { return .Failed { message: "Provider context full. Submitted but refused. Use /restore to edit or /compact to review." } }
-                    return .Failed { message: "Input too large. Use /restore to shorten it, reduce rules or use /new." }
-                }
-                if refused { return .Failed { message: "Provider context full after tool work. Check effects before continuing. Do not repeat completed actions." } }
+            .Err(.Oversized) => {
+                if step == 0 { return .Failed { message: "Input too large. Use /restore to shorten it, reduce rules or use /new." } }
                 return .Failed { message: "Input too large after tool work. Check completed effects before continuing with /new." }
+            }
+            .Err(.ContextFull { message }) => {
+                if step == 0 { return .Failed { message: "$message Submitted but refused. Use /restore to edit or /compact to review." } }
+                return .Failed { message: "$message $saved Do not repeat completed actions." }
             }
             .Err(.Prepare { .. }) => return .Failed { message: "Context changed. Review /context before retrying." }
             .Ok(reply) => reply
             .Err(.Cancelled) => return .Cancelled
+            .Err(.Provider { message }) => return .Failed { message: "$message $saved" }
             .Err(.Failed { message }) => return .Failed { message }
         }
         // The decoder checks one reply. Validate the whole batch against this

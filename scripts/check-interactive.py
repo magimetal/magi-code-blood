@@ -674,6 +674,10 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'grant':
         read = F['call']('remember', "return read('src')")
         replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
+    if case == 'provider':
+        marker = 'sk-synthetic-DO-NOT-DISPLAY'
+        failure = dict(code=marker, message=marker, extra=marker)
+        replies.append((REPLY, F['stream'](dict(type='response.failed', response=dict(error=failure)))))
     if case == 'restore':
         replies += [(TOKEN, HTTPS['TOKEN']), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
@@ -1130,6 +1134,11 @@ def journey(root, server, trap, mode, case, duration=0):
                     keys = b''
             wait('dismiss decision', lambda: b'review:0 ' in buf and b'running:false' in buf, keys)
             require(source.read_text() == expected, 'invalidated write')
+        elif case == 'provider':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('provider failure', lambda: b'provider:safe' in buf, b'help me\r')
+            journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+            require(marker not in journal.read_text() and b'provider:leak' not in buf, 'provider detail escaped')
         elif case == 'restore':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             settings = root/'state/settings.json'
@@ -1344,7 +1353,7 @@ BOTH = ('terminal', 'desktop')
 DESKTOP = ('desktop',)
 # A group's first case names it. Keep settings-dependent restarts together.
 GROUPS = (
-    (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
+    (BOTH, ('provider',)), (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
     (DESKTOP, ('unicode',)), (DESKTOP, ('quit',)), (DESKTOP, ('pending',)),
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
     (BOTH, ('combined', 'combined-restart')), (BOTH, ('speed', 'speed-restart')),

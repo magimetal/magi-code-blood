@@ -2311,6 +2311,7 @@ open('late', 'x').close()
     def serve(self, replies, hold_catalog=False):
         owner = self
         self.released = 0
+        self.reply_bodies = []
         (self.root/'auth.json').write_text(json.dumps(dict(access='synthetic', refresh='fake',
             expires_at_ms=9000000000000, account_id='test')))
 
@@ -2331,6 +2332,8 @@ open('late', 'x').close()
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers['Content-Length']))
+                if self.path == '/reply':
+                    owner.reply_bodies.append(body)
                 owner.requests.append((self.path, json.loads(body) if self.path == '/reply' else None))
                 reply = replies.pop(0) if replies else (400, 'unexpected request')
                 status, payload = reply(json.loads(body)) if callable(reply) else reply
@@ -2400,7 +2403,7 @@ open('late', 'x').close()
         # Once the host has run, retry only the request containing its output.
         accepted = stream(call('saved'), completed())
         overloaded = dict(type='response.failed', response=dict(
-            error=dict(code='server_is_overloaded', message='private detail')))
+            error=dict(code='server_is_overloaded', headers={'retry-after': '0'}, message='private detail')))
         unfinished = call('unfinished')
         unfinished['item'].update(status='incomplete', arguments='{')
         interrupted = dict(type='response.incomplete', response=dict(
@@ -2422,6 +2425,45 @@ open('late', 'x').close()
         self.assertNotIn('bad🩸', str(events))
         self.assertIn('final', str(events))
 
+    def provider_after_edit(self, transient):
+        marker = 'sk-synthetic-DO-NOT-DISPLAY'
+        edit = call('only', "bash('printf x >> effects')")
+        error = dict(code='policy_capacity_unavailable' if transient else marker,
+                     message=marker, extra=marker, headers={'Retry-After': '0'})
+        failed = stream(dict(type='response.failed', response=dict(status='failed', error=error)))
+        self.serve([(200, stream(edit, completed())), (200, PARTIAL + failed), (200, FINAL)])
+        log = self.run_fixture('reply' if transient else 'refused')  # reloads JSONL, replays state and checks pairing
+        self.counts(3 if transient else 2)
+        events = self.events()
+        self.assertEqual((self.root/'effects').read_text(), 'x')
+        self.assertEqual([e['Called']['id'] for e in events if 'Called' in e], ['only'])
+        self.assertEqual([e['Returned']['id'] for e in events if 'Returned' in e], ['only'])
+        self.assertEqual([e['Used']['output'] for e in events if 'Used' in e], [7, 3, 2] if transient else [7, 3])
+        self.assertNotIn(marker, log + str(events))
+        self.assertNotIn('bad🩸', str(events))
+        self.assertNotIn('thought', str(events))
+        if transient:
+            self.assertEqual(self.reply_bodies[1], self.reply_bodies[2])
+            self.assertEqual(log.count('restart'), 1)
+            self.assertIn('final', str(events))
+        else:
+            self.assertNotIn('restart', log)
+            for label in ('unknown code', 'response.failed', '1 attempt, no retry', 'Tool results saved'):
+                self.assertIn(label, str(events))
+
+    def test_provider_after_edit(self):
+        self.provider_after_edit(True)
+
+    def test_provider_unknown_after_edit(self):
+        self.provider_after_edit(False)
+
+    def test_provider_advised_wait_stop(self):
+        error = dict(code='policy_capacity_unavailable', headers={'retry-after': '30'})
+        self.serve([(200, stream(dict(type='error', error=error)))])
+        self.run_fixture('cancel', ready=self.ready.is_set, timeout=2)
+        self.counts(1)
+        self.assertIn('Cancelled', str(self.events()))
+
     def test_stream_retries_share_the_transport_limit(self):
         rate = stream(dict(type='error', code='rate_limit_exceeded', message='private detail'))
         self.serve([(503, 'busy'), (200, PARTIAL), (200, rate), (200, rate)])
@@ -2429,6 +2471,8 @@ open('late', 'x').close()
         self.counts(4)
         self.assertEqual(log.count('restart'), 3)
         self.assertIn('Provider rate limit', str(self.events()))
+        self.assertIn('error; 4 attempts, stopped', str(self.events()))
+        self.assertIn('No reply accepted this turn', str(self.events()))
         self.assertNotIn('private detail', str(self.events()) + log)
         self.assertFalse((self.root/'effects').exists())
 
@@ -2468,7 +2512,7 @@ open('late', 'x').close()
         self.assertTrue(log.endswith('Last request: 10 in (20% cached) · Session: 7 out\n'))
 
     def test_rate(self):
-        self.serve([(429, 'rate limit'), (503, 'busy'), (200, FINAL)])
+        self.serve([(429, json.dumps(dict(error=dict(code='slow_down')))), (503, 'busy'), (200, FINAL)])
         self.run_fixture('reply')
         self.counts(3)
 

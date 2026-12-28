@@ -148,15 +148,6 @@ priv fn take_item(mut answer: Answer, item: std.json.Value) fails { Failure } {
     }
 }
 
-priv fn too_long(root: std.json.Value) -> bool {
-    if text_at(root, "code") == .Some("context_length_exceeded") { return true }
-    if root.get_view("error") is .Some(e) && text_at(e, "code") == .Some("context_length_exceeded") { return true }
-    if root.get_view("response") is .Some(r) && r.get_view("error") is .Some(e) {
-        return text_at(e, "code") == .Some("context_length_exceeded")
-    }
-    false
-}
-
 priv fn quota_code(code: str) -> bool {
     match code {
         "usage_limit_reached" | "usage_not_included" | "insufficient_quota" |
@@ -169,55 +160,113 @@ priv fn present(root: std.json.Value, key: str) -> bool {
     root.get_view(key) is .Some(field) && !field.is_null()
 }
 
-priv fn provider_error(error: std.json.Value) -> Failure {
+// Reject ambiguous discriminators rather than trusting the last JSON member.
+priv fn envelope(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    if value.get_view("headers") is .Some(headers) && !headers.is_object() { return false }
+    for key in ["type", "code", "status", "error", "response", "incomplete_details", "reason", "headers"] {
+        if value.get_first_view(key) != value.get_view(key) { return false }
+    }
+    true
+}
+
+priv fn provider_error(error: std.json.Value, source: Source, flat: bool) -> StreamFault {
+    if !envelope(error) || present(error, "status") || present(error, "response") ||
+        present(error, "error") || present(error, "reason") || present(error, "incomplete_details") { return .InvalidEvent }
+    for key in ["code", "type", "message"] {
+        if error.get_view(key) is .Some(field) && !field.is_null() && !field.is_str() { return .InvalidEvent }
+    }
     let code = text_at(error, "code") ?? ""
-    if quota_code(code) || quota_code(text_at(error, "type") ?? "") { return .Quota }
-    match code {
-        "server_error" | "server_is_overloaded" | "internal_server_error" => .Stream { kind: .Server }
-        "rate_limit_exceeded" | "slow_down" => .Stream { kind: .Rate }
-        _ => .Stream { kind: .Failed }
+    let kind = if flat { "" } else { text_at(error, "type") ?? "" }
+    if !flat && present(error, "type") && kind.is_empty() { return .InvalidEvent }
+    if quota_code(code) || quota_code(kind) { return .Quota }
+    let reason: StreamFault = match code {
+        "context_length_exceeded" => .ContextFull
+        "invalid_prompt" => .Prompt
+        "model_not_found" => .Model
+        "content_policy_violation" | "misalignment_policy_violation" | "bio_policy" | "cyber_policy" => .Policy
+        "budget_reached" | "api_key_spend_limit_exceeded" | "project_spend_limit_exceeded" |
+        "organization_spend_limit_exceeded" => .Budget
+        "policy_capacity_unavailable" if !flat => .Capacity
+        "server_is_overloaded" if !flat => .Overload
+        "server_error" | "internal_server_error" if source is .Failed || source is .Http { .. } => .Server
+        "rate_limit_exceeded" | "slow_down" => .Rate
+        "" if kind != "" => .TypeOnly
+        "" => .Missing
+        _ => .Unknown
+    }
+    if kind.is_empty() || kind == code { return reason }
+    match reason {
+        .Server | .Capacity | .Overload if kind != "server_error" => .InvalidEvent
+        .Rate => .InvalidEvent
+        _ => reason
     }
 }
 
-/// Only explicit provider signals can authorize another attempt. Never match prose.
-priv fn stream_error(event: std.json.Value, kind: str) -> Failure {
-    if too_long(event) { return .ContextFull }
-    if kind == "error" {
-        if present(event, "response") || present(event, "incomplete_details") { return .Stream { kind: .InvalidEvent } }
-        if event.get_view("error") is .Some(error) && !error.is_null() {
-            if present(event, "code") { return .Stream { kind: .InvalidEvent } }
-            return provider_error(error)
-        }
-        return provider_error(event)
+// Accept only decimal Retry-After seconds. Never shorten a long server wait.
+priv fn retry_delay(value: std.json.Value) -> Option<u64> {
+    let .Some(headers) = value.get_view("headers") else { return .None }
+    if headers.get_first_view("retry-after") != headers.get_view("retry-after") ||
+        headers.get_first_view("Retry-After") != headers.get_view("Retry-After") ||
+        (present(headers, "retry-after") && present(headers, "Retry-After")) { return .None }
+    let delay = text_at(headers, "retry-after") ?? text_at(headers, "Retry-After") ?? ""
+    let text = delay.trim()
+    if text.starts_with("+") { return .None }
+    let seconds = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .Some(std.u64.MAX)
     }
-    let incomplete = kind == "response.incomplete"
+    .Some(seconds)
+}
+
+priv fn classify(event: std.json.Value, source: Source, mut delay: Option<u64>) -> StreamFault {
+    if !envelope(event) || present(event, "status") || present(event, "incomplete_details") || present(event, "reason") { return .InvalidEvent }
+    if source is .Error || source is .Http { .. } {
+        if present(event, "response") { return .InvalidEvent }
+        if event.get_view("error") is .Some(error) {
+            if event.get_view("code").is_some() || (source is .Http { .. } && present(event, "type")) { return .InvalidEvent }
+            delay = retry_delay(error)
+            if source is .Error && retry_delay(event) is .Some(seconds) {
+                if delay.is_some() && delay != .Some(seconds) { return .InvalidEvent }
+                delay = .Some(seconds)
+            }
+            return provider_error(error, source, false)
+        }
+        delay = retry_delay(event)
+        return provider_error(event, source, source is .Error)
+    }
+    let incomplete = source is .Incomplete
     let .Some(response) = event.get_view("response") else {
-        return .Stream { kind: if incomplete { .Incomplete } else { .Failed } }
+        return if incomplete { .Incomplete } else { .InvalidEvent }
     }
     let expected = if incomplete { "incomplete" } else { "failed" }
-    if present(event, "code") || present(event, "error") || present(event, "incomplete_details") ||
-        (present(response, "status") && text_at(response, "status") != .Some(expected)) {
-        return .Stream { kind: .InvalidEvent }
+    if !envelope(response) || present(event, "code") || present(event, "error") ||
+        present(response, "code") || present(response, "type") || present(response, "reason") ||
+        (response.get_view("status").is_some() && text_at(response, "status") != .Some(expected)) { return .InvalidEvent }
+    if present(response, "incomplete_details") && (!incomplete || present(response, "error")) { return .InvalidEvent }
+    if response.get_view("error") is .Some(error) && !error.is_null() {
+        let reason = provider_error(error, source, false)
+        if incomplete && !(reason is .ContextFull || reason is .Quota) { return .InvalidEvent }
+        delay = retry_delay(error)
+        return reason
     }
-    if incomplete {
-        if response.get_view("error") is .Some(error) && !error.is_null() {
-            let failure = provider_error(error)
-            if failure is .Quota { return failure }
-            return .Stream { kind: .Incomplete }
+    if !incomplete { return .Missing }
+    if response.get_view("incomplete_details") is .Some(details) {
+        if !envelope(details) || present(details, "code") || present(details, "error") || present(details, "type") { return .InvalidEvent }
+        match text_at(details, "reason") ?? "" {
+            "max_output_tokens" => return .OutputLimit
+            "content_filter" => return .Filtered
+            "interrupted" => return .Interrupted
+            _ => {}
         }
-        if response.get_view("incomplete_details") is .Some(details) {
-            match text_at(details, "reason") ?? "" {
-                "max_output_tokens" => return .Stream { kind: .OutputLimit }
-                "content_filter" => return .Stream { kind: .Filtered }
-                "interrupted" => return .Stream { kind: .Interrupted }
-                _ => {}
-            }
-        }
-        return .Stream { kind: .Incomplete }
     }
-    if present(response, "incomplete_details") { return .Stream { kind: .InvalidEvent } }
-    if response.get_view("error") is .Some(error) { return provider_error(error) }
-    .Stream { kind: .Failed }
+    .Incomplete
+}
+
+priv fn stream_error(event: std.json.Value, source: Source) -> Failure {
+    let delay: Option<u64> = .None
+    let kind = classify(event, source, mut delay)
+    .Provider { source, kind, delay, attempts: 1 }
 }
 
 /// Reads one stream event. Returns true when the reply is complete.
@@ -250,7 +299,9 @@ priv fn take_event(mut answer: Answer, data: str, on: |Update| -> () from { on }
             }
             return true
         }
-        "response.failed" | "response.incomplete" | "error" => fail stream_error(event, kind)
+        "response.failed" => fail stream_error(event, .Failed)
+        "response.incomplete" => fail stream_error(event, .Incomplete)
+        "error" => fail stream_error(event, .Error)
         _ => {}
     }
     false
@@ -285,9 +336,16 @@ priv fn attempt(c: Client, tokens: Tokens, r: Request, body: str, cancel: std.ta
     if !stream.is_ok() {
         let status = stream.status()
         let refusal = body_text(mut stream, cancel)?
-        // Keep structured 429 data until the retry decision. Only expose readable text.
-        if status == 400 && (try std.json.Value.parse(refusal)) is .Ok(root) && too_long(root) { fail Failure.ContextFull }
-        if status == 429 && !is_passing(.Refused { status, message: refusal }) { fail Failure.Quota }
+        if status == 400 || status == 429 || status >= 500 {
+            if (try std.json.Value.parse(refusal)) is .Ok(root) && (present(root, "error") || present(root, "code") || present(root, "type") || status == 429) {
+                let fault = stream_error(root, .Http { status })
+                if status == 400 && (fault is .Provider { kind: .Missing, .. } || fault is .Provider { kind: .Unknown, .. }) {
+                    fail Failure.Refused { status, message: "" }
+                }
+                fail fault
+            }
+            if status == 429 { fail Failure.Provider { source: .Http { status }, kind: .Missing, delay: .None, attempts: 1 } }
+        }
         fail Failure.Refused { status, message: "" }
     }
     let answer = Answer {}
@@ -325,18 +383,13 @@ const MAX_ATTEMPTS: u64 = 4
 priv fn is_passing(f: Failure) -> bool {
     match f {
         .Network { .. } => true
-        .Stream { kind: .Server } | .Stream { kind: .Rate } | .Stream { kind: .Interrupted } => true
-        .Refused { status, message } => {
-            if status != 429 { return status >= 500 }
-            if (try std.json.Value.parse(message)) is .Ok(root) && root.get_view("error") is .Some(error) {
-                let kind = text_at(error, "type") ?? ""
-                let code = text_at(error, "code") ?? ""
-                if quota_code(kind) || quota_code(code) { return false }
-                if code == "rate_limit_exceeded" || code == "slow_down" { return true }
-            }
-            let lower = std.text.ascii_lower_str(error_text(message))
-            !lower.contains("quota") && !lower.contains("usage limit") && !lower.contains("usage_limit")
-        }
+        .Provider { delay: .Some(seconds), .. } if seconds > 30 => false
+        .Provider { source: .Http { status }, kind: .Server, .. } => status >= 500
+        .Provider { source: .Http { status }, kind: .Rate, .. } => status == 429
+        .Provider { source: .Http { .. }, .. } => false
+        .Provider { kind: .Capacity, delay, .. } | .Provider { kind: .Overload, delay, .. } => delay.is_some()
+        .Provider { kind: .Server, .. } | .Provider { kind: .Rate, .. } | .Provider { kind: .Interrupted, .. } => true
+        .Refused { status, .. } => status >= 500
         _ => false
     }
 }
@@ -362,10 +415,17 @@ pub fn Client.respond(c: Client, r: Request, cancel: std.tasks.CancelToken, on: 
             refreshed = true
             tokens = retry_tokens(c, original, tokens.access, cancel)?
         } else if is_passing(failure) && tries < MAX_ATTEMPTS {
-            if cancel.wait_timeout(c.retry_ns << (tries - 1)) { fail Failure.Cancelled }
+            let wait = if failure is .Provider { delay: .Some(seconds), .. } {
+                seconds * 1_000_000_000
+            } else { c.retry_ns << (tries - 1) }
+            if cancel.wait_timeout(wait) { fail Failure.Cancelled }
             tokens = retry_tokens(c, original, "", cancel)?
             tries += 1
         } else {
+            if failure is .Provider { source, kind, delay, .. } {
+                let attempts = if refreshed { tries + 1 } else { tries }
+                fail Failure.Provider { source, kind, delay, attempts }
+            }
             fail failure
         }
         on(.Restart)

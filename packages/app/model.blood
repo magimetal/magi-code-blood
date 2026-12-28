@@ -183,7 +183,8 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
                 fail magi.core.ModelError.Failed { message: "Codex refused this request ($status). Check tier access or use /fast off and resend manually." }
             }
             .Err(.Cancelled) => fail magi.core.ModelError.Cancelled
-            .Err(.ContextFull) => fail magi.core.ModelError.ContextFull
+            .Err(e) if e is .Provider { kind: .ContextFull, .. } => fail magi.core.ModelError.ContextFull { message: e.text() }
+            .Err(e) if e is .Provider { .. } => fail magi.core.ModelError.Provider { message: e.text() }
             .Err(.SignedOut) => fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." }
             .Err(e) => fail magi.core.ModelError.Failed { message: e.text() }
         }

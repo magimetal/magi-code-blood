@@ -95,3 +95,16 @@ test "session listing skips unreadable entries and keeps only the first prompt l
         assert list_sessions("/sessions", 1) == [Saved { id: "200-a", cwd: "/new", at_ms: 200, title: "A title" }]
     }
 }
+
+test "legacy provider failures reopen as saved without inferred retries" {
+    provide { std.sys.MemFs } {
+        let old = "Provider reported a failure without a recognized recovery code."
+        let events: Vec<Event> = [.Opened { id: "A", cwd: "/project", at_ms: 1 }, .TurnStarted,
+            .Said { role: .User, text: "go" }, .TurnEnded { end: .Failed { message: old.clone() } }]
+        provide { Journal.File("/A.jsonl") } {
+            for event in events { Journal.append(event)? }
+        }
+        let state = State.replay(load_session("/A.jsonl")?.events)
+        assert !state.running && state.blocks[state.blocks.len() - 1] == Block.Notice { text: old }
+    }
+}

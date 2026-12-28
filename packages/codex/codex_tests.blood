@@ -71,7 +71,7 @@ test "an unclassified failure keeps provider text private" {
     let a = Answer {}
     let got = try take_event(mut a, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"dry\"}}}", { (_u: Update) -> () => () })
     let .Err(e) = got else { assert false; return }
-    assert e == Failure.Stream { kind: .Failed }
+    assert e is .Provider { kind: .Missing, .. }
     assert !is_passing(e) && !e.text().contains("dry")
 }
 
@@ -105,13 +105,11 @@ test "every UTF-8 and frame split yields the same SSE events" {
 }
 
 test "structured quota errors override misleading retry text" {
-    for code in ["insufficient_quota", "credit_balance_exhausted", "organization_usage_limit_exceeded"] {
-        let message = "{\"error\":{\"code\":\"$code\",\"message\":\"try again\"}}"
-        assert !is_passing(.Refused { status: 429, message })
+    for code in ["insufficient_quota", "credit_balance_exhausted", "organization_usage_limit_exceeded", "usage_not_included"] {
+        let root = std.json.Value.parse("{\"error\":{\"type\":\"$code\",\"code\":\"rate_limit_exceeded\"}}") ?? .Null
+        let failure = stream_error(root, .Http { status: 429 })
+        assert failure is .Provider { kind: .Quota, .. } && !is_passing(failure)
     }
-    assert !is_passing(.Refused { status: 429, message: "{\"error\":{\"type\":\"usage_not_included\"}}" })
-    assert !is_passing(.Refused { status: 429, message: "Quota exhausted" })
-    assert is_passing(.Refused { status: 429, message: "rate limit" })
 }
 
 test "only exact method and provider destinations are eligible" {
@@ -133,7 +131,7 @@ test "terminal errors never expose backend detail or retry" {
         assert !is_passing(failure) && !failure.text().contains("private")
         if kind == .Disabled { assert failure == .Unavailable } else { assert failure == .Trust { kind } }
     }
-    for failure in [Failure.Destination, .Cancelled, .Store { message: "private" }, .Refused { status: 401, message: "private" }, .Quota] {
+    for failure in [Failure.Destination, .Cancelled, .Store { message: "private" }, .Refused { status: 401, message: "private" }] {
         assert !is_passing(failure) && !failure.text().contains("private")
     }
     assert is_passing(.Network { message: "" })
@@ -284,7 +282,7 @@ test "conditional logout compares the store under lock, including a stranded mar
 test "transient stream failures use the existing retry decision" {
     for data in [
         r#"{"type":"response.failed","response":{"error":{"code":"server_error"}}}"#,
-        r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded"}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","headers":{"retry-after":"1"}}}}"#,
         r#"{"type":"error","code":"rate_limit_exceeded"}"#,
         r#"{"type":"error","error":{"code":"slow_down"}}"#,
         r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"interrupted"}}}"#,
@@ -296,25 +294,83 @@ test "transient stream failures use the existing retry decision" {
 }
 
 test "stream limits, unclassified failures and bad events remain terminal" {
-    let cases: Vec<(str, Failure)> = [
-        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#, .Stream { kind: .OutputLimit }),
-        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#, .Stream { kind: .Filtered }),
-        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"private"}}}"#, .Stream { kind: .Incomplete }),
-        (r#"{"type":"response.incomplete"}"#, .Stream { kind: .Incomplete }),
-        (r#"{"type":"error","code":"private","message":"server_error"}"#, .Stream { kind: .Failed }),
+    let cases: Vec<(str, StreamFault)> = [
+        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#, .OutputLimit),
+        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#, .Filtered),
+        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"private"}}}"#, .Incomplete),
+        (r#"{"type":"response.incomplete"}"#, .Incomplete),
+        (r#"{"type":"error","code":"private","message":"server_error"}"#, .Unknown),
         (r#"{"type":"response.failed","response":{"error":{"type":"insufficient_quota","code":"rate_limit_exceeded"}}}"#, .Quota),
         (r#"{"type":"error","code":"context_length_exceeded"}"#, .ContextFull),
-        (r#"{"type":"response.completed","response":{"id":"x","status":"failed"}}"#, .Stream { kind: .InvalidCompletion }),
-        (r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete"}}"#, .Stream { kind: .PartialCall }),
-        (r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"n","call_id":"c","arguments":"private"}}"#, .Stream { kind: .InvalidCall }),
-        (r#"{"type":"response.failed","response":{"status":"completed","error":{"code":"server_error"}}}"#, .Stream { kind: .InvalidEvent }),
-        (r#"{"type":"error","code":"invalid_request","error":{"code":"server_error"}}"#, .Stream { kind: .InvalidEvent }),
-        (r#"{"type":"response.incomplete","response":{"error":{"message":"private"},"incomplete_details":{"reason":"interrupted"}}}"#, .Stream { kind: .Incomplete }),
-        ("private", .Stream { kind: .InvalidEvent }),
+        (r#"{"type":"error","error":{"code":"project_spend_limit_exceeded"}}"#, .Budget),
+        (r#"{"type":"error","headers":{"retry-after":"1"},"error":{"code":"server_is_overloaded","headers":{"retry-after":"2"}}}"#, .InvalidEvent),
+        (r#"{"type":"response.completed","response":{"id":"x","status":"failed"}}"#, .InvalidCompletion),
+        (r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete"}}"#, .PartialCall),
+        (r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"n","call_id":"c","arguments":"private"}}"#, .InvalidCall),
+        (r#"{"type":"response.failed","response":{"status":"completed","error":{"code":"server_error"}}}"#, .InvalidEvent),
+        (r#"{"type":"error","code":"invalid_request","error":{"code":"server_error"}}"#, .InvalidEvent),
+        (r#"{"type":"response.incomplete","response":{"error":{"message":"private"},"incomplete_details":{"reason":"interrupted"}}}"#, .InvalidEvent),
+        ("private", .InvalidEvent),
     ]
     for pair in cases {
         let answer = Answer {}
         let .Err(error) = try take_event(mut answer, pair.0, { (_u: Update) -> () => () }) else { assert false; return }
-        assert error == pair.1 && !is_passing(error) && !error.text().contains("private")
+        let reason = match error {
+            .Stream { kind } | .Provider { kind, .. } => kind
+            _ => { assert false; return }
+        }
+        assert reason == pair.1 && !is_passing(error) && !error.text().contains("private")
+    }
+}
+
+test "provider reasons survive decoding" {
+    for pair in [
+        (r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"policy_capacity_unavailable"}}}"#, "capacity"),
+        (r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_prompt"}}}"#, "prompt"),
+        (r#"{"type":"response.failed","response":{"error":{"code":"model_not_found"}}}"#, "model"),
+        (r#"{"type":"response.failed","response":{"error":{"type":"server_error"}}}"#, "type only"),
+        (r#"{"type":"response.failed","response":{"error":{"code":"budget_reached"}}}"#, "budget"),
+        (r#"{"type":"response.failed","response":{"error":{"code":"content_policy_violation"}}}"#, "policy"),
+        (r#"{"type":"response.failed","response":{"status":"failed"}}"#, "missing code"),
+        (r#"{"type":"error","code":"no_such_discriminator"}"#, "unknown code"),
+    ] {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, pair.0, { (_u: Update) -> () => () }) else { assert false; return }
+        assert !is_passing(error)
+        assert error.text().contains(pair.1)
+    }
+}
+
+test "only directed capacity has permission to retry within thirty seconds" {
+    for data in [
+        r#"{"type":"error","headers":{"Retry-After":"30"},"error":{"code":"policy_capacity_unavailable"}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","headers":{"retry-after":"30"}}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"slow_down","headers":{"retry-after":"30"}}}}"#,
+    ] {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, data, { (_u: Update) -> () => () }) else { assert false; return }
+        assert error is .Provider { delay: .Some(30), .. } && is_passing(error)
+    }
+}
+
+test "ambiguous signals and out of bounds advice cannot restart a stream" {
+    for data in [
+        r#"{"type":"error","error":{"code":"server_error"}}"#,
+        r#"{"type":"error","code":"policy_capacity_unavailable","headers":{"retry-after":"0"}}"#,
+        r#"{"type":"error","error":{"code":"policy_capacity_unavailable","headers":{"retry-after":"31"}}}"#,
+        r#"{"type":"error","error":{"code":"server_is_overloaded","headers":{"retry-after":"+1"}}}"#,
+        r#"{"type":"response.failed","headers":{"retry-after":"0"},"response":{"error":{"code":"policy_capacity_unavailable"}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","headers":{"retry-after":"999999999999999999999"}}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error","type":"invalid_request_error"}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"invalid_prompt","code":"server_error"}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error","type":4}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":false,"message":"server_error"}}}"#,
+        r#"{"type":"response.failed","response":{"code":"invalid_prompt","error":{"code":"server_error"}}}"#,
+        r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"interrupted","code":"invalid_prompt"}}}"#,
+        r#"{"type":"error","error":{"code":"sk-synthetic-secret","message":"sk-synthetic-secret","headers":{"retry-after":"1"}}}"#,
+    ] {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, data, { (_u: Update) -> () => () }) else { assert false; return }
+        assert !is_passing(error) && !error.text().contains("sk-synthetic-secret")
     }
 }

@@ -72,7 +72,7 @@ Fast uses the advertised ID or legacy `priority`. Only absent tier metadata allo
 
 Only a completed answer authorizes a tool call. The client retries the current request on explicit server, rate-limit and interrupted stream signals within the existing four-attempt budget. Each attempt starts with an empty answer. Do not rerun earlier tools or send an extra continuation on `.Restart`.
 
-Match `Failure.Stream { kind }` for a stream failure and use `Failure.text()` for display. The fixed `StreamFault` variants distinguish output limits, filtering, unfinished or invalid tool calls, malformed events, inconsistent completion and unclassified failures. Quota and full context retain their own errors. Never display or persist raw provider error fields.
+Match `Failure.Provider { source, kind, attempts, .. }` for provider events and `Failure.Stream { kind }` for local decoder failures. Use `Failure.text()` for display. Capacity and overload require a structured Retry-After (decimal seconds, at most 30). A generic error is not a failed response: a server code alone triggers backoff only on a failed response. Unknown codes, type-only errors and unclassified HTTP 429s stop. Never display or persist raw provider error fields.
 
 Use the same providers as the example for network calls. Keep default service URLs, client ID, version and trust path. The fixture's allow_loopback setting is not a live option. Do not pass untrusted URLs, root files or environment overrides. A failed backend check means live requests are unavailable. Local state still works. See [transport decision](../../docs/secure-transport.md).
 
