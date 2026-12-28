@@ -666,7 +666,42 @@ def journey(root, server, trap, mode, case, duration=0):
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
     exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
+    if case == 'library':
+        store.unlink()
+        directory = root/'state/sessions'
+        directory.mkdir(exist_ok=True)
+        parent = directory/'zzzz-parent.jsonl'
+        call = dict(Called=dict(id='repeat', name='code_mode', args='{}'))
+        result = dict(Returned=dict(id='repeat', output='one', ok=True))
+        events = [dict(Opened=dict(id='zzzz-parent', cwd=str(source.parent), at_ms=1)), 'TurnStarted',
+                  dict(Said=dict(role='User', text='first')), dict(TurnEnded=dict(end='Done')),
+                  'TurnStarted', call, result, call, dict(Returned=dict(id='repeat', output='two', ok=True))]
+        original = ''.join(json.dumps(e)+'\n' for e in events).encode()
+        parent.write_bytes(original)
     with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
+        if case == 'library':
+            def key(data, marker):
+                wait('library '+marker.decode(), lambda: marker in buf, data)
+            key(b'keep\x02', b'library:I read')
+            key(b'i', b'legacy:true')
+            key(b'd', b'library:Ctrl-Y confirm')
+            key(b'\x1b', b'library:F fork')
+            key(b'f', b'library:Ctrl-Y fork')
+            key(b'\x1b', b'library:F fork')
+            require(parent.read_bytes() == original, 'preview changed source')
+            key(b'f', b'library:Ctrl-Y fork')
+            key(b'\x19', b'history:true')
+            key(b'\x02', b'library:I read')
+            key(b'i', b'legacy:true')
+            key(b'd', b'library:Ctrl-Y confirm')
+            key(b'\x19', b'library:Removed local')
+            key(b'\x1b', b'pick:none bytes:4')
+            require(not parent.exists() and source.read_text() == 'old', 'wrong deletion')
+            child, = set(directory.glob('*.jsonl')) - previous
+            require([json.loads(x) for x in child.read_bytes().splitlines()][1:] == events[1:4], 'wrong fork')
+            require(not server.seen and server.connections == 1, 'local activity sent requests')
+            print(mode, 'local history, fork, deletion: zero requests', flush=True)
+            return
         if case == 'wrong-ca':
             wait('TLS refusal', lambda: server.connections >= 2, b'/model \r')
             time.sleep(.2)
@@ -1200,6 +1235,7 @@ def main():
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
                     server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
                     print(mode, 'wrong CA, zero requests', flush=True)
+                    journey(root, server, trap, mode, 'library')
                     journey(root, server, trap, mode, 'restore')
                     journey(root, server, trap, mode, 'grant')
                     if mode == 'desktop':

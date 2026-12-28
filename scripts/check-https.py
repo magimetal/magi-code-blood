@@ -1616,6 +1616,148 @@ class HTTPS(unittest.TestCase):
         actor.stdin.flush()
         self.assertEqual(actor.wait(timeout=6), 0)
 
+    def test_library_local_leases_deletion(self):
+        self.speed_setup()
+        self.serve([])
+        old = self.history(2)
+        before = old.read_bytes() + b'{"partial":"\xf0'
+        old.write_bytes(before)
+        neighbors = [self.case.session('z%02d' % i) for i in range(51)]
+        settings = self.root/'state/settings.json'
+        for name in ['later-edit', '.magi-recover-sibling']:
+            file = self.root/name
+            file.write_text('keep')
+            neighbors.append(file)
+        untouched = {p: p.read_bytes() for p in neighbors + [settings, self.store]}
+        self.web('out')
+        untouched.pop(self.store)
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        self.assertIn('long', check(a, 'older', 'z00'))
+        check(a, 'inspect long', 'cuts 2 Interrupted')
+        self.assertEqual(old.read_bytes(), before)
+        check(b, 'open long', 'ok')  # repairs only on explicit open
+        repaired = old.read_bytes()
+        self.assertEqual(repaired, before[:before.rindex(b'\n') + 1])
+        check(a, 'delete', 'cuts 0 Session busy')
+        check(b, 'inspect long', 'cuts 2')
+        check(b, 'delete', 'cuts 0 Active')
+        check(b, 'new', 'ok')
+        check(a, 'inspect long', 'cuts 2')
+        substitute = old.with_suffix('.replacement')
+        substitute.write_bytes(repaired)
+        substitute.replace(old)
+        check(a, 'delete', 'cuts 0 Session changed')
+        check(a, 'inspect long', 'cuts 2')
+        check(a, 'delete', 'Removed local journal')
+        check(b, 'open long', 'busy')
+        self.assertFalse(old.exists())
+        self.assertTrue(Path(str(old)+'.lock').exists())
+        self.assertTrue(all(p.read_bytes() == data for p, data in untouched.items()))
+        self.assertEqual(self.paths(), [])
+
+    def test_library_legacy_read_only(self):
+        self.speed_setup()
+        self.serve([(200, FINAL)])
+        journal = self.history(1, 1)
+        header = journal.read_bytes()
+        call = dict(Called=dict(id='dup', name='code_mode', args='{}'))
+        one, two = [dict(Returned=dict(id='dup', output=word, ok=True)) for word in ('ONE', 'TWO')]
+        check = self.case.check_actor
+        for group, reason in [([call, one, call, two], 'used the same'), ([call, call, one, two], 'has overlapping'),
+                              ([one], 'has an unmatched')]:
+            original = header + b''.join((json.dumps(e)+'\n').encode() for e in ['TurnStarted']+group) + b'{'
+            journal.write_bytes(original)
+            for _ in range(2):
+                actor = self.case.actor()
+                check(actor, 'inspect long', 'cuts 1 Turn 2 '+reason)
+                check(actor, 'open long', 'busy')
+                check(actor, 'continue', 'No matching')
+                check(actor, 'restore', 'No saved')
+                self.finish_actor(actor)
+                self.assertEqual(journal.read_bytes(), original)
+                self.assertEqual(self.paths(), [])
+        actor = self.case.actor()
+        check(actor, 'open long', 'busy')
+        check(actor, 'new', 'ok')
+        check(actor, 'send', 'done')
+        self.assertEqual(self.paths(), ['/reply'])
+        self.assertEqual(json.loads(self.requests[0][1])['input'], [self.user_item('go')])
+        self.assertEqual(journal.read_bytes(), original)
+
+    @staticmethod
+    def user_item(text):
+        return dict(type='message', role='user', content=[dict(type='input_text', text=text)])
+
+    def test_library_children_first_requests(self):
+        self.speed_setup()
+        self.serve([(200, FINAL), (200, FINAL)])
+        path = self.case.session('parent')
+        project = self.root/'later-edit'
+        project.write_text('after')
+        raw = '{"type":"reasoning", "id":"opaque"}'
+        prefix, expected = [], []
+        for n in (1, 2):
+            if n == 2:
+                prefix += ['TurnStarted', dict(Said=dict(role='User', text='EXCLUDE')),
+                           dict(TurnEnded=dict(end=dict(Failed=dict(message='stop'))))]
+            prefix += ['TurnStarted', dict(Said=dict(role='User', text='retain%d' % n)),
+                       dict(Kept=dict(json=raw)), dict(Called=dict(id='same', name='code_mode', args='{}')),
+                       dict(Returned=dict(id='same', output='result%d 🩸' % n, ok=True)),
+                       dict(Used=dict(input=10, cached=6, output=2)), dict(TurnEnded=dict(end='Done'))]
+            expected.append(prefix.copy())
+        prefix += ['TurnStarted', dict(Said=dict(role='User', text='LATER'))]
+        with path.open('a') as out:
+            for e in prefix:
+                print(json.dumps(e, ensure_ascii=False), file=out)
+        a, check = self.case.actor(), self.case.check_actor
+        check(a, 'open parent', 'ok')
+        check(a, 'continue', 'History sharing')
+        original = path.read_bytes()
+        check(a, 'inspect parent', 'cuts 2')
+        children, inputs = [], []
+        for i in range(2):
+            n = i+1
+            if i:
+                self.finish_actor(a)
+                a = self.case.actor()
+                check(a, 'inspect parent', 'cuts 2')
+            check(a, 'fork %d' % i, 'ok')
+            child, = set(path.parent.glob('*.jsonl')) - {path, *children}
+            children.append(child)
+            self.assertEqual(child.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(child.read_bytes().endswith(b'\n'))
+            opening, *rest = self.case.events(child)
+            self.assertEqual(opening['Opened']['id'], child.stem)
+            self.assertEqual(opening['Opened']['cwd'], str(self.root))
+            self.assertEqual(rest, expected[i])
+            untouched = child.read_bytes()
+            check(a, 'send', 'rejected')
+            check(a, 'continue', 'History sharing')
+            self.assertEqual(self.paths(), ['/reply'] * i)
+            self.assertEqual(child.read_bytes(), untouched)
+            check(a, 'send', 'done')
+            route, body, headers = self.requests[-1]
+            doc = json.loads(body)
+            self.assertEqual((route, doc['model'], doc['reasoning']['effort']), ('/reply', 'fixture', 'high'))
+            for key in ('session-id', 'thread-id'):
+                self.assertEqual(headers[key], child.stem)
+            self.assertEqual(doc['prompt_cache_key'], child.stem)
+            inputs.extend([self.user_item('retain%d' % n), json.loads(raw),
+                           dict(type='function_call', call_id='same', name='code_mode', arguments='{}'),
+                           dict(type='function_call_output', call_id='same', output='result%d 🩸' % n)])
+            self.assertEqual(doc['input'], inputs + [self.user_item('go')])
+            self.assertEqual(body.count(raw.encode()), n)
+            self.assertEqual(path.read_bytes(), original)
+        self.finish_actor(a)
+        a = self.case.actor()
+        check(a, 'inspect parent', 'cuts 2')
+        check(a, 'delete', 'Removed')
+        for child in children:
+            check(a, 'open '+child.stem, 'ok')
+            check(a, 'send', 'rejected')
+        self.assertEqual(self.paths(), ['/reply', '/reply'])
+        self.assertEqual(project.read_text(), 'after')
+
     def test_context_interrupted_publication(self):
         path = self.history(8)
         self.serve([(200, FINAL)])
