@@ -69,9 +69,9 @@ Moving the cursor does not start another estimate. Typing replaces any waiting e
 
 ### Change context settings
 
-Use `/context settings` or Tab to Context in `/settings`. Start at Session. Ctrl-L changes scope. Each field inherits independently: Session → Workspace → Global → Default. Rows show pending override → effective value and source. Global and trusted Workspace overrides persist in private app settings. Session overrides expire on departure or restart. Failed switches keep them.
+Open `/context settings` or press F5 in Settings. The slash command starts at **This session**. When you switch sections inside Settings, the scope stays the same. Each field inherits independently. A failed session switch keeps the current session's overrides.
 
-Up/Down selects a field. Right cycles a choice or edits a number. Type digits; Backspace corrects them. Left inherits one field. Ctrl-R resets this section at this scope. Check limits and inherited values before pressing Ctrl-S twice. Esc cancels. If a save conflicts, refresh saved preferences before trying again. Context edits do not change execution permissions or usage. A turn uses its starting policy.
+Up/Down selects a field. Right cycles a choice or edits a number. Type digits; Backspace corrects them. Left inherits one field. Ctrl-R resets this section at this scope. Press Ctrl-S, check limits and inherited values, then confirm with Ctrl-Y. Esc cancels. If a save conflicts, refresh saved preferences before trying again. Context edits do not change execution permissions or usage. A turn uses its starting policy.
 
 To opt in on the default model, select Local and enter a local input ceiling (for example, 30,000). `local ~` uses ordinary o200k_base tokens for request JSON plus framing allowances. The ceiling is the final input budget. Reply and safety reserves are not subtracted again. A known comparable provider budget still caps it. Local percentages are **not** provider occupancy or a fit guarantee.
 
@@ -126,6 +126,8 @@ If another window changed only the starting default, magi-code rejects your firs
 If settings contain an empty model name, correct the name or remove the `model` field before opening a legacy session. If the session saved but the default didn't, the footer shows the session choice. `/save` retries journal storage only.
 
 ## Choose Codex speed
+
+F4 Execution shows the global preference and the current model's route. Changing execution scope doesn't change speed. Use the commands below at the prompt.
 
 Standard is the default. In either app, type `/fast on` or `/ultrafast on` while idle. Faster processing may use more allowance or credits. The choice applies across projects and sessions and survives restart. It doesn't change the model, reasoning effort, conversation or tools.
 
@@ -196,17 +198,28 @@ Open `/skills` to choose which discovered skills magi-code shows the agent. Use 
 
 Changes save automatically and apply to subsequent turns. The picker lists skills available in the current session's directory; preferences are saved by skill name and shared across sessions. Disabled skills are omitted from the system prompt's skill list. This does not block file access or remove skill content already in the conversation.
 
-Open `/settings` to edit **Additional skill directories**. Enter adds a line. Enter one absolute or `~/` path per line, including paths with spaces. Save with Ctrl-S (or Command-S or the Save button on desktop). Esc discards unsaved edits; an empty list removes the extra roots. A submitted save runs in the engine's command queue and applies to subsequent turns.
+Open `/settings` to edit **Additional skill directories**. Enter adds a line. Enter one absolute or `~/` path per line, including paths with spaces or Unicode. Delete a line to remove a directory, or use Ctrl-R to clear the list. Ctrl-K restores the saved list. These directories are global. Save with Ctrl-S (or Command-S or the Save button on desktop). Esc discards unsaved edits; an empty list removes the extra roots. A submitted save runs in the engine's command queue and applies to subsequent turns.
 
 ## Execution controls
 
-Use Tab in `/settings` to move between Skills, Permissions, Budgets, Execution and Context. Ctrl-, opens settings without replacing your prompt. Ctrl-L cycles Session, Workspace (this project) and Global. Before changing section or scope, save custom edits or discard them with Ctrl-K. Esc cancels without changing your prompt. Ctrl-S previews a save. Check scope, project and effective values. Confirm permissions with Ctrl-Y, other controls with Ctrl-S again. Desktop also accepts Command-S and clicks.
+### Allow edits in one project and keep shell approval
 
-Each row shows selected override → effective value and source. Session overrides Workspace, then Global, then built-in defaults. Controls are independent. Left removes one override. Ctrl-R clears this section at this scope only. Review inherited access before confirming a reset. Session changes and grants expire on departure or restart; reopening the current ID keeps them. Global and explicitly trusted Workspace changes go only to application settings. Workspace keys include resolved path, device and file identity. Project files cannot grant permissions. A stale save fails. Reopen settings after restarting to retry. New turns and destination changes refresh saved preferences. A changed permission or execution policy rejects the first stale prompt: check /permissions and /execution, then /restore. Other windows’ budget edits apply next turn. Invalid or unreadable files block turns and saves: correct or restore settings first. Missing fields in legacy settings inherit defaults. Back up settings and journals before upgrading; older binaries do not understand new outcomes or coordinate writers.
+1. Press **Ctrl-,** over your draft, or enter `/settings` at an empty prompt.
+2. Choose **F2 Permissions**, then **This project** (Ctrl-L once). Check the project path.
+3. Choose **Ctrl-E Allow edits · ask for shell**. This previews the Workspace preset, including the restrictions on outside files. Look for **Allow** on Create files and File edits and **Ask** on Shell commands.
+4. Press **Ctrl-S** (Command-S also works on desktop). Check the pending rules, especially any session overrides. **Ctrl-Y** confirms. **Esc** cancels without saving. You return to the same draft and cursor.
+
+### Navigate and review
+
+Use F1 Skills, F2 Permissions, F3 Budgets, F4 Execution or F5 Context. Tab moves to the next section. You can also click a section, scope, row or action. Up/Down selects a row. Right edits, Left removes one override and Ctrl-R previews a section reset. Use Page Up/Down or the wheel if the page doesn't fit. For scoped controls, **Save** opens a review and **Confirm** applies it. Holding Save won't confirm. A submitted save waits for the worker. Ctrl-K discards pending edits and keeps Settings open.
+
+**Active** and **Source** describe the current value. **Pending** shows what you want to set. When you remove an override, the arrow points to the value and source that would take over. A masked value is stored at the selected scope but a higher-priority rule wins. Ctrl-L cycles **This session → This project → Global**, in order of priority. **Default** is built in. Save or discard manual changes before changing section or scope. A named preset can be previewed at another scope before saving.
+
+Controls are independent. Left removes one override. Ctrl-R clears this section at this scope only. Review inherited access before confirming a reset. Session changes and grants expire on departure or restart; reopening the current ID keeps them. Global and trusted project changes go only to application settings. Project keys include resolved path, device and file identity. Project files cannot grant permissions. A stale save fails. Reopen settings after restarting to retry. New turns and destination changes refresh saved preferences. A changed permission or execution policy rejects the first stale prompt: check /permissions and /execution, then /restore. Other windows’ budget edits apply next turn. Invalid or unreadable files block turns and saves: correct or restore settings first. Missing fields in legacy settings inherit defaults. Back up settings and journals before upgrading; older binaries do not understand new outcomes or coordinate writers.
 
 ### Execution
 
-Both apps start with Direct + Supervised unless your settings override it. Ordinary project reads need no prompt. Writes and shell commands ask. `Direct!` uses host privileges. Check the workspace and effective mode with `/execution status`. Preview `/execution isolated` or `/execution direct`, check scope and confirm twice with Save. Right toggles. Left or `/execution reset` inherits and can restore host access.
+Both apps start with Direct + Supervised unless your settings override it. Ordinary project reads need no prompt. Writes and shell commands ask. `Direct!` uses host privileges. Check the workspace and effective mode with `/execution status`. Preview `/execution isolated` or `/execution direct`, check the scope, then press Ctrl-S and Ctrl-Y. Right toggles. Left or `/execution reset` inherits and can restore host access.
 
 **Isolated is a preview, not a build environment.** There is no guest or import step. An approved preview shell can change the checkout immediately, including files that influence the next prompt. Do not switch to Direct to work around missing isolation. Check the effective mode after installation or rollback. The current default still gives host access.
 
@@ -214,13 +227,13 @@ Isolated requires a dedicated local project separate from the installed binary a
 
 ### Permissions
 
-In a project you trust, enter `/permissions workspace`. **Workspace** names a preset: allow ordinary project reads and edits, ask before shell commands, deny outside and protected files. Check the resolved project, then choose:
+For a shortcut in a project you trust, enter `/permissions workspace`. **Workspace** names a preset: allow ordinary project reads and edits, ask before shell commands, deny outside and protected files. Check the resolved project, then choose:
 
-- **Ctrl-W · Use for this project** saves the preset for this directory across restarts.
-- **Ctrl-U · This session** applies it until you leave the session.
+- **Ctrl-W · Save project** saves the preset for this directory across restarts.
+- **Ctrl-U · Save session** applies it until you leave the session.
 - **Esc** cancels the preview. Neither opening the project nor completing the command grants access.
 
-Session overrides still win. Look at the effective rule and source. To remove the saved project choice, open `/permissions`, press Ctrl-L for Workspace, then Ctrl-R. Check inherited rules (possibly Full Access), Ctrl-S, then Ctrl-Y. This does not change Direct or Isolated execution. Approved Direct commands run with your privileges and can bypass file rules.
+Session overrides still win. Look at the effective rule and source. To remove the saved project choice, open `/permissions`, press Ctrl-L for This project, then Ctrl-R. Check inherited rules (possibly Full Access), Ctrl-S, then Ctrl-Y. This does not change Direct or Isolated execution. Approved Direct commands run with your privileges and can bypass file rules.
 
 Use `/permissions <name>` or Ctrl-P to preview a preset. Custom starts with current values. Up/Down selects a rule, Right cycles values. `/permissions reset` previews removal. Elevated access shows `!` in status. Shell can bypass all file controls, even with just one approval.
 
@@ -240,7 +253,7 @@ At a review, Up/Down pages through the quoted directory and complete target or c
 
 Open `/budgets` or the Budgets tab in Settings. By default a turn can keep working without a token, time or file mutation cap. Reviews wait for you. Stop still interrupts a turn, including a pending review.
 
-`Inherit` means this scope has no override. The value on the right shows what will apply next turn. For example, if Session inherits a Workspace limit of 2,000,000 input tokens, select Workspace with Ctrl-L and press Left to remove it. Check the new source before saving twice with Ctrl-S. A Global limit may still apply. Saved numbers still count, even if they match a former default.
+**No limit** with **Default** means no explicit cap applies. If This session inherits 2,000,000 input tokens from This project, select This project and press Left. Check the pending source before Ctrl-S and Ctrl-Y. A Global limit may still apply. Saved numbers still count, even if they match a former default.
 
 Up/Down selects a field. Type digits to replace its value; Right starts an empty field. Use Backspace to correct input. Only positive decimal integers in range are valid. Blank input, zero, leading zeros, overflow and invalid text do not apply. Edits take effect next turn, not during the current one.
 

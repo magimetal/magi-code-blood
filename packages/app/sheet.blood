@@ -1,0 +1,313 @@
+namespace magi.app
+
+/// Shared reading order. Adapters choose surfaces, spacing, type and hit areas.
+@derive(Copy, Eq, Show)
+pub enum Emphasis { Title, Text, Quiet, Pending, Key, Selected, Primary, Paths }
+
+pub struct Cell {
+    pub text: str
+    pub tone: Emphasis
+    pub action: Option<Control> = .None
+    pub span: u64
+}
+
+pub struct Strip {
+    pub cells: Vec<Cell> = []
+    pub focus: bool = false
+    pub field: Option<u64> = .None
+    priv used: u64 = 0
+}
+
+pub struct Sheet {
+    pub rows: Vec<Strip> = []
+    pub paths: u64 = 0
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv epoch: u64 = 0
+    priv cursor: u64 = 0
+    priv offset: u64 = 0
+    priv last: u64 = 0
+}
+
+priv fn Strip.add(mut r: Strip, text: str, tone: Emphasis, span: u64, action: Option<Control> = .None) {
+    r.cells.push(Cell { text: text.clone(), tone, span, action })
+    r.used += span
+}
+
+priv fn Sheet.note(mut sheet: Sheet, text: str, tone: Emphasis = .Quiet) {
+    let start = 0u64
+    while start < text.len() {
+        let part = ui.tokens.wrap_break(text, start, text.len(), sheet.width)
+        if part.next <= start { break }
+        let row = Strip {}
+        row.add(text[start..part.end].clone(), tone, sheet.width)
+        sheet.rows.push(move row)
+        start = part.next
+    }
+}
+
+priv fn Sheet.tools(mut sheet: Sheet, buttons: Vec<Button>) {
+    let row = Strip {}
+    for b in buttons {
+        let n = ui.tokens.wrap_break(b.label, 0, b.label.len(), 128).cols + 3
+        if row.used > 0 && row.used + n > sheet.width + 1 {
+            sheet.rows.push(move row)
+            row = Strip {}
+        }
+        row.add(b.label, if b.action == .Apply || b.action == .Confirm { .Primary } else { .Key }, n, .Some(b.action))
+    }
+    if row.used > 0 { sheet.rows.push(move row) }
+}
+
+priv fn location(scope: magi.core.Scope) -> str {
+    match scope { .Session => "This session", .Workspace => "This project", .Global => "Global", .Default => "Default" }
+}
+
+priv fn Sheet.navigation(mut sheet: Sheet, p: SettingsPanel) {
+    let row = Strip {}
+    let sections = sections_list()
+    let names = ["Skills", "Permissions", "Budgets", "Execution", "Context"]
+    for i in 0..sections.len() {
+        let section = sections[i]
+        let name = names[i]
+        let chosen = section == p.section
+        let label = "${if chosen { ">" } else { "" }}F${i+1} $name"
+        let n = name.len() + 7
+        if row.used > 0 && (row.used+n > sheet.width || (i == 3 && sheet.width < 75)) { sheet.rows.push(move row); row = Strip {} }
+        row.add(label, if chosen { .Selected } else { .Key }, n, .Some(.Visit { section }))
+    }
+    sheet.rows.push(move row)
+    if p.section == .Skills { return }
+    let scopes = Strip {}
+    for scope in [magi.core.Scope.Session, .Workspace, .Global] {
+        let chosen = scope == p.scope
+        let label = "${if chosen { ">" } else { "" }}${location(scope)}"
+        scopes.add(label, if chosen { .Selected } else { .Key }, location(scope).len()+4, .Some(.Target { scope }))
+    }
+    if sheet.width >= 48 { scopes.add("Ctrl-L", .Quiet, 6) }
+    sheet.rows.push(move scopes)
+}
+
+/// A saved value at the destination may be hidden by a more specific rule.
+priv struct Reading {
+    priv value: str
+    priv source: magi.core.Scope
+    priv stored: str = ""
+}
+
+priv fn read_field(c: magi.core.Controls, section: Section, scope: magi.core.Scope, i: u64) -> Reading {
+    let here = c.at(scope)
+    let stored = ""
+    if section == .Permissions {
+        let key = magi.core.accesses()[i]
+        let (value, source) = c.rule(key)
+        for r in here.permissions { if r.key == key { stored = rule_label(r.value) } }
+        return Reading { value: rule_label(value), source, stored }
+    }
+    if section == .Budgets {
+        let key = magi.core.limits()[i]
+        let (value, source) = c.limit(key)
+        for b in here.budgets { if b.key == key { stored = "${b.value}" } }
+        return Reading { value: if value.is_none() { "No limit" } else { budget_text(key, value) }, source, stored }
+    }
+    if section == .Context {
+        let key = magi.core.context_keys()[i]
+        let (value, source) = c.context(key)
+        for f in here.context { if f.key == key { stored = field_text(key, f.value) } }
+        return Reading { value: field_text(key, value), source, stored }
+    }
+    let (value, source) = c.execution()
+    if here.execution is .Some(v) { stored = if v == .Direct { "Direct" } else { "Isolated" } }
+    Reading { value: if value == .Direct { "Direct" } else { "Isolated" }, source, stored }
+}
+
+priv fn Sheet.fields(mut sheet: Sheet, p: SettingsPanel, labels: Vec<str>) {
+    let wide = sheet.width >= 76
+    let a = if wide { 24u64 } else { 20u64 }
+    let b = if wide { 19u64 } else { 14u64 }
+    let c = if wide { 18u64 } else { 13u64 }
+    let stacked = sheet.width < a+b+c
+    let head = Strip {}
+    head.add("  Setting", .Quiet, a)
+    head.add("Active", .Quiet, b)
+    if !stacked { head.add("Source", .Quiet, c) }
+    if sheet.width >= a+b+c+7 && p.pending() { head.add("Pending", .Quiet, 7) }
+    sheet.rows.push(move head)
+    let detail = ""
+    for i in 0..labels.len() {
+        let now = read_field(p.active, p.section, p.scope, i)
+        let next = read_field(p.preview, p.section, p.scope, i)
+        let selected = i == p.index
+        let masked = !next.stored.is_empty() && next.source != p.scope
+        let pending = ""
+        if now.stored != next.stored {
+            pending = if next.stored.is_empty() { "↳ ${next.value} · ${location(next.source)}" } else { next.stored.clone() }
+        }
+        if masked && now.stored != next.stored { pending = "${next.stored} (masked)" }
+        if selected && p.number is .Some(raw) { pending = "$raw|" }
+        if selected {
+            sheet.cursor = sheet.rows.len()
+            detail = if masked { "${location(next.source)} wins over ${location(p.scope)} (${next.stored})." }
+                else if next.stored.is_empty() { "Inherited from ${location(next.source)}" }
+                else { "Override · ${location(p.scope)}" }
+        }
+        let row = Strip { focus: selected, field: .Some(i) }
+        row.add("${if selected { ">" } else { " " }} ${labels[i]}", .Text, a)
+        row.add(now.value, .Text, b)
+        if !stacked { row.add(location(now.source), .Quiet, c) }
+        if !pending.is_empty() && a+b+c+ui.tokens.wrap_break(pending, 0, pending.len(), 128).cols <= sheet.width {
+            row.add(pending, .Pending, sheet.width-a-b-c)
+            pending = ""
+        }
+        sheet.rows.push(move row)
+        if masked && now.stored == next.stored { sheet.note("  ${location(p.scope)}: ${next.stored} (masked)") }
+        if stacked { sheet.note("  Source: ${location(now.source)}") }
+        if !pending.is_empty() { sheet.note("  After save: $pending", .Pending) }
+    }
+    if p.confirm { return }
+    if p.section == .Permissions && sheet.width >= 64 {
+        detail.push(match magi.core.accesses()[p.index] {
+            .Read => "   ·   Read ordinary project files"
+            .Create => "   ·   Write new project files"
+            .Modify => "   ·   Change existing project files"
+            .ExternalRead => "   ·   Read outside the project"
+            .ExternalWrite => "   ·   Write outside the project"
+            .Shell => "   ·   Ask means review before running"
+            .Sensitive => "   ·   App data writes stay blocked"
+        })
+    }
+    if p.section == .Budgets {
+        let key = magi.core.limits()[p.index]
+        detail.push("   ·   1–${key.maximum()}")
+        if key == .Approval { detail.push(" ms. Wait for decision unless limited.") }
+    }
+    sheet.note(detail)
+}
+
+priv fn policy_name(c: magi.core.Controls) -> str {
+    match c.profile() {
+        "readonly" => "Read only"
+        "supervised" => "Supervised"
+        "workspace" => "Workspace"
+        "full" => "Full access"
+        _ => "Custom"
+    }
+}
+
+priv fn Sheet.permissions(mut sheet: Sheet, p: SettingsPanel) {
+    let active = policy_name(p.active)
+    let next = policy_name(p.preview)
+    let label = if next != active { "  →  $next" } else { "" }
+    let executor = if p.active.execution().0 == .Direct { "Direct" } else { "Isolated" }
+    sheet.note("Policy   $active$label   ·   $executor", .Text)
+    if !p.confirm {
+        sheet.tools([Button { label: "Ctrl-E Allow edits · ask for shell", action: .WorkspacePreset }, Button { label: "Ctrl-P Preset", action: .Preset }])
+    }
+    sheet.fields(p, ["Project reads", "Create files", "File edits", "Outside reads", "Outside writes", "Shell commands", "App data"])
+    if !p.confirm && p.selection == "workspace" { sheet.note("Workspace preset: allow reads and edits, ask for shell.", .Pending) }
+    if p.shortcut() {
+        for r in p.active.session.permissions {
+            sheet.note("Project save: ${access_label(r.key)} stays ${rule_label(r.value)} for this session.", .Pending)
+        }
+    }
+    if !p.confirm && !p.grants.is_empty() {
+        let i = p.grant_index % p.grants.len()
+        sheet.note("Read grant ${i + 1}/${p.grants.len()}: ${quoted(p.grants[i])}")
+        sheet.tools([Button { label: "Ctrl-N Grants", action: .Grant }, Button { label: "Ctrl-X Revoke all", action: .Revoke }])
+    }
+    sheet.note(if p.preview.execution().0 == .Direct { "No sandbox. Shell can bypass file rules." } else { "Shell bypasses file rules inside isolation." })
+}
+
+priv fn Sheet.execution(mut sheet: Sheet, p: SettingsPanel, speed: str) {
+    sheet.fields(p, ["Execution mode"])
+    sheet.note("Direct   · Host files, environment and network. No sandbox.", .Text)
+    sheet.note("Isolated · macOS Seatbelt preview. Project and system reads. No network or fork.", .Text)
+    sheet.note("Shell can modify project files. HOME and TMPDIR use the project. No Direct retry.")
+    if p.preview.backend != .Seatbelt {
+        sheet.note(match p.preview.backend {
+            .Unsupported => "Isolated unavailable: macOS sandbox-exec required"
+            .Overlap => "Isolated unavailable: move app and data outside project"
+            _ => "Isolated unavailable: cannot verify project"
+        }, .Pending)
+    }
+    sheet.note("Codex speed   /   Saved globally", .Text)
+    sheet.note(speed, .Text)
+    sheet.note("Use /fast or /ultrafast when idle. Faster tiers may cost more.")
+}
+
+fn SettingsPanel.pending(p: SettingsPanel) -> bool {
+    p.edited() || p.preview != p.active || p.resetting
+}
+
+fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
+    let p = s.settings
+    let sheet = Sheet { width: std.num.max(1u64, width), height, epoch: p.epoch }
+    let status = if p.saving { if p.section == .Skills { "Global" } else { location(p.scope) } } else if p.confirm { "Confirm changes" } else if p.resetting { "Reset preview" } else if p.pending() { "Unsaved" } else { "" }
+    sheet.note("Settings    $status", .Title)
+    sheet.navigation(p)
+    let top = sheet.rows.len()
+    if p.section == .Skills {
+        sheet.note("Additional skill directories   /   Global", .Text)
+        sheet.note("Manage discovered skills separately in /skills.")
+        sheet.note(p.hint())
+        sheet.paths = std.num.clamp(height.saturating_sub(12), 1u64, 8u64)
+        sheet.note(" ", .Paths)
+    } else {
+        let path = p.active.identity.find("/") ?? p.active.identity.len()
+        let project = if path < p.active.identity.len() { quoted(p.active.identity[path..]) } else { quoted(s.scene.state.cwd) }
+        sheet.note("Project   $project", .Text)
+        sheet.note(match p.scope {
+            .Session => "Expires on switch or restart. Overrides saved rules."
+            .Workspace => "Saved across restarts. This session takes priority."
+            _ => "Saved for all projects. Project and session overrides win."
+        })
+        if p.resetting { sheet.note("Reset this section · remove overrides at ${location(p.scope)}", .Pending) }
+        if p.confirm && p.section == .Permissions {
+            sheet.note("Allow skips approval. Pending approvals expire.", .Pending)
+            let (shell, _) = p.preview.rule(.Shell)
+            if shell == .Allow { sheet.note("Shell can run without asking and bypass file rules.", .Pending) }
+        }
+        if p.confirm && p.section == .Execution { sheet.note("After save: ${mode(p.preview)}. Direct uses host access.", .Pending) }
+        if p.section == .Permissions { sheet.permissions(p) }
+        if p.section == .Execution { sheet.execution(p, s.scene.speed_detail) }
+        if p.section == .Budgets {
+            sheet.fields(p, ["Turn ms", "Model steps", "Requests/script", "Shell ms", "File mutations", "Input tokens", "Output tokens", "Approval ms"])
+            sheet.note("Applies from the next turn. Timeout never approves.")
+        }
+        if p.section == .Context {
+            let w = policy(p.model, p.preview)
+            sheet.note("${p.model}   ·   ${planning_label(w)}", .Text)
+            sheet.fields(p, ["Auto compaction", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"])
+            sheet.note(context_help(p))
+        }
+        if !p.confirm {
+            sheet.tools([Button { action: .Change, label: "→ Edit" }, Button { action: .Inherit, label: "← Remove override" }, Button { action: .Reset, label: "Ctrl-R Reset section" }])
+        }
+    }
+    let bottom = sheet.rows.len()
+    if !p.error.is_empty() { sheet.note(p.error, .Pending) }
+    if p.saving { sheet.note("Saving settings…", .Pending) } else { sheet.tools(s.buttons()) }
+    let extra = if p.section == .Skills { sheet.paths+1 } else { 0u64 }
+    if sheet.rows.len()+extra > height && bottom > top {
+        let room = std.num.max(1u64, height.saturating_sub(top+sheet.rows.len()-bottom+extra+1))
+        let offset = p.scroll ?? if p.confirm { 0u64 } else { sheet.cursor.saturating_sub(top+room-1) }
+        let start = top+std.num.min(offset, (bottom-top).saturating_sub(room))
+        sheet.offset = start-top
+        sheet.last = (bottom-top).saturating_sub(room)
+        let stop = std.num.min(bottom, start+room)
+        let rows = sheet.rows.slice(0, top)
+        for i in start..stop { rows.push(sheet.rows[i].clone()) }
+        let tail = sheet.rows.slice(bottom, sheet.rows.len())
+        sheet.rows = move rows
+        sheet.note("PgUp / PgDn   ${start-top+1}–${stop-top} of ${bottom-top}")
+        for r in tail { sheet.rows.push(r.clone()) }
+    }
+    sheet
+}
+
+/// Rebuild on editor transitions or reflow, not transcript or animation frames.
+pub fn Stage.lay_settings(mut s: Stage, width: u64, height: u64) {
+    if s.scene.picking != .Settings || s.reviewing() { return }
+    if s.layout.width != width || s.layout.height != height { s.settings.epoch += 1 }
+    if s.layout.epoch != s.settings.epoch { s.layout = s.sheet(width, height) }
+}

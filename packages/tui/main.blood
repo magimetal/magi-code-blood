@@ -39,6 +39,8 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
             mut rt, mut screen, config, wake, inbox,
             { mut s, mut v =>
                 magi.app.Observer.mark(.BeginDraw, 0)
+                s.columns = v.width().to_u64()
+                s.rows = v.height().to_u64()
                 draw(mut s.stage, mut s.blood, mut v)
                 magi.app.Observer.mark(.Draw, s.stage.wraps())
                 s.displayed = s.stage.review_id()
@@ -46,13 +48,25 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
             },
             { mut s, move beat =>
                 magi.app.observe_stream(beat, .Receive)
-                if beat is .Click { action, id } { s.stage.click(engine, action, id) }
+                if beat is .Click { action, id } {
+                    if !s.stage.reviewing() && s.stage.scene.picking == .Settings { s.pressed = .Some((action, id)) }
+                    else { s.stage.click(engine, action, id) }
+                }
                 else { s.stage.hear(beat) }
                 s.stage.schedule(engine)
                 .Redraw
             },
             { mut s, event, raw =>
                 if s.displayed != s.stage.review_id() && event is .Key { code, mods, .. } && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return .Redraw }
+                if s.pressed is .Some(pair) {
+                    s.pressed = .None
+                    if event is .Mouse { kind, col, row, .. } && kind == terminal.MOUSE_RELEASE &&
+                        release_inside(s, pair.0, col.to_u64(), row.to_u64()) {
+                        s.stage.click(engine, pair.0, pair.1)
+                        s.stage.schedule(engine)
+                        return .Redraw
+                    }
+                }
                 let result = on_event(mut s.stage, engine, event, raw)
                 s.stage.schedule(engine)
                 result

@@ -28,7 +28,6 @@ pub enum Msg {
     Wheel { points: f32 },
     /// A click on a row of the open list.
     Raise { index: u64 },
-    SettingsAction { save: bool },
     Control { action: magi.app.Control, id: u64 },
 }
 
@@ -108,6 +107,9 @@ priv fn slash_rows(d: Desk, room: f32) -> u64 {
 
 /// Brings everything that depends on the size up to date. Drawing only reads.
 priv fn arrange(mut d: Desk) {
+    if d.stage.scene.picking == .Settings {
+        d.stage.lay_settings(cells_in(sheet_width(d)-40.0, d.cell), cells_in(d.height-72.0, 26.0))
+    }
     let wide = cells_in(book_width(d), d.cell)
     let text = d.stage.input.text()
     let caret = d.stage.input.caret()
@@ -133,6 +135,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
         .Focus => cmds.focus(ui.key("root"))
         .Key { code, mods, repeat } => {
             if d.displayed != d.stage.review_id() && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }
+            if code >= ui.tokens.KEY_F1 && code < ui.tokens.KEY_F1+35 && d.stage.scene.picking != .Settings { return }
             let cmd = (mods & ui.tokens.MOD_SUPER) != 0
             if cmd && code == 'v' {
                 d.clip = .Paste
@@ -153,16 +156,14 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             let total = d.slack + points / LINE
             let rows = std.num.max<f32>(total, 0.0 - total).to_u64()
             if rows > 0 && d.stage.reviewing() { d.stage.control(engine, if total < 0.0 { .Previous } else { .Next }, d.displayed) }
+            else if rows > 0 && d.stage.scene.picking == .Settings {
+                let _ = d.stage.press(engine, if total < 0.0 { ui.tokens.KEY_PAGE_UP } else { ui.tokens.KEY_PAGE_DOWN }, 0)
+            }
             else if rows > 0 { d.stage.scene.scroll(total < 0.0, rows) }
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {
             d.stage.click(engine, action, id)
-            cmds.focus(ui.key("root"))
-        }
-        .SettingsAction { save } => {
-            let code = if save { 's' } else { ui.tokens.KEY_ESCAPE }
-            let _ = d.stage.press(engine, code, if save { ui.tokens.MOD_SUPER } else { 0 })
             cmds.focus(ui.key("root"))
         }
         .Raise { index } => {
@@ -188,8 +189,6 @@ priv fn copied(d: Desk) -> str {
 priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
         .Key { key, repeat } => {
-            // Function keys are not bound in the shared editor.
-            if key is .F { .. } { return .Pass }
             let .Some(chord) = ui.KeyChord.from_key_in(key, e.mods) else { return .Pass }
             .Send(.Key { code: chord.key_code, mods: chord.mods.to_u8(), repeat })
         }

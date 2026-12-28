@@ -75,6 +75,8 @@ test "budget draft validates, previews scope reset and waits for acknowledgement
     s.write("90")
     s.control(e, .Apply, 0)
     s.control(e, .Apply, 0)
+    assert !s.settings.saving && s.settings.confirm
+    s.control(e, .Confirm, 0)
     assert s.settings.saving && s.settings.active.limit(.Duration).0 != .Some(90)
     s.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls {}, ack: true, error: "conflict" } })
     assert s.settings.error == "conflict" && !s.settings.saving
@@ -115,7 +117,7 @@ test "context shortcut opens scoped edits without applying pasted settings" {
     s.write("30000")
     s.control(e, .Apply, 0)
     assert s.settings.confirm && e.commands.try_recv().is_err()
-    s.control(e, .Apply, 0)
+    s.control(e, .Confirm, 0)
     assert s.settings.saving && e.commands.try_recv() is .Ok(.Configure { scope: .Session, .. })
 }
 
@@ -301,6 +303,9 @@ test "refresh never replays an abandoned Workspace shortcut after changing secti
     s.write("/permissions workspace")
     let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
     let _ = s.press(e, ui.tokens.KEY_TAB, 0)
+    assert s.settings.section == .Permissions && s.settings.pending()
+    s.control(e, .Discard, 0)
+    let _ = s.press(e, ui.tokens.KEY_TAB, 0)
     assert s.settings.section == .Budgets
     let b = magi.core.Controls { identity: "1:0:2:/B", revision: 2 }
     s.hear(.Signal { signal: .ControlsChanged { controls: b, ack: false, error: "" } })
@@ -325,4 +330,90 @@ test "same project refresh preserves scoped preset preview without confirming" {
     s.control(e, .Apply, 0)
     s.control(e, .Confirm, 0)
     assert e.commands.try_recv() is .Ok(.Configure { scope: .Workspace, revision: 4, .. })
+}
+
+test "settings direct navigation keeps skill paths, scope and the original caret separate" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    s.write("plan 🩸")
+    let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
+    let caret = s.input.caret()
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.write("~/tools and skills/東京")
+    let stale = s.button_id()
+    let _ = s.press(e, ui.tokens.KEY_F1+3, 0)
+    assert s.settings.section == .Skills && !s.settings.error.is_empty()
+    assert s.settings.input.text() == "~/tools and skills/東京"
+    s.click(e, .Apply, stale)
+    assert e.commands.try_recv().is_err()
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    for i in [4u32, 2u32, 3u32, 0u32, 1u32] {
+        let _ = s.press(e, ui.tokens.KEY_F1+i, 0)
+        assert s.settings.section == sections_list()[i.to_u64()]
+    }
+    s.click(e, .Target { scope: .Workspace }, s.button_id())
+    s.click(e, .Visit { section: .Budgets }, s.button_id())
+    assert s.settings.scope == .Workspace
+    s.write("007")
+    s.control(e, .Apply, 0)
+    assert !s.settings.confirm && s.settings.error.contains("leading zeros")
+    s.control(e, .Target { scope: .Global }, 0)
+    assert s.settings.scope == .Workspace && s.settings.number == .Some("007")
+    s.control(e, .Close, 0)
+    assert s.input.text() == "plan 🩸" && s.input.caret() == caret && e.commands.try_recv().is_err()
+}
+
+test "settings resolution shows masked values, unlimited defaults and reset consequences" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.picking = .Settings
+    s.settings.active.workspace.set_limit(.Duration, 3000)
+    s.settings.active.session.set_limit(.Duration, 1000)
+    s.settings.active.workspace.set_rule(.Shell, .Ask)
+    s.settings.active.global.set_rule(.Shell, .Allow)
+    s.settings.open(.Budgets, "")
+    s.control(e, .Scope, 0)
+    let labels = std.text.join(s.lines(100), " ")
+    assert labels.contains("Turn ms · 1000 · This session") && labels.contains("3000 (masked)")
+    assert labels.contains("Input tokens · No limit · Default") && !labels.contains("Pending")
+    s.control(e, .Visit { section: .Permissions }, 0)
+    s.control(e, .Reset, 0)
+    s.control(e, .Apply, 0)
+    let reset = std.text.join(s.lines(100), " ")
+    assert reset.contains("Shell commands · Ask · This project · ↳ Allow · Global")
+    assert reset.contains("without asking") && s.settings.active.rule(.Shell).0 == .Ask
+    s.control(e, .Discard, 0)
+    assert !s.settings.confirm && s.settings.active == s.settings.preview && e.commands.try_recv().is_err()
+}
+
+test "settings reflow invalidates pressed buttons and ordinary repeats cannot save" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.picking = .Settings
+    s.settings.open(.Execution, "direct")
+    s.lay_settings(110, 36)
+    let _ = s.press(e, 's', ui.tokens.MOD_SUPER)
+    s.lay_settings(110, 36)
+    let id = s.button_id()
+    s.lay_settings(110, 36)
+    assert id == s.button_id()
+    s.lay_settings(52, 17)
+    assert s.layout.rows.len() <= 17 && id != s.button_id()
+    s.click(e, .Confirm, id)
+    for repeat in [false, true, false] { let _ = s.press(e, 's', ui.tokens.MOD_CTRL, repeat) }
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL, true)
+    assert !s.settings.saving && e.commands.try_recv().is_err()
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
+    let _ = s.press(e, ui.tokens.KEY_F1+2, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    assert s.settings.saving && s.settings.section == .Execution && s.scene.picking == .Settings
+    assert e.commands.try_recv() is .Ok(.Configure { section: .Execution, .. })
+    s.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls {}, ack: true, error: "interrupted" } })
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    assert !s.settings.saving && s.settings.error == "interrupted" && e.commands.try_recv().is_err()
 }

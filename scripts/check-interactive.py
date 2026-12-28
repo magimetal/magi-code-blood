@@ -1181,7 +1181,7 @@ def journey(root, server, trap, mode, case, duration=0):
         replies += [(REPLY, 'pressure'), (REPLY, F['FINAL'])]
     if case == 'run':
         replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop'), (REPLY, F['FINAL'])]
-    project = {'trust': '東京', 'restart': '東京', 'other': 'other', 'session': '東京', 'expired': '東京'}.get(case, 'work')
+    project = {'trust': '東京', 'restart': '東京', 'other': 'other', 'return-project': '東京', 'session': '東京', 'expired': '東京'}.get(case, 'work')
     source = root/project/'src'
     sentinel = 'LOCAL_ONLY_7829'
     prefix = sentinel+'\n' if case in ('review', 'isolated') else ''
@@ -1209,9 +1209,9 @@ def journey(root, server, trap, mode, case, duration=0):
     if case == 'isolated':
         rules['execution'] = 'Isolated'
     settings = root/'state/settings.json'
-    if case not in ('restart', 'other', 'expired', 'speed-restart', 'combined-restart'):
+    if case not in ('restart', 'other', 'return-project', 'expired', 'speed-restart', 'combined-restart'):
         settings.write_text(json.dumps({'global': rules, 'model': 'gpt-5.5'}))
-    if case in ('trust', 'restart', 'other', 'session', 'expired'):
+    if case in ('trust', 'restart', 'other', 'return-project', 'session', 'expired'):
         (source.parent/'second').write_text('two')
         code = "return edit('src','old','new')"
         if case == 'trust':
@@ -1418,8 +1418,8 @@ def journey(root, server, trap, mode, case, duration=0):
             def edit_cap(reset):
                 key('/budgets ', b'input:workspace' if reset else b'input:default')
                 value = bytes([18]) if reset else down*5+b'2000000'
-                wait('confirm workspace input', lambda: b'error:true' in buf, bytes([12])+value+save)
-                wait('save workspace input', lambda: b'pick:none bytes:0' in buf, save)
+                wait('confirm workspace input', lambda: b'confirm:true' in buf, bytes([12])+value+save)
+                wait('save workspace input', lambda: b'pick:none bytes:0' in buf, bytes([25]))
                 key('/budgets ', b'input:default' if reset else b'input:workspace')
                 dismiss()
             dismiss()
@@ -1765,7 +1765,7 @@ def journey(root, server, trap, mode, case, duration=0):
                                              expires_at_ms=1, account_id='synthetic-account')))
             wait('refresh after restore', lambda: len(server.seen) == 4 and b'running:false counted:true' in buf, b'\r')
             require(server.seen[-1][1].count(b'hold-me') == 1, 'restored draft ownership')
-        elif case in ('trust', 'restart', 'other', 'session', 'expired'):
+        elif case in ('trust', 'restart', 'other', 'return-project', 'session', 'expired'):
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             original = settings.read_bytes()
             expected = b'budget-workspace:true' if case == 'restart' else b'budget-default:true wait:true'
@@ -1774,8 +1774,8 @@ def journey(root, server, trap, mode, case, duration=0):
             if case in ('trust', 'session', 'restart'):
                 scope = b'' if case == 'session' else b'\x0c'
                 value = b'\x12' if case == 'restart' else b'900000'
-                wait('confirm budget', lambda: b'error:true' in buf, scope + value + b'\x13')
-                wait('save budget', lambda: b'pick:none bytes:0' in buf, b'\x13')
+                wait('confirm budget', lambda: b'confirm:true' in buf, scope + value + b'\x13')
+                wait('save budget', lambda: b'pick:none bytes:0' in buf, b'\x19')
                 effective = {'trust': b'budget-workspace:true', 'session': b'budget-session:true',
                              'restart': b'budget-default:true wait:true'}[case]
                 wait('saved budget', lambda: effective in buf, b'/budgets \r')
@@ -1784,13 +1784,31 @@ def journey(root, server, trap, mode, case, duration=0):
                     require(saved != original, 'missing workspace budget save')
                     original = saved
             wait('close budgets', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            comma = b'\x1b[44;5u' if mode == 'terminal' else b'\x1d'
+            f2 = b'\x1bOQ' if mode == 'terminal' else b'\0'
+            left = b'\x1b[D' if mode == 'terminal' else b'\x7f'
+            down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+
+            def draft():
+                wait('draft and caret', lambda: b'draft:work' in buf, b'work'+left)
+
+            def permissions(marker):
+                wait('settings over draft', lambda: b'pick:settings bytes:4' in buf and b'draft:work' in buf, comma)
+                wait('direct to permissions', lambda: marker in buf and b'draft:work' in buf, f2)
+
+            def confirm(change):
+                wait('review change', lambda: b'confirm:true' in buf and b'draft:work' in buf, change+b'\x13')
+                wait('preserve caret', lambda: b'pick:none bytes:4' in buf and b'draft:work' in buf, b'\x19')
+
             if case == 'trust':
-                for key in (b'\x1b', b'\x17'):
-                    wait('preview', lambda: b'permissions:true' in buf, b'/permissions workspace\r')
-                    require(settings.read_bytes() == original, 'preview or cancel saved permissions')
-                    wait('choice', lambda: b'pick:none bytes:0' in buf, key)
+                wait('preview', lambda: b'permissions:true' in buf, b'/permissions workspace\r')
+                wait('cancel', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+                draft()
+                permissions(b'permissions:true')
+                require(settings.read_bytes() == original, 'preview or cancel saved permissions')
+                confirm(b'\x0c\x05')
                 require(settings.read_bytes() != original, 'project save not acknowledged')
-                wait('only shell', lambda: b'review:1 ' in buf, b'work\r')
+                wait('only shell', lambda: b'review:1 ' in buf, b'\r')
                 require(source.read_text() == 'new' and (source.parent/'second').read_text() == 'done', 'edit prompt')
                 wait('shell approved', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\x12\x19')
                 require('shell-ok' in call_output(server.seen[3][1], 'work'), 'missing command result')
@@ -1800,6 +1818,18 @@ def journey(root, server, trap, mode, case, duration=0):
                 wait('draft', lambda: b'cursor:4 ' in buf, b'work')
                 wait('session edit', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\r')
                 require(b'review:1 ' not in buf and source.read_text() == 'new', 'session approval')
+            elif case == 'return-project':
+                draft()
+                permissions(b'edits:project')
+                confirm(down*2 + (b'\x1b[C' if mode == 'terminal' else b'\x1f'))
+                permissions(b'edits:session')
+                confirm(down*2 + left)
+                permissions(b'edits:project')
+                wait('reset preview', lambda: b'resetting:true' in buf, b'\x0c\x12')
+                wait('cancel reset', lambda: b'pick:none bytes:4' in buf and b'draft:work' in buf, b'\x1b')
+                require(settings.read_bytes() == original, 'session edit or preview changed disk')
+                wait('inherited', lambda: len(server.seen) == 4 and b'running:false' in buf, b'\r')
+                require(b'review:1 ' not in buf and source.read_text() == 'new', 'inheritance failed')
             elif case == 'restart':
                 wait('remembered', lambda: len(server.seen) == 4 and b'running:false' in buf, b'work\r')
                 require(b'review:1 ' not in buf and source.read_text() == 'new', 'project not remembered')
@@ -1813,7 +1843,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 wait('edit workspace', lambda: b'budget-default:true' in buf, b'/budgets \r\x0c')
                 changed = json.dumps(dict(json.loads(original), effort='high')).encode()
                 settings.write_bytes(changed)
-                wait('budget conflict', lambda: b'error:true' in buf and b'@m:Delivery:' in buf, b'900000\x13\x13')
+                wait('budget conflict', lambda: b'error:true' in buf and b'@m:Delivery:' in buf, b'900000\x13\x19')
                 require(settings.read_bytes() == changed, 'budget save overwrote external effort')
                 wait('discard budget', lambda: b'pick:none bytes:0' in buf, b'\x1b')
         elif case == 'defaults':
@@ -1848,7 +1878,13 @@ def journey(root, server, trap, mode, case, duration=0):
                 frame = previous_frame + bytes(buf)
                 pos = frame.find(b'Ctrl-X Revoke')
                 require(pos >= 0, 'no revoke button')
-            keys = b'\x1b[<0;36;26M\x1b[<0;36;26m' if mode == 'terminal' else b'\x1e'
+                # Review, then discard without saving: use the confirmation
+                # frame as a barrier after dragging out of the revoke button.
+                wait('drag off revoke', lambda: b'confirm:true' in buf and b'grants:1' in buf,
+                     b'\x1b[<0;26;28M\x1b[<32;1;1M\x1b[<0;1;1m\x13')
+                wait('discard review', lambda: b'confirm:false' in buf and b'grants:1' in buf, b'\x0b')
+                require(b'grants:0' not in buf, 'drag revoked a grant')
+            keys = b'\x1b[<0;26;28M\x1b[<0;26;28m' if mode == 'terminal' else b'\x1e'
             wait('pointer revoke', lambda: b'grants:0' in buf and b'@m:Delivery:' in buf, keys)
             wait('dismiss grant', lambda: b'pick:none bytes:13' in buf, b'\x1b')
             settings = root/'state/settings.json'
@@ -1982,12 +2018,12 @@ def journey(root, server, trap, mode, case, duration=0):
                 'unhealthy relaunch')
     if case == 'recovery':
         recovered.unlink()
-    if case in ('defaults', 'trust', 'restart', 'other', 'session', 'expired'):
+    if case in ('defaults', 'trust', 'restart', 'other', 'return-project', 'session', 'expired'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
         outcomes = [e['ToolOutcome'] for e in events if 'ToolOutcome' in e]
         expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'trust': ['Completed'] * 3,
-                    'restart': ['Completed'], 'other': ['Denied'], 'session': ['Completed'], 'expired': ['Denied']}[case]
+                    'restart': ['Completed'], 'other': ['Denied'], 'return-project': ['Completed'], 'session': ['Completed'], 'expired': ['Denied']}[case]
         require([end['status'] for end in outcomes] == expected, 'unexpected workflow outcome')
     if case in ('review', 'isolated'):
         route = b'Executor: Isolated' if case == 'isolated' else b'Executor: Direct'
@@ -2018,7 +2054,7 @@ GROUPS = (
     (DESKTOP, ('unicode',)), (DESKTOP, ('quit',)), (DESKTOP, ('pending',)),
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
     (BOTH, ('combined', 'combined-restart')), (BOTH, ('speed', 'speed-restart')),
-    (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other')),
+    (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other', 'return-project')),
     (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)), (BOTH, ('switch',)),
     (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
     (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('pressure-exit',)), (BOTH, ('daily',)), (BOTH, ('phases',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),

@@ -181,6 +181,12 @@ The private observer emits numeric event markers only on existing work. Shipping
 
 For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
 
+## Settings verification
+
+Run `./dev ui trust` on both adapters. The linked cases share disposable state. They set the Workspace preset over a draft in one project, reach a real shell approval after two edits, restart, deny an edit in a different project, then return to the first project. A temporary Ask rule must disappear after removal. Cancelling the project reset must leave the saved bytes intact and the next edit automatic. The driver reserves NUL for F2 and DEL for Left on the headless desktop. These are fixture bytes, not user shortcuts.
+
+Use `./dev ui --run-only grant` on the same build for pointer revocation, `combined` for budgets and speed, and `./dev native https test_speed_` for opposite save orders, restart and two writers. For local comparisons see the [Settings captures and physical checklist](settings-review.md). The terminal adapter receives clicks on press, so Settings checks the release against the same overlay and preview. Retest the grant coordinates and the desktop scene keys when changing layout.
+
 ## M14 closeout replay
 
 For M15, start with `./dev ui stream`. Use the existing guarded prerequisites above. The [report](frontend-measurements.md#m14-closeout-after-pr-93) separates the daily task from its provider and approval waits. A failure or a missing sample invalidates the comparison. Do not set a CI speed threshold.

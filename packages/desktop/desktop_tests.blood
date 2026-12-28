@@ -298,6 +298,24 @@ test "desktop repeated approvals cannot cross a displayed decision" {
 
 priv fn review_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, id: u64, button: u64, focused: bool) -> ui.Rect {
     let key = ui.key("root").child("settings-shade").child("settings").index(100+button/3).index(id*8+button)
+    return check_rect(mut r, key, focused)
+}
+
+priv fn settings_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, stage: magi.app.Stage, action: magi.app.Control, focused: bool) -> ui.Rect {
+    for i in 0..stage.layout.rows.len() {
+        let row = stage.layout.rows[i]
+        for j in 0..row.cells.len() {
+            if row.cells[j].action == .Some(action) {
+                let key = ui.key("root").child("settings-shade").child("settings").index(i).index(stage.button_id()*32+j)
+                return check_rect(mut r, key, focused)
+            }
+        }
+    }
+    assert false
+    ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn check_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, key: ui.Id, focused: bool) -> ui.Rect {
     let .Some(slot) = r.take_slot(0) else { assert false; return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     if focused { assert slot.session.scene.focused() == key }
     let rect = slot.session.scene.rect_of(key)
@@ -414,17 +432,17 @@ test "desktop canceled permission clicks never activate on Enter or Space" {
                 let button = for i in 0..buttons.len() { if buttons[i].action == action { break i } } else { buttons.len() }
                 assert button < buttons.len()
                 let id = d.stage.button_id()
-                let bounds = review_rect(mut r, id, button, false)
+                let bounds = settings_rect(mut r, d.stage, action, false)
                 let x = (bounds.x+bounds.w/2.0).to_i64()
                 let y = (bounds.y+bounds.h/2.0).to_i64()
                 poke(host, ui.engine.EV_MOVE, x*16, y*16)
                 poke(host, ui.engine.EV_DOWN, x*16, y*16)
                 flush_review(mut r, mut d, engine)
-                let _ = review_rect(mut r, id, button, true)
+                let _ = settings_rect(mut r, d.stage, action, true)
                 poke(host, ui.engine.EV_MOVE, 16, 16)
                 poke(host, ui.engine.EV_UP, 16, 16)
                 flush_review(mut r, mut d, engine)
-                let _ = review_rect(mut r, id, button, true)
+                let _ = settings_rect(mut r, d.stage, action, true)
                 for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] {
                     for mods in [0u64, ui.engine.MOD_REPEAT.to_u64()] {
                         assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), mods, key.to_i64(), 0) == 1
@@ -443,7 +461,7 @@ test "desktop canceled permission clicks never activate on Enter or Space" {
                     flush_review(mut r, mut d, engine)
                     let lines = d.stage.lines(80)
                     assert lines.contains("Saving settings…")
-                    assert lines[0].contains(if action == .Project { "Workspace" } else { "Session" })
+                    assert lines[0].contains(if action == .Project { "This project" } else { "This session" })
                 }
             }
         }

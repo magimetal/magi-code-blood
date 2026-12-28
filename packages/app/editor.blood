@@ -3,14 +3,20 @@ namespace magi.app
 @derive(Copy, Eq, Show)
 pub enum Section { Skills, Permissions, Budgets, Execution, Context }
 
+fn sections_list() -> Vec<Section> { [.Skills, .Permissions, .Budgets, .Execution, .Context] }
+
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
-pub enum Control { Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset, Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop, Project, Session, Discard, Confirm }
+pub enum Control {
+    Visit { section: Section }, Target { scope: magi.core.Scope }, Field { row: u64 },
+    WorkspacePreset, Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset,
+    Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop, Project, Session, Discard, Confirm
+}
 
 pub struct Button { pub action: Control, pub label: str }
 
-priv fn rule_label(r: magi.core.Rule) -> str { match r { .Allow => "Allow", .Ask => "Ask", .Deny => "Deny" } }
-priv fn access_label(k: magi.core.Access) -> str {
+fn rule_label(r: magi.core.Rule) -> str { match r { .Allow => "Allow", .Ask => "Ask", .Deny => "Deny" } }
+fn access_label(k: magi.core.Access) -> str {
     match k {
         .Read => "Read"
         .Create => "Create"
@@ -52,8 +58,13 @@ priv fn SettingsPanel.set_profile(mut p: SettingsPanel, name: str) {
 
 fn SettingsPanel.open(mut p: SettingsPanel, section: Section, profile: str) {
     p.epoch += 1
-    p.section = section
     p.scope = .Session
+    p.visit(section, profile)
+}
+
+priv fn SettingsPanel.visit(mut p: SettingsPanel, section: Section, profile: str) {
+    p.scroll = .None
+    p.section = section
     p.index = 0
     p.preview = p.active.clone()
     p.number = .None
@@ -101,6 +112,7 @@ priv fn SettingsPanel.commit_number(mut p: SettingsPanel) -> bool {
 fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
     if (p.section != .Budgets && p.section != .Context) || p.saving { return }
     if p.section == .Context && (p.index == 0 || p.index == 7) { return }
+    p.epoch += 1
     let raw = p.number ?? ""
     p.error = ""
     p.confirm = false
@@ -112,10 +124,11 @@ fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
 }
 
 fn SettingsPanel.edited(p: SettingsPanel) -> bool {
+    if p.section == .Skills { return p.input.text() != std.text.join(p.dirs ?? [], "\n") }
     p.number.is_some() || (p.preview != p.active && (p.selection == "custom" || p.selection.is_empty()))
 }
 
-priv fn SettingsPanel.shortcut(p: SettingsPanel) -> bool {
+fn SettingsPanel.shortcut(p: SettingsPanel) -> bool {
     p.section == .Permissions && p.selection == "workspace" && p.scope == .Session && !p.confirm
 }
 
@@ -128,6 +141,7 @@ priv fn SettingsPanel.submit(mut p: SettingsPanel, engine: Engine) {
 fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     if p.saving { return }
     p.epoch += 1
+    p.scroll = .None
     if action == .Project || action == .Session {
         if !p.shortcut() { return }
         if p.active.identity.is_empty() { p.error = "Cannot verify project. Reopen settings."; return }
@@ -140,28 +154,48 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
         return
     }
     if action == .Discard {
+        if p.section == .Skills { p.reset(); return }
         p.preview = p.active.clone()
         p.number = .None
         p.set_profile("")
         return
     }
-    if (action == .Tab || action == .Scope || action == .Preset) && p.edited() {
-        p.error = "Unsaved edits. Ctrl-K discards; Esc cancels."
-        return
-    }
     if action == .Confirm {
-        if p.confirm && p.section == .Permissions { p.submit(engine) }
+        if p.confirm { p.submit(engine) }
         return
     }
+    if action == .Apply && p.confirm { return }
+    p.confirm = false
     p.error = ""
-    if action != .Apply { p.confirm = false }
-    if action == .Tab {
-        p.open(match p.section { .Skills => .Permissions, .Permissions => .Budgets, .Budgets => .Execution, .Execution => .Context, .Context => .Skills }, "")
-        return
+    let navigate = action == .Tab || action is .Visit { .. }
+    let retarget = action == .Scope || action is .Target { .. }
+    if navigate || retarget || action == .Preset || action == .WorkspacePreset {
+        // Named presets can be previewed at another scope. Never transfer a
+        // reset, a typed value, or a hand-edited rule to a different target.
+        if p.edited() || (navigate && p.preview != p.active) || (retarget && p.resetting) {
+            p.error = "Unsaved changes. Save or discard with Ctrl-K first."
+            return
+        }
+        if action is .Visit { section } { p.visit(section, ""); return }
+        if action == .Tab {
+            let sections = sections_list()
+            for i in 0..sections.len() {
+                if sections[i] == p.section { p.visit(sections[(i+1)%sections.len()], ""); return }
+            }
+        }
+        if action is .Target { scope } {
+            if scope != .Default && p.section != .Skills { p.scope = scope; p.refresh() }
+            return
+        }
+        if action == .Scope && p.section != .Skills {
+            p.scope = match p.scope { .Session => .Workspace, .Workspace => .Global, _ => .Session }
+            p.refresh()
+            return
+        }
+        if action == .WorkspacePreset && p.section == .Permissions { p.set_profile("workspace"); return }
     }
-    if action == .Scope {
-        p.scope = match p.scope { .Session => .Workspace, .Workspace => .Global, _ => .Session }
-        p.refresh()
+    if p.section == .Skills {
+        if action == .Reset { p.input.clear() }
         return
     }
     if action == .Reset { p.number = .None; p.set_profile("reset"); return }
@@ -184,6 +218,10 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     if action == .Inherit { p.number = .None }
     if !p.commit_number() { return }
     let count = if permissions { magi.core.accesses().len() } else if p.section == .Context { magi.core.context_keys().len() } else { magi.core.limits().len() }
+    if action is .Field { row } {
+        if row < count { p.index = row }
+        return
+    }
     if action == .Next { p.index = (p.index + 1) % count; return }
     if action == .Previous { p.index = (p.index + count - 1) % count; return }
     let values = p.preview.at(p.scope).to_owned()
@@ -192,13 +230,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
             p.error = "Check target < trigger, local ceiling and reply + safety."
             return
         }
-        if permissions {
-            p.confirm = true
-            p.error = "Confirm ${p.scope.label()}: Ctrl-Y to apply"
-        } else if !p.confirm {
-            p.confirm = true
-            p.error = "Confirm ${p.scope.label()}: Save again to apply"
-        } else { p.submit(engine) }
+        p.confirm = true
         return
     }
     if action != .Change && action != .Inherit { return }
@@ -232,7 +264,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
 }
 
 /// Escape controls, invisible directional changes and non-ASCII characters before layout.
-priv fn quoted(text: str) -> str {
+fn quoted(text: str) -> str {
     let bytes = std.bytes.Bytes.new()
     std.json.push_str_with(mut bytes, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
     bytes.to_str() ?? "[invalid]"
@@ -246,7 +278,7 @@ pub fn Stage.grant_count(s: Stage) -> u64 { s.settings.grants.len() }
 
 /// Bind clicks to the displayed settings preview, including close/reopen cycles.
 pub fn Stage.button_id(s: Stage) -> u64 {
-    if !s.reviewing() && s.scene.picking == .Settings && s.settings.section != .Skills {
+    if !s.reviewing() && s.scene.picking == .Settings {
         return 1_000_000_000 + s.settings.epoch
     }
     s.review_id()
@@ -308,10 +340,13 @@ pub fn Stage.control(mut s: Stage, engine: Engine, action: Control, id: u64) {
         return
     }
     if s.scene.picking != .Settings { return }
+    if s.settings.saving { return }
     if action == .Close { s.scene.picking = .Nothing; return }
-    if s.settings.section == .Permissions && s.scene.requested != s.scene.acknowledged &&
+    if s.scene.requested != s.scene.acknowledged &&
         (action == .Project || action == .Session || action == .Confirm) {
-        s.settings.error = "Switch pending. Select permissions after switching."
+        s.settings.confirm = false
+        s.settings.epoch += 1
+        s.settings.error = "Wait for the project switch, then reopen Settings."
         return
     }
     if action == .Apply && s.settings.section == .Skills { s.press_settings(engine, 's', ui.tokens.MOD_CTRL); return }
@@ -335,26 +370,15 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
         buttons.push(Button { action: .Close, label: "Esc Close" })
     } else {
         if s.settings.shortcut() {
-            buttons.push(Button { action: .Project, label: "Ctrl-W Use for this project" })
-            buttons.push(Button { action: .Session, label: "Ctrl-U This session" })
-        }
-        if s.settings.edited() { buttons.push(Button { action: .Discard, label: "Ctrl-K Discard" }) }
-        buttons.push(Button { action: .Tab, label: "Tab Section" })
-        buttons.push(Button { action: .Scope, label: "Ctrl-L Scope" })
-        if s.settings.section == .Permissions { buttons.push(Button { action: .Preset, label: "Ctrl-P Preset" }) }
-        buttons.push(Button { action: .Change, label: "Right Edit" })
-        buttons.push(Button { action: .Inherit, label: "Left Inherit" })
-        buttons.push(Button { action: .Reset, label: "Ctrl-R Reset" })
-        if !s.settings.grants.is_empty() {
-            buttons.push(Button { action: .Grant, label: "Ctrl-N Grants" })
-            buttons.push(Button { action: .Revoke, label: "Ctrl-X Revoke" })
-        }
-        if s.settings.section == .Permissions && s.settings.confirm {
+            buttons.push(Button { action: .Project, label: "Ctrl-W Save project" })
+            buttons.push(Button { action: .Session, label: "Ctrl-U Save session" })
+        } else if s.settings.confirm {
             buttons.push(Button { action: .Confirm, label: "Ctrl-Y Confirm" })
-        } else if !s.settings.shortcut() {
-            buttons.push(Button { action: .Apply, label: if s.settings.confirm { "Ctrl-S Confirm" } else { "Ctrl-S Save" } })
-        }
-        buttons.push(Button { action: .Close, label: "Esc Close" })
+        } else { buttons.push(Button { action: .Apply, label: "Ctrl-S Save" }) }
+        buttons.push(Button { action: .Close, label: "Esc Cancel" })
+        if s.settings.pending() { buttons.push(Button { action: .Discard, label: "Ctrl-K Discard" }) }
+        if s.settings.section == .Skills { buttons.push(Button { action: .Reset, label: "Ctrl-R Clear list" }) }
+        return buttons
     }
     buttons.push(Button { action: .Previous, label: "↑ Prev" })
     buttons.push(Button { action: .Next, label: "↓ Next" })
@@ -375,93 +399,20 @@ pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
         return lines
     }
     if s.scene.changes.open { return change_lines(s.scene.changes, std.num.max(1u64, cells)) }
-    let p = s.settings
-    let title = if p.section == .Permissions { "Permissions" } else if p.section == .Execution { "Execution" } else if p.section == .Context { "Context" } else { "Budgets" }
-    let dirty = p.active != p.preview || p.number.is_some()
-    lines.push("$title • ${p.scope.label()} ${if dirty { "* draft" } else { "" }}")
-    if p.saving { lines.push("Saving settings…") } else if !p.error.is_empty() { lines.push(p.error.clone()) }
-    if p.section == .Context {
-        context_fields(p, mut lines)
-        return lines
-    }
-    let path = p.active.identity.find("/") ?? p.active.identity.len()
-    lines.push("Project: ${quoted(if path < p.active.identity.len() { p.active.identity[path..] } else { s.scene.state.cwd })}")
-    if p.section == .Execution {
-        let (requested, source) = p.preview.execution()
-        lines.push("Active: ${mode(p.active)}")
-        lines.push(match p.preview.at(p.scope).execution {
-            .Some(.Direct) => "Scope: Direct! Host access"
-            .Some(.Isolated) => "Scope: Isolated"
-            .None => "Scope: Inherit"
-        })
-        lines.push("Requested: ${if requested == .Direct { "Direct" } else { "Isolated" }} · ${source.label()}")
-        lines.push("Effective: ${mode(p.preview)}")
-        if requested == .Direct {
-            lines.push("Warning: host files, network and environment.")
-            lines.push("Shell bypasses file rules. No sandbox.")
-        } else {
-            lines.push(match p.preview.backend {
-                .Seatbelt => "macOS Seatbelt preview • no network"
-                .Unsupported => "Unavailable: macOS sandbox-exec required"
-                .Overlap => "Unavailable: move app and data outside project"
-                .Unverified => "Unavailable: cannot verify local workspace"
-            })
-            lines.push("Workspace + system reads. No fork.")
-            lines.push("Shell can modify workspace. No Direct retry.")
-            lines.push("HOME and TMPDIR use workspace.")
-        }
-        if p.resetting { lines.push("Reset can increase host access.") }
-        lines.push("Right toggles • Left inherits • Save twice")
-    } else if p.section == .Permissions {
-        if p.shortcut() {
-            lines.push("Workspace: edit project files automatically. Ask before commands.")
-            lines.push("Ctrl-W saves for this project. Ctrl-U lasts this session only.")
-            if !p.active.session.permissions.is_empty() {
-                let project = p.active.clone()
-                for key in magi.core.accesses() { project.workspace.set_rule(key, magi.core.preset("workspace", key)) }
-                lines.push("Session overrides project: ${mode(project)}")
-                for r in project.session.permissions { lines.push("${access_label(r.key)} stays ${rule_label(r.value)} · Session") }
-            }
-        }
-        lines.push("${p.selection} → effective: ${mode(p.preview)}")
-        lines.push(if p.preview.execution().0 == .Direct { "Shell bypasses file controls. No sandbox." } else { "Shell bypasses file rules inside isolation." })
-        if p.resetting { lines.push("Reset may increase access.") }
-        let keys = magi.core.accesses()
-        for i in 0..keys.len() {
-            let (value, source) = p.preview.rule(keys[i])
-            let marker = if i == p.index { ">" } else { " " }
-            let stored = "inherit"
-            for rule in p.preview.at(p.scope).permissions { if rule.key == keys[i] { stored = rule_label(rule.value) } }
-            lines.push("$marker ${access_label(keys[i])}: $stored → ${rule_label(value)} · ${source.label()}")
-        }
-        if !p.grants.is_empty() {
-            let i = p.grant_index % p.grants.len()
-            lines.push("Read grant ${i + 1}/${p.grants.len()}: ${quoted(p.grants[i])}")
-        }
-    } else {
-        lines.push("Effective next turn • value · source")
-        let keys = magi.core.limits()
-        for i in 0..keys.len() {
-            let key = keys[i]
-            let (value, source) = p.preview.limit(key)
-            let marker = if i == p.index { ">" } else { " " }
-            let field = if i == p.index && p.number is .Some(raw) { "$raw|" } else { budget_text(key, value) }
-            let stored = "Inherit"
-            for limit in p.preview.at(p.scope).budgets { if limit.key == key { stored = "${limit.value}" } }
-            lines.push("$marker ${key.label()}: $stored → $field · ${source.label()}")
-        }
-        let key = keys[p.index]
-        lines.push("1–${key.maximum()} • default ${budget_text(key, key.initial())}")
+    for row in s.sheet(cells, 1000).rows {
+        let parts: Vec<str> = []
+        for cell in row.cells { parts.push(cell.text.clone()) }
+        lines.push(std.text.join(parts, " · "))
     }
     lines
 }
 
-priv fn budget_text(key: magi.core.Limit, value: Option<u64>) -> str {
+fn budget_text(key: magi.core.Limit, value: Option<u64>) -> str {
     if value is .Some(n) { return "$n" }
     if key == .Approval { "Wait for decision" } else { "No limit" }
 }
 
-priv fn field_text(key: magi.core.ContextKey, value: u64) -> str {
+fn field_text(key: magi.core.ContextKey, value: u64) -> str {
     match key {
         .Mode => match value { 0 => "Verified only", 1 => "Off", _ => "Local" }
         .Outputs => if value == 0 { "References" } else { "Preserve all" }
@@ -470,28 +421,15 @@ priv fn field_text(key: magi.core.ContextKey, value: u64) -> str {
     }
 }
 
-priv fn context_fields(p: SettingsPanel, mut lines: Vec<str>) {
+fn context_help(p: SettingsPanel) -> str {
     let w = policy(p.model, p.preview)
-    lines.push("${p.model}: ${planning_label(w)}")
-    if w.preserve { lines.push("Preserve all: no reduction; input limits still apply") }
-    else if w.mode == .Local {
-        if !w.mapped { lines.push("Provider encoding unverified. Auto uses local limit.") }
-        else if w.capacity == 0 { lines.push("Provider capacity unknown. Auto uses local limit.") }
-        else { lines.push("Local limit capped by known usable input") }
-    } else if !automatic(w) { lines.push("Auto off; verified limits still checked") }
-    else { lines.push("Auto uses estimated input; no fit guarantee") }
-    let labels = ["Auto", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"]
-    let keys = magi.core.context_keys()
-    for i in 0..keys.len() {
-        let key = keys[i]
-        let (value, source) = p.preview.context(key)
-        let marker = if p.index == i { ">" } else { " " }
-        let stored = "inherit"
-        for entry in p.preview.at(p.scope).context { if entry.key == key { stored = field_text(key, entry.value) } }
-        if p.index == i && p.number is .Some(raw) { stored = "$raw|" }
-        lines.push("$marker ${labels[i]}: $stored → ${field_text(key, value)} · ${source.label()}")
+    if w.preserve { return "Preserve all: no reduction; input limits still apply" }
+    if w.mode == .Local {
+        if !w.mapped { return "Provider encoding unverified. Auto uses local limit." }
+        if w.capacity == 0 { return "Provider capacity unknown. Auto uses local limit." }
+        return "Local limit capped by known usable input"
     }
-    lines.push("Right edits • Left inherits • Ctrl-L scope • Ctrl-R reset")
+    if !automatic(w) { "Auto off; verified limits still checked" } else { "Auto uses estimated input; no fit guarantee" }
 }
 
 test "context resets only its scope and rejects malformed or masked edits" {

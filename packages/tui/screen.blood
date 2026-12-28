@@ -3,6 +3,9 @@ namespace magi.tui
 priv struct Screen {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv pressed: Option<(magi.app.Control, u64)> = .None
+    priv columns: u64 = 0
+    priv rows: u64 = 0
     // Keep the painter across redraws so it can reuse its pixel buffers.
     priv blood: gore.Canvas
 }
@@ -116,24 +119,91 @@ priv fn draw_list(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height:
     }
 }
 
-priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut panel: magi.app.SettingsPanel, width: u64, height: u64) {
-    let rows = std.num.clamp(height.saturating_sub(10), 1u64, 10u64)
-    let cells = std.num.max((width * 85 / 100).saturating_sub(6), 1u64)
-    panel.input.sync_scroll(cells.to_u16(), rows.to_u16())
+priv fn gap(sheet: magi.app.Sheet, height: u64, i: u64) -> bool {
+    if sheet.rows.len()+sheet.paths+11 > height { return false }
+    let row = sheet.rows[i]
+    i == 1 || i == 3 || row.field == .Some(0) || row.cells[0].action == .Some(.Change) || i+1 == sheet.rows.len()
+}
+
+/// tui.on_click fires on press. Require release inside that same control in
+/// the centered overlay. A drag, intervening input or changed epoch cancels.
+fn release_inside(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
+    let sheet = s.stage.layout
+    let width = s.columns*96/100
+    let lines = sheet.rows.len()+2
+    for i in 0..sheet.rows.len() {
+        if gap(sheet, s.rows, i) { lines += 1 }
+        if sheet.rows[i].cells[0].tone == .Paths { lines += sheet.paths+1 }
+    }
+    let y = s.rows.saturating_sub(lines)/2+1
+    for i in 0..sheet.rows.len() {
+        if gap(sheet, s.rows, i) { y += 1 }
+        let strip = sheet.rows[i]
+        if y == row {
+            let x = (s.columns-width)/2+2
+            if strip.field is .Some(index) { return action == .Field { row: index } && col >= x && col+4 < x+width }
+            for cell in strip.cells {
+                if cell.action == .Some(action) { return col >= x && col+1 < x+cell.span }
+                x += cell.span
+            }
+        }
+        y += if strip.cells[0].tone == .Paths { sheet.paths+2 } else { 1u64 }
+    }
+    false
+}
+
+priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut stage: magi.app.Stage, width: u64, height: u64) {
+    let cells = std.num.max((width * 96 / 100).saturating_sub(4), 1u64)
+    stage.lay_settings(cells, height.saturating_sub(3))
+    let sheet = stage.layout
+    let id = stage.button_id()
     v.overlay("settings", tui.Overlay {
-        background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
-        padding: .x(1), width: .Percent { percent: 85 }, backdrop_alpha: 160,
+        background: ink(magi.app.NIGHT), border_color: ink(magi.app.SCAB), border: .Rounded,
+        padding: .x(1), width: .Fixed { cells: (width*96/100).to_u16() }, backdrop_alpha: 218,
     }) { mut v =>
-        v.text("SETTINGS", .{ foreground: ink(magi.app.ARTERY), bold: true })
-        v.text("Skill directories • Tab: Permissions / Budgets", .{ foreground: ink(magi.app.BONE), bold: true })
-        v.on_click(.Click { action: .Tab, id: 0 })
-        v.text(panel.hint(), .{ foreground: ink(magi.app.ASH), wrap: true, width: .Fill })
-        if !panel.error.is_empty() { v.text_untrusted(panel.error, .{ foreground: ink(magi.app.ARTERY), wrap: true, width: .Fill }) }
-        tui.text_input(mut v, "skill-dirs", mut panel.input, "No extra directories", tui.TextInputOptions {
-            foreground: ink(magi.app.BONE), background: ink(magi.app.NIGHT), placeholder_color: ink(magi.app.ASH),
-            border: .Rounded, border_color: ink(magi.app.SCAB), padding: .x(1),
-            height: .Fixed { cells: (rows + 2).to_u16() },
-        })
+        for i in 0..sheet.rows.len() {
+            let row = sheet.rows[i]
+            let first = row.cells[0]
+            if first.tone == .Paths {
+                stage.settings.input.sync_scroll(cells.saturating_sub(4).to_u16(), sheet.paths.to_u16())
+                tui.text_input(mut v, "skill-dirs", mut stage.settings.input, "No extra directories", tui.TextInputOptions {
+                    foreground: ink(magi.app.BONE), background: ink(magi.app.CLOT), placeholder_color: ink(magi.app.ASH),
+                    border: .Rounded, border_color: ink(magi.app.SCAB), padding: .x(1),
+                    height: .Fixed { cells: (sheet.paths + 2).to_u16() },
+                })
+                continue
+            }
+            if gap(sheet, height, i) {
+                v.text(" ", .{})
+            }
+            let bg = if row.focus { magi.app.SCAB } else { magi.app.NIGHT }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: ink(bg) }) { mut v =>
+                for cell in row.cells {
+                    let color = match cell.tone {
+                        .Pending => magi.app.GOLD
+                        .Quiet if !row.focus => 0xba9e94u32
+                        _ => magi.app.BONE
+                    }
+                    let fill = match cell.tone {
+                        .Primary => magi.app.BLOOD
+                        .Selected => magi.app.SCAB
+                        .Key => magi.app.CLOT
+                        _ => bg
+                    }
+                    let button = cell.action.is_some()
+                    v.text_untrusted(if button { " ${cell.text}" } else { cell.text.clone() }, .{
+                        foreground: ink(color), background: ink(fill),
+                        bold: row.focus || cell.tone == .Title || cell.tone == .Selected || cell.tone == .Primary,
+                        width: .Fixed { cells: (cell.span - if button { 1u64 } else { 0u64 }).to_u16() },
+                    })
+                    if cell.action is .Some(action) {
+                        v.on_click(.Click { action, id })
+                        v.text(" ", .{})
+                    }
+                }
+            }
+            if row.field is .Some(index) { v.on_click(.Click { action: .Field { row: index }, id }) }
+        }
     }
 }
 
@@ -189,7 +259,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
             border: .Rounded, border_color: tui.Color.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
             padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
         })
-        if s.reviewing() || (s.scene.picking == .Settings && s.settings.section != .Skills) {
+        if s.reviewing() {
             v.overlay("controls", tui.Overlay {
                 background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
                 padding: .x(1), width: .Percent { percent: 96 }, backdrop_alpha: 160,
@@ -208,7 +278,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                     }
                 }
             }
-        } else if s.scene.picking == .Settings { draw_settings(mut v, mut s.settings, width, height) }
+        } else if s.scene.picking == .Settings { draw_settings(mut v, mut s, width, height) }
         else if s.scene.picking != .Nothing { draw_list(mut v, s.scene, height) }
     }
 }
@@ -226,6 +296,7 @@ priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal
         }
         .Mouse { kind, .. } => if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
             if s.reviewing() { s.control(engine, if kind == terminal.MOUSE_SCROLL_UP { .Previous } else { .Next }, s.review_id()) }
+            else if s.scene.picking == .Settings { let _ = s.press(engine, if kind == terminal.MOUSE_SCROLL_UP { ui.tokens.KEY_PAGE_UP } else { ui.tokens.KEY_PAGE_DOWN }, 0) }
             else { s.scene.scroll(kind == terminal.MOUSE_SCROLL_UP, 3) }
             .Redraw
         } else {
