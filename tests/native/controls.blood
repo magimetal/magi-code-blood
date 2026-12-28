@@ -26,6 +26,19 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 pending = ""
                 continue
             }
+            else if msg == "save-journal" { engine.send(.Save) }
+            else if msg == "healthy-origin" { engine.send(.Send { text: "healthy" }) }
+            else if msg.starts_with("pick-origin ") {
+                let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
+                let index = 0u64
+                for row in stage.scene.state.sessions {
+                    if row.id == msg[12..] && row.title.is_empty() && !row.version.is_empty() { break }
+                    index += 1
+                }
+                if index == stage.scene.state.sessions.len() { report("origin missing")?; pending = ""; continue }
+                for _ in 0..index { let _ = stage.press(engine, ui.tokens.KEY_DOWN, 0) }
+                let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            }
             else if msg == "inspect-current" {
                 let _ = stage.press(engine, 'b', ui.tokens.MOD_CTRL)
                 let rows = stage.scene.state.sessions
@@ -299,6 +312,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 let mutations = if c.limit(.Mutations).0 is .Some(n) { "$n" } else { "uncapped" }
                 if error.is_empty() { "ok ${c.profile()} $mutations ${magi.app.mode(c)}" } else { "conflict" }
             }
+            .Destination { error, storage_only: true, .. } if pending == "save-journal" => if error.is_empty() { "saved" } else { "failed" }
             .Destination { error, .. } => {
                 if !error.is_empty() { "busy $error" } else { continue }
             }

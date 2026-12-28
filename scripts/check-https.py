@@ -1628,16 +1628,17 @@ class HTTPS(unittest.TestCase):
         check(a, 'send', 'rejected')
         self.assertIn('/restore', check(a, 'refusal', 'Permissions or execution changed'))
         self.assertFalse(origin.exists())
+        newer = {self.case.session('z%02d' % n) for n in range(51)}
         check(a, 'inspect long', 'cuts 1')
         check(a, 'fork 0', 'ok readonly')
         self.assertTrue(origin.exists(), 'rejected origin missing after fork')
         opening, = self.case.events(origin)
         self.assertEqual(opening['Opened']['id'], origin.stem)
-        child, = set(parent.parent.glob('*.jsonl')) - {parent, origin}
+        child, = set(parent.parent.glob('*.jsonl')) - {parent, origin, *newer}
         self.assertEqual(self.case.events(child)[1:], self.case.events(parent)[1:])
         self.assertEqual(check(a, 'session-id', ''), child.stem)
         check(a, 'empty', 'empty')
-        check(a, 'open '+origin.stem, 'ok readonly')
+        check(a, 'pick-origin '+origin.stem, 'ok readonly')
         check(a, 'edit', 'edited')
         self.assertEqual(parent.read_bytes(), before)
         self.assertEqual(self.paths(), [])
@@ -1671,6 +1672,47 @@ class HTTPS(unittest.TestCase):
         check(a, 'open '+origin.stem, 'ok')
         check(a, 'edit', 'edited')
         self.assertEqual(self.paths(), [])
+
+    def test_library_fresh_origin_failed_save(self):
+        self.speed_setup()
+        self.serve([(200, FINAL)])
+        parent = self.history(1)
+        before = parent.read_bytes()
+        a, b, check = self.case.actor(), self.case.actor(), self.case.check_actor
+        origin = parent.with_name(check(a, 'session-id', '') + '.jsonl')
+        check(b, 'set global readonly', 'ok readonly')
+        check(a, 'send', 'rejected')
+        check(a, 'refusal', 'Permissions or execution changed')
+        check(a, 'inspect long', 'cuts 1')
+        # The lease already exists. Fail creation of just the origin opening.
+        mode = parent.parent.stat().st_mode & 0o777
+        try:
+            parent.parent.chmod(0o500)
+            check(a, 'fork 0', 'unsaved')
+            check(a, 'wait', 'busy Cannot list this session')
+        finally:
+            parent.parent.chmod(mode)
+        self.assertEqual(check(a, 'session-id', ''), origin.stem)
+        self.assertFalse(origin.exists())
+        check(a, 'fork 0', 'busy Session changed')
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'busy Use /save')
+        check(a, 'save-journal', 'saved')
+        opening, = self.case.events(origin)
+        self.assertEqual(opening['Opened']['id'], origin.stem)
+        self.assertEqual(set(parent.parent.glob('*.jsonl')), {parent, origin})
+        check(a, 'pick-origin '+origin.stem, 'ok readonly')
+        check(a, 'inspect long', 'cuts 1')
+        check(a, 'fork 0', 'ok readonly')
+        check(a, 'empty', 'empty')
+        check(a, 'open '+origin.stem, 'ok readonly')
+        check(a, 'edit', 'edited')
+        self.assertEqual(self.paths(), [])
+        check(a, 'healthy-origin', 'done')
+        self.assertEqual(self.paths(), ['/reply'])
+        self.assertEqual(json.loads(self.requests[0][1])['input'], [self.user_item('healthy')])
+        self.assertEqual(self.requests[0][2]['session-id'], origin.stem)
+        self.assertEqual(parent.read_bytes(), before)
 
     def test_library_fresh_origin_recovered_turn(self):
         self.speed_setup()

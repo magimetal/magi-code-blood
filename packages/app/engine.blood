@@ -597,8 +597,14 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                 }
                 let changed = if command is .Branch { .. } {
+                    let keep_origin = desk.needs_listing || (desk.saved && desk.history.len() == 1)
                     let created = e.branch(setup, mut desk, command, receipt, mut lease, mut candidate, serial, out)
-                    if created { tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) }) }
+                    if created {
+                        let list = magi.core.list_sessions(setup.sessions(), LISTED)
+                        // Don't immediately evict an older origin added by ensure_origin.
+                        if keep_origin { let _ = include_origin(setup, before, mut list) }
+                        let _ = out.send(.Sessions { list })
+                    }
                     created
                 } else { desk.change(setup, command, serial, out) }
                 if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.history.len() > 1 {
@@ -761,17 +767,19 @@ priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> need
         d.save(setup)?
     }
     let list = magi.core.list_sessions(setup.sessions(), LISTED)
-    d.confirm_listing(list)
-    if d.needs_listing {
-        // The origin may predate the newest page. Verify it directly instead
-        // of stranding a queued prompt behind a permanently full page.
-        let .Ok(origin) = try magi.core.saved_entry(setup.sessions(), d.id) else {
-            fail magi.core.SaveError { message: "Session missing from picker" }
-        }
-        list.push(origin)
-        d.needs_listing = false
+    if !include_origin(setup, d.id, mut list) {
+        fail magi.core.SaveError { message: "Session missing from picker" }
     }
+    d.needs_listing = false
     list
+}
+
+/// The origin may predate the newest page. Verify it directly.
+priv fn include_origin(setup: Setup, id: str, mut list: Vec<magi.core.Saved>) -> bool needs { std.sys.Fs } {
+    for entry in list { if entry.id == id { return true } }
+    let .Ok(origin) = try magi.core.saved_entry(setup.sessions(), id) else { return false }
+    list.push(origin)
+    true
 }
 
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
@@ -787,6 +795,11 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     if !d.pending.is_empty() {
         match command {
             .Save => match (try d.save(setup)) {
+                .Ok(_) if d.needs_listing => {
+                    // A failed opening has no cached row to update. Publish the
+                    // list before acknowledging /save, without retrying work.
+                    if (try d.list_origin(setup)) is .Ok(list) { let _ = out.send(.Sessions { list }) }
+                }
                 .Ok(_) => d.refresh_entry(setup, out)
                 .Err(e) => error = e.message.clone()
             }

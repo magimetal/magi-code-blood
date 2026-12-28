@@ -682,9 +682,9 @@ def journey(root, server, trap, mode, case, duration=0):
         if case == 'library':
             def key(data, marker):
                 wait('library '+marker.decode(), lambda: marker in buf, data)
-            key(b'first-unsent\r', b'share:held')
-            wait('second refusal', lambda: b'bytes:0 open:false waiting:0' in buf and b'share:held' in buf,
-                 b'second-unsent\r')
+            for word in (b'first-unsent', b'second-unsent'):
+                key(word, f'cursor:{len(word)} '.encode())
+                wait('local rejection', lambda: re.search(rb'bytes:0 open:false waiting:0 [^\n]*share:held', buf), b'\r')
             key(b'keep\x02', b'library:I read')
             key(b'i', b'legacy:true')
             key(b'd', b'library:Ctrl-Y confirm')
@@ -693,7 +693,7 @@ def journey(root, server, trap, mode, case, duration=0):
             key(b'\x1b', b'library:F fork')
             require(parent.read_bytes() == original, 'preview changed source')
             key(b'f', b'library:Ctrl-Y fork')
-            key(b'\x19', b'share:local')
+            wait('fork with independent draft', lambda: re.search(rb'grants:0 offset:0 cursor:4 [^\n]*share:local', buf), b'\x19')
             key(b'\x02', b'library:I read')
             key(b'i', b'legacy:true')
             key(b'd', b'library:Ctrl-Y confirm')
@@ -712,8 +712,8 @@ def journey(root, server, trap, mode, case, duration=0):
             for i in range(index):
                 key(down, f'selected:{i+1} '.encode())
             key(b'\r', b'history:false')
-            for size in (12, 13):
-                key(b'/restore \r', f'cursor:{size} '.encode())
+            for marker in (b'restore:first', b'restore:second'):
+                key(b'/restore \r', marker)
                 key(b'\x03', b'cursor:0 ')
             key(b'/restore \r', b'restore:empty')
             require([json.loads(x) for x in child.read_bytes().splitlines()][1:] == events[1:4], 'wrong fork')
