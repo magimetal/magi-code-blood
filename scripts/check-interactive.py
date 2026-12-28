@@ -240,29 +240,38 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
         terminal = mode == 'terminal'
         io = slave if terminal else subprocess.PIPE
         proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=io, stdout=io,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True)
         try:
             source = master if terminal else proc.stdout.fileno()
             dest = master if terminal else proc.stdin.fileno()
             buf = bytearray()
-            tail = b''
+            # Keep guard and observer writes off the PTY. Terminal output may
+            # be flushed or interleaved with a frame. Drain both channels in
+            # each wait; never join a partial guard marker across channels.
+            sources = [source, proc.stderr.fileno()]
+            tails = {fd: b'' for fd in sources}
             attempts = 0
 
-            def collect(chunk):
-                nonlocal attempts, tail
-                data = tail + chunk
+            def collect(fd):
+                nonlocal attempts
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    sources.remove(fd)
+                    return
+                data = tails[fd] + chunk
                 require(b'blocked-connect' not in data and b'blocked-browser' not in data, 'forbidden attempt')
                 attempts += data.count(b'fixture-connect')
-                tail = data[-14:]  # One less than the shortest marker.
+                tails[fd] = data[-14:]  # One less than the shortest marker.
                 buf.extend(chunk)
                 require(len(buf) <= 8*1024*1024, 'phase output limit')
 
             def check_attempts():
-                while select.select([source], [], [], 0)[0]:
-                    chunk = os.read(source, 65536)
-                    if not chunk:
+                while sources:
+                    ready = select.select(sources, [], [], 0)[0]
+                    if not ready:
                         break
-                    collect(chunk)
+                    for fd in ready:
+                        collect(fd)
                 require(attempts == server.connections-1,
                         f'connection observer: {attempts} vs {server.connections-1}')
 
@@ -277,8 +286,8 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
                         break
                     if test():
                         return
-                    if select.select([source], [], [], .02)[0]:
-                        collect(os.read(source, 65536))
+                    for fd in select.select(sources, [], [], .02)[0]:
+                        collect(fd)
                 if phase in ('shutdown', 'manual close') or phase.startswith('open writer '):
                     if test():
                         return
@@ -328,6 +337,7 @@ def launch(root, server, trap, mode, exit_case='', project='work'):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(3)
+            proc.stderr.close()
             if not terminal:
                 proc.stdin.close()
                 proc.stdout.close()
