@@ -161,9 +161,19 @@ test_model_limits and test_sse_limits check below, at and above each boundary.
 Only respond owns transient replay: four attempts with cancellable 1/2/4 s
 backoff and one separately guarded 401 recovery. Mixed test: five Responses
 requests plus one refresh. Structured 429 quota is terminal; rate limits and
-5xx use that loop. Invalid headers, trust, policy, timeout, backend failure and
-malformed replies are terminal. Abrupt transport EOF can retry, never as success.
-.Restart discards partial display. Persisted intent still precedes code_mode.
+5xx use that loop. Inside a successful HTTP stream, explicit server errors,
+overload, rate limits, slow-down codes and an interrupted response share that
+same budget. Retry the identical provider request with any earlier accepted tool
+results. Each attempt owns a fresh answer. No synthetic user message is added.
+
+An unfinished function item cannot authorize execution. Read the terminal
+event for the reason. A subsequent completion or EOF still rejects that batch.
+Output limits, filtering, malformed replies, conflicting completion, quota,
+unknown failures and context exhaustion do not trigger automatic replay.
+Only fixed failure categories reach the user or journal. Invalid headers,
+trust, policy, timeout and backend setup errors remain terminal. Ordinary
+transport EOF can retry. It never establishes success.
+`.Restart` discards partial display. Persisted intent still precedes `code_mode`.
 The fixture verifies one accepted effect after a replaced partial call, usage,
 two reloads and subsequent model input. No general exactly-once guarantee.
 

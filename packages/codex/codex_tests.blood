@@ -67,11 +67,12 @@ test "a stream becomes ordered items" {
     ]
 }
 
-test "a failed reply gives the reason" {
+test "an unclassified failure keeps provider text private" {
     let a = Answer {}
     let got = try take_event(mut a, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"dry\"}}}", { (_u: Update) -> () => () })
     let .Err(e) = got else { assert false; return }
-    assert e == Failure.Reply { message: "incomplete response" }
+    assert e == Failure.Stream { kind: .Failed }
+    assert !is_passing(e) && !e.text().contains("dry")
 }
 
 test "a listed empty slug is not a model" {
@@ -277,5 +278,43 @@ test "conditional logout compares the store under lock, including a stranded mar
         std.sys.write_text(c.store, "{")?
         assert (try c.sign_out_if(first)) is .Err(.Storage { stage: .Invalid })
         assert std.sys.Fs.exists(c.store)?
+    }
+}
+
+test "transient stream failures use the existing retry decision" {
+    for data in [
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error"}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded"}}}"#,
+        r#"{"type":"error","code":"rate_limit_exceeded"}"#,
+        r#"{"type":"error","error":{"code":"slow_down"}}"#,
+        r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"interrupted"}}}"#,
+    ] {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, data, { (_u: Update) -> () => () }) else { assert false; return }
+        assert is_passing(error)
+    }
+}
+
+test "stream limits, unclassified failures and bad events remain terminal" {
+    let cases: Vec<(str, Failure)> = [
+        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#, .Stream { kind: .OutputLimit }),
+        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#, .Stream { kind: .Filtered }),
+        (r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"private"}}}"#, .Stream { kind: .Incomplete }),
+        (r#"{"type":"response.incomplete"}"#, .Stream { kind: .Incomplete }),
+        (r#"{"type":"error","code":"private","message":"server_error"}"#, .Stream { kind: .Failed }),
+        (r#"{"type":"response.failed","response":{"error":{"type":"insufficient_quota","code":"rate_limit_exceeded"}}}"#, .Quota),
+        (r#"{"type":"error","code":"context_length_exceeded"}"#, .ContextFull),
+        (r#"{"type":"response.completed","response":{"id":"x","status":"failed"}}"#, .Stream { kind: .InvalidCompletion }),
+        (r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete"}}"#, .Stream { kind: .PartialCall }),
+        (r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"n","call_id":"c","arguments":"private"}}"#, .Stream { kind: .InvalidCall }),
+        (r#"{"type":"response.failed","response":{"status":"completed","error":{"code":"server_error"}}}"#, .Stream { kind: .InvalidEvent }),
+        (r#"{"type":"error","code":"invalid_request","error":{"code":"server_error"}}"#, .Stream { kind: .InvalidEvent }),
+        (r#"{"type":"response.incomplete","response":{"error":{"message":"private"},"incomplete_details":{"reason":"interrupted"}}}"#, .Stream { kind: .Incomplete }),
+        ("private", .Stream { kind: .InvalidEvent }),
+    ]
+    for pair in cases {
+        let answer = Answer {}
+        let .Err(error) = try take_event(mut answer, pair.0, { (_u: Update) -> () => () }) else { assert false; return }
+        assert error == pair.1 && !is_passing(error) && !error.text().contains("private")
     }
 }
