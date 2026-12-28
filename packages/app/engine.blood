@@ -196,7 +196,7 @@ test "a stop that comes before the work cancels that work only" {
     assert third.is_cancelled()
 }
 
-test "switch before the first send rejects pending session work without consuming a global choice" {
+test "a switch rejects pending prompts and choices but does not cancel sign-in" {
     let e = Engine.new()
     defer Engine.release(move e)
     e.send(.Send { text: "first" })
@@ -207,15 +207,13 @@ test "switch before the first send rejects pending session work without consumin
         assert false
         return
     }
-    let .Some(choice) = e.begin(.Global) else { assert false; return }
-    defer std.tasks.CancelSource.close(move choice)
-    assert !choice.is_cancelled()
+    if e.begin() is .Some(unexpected) {
+        std.tasks.CancelSource.close(move unexpected)
+        assert false
+        return
+    }
     e.send(.Open { id: "B" })
-    assert !choice.is_cancelled()
     assert e.gate.with_mutex({ mut g => g.destinations == 2 && g.unbegun == 0 })
-    e.send(.Stop)
-    assert choice.is_cancelled()
-    e.rest()
     e.send(.SignIn)
     let .Some(login) = e.begin(.Global) else { assert false; return }
     defer std.tasks.CancelSource.close(move login)
@@ -228,6 +226,7 @@ test "switch before the first send rejects pending session work without consumin
 /// The session on the screen.
 priv struct Desk {
     priv history: Vec<magi.core.Event>
+    priv choice: Choice = Choice {}
     priv id: str
     priv cwd: str
     /// The first event is on disk. An unused session leaves no file.
@@ -239,12 +238,39 @@ priv struct Desk {
     priv pending: Vec<magi.core.Event> = []
 }
 
-fn Desk.fresh(cwd: str) -> Desk needs { std.sys.Clock, std.sys.Random } {
+priv fn starting(s: Settings) -> Choice { Choice { model: s.model.clone(), effort: s.effort.clone() } }
+
+priv fn selection_event(c: Choice) -> magi.core.Event {
+    .Selected { model: c.model.clone(), effort: c.effort.clone() }
+}
+
+priv fn remembered(events: [magi.core.Event]) -> Option<Choice> {
+    for back in 1..=events.len() {
+        if events[events.len() - back] is .Selected { model, effort } {
+            return .Some(Choice { model: model.clone(), effort: effort.clone() })
+        }
+    }
+    .None
+}
+
+/// Opening and selection alone don't constitute shareable history.
+priv fn Desk.has_history(d: Desk) -> bool {
+    for event in d.history {
+        if !(event is .Opened { .. } || event is .Selected { .. }) { return true }
+    }
+    false
+}
+
+priv fn Desk.show_choice(d: Desk, out: std.sync.Sink<magi.core.Signal>) {
+    tell(out, .Using { model: d.choice.model.clone(), effort: d.choice.effort.clone() })
+}
+
+fn Desk.fresh(cwd: str, choice: Choice = Choice {}) -> Desk needs { std.sys.Clock, std.sys.Random } {
     let at_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
     // Without randomness the time alone still separates sessions of one user.
     let tail = if (try std.sys.Random.bytes(4)) is .Ok(bytes) { std.enc.hex_str(bytes) } else { "0" }
     let id = "$at_ms-$tail"
-    Desk { history: [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }], id, cwd: cwd.clone(), saved: false }
+    Desk { history: [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }, selection_event(choice)], choice: choice.clone(), id, cwd: cwd.clone(), saved: false }
 }
 
 /// The lock name, unlike the journal inode, survives tail repair. Never unlink it.
@@ -316,8 +342,19 @@ fn Desk.verified(setup: Setup, id: str, version: str) -> (Desk, bool) needs { st
     provide { magi.core.Journal.File(path) } {
         if (try magi.core.finish_interrupted(mut history, mut pending)) is .Err(_) { fail error.clone() }
     }
+    let choice = remembered(history) ?? {
+        // Only a verified, leased Open binds a legacy journal, never inspection.
+        let .Ok(settings) = try checked_settings(setup) else { fail LocalError { text: CONFLICT.clone() } }
+        let initial = starting(settings)
+        let event = selection_event(initial)
+        provide { magi.core.Journal.File(path) } {
+            if (try magi.core.Journal.append(event)).is_err() { fail error.clone() }
+        }
+        history.push(move event)
+        initial
+    }
     let repaired = found.torn || history.len() != length
-    (Desk { history, id: id.clone(), cwd: directory, saved: true }, repaired)
+    (Desk { history, choice, id: id.clone(), cwd: directory, saved: true }, repaired)
 }
 
 fn Desk.refresh_entry(d: Desk, setup: Setup, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
@@ -393,16 +430,15 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         Settings {}
     } }
     let controls = resolve(setup, settings, setup.cwd, 1)
-    let choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
+    let desk = Desk.fresh(setup.cwd, starting(settings))
     let _ = e.sync_login(setup.client, false, out)
-    e.speed_status(e.selection(settings), settings.speed, out)
-    let desk = Desk.fresh(setup.cwd)
+    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
     let lease: Option<std.os.Fd> = .None
     defer release_lease(move lease)
     let serial: u64 = 0
     // A mutation consumes the most recent inspection, even on failure.
     let inspected = ""
-    tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+    desk.show_choice(out)
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
     if !setup.client.allow_loopback {
@@ -440,7 +476,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             continue
         }
         if e.sync_login(setup.client, false, out) {
-            e.speed_status(e.selection(settings), settings.speed, out)
+            e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
         }
         // Check retained local material off the render thread, including while idle.
         if monitor { Observer.mark(.Poll, 0) }
@@ -479,7 +515,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Continue { session, generation } => {
                 let .Some(source) = e.begin() else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let text = if session != desk.id || desk.history.len() < 2 || !desk.pending.is_empty() {
+                let text = if session != desk.id || !desk.has_history() || !desk.pending.is_empty() {
                     "No matching saved history. Review the current session."
                 } else if (try e.admission(setup.client, generation, source.token())) is .Err(failure) {
                     failure.text()
@@ -519,9 +555,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         next.session = controls.session.clone()
                         controls = move next
                         settings = latest.clone()
-                        choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-                        e.speed_status(e.selection(settings), settings.speed, out)
-                        tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+                        e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     }
@@ -539,11 +573,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: message })
                     continue
                 }
-                let route = e.selection(settings)
+                let route = e.selection(desk.choice, settings.speed)
                 let reason = match (try e.admission(setup.client, generation, source.token())) {
                     .Err(.AccountChanged) => "Sign-in changed. $SHARE"
                     .Err(failure) => failure.text()
-                    .Ok(_) if desk.history.len() > 1 && desk.authorized != generation => SHARE.clone()
+                    .Ok(_) if desk.has_history() && desk.authorized != generation => SHARE.clone()
                     .Ok(_) => ""
                 }
                 if !reason.is_empty() {
@@ -555,7 +589,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 desk.authorized = generation
                 e.turn(setup, route, settings, controls, counter, mut desk, text, source.token(), out)
                 if e.sync_login(setup.client, false, out) {
-                    e.speed_status(e.selection(settings), settings.speed, out)
+                    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                     tell(out, .Problem { text: SHARE.clone() })
                 }
                 monitor = authority_current(setup, desk.cwd, settings, controls)
@@ -571,7 +605,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Browse { .. } | .Inspect { .. } | .Remove { .. } | .Stop | .Decide { .. } => {}
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
-                let error = configure(setup, desk.cwd, mut settings, mut controls, command)
+                let error = configure(setup, desk.cwd, mut settings, mut controls, command, desk.choice.model)
                 if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
@@ -597,7 +631,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                 }
                 let changed = if command is .Branch { .. } {
-                    let keep_origin = desk.needs_listing || (desk.saved && desk.history.len() == 1)
+                    let keep_origin = desk.needs_listing || (desk.saved && !desk.has_history())
                     let created = e.branch(setup, mut desk, command, receipt, mut lease, mut candidate, serial, out)
                     if created {
                         let list = magi.core.list_sessions(setup.sessions(), LISTED)
@@ -607,25 +641,25 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                     created
                 } else { desk.change(setup, command, serial, out) }
-                if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.history.len() > 1 {
+                if changed { desk.show_choice(out) }
+                if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.has_history() {
                     tell(out, .Problem { text: SHARE.clone() })
                 }
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
                     if (try checked_settings(setup)) is .Ok(latest) {
                         if latest != settings {
                             settings = latest.clone()
-                            choice = Choice { model: settings.model.clone(), effort: settings.effort.clone() }
-                            e.speed_status(e.selection(settings), settings.speed, out)
-                            tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
                             tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         }
                     } else { tell(out, .Problem { text: CONFLICT.clone() }) }
+                    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                     controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
-                } else if changed && command is .Open { .. } {
-                    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                } else if changed {
+                    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+                    if command is .Open { .. } { tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false }) }
                 }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))
@@ -634,7 +668,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let text = e.set_speed(setup, mut settings, speed, toggle, source.token(), out)
+                let text = e.set_speed(setup, desk.choice, mut settings, speed, toggle, source.token(), out)
                 e.rest()
                 tell(out, .Problem { text })
             }
@@ -645,7 +679,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 // Clear the browser URL even when sign-in was cancelled.
                 e.gate.with_mutex { mut g => g.readiness = .None }
                 let _ = e.sync_login(setup.client, false, out)
-                e.speed_status(e.selection(settings), settings.speed, out)
+                e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                 e.rest()
             }
             .SignOut { generation } => {
@@ -665,14 +699,14 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text })
                 }
                 let _ = e.sync_login(setup.client, true, out)
-                e.speed_status(e.selection(settings), settings.speed, out)
+                e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
             }
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 let discovery = try e.ask_offers(setup, source.token(), out)
                 let _ = e.sync_login(setup.client, false, out)
-                e.speed_status(e.selection(settings), settings.speed, out)
+                e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                 e.rest()
                 if discovery is .Err(failure) { tell(out, .Problem { text: "No model list. ${failure.text()}" }) }
             }
@@ -702,34 +736,64 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let wanted = match command {
                     .Use { model, effort } => Choice { model, effort }
                     // Resolve the model when the command runs, after earlier changes in the queue.
-                    .SetEffort { effort } => Choice { model: choice.model.clone(), effort }
+                    .SetEffort { effort } => Choice { model: desk.choice.model.clone(), effort }
                     _ => continue
                 }
-                let .Some(source) = e.begin(.Global) else { continue }
+                let .Some(source) = e.begin() else {
+                    tell(out, .Problem { text: "Switching sessions. The selection did not change." })
+                    continue
+                }
                 defer std.tasks.CancelSource.close(move source)
-                // The default needs no model list, even offline.
-                let offered = if source.is_cancelled() {
-                    tell(out, .Problem { text: "Stopped. The selection did not change." })
-                    false
-                } else { reset || e.is_offered(setup, wanted, source.token(), out) }
-                e.rest()
-                let _ = e.sync_login(setup.client, false, out)
-                if !offered { e.speed_status(e.selection(settings), settings.speed, out); continue }
-                let next = settings.clone()
-                next.model = wanted.model.clone()
-                next.effort = wanted.effort.clone()
+                defer e.rest()
+                if !desk.pending.is_empty() {
+                    tell(out, .Problem { text: "Unsaved work. Use /save or /abandon first." })
+                    continue
+                }
+                let unchecked = ""
+                let offered = !source.is_cancelled() && (reset || e.is_offered(setup, wanted, source.token(), out, mut unchecked))
+                if e.sync_login(setup.client, false, out) || source.is_cancelled() {
+                    tell(out, .Problem { text: "Stopped or sign-in changed. The selection did not change." })
+                    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+                    continue
+                }
+                if !offered { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out); continue }
                 if !valid_scopes(wanted.model, settings, controls) {
                     tell(out, .Problem { text: "Invalid context limits for that model. Review /context settings." })
                     continue
                 }
-                if (try save_settings(setup, settings, mut next)) is .Err(_) {
-                    tell(out, .Problem { text: CONFLICT.clone() })
+                let next = settings.clone()
+                next.model = wanted.model.clone()
+                next.effort = wanted.effort.clone()
+                let fresh = !desk.saved
+                let committed = false
+                let error = CONFLICT.clone()
+                let result = try coordinated_save(setup, settings, mut next) {
+                    if (try desk.reserve(setup, mut lease)).is_err() ||
+                        (!fresh && (try checked_file(magi.core.session_path(setup.sessions(), desk.id))).is_err()) {
+                        error = "Cannot save the session choice. Check storage. Default unchanged."
+                        return false
+                    }
+                    if source.is_cancelled() || setup.client.identity() != e.gate.with_mutex({ mut g => g.catalog.owner.clone() }) {
+                        error = "Stopped or sign-in changed. The selection did not change."
+                        return false
+                    }
+                    committed = (try desk.select(setup, wanted)).is_ok()
+                    committed
+                }
+                if !committed {
+                    if !desk.pending.is_empty() {
+                        tell(out, .Unsaved { text: "Session choice unconfirmed. /save retries session storage only. Default unchanged." })
+                    } else { tell(out, .Problem { text: error }) }
                     continue
                 }
-                settings = move next
-                choice = move wanted
-                e.speed_status(e.selection(settings), settings.speed, out)
-                tell(out, .Using { model: choice.model.clone(), effort: choice.effort.clone() })
+                if result.is_ok() { settings = move next }
+                if fresh {
+                    if (try desk.list_origin(setup)) is .Ok(list) { let _ = out.send(.Sessions { list }) }
+                } else { desk.refresh_entry(setup, out) }
+                e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+                desk.show_choice(out)
+                if result.is_err() { tell(out, .Problem { text: "Session choice saved. Could not confirm the new default. Check settings.json." }) }
+                if !unchecked.is_empty() { tell(out, .Problem { text: unchecked }) }
             }
         }
     }
@@ -760,7 +824,7 @@ priv fn Desk.confirm_listing(mut d: Desk, list: [magi.core.Saved]) {
     for entry in list { if entry.id == d.id { d.needs_listing = false; break } }
 }
 
-/// Called with the writer lease. Only the opening goes on disk, never the rejected text.
+/// Under the writer lease. Save the opening and choice, never the rejected text.
 priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> needs { std.sys.Fs } fails { magi.core.SaveError } {
     if !d.saved {
         d.pending = std.mem.take(mut d.history)
@@ -782,11 +846,24 @@ priv fn include_origin(setup: Setup, id: str, mut list: Vec<magi.core.Saved>) ->
     true
 }
 
+/// Under the session lease and settings lock. The journal commits first, so a
+/// failed local write never changes the starting default for other desks.
+priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.Fs } fails { magi.core.SaveError } {
+    if !d.saved {
+        d.needs_listing = true
+        d.pending.push(d.history[0].clone())
+        d.history.clear()
+    }
+    d.pending.push(selection_event(wanted))
+    d.save(setup)?
+}
+
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
     let path = magi.core.session_path(setup.sessions(), d.id)
     provide { magi.core.Journal.File(path) } {
         magi.core.reconcile(path, mut d.history, mut d.pending)?
         d.saved = true
+        if remembered(d.history) is .Some(pair) { d.choice = pair.clone() }
     }
 }
 
@@ -803,7 +880,10 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
                 .Ok(_) => d.refresh_entry(setup, out)
                 .Err(e) => error = e.message.clone()
             }
-            .Abandon => d = Desk.fresh(setup.cwd)
+            .Abandon => match (try checked_settings(setup)) {
+                .Ok(latest) => d = Desk.fresh(setup.cwd, starting(latest))
+                .Err(_) => error = CONFLICT.clone()
+            }
             _ => error = "Unsaved work. Use /save or /abandon."
         }
     } else {
@@ -815,7 +895,10 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
                 }
                 .Err(problem) => error = problem.text.clone()
             }
-            .New => d = Desk.fresh(setup.cwd)
+            .New => match (try checked_settings(setup)) {
+                .Ok(latest) => d = Desk.fresh(setup.cwd, starting(latest))
+                .Err(_) => error = CONFLICT.clone()
+            }
             _ => error = "No unsaved work."
         }
     }
@@ -831,7 +914,7 @@ fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Met
     let start = d.history.len()
     let result = try {
         if !d.saved {
-            magi.core.Journal.append(d.history[0])?
+            for event in d.history { magi.core.Journal.append(event)? }
             d.saved = true
         }
         magi.core.run_guarded(mut d.history, mut d.pending, text, cancel, out, mut meter, { end =>
@@ -918,19 +1001,20 @@ priv fn Engine.offers(e: Engine) -> Vec<magi.core.Offer> {
     }
 }
 
-priv fn Engine.is_offered(e: Engine, setup: Setup, wanted: Choice, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
+priv fn Engine.is_offered(e: Engine, setup: Setup, wanted: Choice, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>, mut unchecked: str) -> bool needs { Machine } {
     if refusal(e.offers(), wanted) is .None { return true }
     // The list may be empty or old, so ask before refusing.
     match (try e.ask_offers(setup, cancel, out)) {
         .Ok(_) => {}
-        .Err(.Cancelled) => {
-            tell(out, .Problem { text: "Stopped. The selection did not change." })
+        .Err(.Cancelled) => return false
+        .Err(.AccountChanged) => {
+            tell(out, .Problem { text: codex.Failure.AccountChanged.text() })
             return false
         }
         .Err(failure) => {
             // Without a list the user must still be able to change the selection.
             let label = "${wanted.model} ${wanted.effort}".trim()
-            tell(out, .Problem { text: "$label is set but not checked. ${failure.text()}" })
+            unchecked = "$label is set but not checked. ${failure.text()}"
             return true
         }
     }
@@ -977,7 +1061,7 @@ test "failed fresh origin save keeps the opening pending for storage-only recove
         desk.save(setup)?
         assert desk.list_origin(setup)?.len() == 1 && !desk.needs_listing
         let .Some(reopened) = Desk.load(setup, "A") else { assert false; return }
-        assert reopened.history == [opening]
+        assert reopened.history == [opening, selection_event(Choice {})]
     }
 }
 
@@ -1000,7 +1084,7 @@ test "compact stop and workspace switch invalidate pending publication" {
         }
         let desk = Desk { history, id: "test", cwd: "/repo", saved: true }
         let controls = magi.core.Controls {}
-        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls, engine.selection(Settings {}).route_key())
+        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls, engine.selection(desk.choice, .Standard).route_key())
         let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move ch)
         let out = ch.sink()

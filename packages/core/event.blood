@@ -57,6 +57,8 @@ pub struct Checkpoint {
 @derive(Eq, Show, std.Json)
 pub enum Event {
     Opened { id: str, cwd: str, at_ms: u64 },
+    /// Local routing preference, never a provider item or a sharing grant.
+    Selected { model: str, effort: str },
     TurnStarted,
     Said { role: Role, text: str },
     /// Readable summary of the model's reasoning. Shown, never sent back.

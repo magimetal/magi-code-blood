@@ -188,6 +188,12 @@ pub fn Scene.scroll(mut s: Scene, up: bool, rows: u64) {
     } else { s.back = if up { s.back + rows } else { s.back.saturating_sub(rows) } }
 }
 
+priv fn Scene.choose_here(mut s: Scene) -> bool {
+    if s.requested == s.acknowledged && !s.confirm && !s.unsaved { return true }
+    s.state.receive(.Problem { text: "Check the destination before changing the model or effort. ${s.whisper()}" })
+    false
+}
+
 /// Handles one submitted line.
 pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
     s.held = false
@@ -203,6 +209,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
         }
         .SpeedStatus => s.state.receive(.Problem { text: s.speed_detail.clone() })
         .Run { command } => {
+            if (command is .Use { .. } || command is .SetEffort { .. }) && !s.choose_here() { return .Stay }
             if command is .SignOut { .. } {
                 engine.send(.SignOut { generation: s.generation })
                 return .Stay
@@ -352,6 +359,7 @@ pub fn Scene.choose(mut s: Scene, engine: Engine) {
     let exists = s.picked < s.pick_count()
     s.picking = .Nothing
     if !exists { return }
+    if (kind == .Model || kind == .Effort) && !s.choose_here() { return }
     match kind {
         .Context => {}
         .Nothing | .Settings | .Skills => {}

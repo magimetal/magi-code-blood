@@ -33,7 +33,7 @@ Type `/` to see all slash commands above the prompt. Keep typing to filter by pr
 
 You can send more prompts while a turn runs. They wait in order. Esc stops the running turn without dropping queued prompts.
 
-Switching sessions or starting a new one stops the running turn and keeps unstarted prompts with the original session. Return to that session and use `/restore` to edit them one at a time, oldest first. They are not sent automatically. Model and effort changes stay in order across a switch.
+Switching sessions or starting a new one stops the running turn and keeps unstarted prompts with the original session. Return to that session and use `/restore` to edit them one at a time, oldest first. They are not sent automatically. Switching cancels a model or effort change that is still waiting for discovery. Check the footer before sending.
 
 If the switch interrupts your first queued prompt, the original session appears as `(no words)` in the picker. Only the session opening is saved. Restore the prompts before quitting: their text stays in memory.
 
@@ -103,7 +103,11 @@ To skip the list, type the name. The effort is optional:
 
 magi-code refuses a name or an effort that is not in the list. If it cannot get the list, for example without a network, it uses your choice and tells you that the choice is not checked. The choice is saved.
 
-`/model` waits for a running turn to end. Without a saved choice, the model is `gpt-6.2-sol`.
+Each conversation remembers its model and reasoning effort across restarts. A new conversation takes the last pair you chose, or `gpt-6.2-sol` with default effort on first use. Even before you send a draft, changes in another window won't switch your model. Opening or sending from an older session doesn't change the default. Changing only the effort sets the default to **that session's model** with the new effort.
+
+Model and effort commands wait for the current turn to finish. Choosing a model or effort saves even an empty session. On the first Open of an older session without a choice, magi-code saves the current default in its journal. Inspecting it leaves the file alone. Older binaries can't read the new `Selected` records.
+
+If another window changed settings, reopen the session before retrying a rejected save. If the session saved but the default didn't, the footer shows the session choice. `/save` retries journal storage only.
 
 ## Choose Codex speed
 
@@ -131,7 +135,7 @@ Use **Ctrl-B** with a draft in the editor, or enter `/sessions`. Up and Down sel
 
 - **I** reads the highlighted conversation locally, even while signed out. Check the full directory and journal path, especially for similar titles. Use Up, Down, Page Up and Page Down to scroll. Esc goes back. Reading doesn't switch projects, repair the file or run recorded commands. A busy journal needs the other writer to release it first.
 - **Enter** on a list row (or a desktop click) opens it in its original directory. Opening can discard an incomplete last line or record an interrupted turn. If the file changed, refresh and check it again.
-- **F** while reading previews a fork, starting with the latest eligible turn. Left and Right select earlier or later completed turns. Check the turn number, directory and parent ID. Ctrl-Y creates and opens the copy; Esc cancels. It includes the local history through that turn, not later turns or compaction choices. **Both sessions use the files as they are now.** This does not restore files, create a Git branch or copy permissions. Use `/continue` before deliberately sending history from the child.
+- **F** while reading previews a fork, starting with the latest eligible turn. Left and Right select earlier or later completed turns. Check the turn number, directory and parent ID. Ctrl-Y creates and opens the copy; Esc cancels. It includes the local history through that turn, not later turns or compaction choices. It starts with the parent’s current model and effort. Changing either in the fork leaves the parent alone. **Both sessions use the files as they are now.** This does not restore files, create a Git branch or copy permissions. Use `/continue` before deliberately sending history from the child.
 - **N** while reading previews `/new`. Check the displayed launch directory, which may differ from the one you inspected. Ctrl-Y starts empty without sending anything. Esc cancels. This works without a completed turn.
 - **D** while reading previews deletion. Esc cancels. Ctrl-Y removes **only that local JSONL file**, without a trash copy or undo. This isn't secure erasure. The lock file, project files, recovery copies, settings, credentials and independent conversations stay in place. Switch away from the active session first. Resolve unsaved events and use `/restore` in the originating session for text still waiting there. Another running app can't see your unsent queue.
 
@@ -246,8 +250,8 @@ A turn deadline includes retries, backoff, reviews and operations. An approval t
 | Path | Content |
 | --- | --- |
 | `~/.magi-code-blood/auth.json` | Private sign-in tokens or pending refresh state |
-| `~/.magi-code-blood/settings.json` | Model, effort, skills, global and workspace execution controls |
-| `~/.magi-code-blood/sessions/*.jsonl` | One file for each session |
+| `~/.magi-code-blood/settings.json` | Starting model and effort, speed, skills, global and workspace execution controls |
+| `~/.magi-code-blood/sessions/*.jsonl` | One file for each session, including its model and effort |
 
 Set `MAGI_CODE_BLOOD_HOME` to use another directory. Sessions contain prompts, scripts, results and usage in plain text. Compaction leaves local originals in place. Unsent drafts, rejected text that never entered a turn, live review patches and sharing consent stay in memory. A prompt already saved before a provider refusal remains on disk. New `ToolStep` events retain operation and target class, not file names, bodies or shell text. `ToolOutcome` adds call ID, ordinal, status and elapsed milliseconds excluding approval. Nonzero shell exits are failures, not proof of no effects. Missing completion means unknown. Legacy steps can still contain paths and commands. Reopening never repeats an operation. Do not share journals as redacted logs. An unsaved intent blocks dispatch. A failed outcome append blocks later actions but preserves the known result for storage recovery.
 

@@ -1236,6 +1236,7 @@ class Integrity(unittest.TestCase):
             proc.stdin.flush()
         replies = [self.check_actor(p, None, '').split()[0] for p in actors]
         self.assertCountEqual(replies, ['ok', 'busy'])
+        before += b'{"Selected":{"model":"gpt-6.2-sol","effort":""}}\n'
         self.assertEqual(file.read_bytes(), before)
         loser = actors[replies.index('busy')]
         self.session('B')
@@ -2610,7 +2611,8 @@ open('late', 'x').close()
             self.assertEqual(destination.read_bytes(), before)
             return
         self.assertEqual(set(destination.parent.glob('*.jsonl')), {destination, journal, *neighbors})
-        opening, = self.events(journal)
+        opening, selection = self.events(journal)
+        self.assertEqual(selection, dict(Selected=dict(model='old', effort='')))
         self.assertEqual(opening['Opened']['id'], origin)
         self.assertEqual(opening['Opened']['cwd'], str(self.root))
         self.assertNotIn('keep-', journal.read_text()+destination.read_text()+str(self.requests))
@@ -2643,9 +2645,10 @@ open('late', 'x').close()
         self.assertEqual([p.stem for p in (self.root/'state/sessions').glob('*.jsonl')], ['B'])
         saved = json.loads(settings.read_text())
         first = self.requests[0][1]
-        self.assertEqual((saved['model'], saved['effort'], (self.root/'visible').read_text(),
-                          first['model'], first['reasoning']['effort']),
-                         ('next', 'high', 'next high', 'next', 'high'))
+        self.assertEqual(saved, dict(model='old'))
+        self.assertEqual((self.root/'visible').read_text(), 'old ')
+        self.assertEqual(first['model'], 'old')
+        self.assertNotIn('effort', first['reasoning'])
         self.assertEqual(first['prompt_cache_key'], 'B')
         self.assertEqual([i['content'][0]['text'] for i in first['input'] if i.get('role') == 'user'], ['second'])
         self.assertEqual((b/'location').read_text().strip(), str(b))
@@ -2688,8 +2691,8 @@ open('late', 'x').close()
         self.assertFalse((self.root/'location').exists())
         self.assertFalse((self.root/'effects').exists())
         if not fail:
-            self.assertEqual(self.requests[1][1]['model'], 'next')
-            self.assertEqual(self.requests[1][1]['reasoning']['effort'], 'high')
+            self.assertEqual(self.requests[1][1]['model'], 'gpt-6.2-sol')
+            self.assertNotIn('effort', self.requests[1][1]['reasoning'])
             self.assertEqual((b/'location').read_text().strip(), str(b))
             self.assertEqual([item['content'][0]['text'] for item in self.requests[-1][1]['input']
                               if item.get('role') == 'user'], ['second', 'third'])

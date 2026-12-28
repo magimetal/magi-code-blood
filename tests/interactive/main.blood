@@ -94,6 +94,7 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
            rows.contains("Last turn: 302561 in, 76551 out · Session: 76551 out") &&
            rows.contains("Next turn: Input tokens · 2000000 · Workspace") { row.push(" scopes:measured") }
     }
+    if s.scene.picking == .Effort && s.scene.listing().rows.contains("high") { row.push(" offer:high") }
     if status.contains("(high)") { row.push(" high:true") }
     if status.contains("Fast ") { row.push(" speed:fast") }
     if status.contains("Ultrafast ") { row.push(" speed:ultra") }

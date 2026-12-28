@@ -173,7 +173,7 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Co
         previous = "!settings"; warm = .None
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
     }
-    let choice = e.selection(settings)
+    let choice = e.selection(desk.choice, settings.speed)
     e.speed_status(choice, settings.speed, out)
     if choice.pending {
         // A watched panel keeps the same history until the next worker command.

@@ -13,7 +13,7 @@ priv fn explain(decision: Plan) -> str {
 
 fn Choice.route_key(choice: Choice) -> str {
     let tier = if choice.tier is .Some(t) { t.id().to_owned() } else { "" }
-    "${choice.revision}:$tier"
+    "${choice.revision}:$tier:${std.json.encode(choice.model)}:${std.json.encode(choice.effort)}"
 }
 
 priv fn view_ticket(desk: Desk, settings: Settings, rules: str, controls: magi.core.Controls, route: str = "0:") -> str {
@@ -24,7 +24,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     let stale = "Context changed. Review /compact again."
     if workspace_id(desk.cwd) != controls.identity { return stale }
     let .Ok(settings) = try checked_settings(setup) else { return stale }
-    let choice = engine.selection(settings)
+    let choice = engine.selection(desk.choice, settings.speed)
     if choice.pending { return stale }
     let effective = live_controls(setup, desk.cwd, settings, controls)
     let rules = instructions(desk.cwd, setup.user_home, settings, effective)

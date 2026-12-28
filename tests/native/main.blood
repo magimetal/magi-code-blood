@@ -471,7 +471,7 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
         if signal is .Destination { serial, error, .. } {
             if stage.scene.waiting != 0 || stage.scene.state.running { return false }
             if fresh {
-                if stage.scene.state.model != "next" || stage.scene.state.effort != "high" { return false }
+                if stage.scene.state.model != "old" || !stage.scene.state.effort.is_empty() { return false }
                 let busy = mode == "route-catalog-busy"
                 if serial == 1 {
                     if stage.input.text() != "second" || stage.input.caret() != 5 { return false }
