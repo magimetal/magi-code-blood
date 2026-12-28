@@ -565,7 +565,7 @@ class HTTPS(unittest.TestCase):
         actor = self.case.actor()
         check = self.case.check_actor
         check(actor, '/ultrafast', 'Ultrafast')
-        for n, expected in enumerate(['Codex refused', 'Account usage', 'Invalid or incomplete', 'done']):
+        for n, expected in enumerate(['Codex refused', 'Account usage', 'Provider ended the reply', 'done']):
             check(actor, 'send', expected)
             self.assertEqual(len(self.requests), n+2)
             self.assertNotIn('· confirmed', check(actor, '/ultrafast status', 'fixture'))
@@ -1932,7 +1932,7 @@ class HTTPS(unittest.TestCase):
         self.serve([(503, ECHO), (429, json.dumps(dict(error=dict(code='rate_limit_exceeded',message=ECHO)))),
                     (200, fixture['stream'](dict(type='error',message=ECHO))), (200, FINAL)])
         a = self.case.actor()
-        self.case.check_actor(a, 'send', 'Invalid or incomplete')
+        self.case.check_actor(a, 'send', 'Provider reported a failure')
         self.case.check_actor(a, 'send', 'done')
         self.assertEqual(self.connections, 4)
         self.clean(self.requests[-1][1].decode())
@@ -3189,7 +3189,7 @@ class HTTPS(unittest.TestCase):
         self.case.run_fixture('reply')
         self.assertEqual(self.connections, 1)
         self.assertFalse((self.root/'effects').exists())
-        self.assertTrue('Invalid or incomplete' in str(self.case.events()))
+        self.assertTrue('Inconsistent provider completion' in str(self.case.events()))
 
     def bounded_result(self, actor, start, command, expected, bound=1.9):
         actor.stdin.write(command+'\n')

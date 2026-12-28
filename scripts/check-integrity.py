@@ -2396,6 +2396,54 @@ open('late', 'x').close()
     def test_retry(self):
         self.retry('reply', ['one'])
 
+    def test_stream_retry_after_tool_result(self):
+        # Once the host has run, retry only the request containing its output.
+        accepted = stream(call('saved'), completed())
+        overloaded = dict(type='response.failed', response=dict(
+            error=dict(code='server_is_overloaded', message='private detail')))
+        unfinished = call('unfinished')
+        unfinished['item'].update(status='incomplete', arguments='{')
+        interrupted = dict(type='response.incomplete', response=dict(
+            status='incomplete', incomplete_details=dict(reason='interrupted')))
+        self.serve([(200, accepted), (200, PARTIAL + stream(overloaded)),
+                    (200, stream(unfinished, interrupted)), (200, FINAL)])
+        log = self.run_fixture('reply')
+        self.counts(4)
+        self.assertEqual(log.count('restart'), 2)
+        self.assertEqual(self.requests[1:], [self.requests[1]] * 3)
+        self.assertEqual([i['type'] for i in self.requests[1][1]['input']],
+                         ['message', 'function_call', 'function_call_output'])
+        events = self.events()
+        self.assertEqual([e['Called']['id'] for e in events if 'Called' in e], ['saved'])
+        self.assertEqual([e['Returned']['id'] for e in events if 'Returned' in e], ['saved'])
+        self.assertEqual([e['Used']['output'] for e in events if 'Used' in e], [7, 3, 2])
+        self.assertEqual((self.root/'effects').read_text(), 'xx')
+        self.assertNotIn('private detail', str(events) + log)
+        self.assertNotIn('bad🩸', str(events))
+        self.assertIn('final', str(events))
+
+    def test_stream_retries_share_the_transport_limit(self):
+        rate = stream(dict(type='error', code='rate_limit_exceeded', message='private detail'))
+        self.serve([(503, 'busy'), (200, PARTIAL), (200, rate), (200, rate)])
+        log = self.run_fixture('reply')
+        self.counts(4)
+        self.assertEqual(log.count('restart'), 3)
+        self.assertIn('Provider rate limit', str(self.events()))
+        self.assertNotIn('private detail', str(self.events()) + log)
+        self.assertFalse((self.root/'effects').exists())
+
+    def test_partial_call_output_limit(self):
+        unfinished = call('unfinished')
+        unfinished['item'].update(status='incomplete', arguments='{')
+        cutoff = dict(type='response.incomplete', response=dict(
+            incomplete_details=dict(reason='max_output_tokens')))
+        self.serve([(200, PARTIAL + stream(unfinished, cutoff))])
+        self.run_fixture('reply')
+        self.counts(1)
+        self.assertIn('output limit', str(self.events()))
+        self.assertNotIn('Called', str(self.events()))
+        self.assertFalse((self.root/'effects').exists())
+
     def test_changed(self):
         self.retry('reply', ['two', 'three'])
 
