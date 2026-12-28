@@ -28,11 +28,7 @@ priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.Ca
         std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.close(move fd)?
-    // exists() follows dangling links. Only ENOENT is fresh under this lease.
-    match (try std.sys.Fs.lstat(path)) {
-        .Err(error) if error.kind is .NotFound => {}
-        _ => fail std.sys.io(.Exists, path)
-    }
+    require_absent(path)?
     if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
     std.sys.Fs.rename(temp, path)?
     // After rename: never retry or roll back an already visible child.
@@ -65,7 +61,7 @@ priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.cor
     (child, synced)
 }
 
-fn Engine.branch(e: Engine, setup: Setup, mut desk: Desk, command: Command, receipt: str, mut candidate: Option<std.os.Fd>, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+fn Engine.branch(e: Engine, setup: Setup, mut desk: Desk, command: Command, receipt: str, mut lease: Option<std.os.Fd>, mut candidate: Option<std.os.Fd>, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let .Branch { id, token, cut } = command else { return false }
     let error = "Fork stopped."
     if e.begin() is .Some(source) {
@@ -73,6 +69,14 @@ fn Engine.branch(e: Engine, setup: Setup, mut desk: Desk, command: Command, rece
         defer e.rest()
         if receipt.is_empty() || receipt != token {
             tell(out, .Destination { serial, events: [], error: CHANGED.clone(), storage_only: false })
+            return false
+        }
+        if source.is_cancelled() {
+            tell(out, .Destination { serial, events: [], error, storage_only: false })
+            return false
+        }
+        if (try Desk.ensure_origin(mut desk, setup, mut lease, out)) is .Err(problem) {
+            tell(out, .Destination { serial, events: [], error: problem.text.clone(), storage_only: false })
             return false
         }
         match (try branch_from(setup, desk, id, token, cut, mut candidate, source.token())) {

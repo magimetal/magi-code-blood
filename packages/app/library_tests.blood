@@ -4,6 +4,16 @@ test "fork chooser pins exact inclusive event position and cancels without a des
     let e = Engine.new()
     defer Engine.release(move e)
     let stage = Stage.new(1, 0)
+    let opening = magi.core.Event.Opened { id: "A", cwd: "/a", at_ms: 1 }
+    stage.hear(.Signal { signal: .Switched { events: [opening.clone()] } })
+    for text in ["private one", "private two"] {
+        stage.hear(.Signal { signal: .Rejected { prompt: text.clone() } })
+    }
+    for block in stage.scene.state.blocks {
+        if block is .Notice { text } { assert text.contains("/restore") && !text.contains("private") }
+    }
+    stage.write("independent")
+    let _ = stage.press(e, ui.tokens.KEY_LEFT, 0)
     stage.scene.state.sessions = [magi.core.Saved { id: "test", cwd: "/repo", title: "same", at_ms: 1 }]
     let _ = stage.scene.submit("/sessions", e)
     let _ = stage.press(e, 'i', 0)
@@ -19,6 +29,22 @@ test "fork chooser pins exact inclusive event position and cancels without a des
     let _ = stage.press(e, 'y', ui.tokens.MOD_CTRL)
     assert e.commands.try_recv() is .Ok(.Branch { id: "test", token: "v", cut: magi.core.Cut { turn: 1, count: 7 } })
     assert stage.scene.requested == 1
+    stage.hear(.Signal { signal: .Destination { serial: 1, storage_only: false, error: "",
+        events: [.Opened { id: "child", cwd: "/b", at_ms: 2 }] } })
+    assert stage.input.text() == "independent" && stage.input.caret() == 10
+    stage.input.clear()
+    stage.write("/restore ")
+    let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+    assert stage.input.is_empty()
+    stage.scene.requested = 2
+    stage.hear(.Signal { signal: .Destination { serial: 2, storage_only: false, error: "", events: [opening] } })
+    for expected in ["private one", "private two", ""] {
+        stage.write("/restore ")
+        let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+        assert stage.input.text() == expected
+        stage.input.clear()
+    }
+    assert e.commands.try_recv().is_err()
 }
 
 test "ambiguous results remain separate observations; neither reopen repairs the suffix" {

@@ -72,7 +72,7 @@ pub fn State.receive(mut s: State, signal: Signal) {
         .Page { .. } | .Inspection { .. } | .Context { .. } | .Recover { .. } => {}
         .Fact { event } => s.apply(event)
         .Destination { error, .. } if !error.is_empty() => s.blocks.push(.Notice { text: error.clone() })
-        .Rejected { prompt } => s.blocks.push(.Notice { text: "Not sent. Use /restore to edit: $prompt" })
+        .Rejected { .. } => s.blocks.push(.Notice { text: "Not sent. Use /restore to edit." })
         .Unsaved { text } => {
             s.running = false
             s.live_text = ""

@@ -682,6 +682,9 @@ def journey(root, server, trap, mode, case, duration=0):
         if case == 'library':
             def key(data, marker):
                 wait('library '+marker.decode(), lambda: marker in buf, data)
+            key(b'first-unsent\r', b'share:held')
+            wait('second refusal', lambda: b'bytes:0 open:false waiting:0' in buf and b'share:held' in buf,
+                 b'second-unsent\r')
             key(b'keep\x02', b'library:I read')
             key(b'i', b'legacy:true')
             key(b'd', b'library:Ctrl-Y confirm')
@@ -690,14 +693,29 @@ def journey(root, server, trap, mode, case, duration=0):
             key(b'\x1b', b'library:F fork')
             require(parent.read_bytes() == original, 'preview changed source')
             key(b'f', b'library:Ctrl-Y fork')
-            key(b'\x19', b'history:true')
+            key(b'\x19', b'share:local')
             key(b'\x02', b'library:I read')
             key(b'i', b'legacy:true')
             key(b'd', b'library:Ctrl-Y confirm')
             key(b'\x19', b'library:Removed local')
             key(b'\x1b', b'pick:none bytes:4')
             require(not parent.exists() and source.read_text() == 'old', 'wrong deletion')
-            child, = set(directory.glob('*.jsonl')) - previous
+            added = set(directory.glob('*.jsonl')) - previous
+            origin, = [p for p in added if len(p.read_bytes().splitlines()) == 1]
+            child, = added - {origin}
+            require(json.loads(origin.read_bytes())['Opened']['id'] == origin.stem, 'wrong origin')
+            key(b'\x03', b'cursor:0 ')
+            key(b'/restore \r', b'restore:empty')
+            key(b'\x02', b'library:I read')
+            index = sorted(directory.glob('*.jsonl'), reverse=True).index(origin)
+            down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+            for i in range(index):
+                key(down, f'selected:{i+1} '.encode())
+            key(b'\r', b'history:false')
+            for size in (12, 13):
+                key(b'/restore \r', f'cursor:{size} '.encode())
+                key(b'\x03', b'cursor:0 ')
+            key(b'/restore \r', b'restore:empty')
             require([json.loads(x) for x in child.read_bytes().splitlines()][1:] == events[1:4], 'wrong fork')
             require(not server.seen and server.connections == 1, 'local activity sent requests')
             print(mode, 'local history, fork, deletion: zero requests', flush=True)

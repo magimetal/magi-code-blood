@@ -422,6 +422,7 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
                     stage.scene.choose(engine)
                 }
                 stage.write("second")
+                if fresh { let _ = stage.press(engine, ui.tokens.KEY_LEFT, 0) }
                 if (try std.sys.write_text("selected", "yes")).is_err() { return false }
                 selected = true
             } else { let _ = stage.scene.submit("first", engine) }
@@ -473,7 +474,7 @@ priv fn route(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signa
                 if stage.scene.state.model != "next" || stage.scene.state.effort != "high" { return false }
                 let busy = mode == "route-catalog-busy"
                 if serial == 1 {
-                    if stage.input.text() != "second" || stage.input.caret() != 6 { return false }
+                    if stage.input.text() != "second" || stage.input.caret() != 5 { return false }
                     stage.input.clear()
                 }
                 if serial == 1 && !busy {
