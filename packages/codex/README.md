@@ -70,6 +70,10 @@ Fast uses the advertised ID or legacy `priority`. Only absent tier metadata allo
 3. Get an available model with `client.models(cancel)`. Set `Request.model` from that list and keep `Request.thread` stable for the conversation.
 4. Call `client.respond(request, cancel, on_update)`. Use the callback for streaming display. On `.Restart`, discard the partial display from the interrupted attempt. Append the final `Answer.items` to the conversation, including opaque `.Raw` items needed for the next request.
 
+Only a completed answer authorizes a tool call. The client retries the current request on explicit server, rate-limit and interrupted stream signals within the existing four-attempt budget. Each attempt starts with an empty answer. Do not rerun earlier tools or send an extra continuation on `.Restart`.
+
+Match `Failure.Stream { kind }` for a stream failure and use `Failure.text()` for display. The fixed `StreamFault` variants distinguish output limits, filtering, unfinished or invalid tool calls, malformed events, inconsistent completion and unclassified failures. Quota and full context retain their own errors. Never display or persist raw provider error fields.
+
 Use the same providers as the example for network calls. Keep default service URLs, client ID, version and trust path. The fixture's allow_loopback setting is not a live option. Do not pass untrusted URLs, root files or environment overrides. A failed backend check means live requests are unavailable. Local state still works. See [transport decision](../../docs/secure-transport.md).
 
 The package refreshes tokens when needed. Call `client.sign_out()` to remove its local token file. Login holds a nonblocking exclusive credential lock until completion or discard. Refresh waits up to 60 seconds for that lock. If sign-out reports storage busy, wait for the writer and check the current login before retrying. For deferred logout, capture the original identity and call `client.sign_out_if(identity)` instead. The client compares both account and login stamp under the removal lock. A replacement stays signed in. A matching stranded marker can be removed.

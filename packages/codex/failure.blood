@@ -3,6 +3,13 @@ namespace codex
 @derive(Copy, Eq, Show)
 pub enum StoreStage { Create, Write, Sync, Close, Rename, Directory, DirectoryUnreadable, Remove, Busy, Invalid, Lock }
 
+/// Fixed categories only. Provider error text can include the request itself.
+@derive(Copy, Eq, Show)
+pub enum StreamFault {
+    Server, Rate, Interrupted, OutputLimit, Filtered, Failed, Incomplete,
+    InvalidEvent, InvalidCall, PartialCall, InvalidCompletion,
+}
+
 @derive(Eq, Show)
 pub enum Failure {
     Storage { stage: StoreStage },
@@ -20,7 +27,8 @@ pub enum Failure {
     Reauthenticate,
     Refused { status: u16, message: str },
     Network { message: str },
-    /// The model reported an error inside a reply.
+    Stream { kind: StreamFault },
+    /// An invalid HTTP or non-streaming reply.
     Reply { message: str },
     Store { message: str },
 }
@@ -46,7 +54,20 @@ pub fn Failure.text(f: Failure) -> str {
         .Refused { status: 401, .. } => "Authentication refused. Use /login."
         .Refused { status, .. } => "Codex refused request ($status)."
         .Network { .. } => "Connection failed. Check network."
-        .Reply { .. } => "Invalid or incomplete provider reply."
+        .Stream { kind } => match kind {
+            .Server => "Provider still unavailable after retries. Try again later."
+            .Rate => "Provider rate limit persisted after retries. Wait before retrying."
+            .Interrupted => "Provider kept interrupting the reply. Try again later."
+            .OutputLimit => "Provider reached its output limit. Ask for a smaller step."
+            .Filtered => "Provider stopped the reply due to a content filter."
+            .Failed => "Provider reported a failure without a recognized recovery code."
+            .Incomplete => "Provider ended the reply without a recognized completion reason."
+            .InvalidEvent => "Invalid provider stream event. Reply discarded."
+            .InvalidCall => "Invalid or duplicate provider tool call. Reply discarded."
+            .PartialCall => "Provider left a tool call unfinished. Reply discarded."
+            .InvalidCompletion => "Inconsistent provider completion. Reply discarded."
+        }
+        .Reply { .. } => "Invalid provider response."
         .Store { .. } => "Sign-in storage unavailable. Check permissions or other open sessions."
         .Storage { stage } => {
             let detail = match stage {
