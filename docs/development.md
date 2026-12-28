@@ -81,7 +81,7 @@ The check installs each package from a local Git clone into a separate temporary
 
 ## Execution integrity
 
-Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.25 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
+Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.25 and [OpenSSL](secure-transport.md#setup-and-supported-paths). Leave loopback port 1455 free. No account or trust-store changes.
 
 Use the Quick start compiler setting for every build, including standalone consumers. The offline certificate fixture needs a recent OpenSSL CLI with both `x509 -not_before` and `-not_after`. It checks support before creating certificates. Neither app runs this command.
 
@@ -219,6 +219,70 @@ Blood 0.0.25 supplies `diff` to magi.tools. It declares no capabilities. The res
 Run `./dev native integrity test_review`, then `./dev native --run-only integrity test_isolation` and `./dev native --run-only https test_context_review_control` on that build. Leave both full suites to CI. For release measurements run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
 
 Never put synthetic authentication in a shipping launcher environment. `serve_live` restores production endpoints regardless of the setup client. For interactive loopback tests, use a separate test-only build that explicitly runs `serve` under the fixture CA and a verified loopback-only client. Confirm loopback capture before interaction. Do not modify system trust.
+
+## Distribution checks
+
+2026-12-28. Baseline `d2044af`, retested on `e859d07` after M14 (`e1a71b9`), Blood 0.0.25 (store e480e909), magi_tokenizer 0.2.0. Both builds used the frozen release flags in [Quick start](../README.md#quick-start). One physical machine. Neither the Mac rehearsal nor the Linux container establishes a clean Mac install.
+
+| System | Terminal | Desktop | Codex | Optional Isolated |
+| --- | --- | --- | --- | --- |
+| macOS 27.0.1 (26A434), native M5 Pro, APFS | Built, signed-out PTY input and restart | Built, window input, resize and restart | OpenSSL 4.1.1, system roots ready, private HTTPS turns on both adapters | Both launcher probes passed. Both guarded adapters refused nested setup (71), no edit or Direct fallback, recovered |
+| Ubuntu 24.04.5 arm64 in Docker on Colima, kernel 6.8.0-117, overlay | Built, signed-out PTY input and restart | Built, local input, resize and restart under Xvfb with extra dependencies | Unavailable stub. No guarded turns or Stop test | No backend |
+| Intel macOS, other Linux systems, Windows | Untested | Untested | Untested | Untested |
+
+### Repeat on a Mac
+
+Apple command line tools (Clang 21, SDK 27), Blood, Homebrew and OpenSSL were already installed. No setup downloads measured. The shared OpenSSL installation occupied 25,536 allocated KiB. The two executables were 10,186,796 and 11,026,468 bytes respectively. Python 3.15.3 and the OpenSSL CLI were for verification. Fetch verified 24 dependencies without changing the lock in a warm user cache. Repeat with [an explicit SDK](secure-transport.md#setup-and-supported-paths) and run the [consumer check](#check-packages-before-sharing) in each configuration. Both paths here used the same Homebrew SDK.
+
+1. Use a clean shell without credentials. Follow Quick start in a fresh checkout. Leave `OPENSSL_PREFIX` unset for discovery. Check `git diff --exit-code HEAD -- package.lock` after fetch and build.
+2. Run each preview twice. In a 120×40 xterm-256color PTY type `K14type` after paint, check the draft with echo off, paste `東京 🩸` and edit. In the 980×720 window check the draft before and after resize and type again. Clear the draft. In `/settings` save a disposable skill directory with Ctrl-S, quit and check the setting on return. Window captures and PTY bytes don't measure physical input latency.
+3. With port 1455 reserved for this checkout, run the following separate offline checks. Use `--run-only` only on unchanged inputs. Stop on the first failure. Never start the interactive binary directly.
+
+~~~sh
+./dev ui trust --frontend both
+for group in review run stop-review queue isolated daily; do
+    ./dev ui --run-only "$group" --frontend both || break
+done
+./dev ui --run-only stream --events 4096 --frontend both
+./dev ui --run-only unicode --frontend desktop
+./dev ui --run-only --idle 5
+python3 -B scripts/check-seatbelt.py "$PWD/dist/magi-code-blood"
+python3 -B scripts/check-seatbelt.py "$PWD/dist/magi-code-blood-desktop"
+./dev native https test_recovery_private_files
+for test in recovery_legacy recovery_unsafe_locks trusted reject wrong_identity expired unavailable redirect; do
+    ./dev native --run-only https "test_$test" || break
+done
+~~~
+
+The guarded journeys cover Direct edits, Stop during work and pending review, recovery and idle wake. The [lock tests](secure-transport.md#credential-continuity-and-recovery) used disposable files on APFS (umask 022), not a historical executable. Refresh, login and logout narrowed the empty 0644 lock in place to 0600. A blocked writer left it unchanged until retry. Unsafe shapes failed without credential traffic. Keep [device tests](https://github.com/magimetal/magi-code-blood/issues/52) and [live verification](https://github.com/magimetal/magi-code-blood/issues/32) separate.
+
+### Linux local-only diagnostic
+
+Start with Git, CA certificates, Clang and the [Linux arm64 compiler archive](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Use the raw Quick start commands from `blood --version` onwards, **not** `./dev`, which selects the Apple wrapper. First run:
+
+~~~sh
+unset BLOOD_CC BLOOD_TOOLCHAIN OPENSSL_PREFIX
+export BLOOD_TOOLCHAIN_AUTO=0
+~~~
+
+In this two-CPU VM with 1.9 GiB and no swap, the kernel killed `blood check` (137). Repeat on a larger host. On the baseline, both independent builds succeeded with Ubuntu Clang 18.1.3. The terminal worked without an OpenSSL SDK. The desktop executable reported missing Wayland/XCB/xkbcommon headers, then a missing renderer after a fresh build with the development packages.
+
+For the window probe we followed [Blood UI's Linux instructions](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md). We used Clang 19, Wayland, XCB/RandR, xkbcommon, FreeType, HarfBuzz and Fontconfig development packages, Mesa Vulkan and [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1). Blood refused external package headers under `/opt/wgpu`. Installing `include/webgpu` and `lib/libwgpu_native.so` under `/usr/local` **inside the disposable container** worked. Set `BLOOD_CC` to an executable wrapper containing the following and use a fresh build slot for the desktop:
+
+~~~sh
+#!/bin/sh
+exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib "$@"
+~~~
+
+For example, save the wrapper as `wgpu-cc` in a trusted checkout. After fetching:
+
+~~~sh
+chmod +x wgpu-cc
+mkdir -p dist
+BLOOD_CC="$PWD/wgpu-cc" blood --slot installed build magi.desktop.main --release --frozen -o dist/magi-code-blood-desktop
+~~~
+
+Use an X session with a window manager. The test used Xvfb and Openbox. Verify that Backspace clears the draft before entering commands. Synthetic Ctrl-C didn't reliably clear it. Neither a virtual display nor a local draft proves support for coding turns.
 
 ## M8 platform checks
 

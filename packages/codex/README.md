@@ -29,13 +29,17 @@ Package {
 
 The grants cover Blood's first-party HTTP stack. Only Blood's HTTP manifest requires `.Process`. Codex starts no process. The native `codex_ssl_*` bindings use OpenSSL and DNS-SD. System trust uses /etc/ssl/cert.pem, not personal Keychain certificates.
 
-On Apple silicon macOS install Apple command line tools and run `brew install openssl`. Set `export BLOOD_CC="/absolute/path/to/trusted/checkout/scripts/openssl-cc"` before building the consumer. Use the executable script from the same commit. It gets the installation prefix from Homebrew at build time. Use OpenSSL 3 or 4. Without configuration, local builds use an unavailable stub and this example exits 2.
+On Apple silicon macOS install Apple's command line tools and a trusted OpenSSL SDK (tested with Homebrew OpenSSL 4.1.1). From a trusted checkout at the same commit, run this before changing to the consumer directory:
 
-Use an installed SDK for Git dependencies. Blood checks native header locations for external packages. It rejected OpenSSL headers copied under a temporary directory even though they worked for local workspace builds.
+~~~sh
+export BLOOD_CC="$PWD/scripts/openssl-cc"
+~~~
+
+The wrapper uses `brew --prefix openssl` unless you export an absolute `OPENSSL_PREFIX`. Keep the matching library installed. Use an installed SDK, not copied temporary headers. After changing SDKs use a fresh consumer checkout or a new Blood store slot. See [setup and cache precautions](../../docs/secure-transport.md#setup-and-supported-paths).
 
 ## Example
 
-Save as `main.blood` and run `blood run`. This builds a request locally. It needs no sign-in and makes no network calls.
+Save as `main.blood` and run `blood run --release`. After dependency resolution the example needs no network or credentials. Exit 2 means transport unavailable (including an unconfigured stub), 1 means request serialization failed its checks and 0 means both checks passed.
 
 ```blood
 namespace demo

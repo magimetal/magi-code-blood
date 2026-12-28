@@ -48,28 +48,39 @@ The desktop app and the blood are new. Both editions can be installed together, 
 > [!WARNING]
 > **Experimental preview. Not for production.** Work only in trusted projects. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Commands run with your privileges and can bypass file controls. JavaScript runs in a separate process, not a sandbox. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited.
 
-On Apple silicon macOS, install Apple command line tools, [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Homebrew. From repository root:
+On Apple silicon macOS, install Apple's command line tools (`xcode-select --install`) and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Keep the compiler next to its `std-store` and put its directory on PATH.
 
-```sh
-brew install openssl
+Use [Homebrew](https://brew.sh/) for OpenSSL. If you already have a trusted SDK, skip the install and export [OPENSSL_PREFIX](docs/secure-transport.md#setup-and-supported-paths) before building. Keep the matching library installed for sign-in. See [tested platforms](docs/development.md#distribution-checks).
+
+From the repository root, build either or both apps:
+
+~~~sh
+brew install openssl  # skip if installed
 export BLOOD_CC="$PWD/scripts/openssl-cc"
 unset BLOOD_TOOLCHAIN
 export BLOOD_TOOLCHAIN_AUTO=0
 blood --version  # expect 0.0.25
 blood pkg fetch
 blood check
-```
-
-Build both apps natively. Launch one with fresh private state outside the project. No guest, signing setup or daemon required.
-
-```sh
 mkdir -p dist
 blood build magi.tui.main --release --frozen -o dist/magi-code-blood
 blood build magi.desktop.main --release --frozen -o dist/magi-code-blood-desktop
-preview_home=$(mktemp -d)
-MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood
-# Or: MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood-desktop
-```
+~~~
+
+Try one signed out. This creates an empty project and a temporary home, not a sandbox.
+
+~~~sh
+bin="$PWD/dist"
+preview=$(mktemp -d) && mkdir "$preview/home" "$preview/state" "$preview/東京 project"
+try_app() (
+    cd "${preview:?}/東京 project" || exit 1
+    HOME="$preview/home" MAGI_CODE_BLOOD_HOME="$preview/state" "$bin/$1"
+)
+try_app magi-code-blood
+# Or: try_app magi-code-blood-desktop
+~~~
+
+Type a draft and clear it with Ctrl-C. Enter `/quit` and repeat the same `try_app` command to return. For regular use, run the executable from your trusted project without these overrides.
 
 In a trusted project, preview `/permissions workspace`. Check the project path and press Ctrl-W to allow project edits across restarts, Ctrl-U for this session only, or Esc to cancel. Commands still ask unless a higher rule overrides this choice. See [reset and overrides](docs/usage.md#permissions).
 

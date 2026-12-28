@@ -42,27 +42,54 @@ Alternatives:
 
 ## Setup and supported paths
 
-On Apple silicon macOS use Blood 0.0.25, Apple command line tools and a patched
-OpenSSL 3 or 4. Run `brew install openssl`. From the repository root, export
-`BLOOD_CC="$PWD/scripts/openssl-cc"` before running Blood. Blood removes CPATH
-from native compiler jobs. This compiler wrapper calls Apple Clang and supplies
-the include directory and absolute libssl.dylib path only for secure.c.
-It uses `brew --prefix openssl`, or an explicit absolute `OPENSSL_PREFIX`
-for a trusted installation outside projects. Do not use paths from project files.
-The application neither consults those variables nor runs Homebrew. No library
-is bundled. Homebrew users run `brew upgrade openssl` for security fixes;
-other installations need equivalent updates from their maintainer.
-For standalone consumers use the installed Homebrew SDK. Blood 0.0.22 rejected
-headers under a temporary prefix for an external Git dependency. This is a
-compiler restriction, not a TLS readiness failure.
+Follow [Quick start](../README.md#quick-start) on Apple silicon macOS. Both apps and
+the standalone client use the same installed SDK. The adapter accepts OpenSSL 3
+or 4 headers. We tested 4.1.1 with its matching runtime. See the
+[platform checks](development.md#distribution-checks) for coverage and gaps.
 
-- Without the compiler setting or headers the adapter compiles a local-only stub.
-  With explicit configuration the wrapper rejects an incomplete installation.
-- Missing libraries, missing symbols or a different major version disable sign-in.
-  Restore matching libraries or rebuild in a fresh checkout after changing prefixes
-  or upgrading major versions. Repeat the offline HTTPS checks.
-- If system roots cannot load, repair macOS /etc/ssl/cert.pem. Never disable
-  verification or install test CAs. History, drafts and settings remain local.
+**Build.** Set `export BLOOD_CC="$PWD/scripts/openssl-cc"` in the checkout you trust.
+Only for `secure.c` does the wrapper give Apple Clang an include directory and a
+fixed absolute library path. A nonempty `OPENSSL_PREFIX` wins. Otherwise the wrapper
+runs `brew --prefix openssl`. Use a trusted installation outside your projects.
+Use an absolute path with only ASCII letters, digits or `_./@+-`. The wrapper
+checks `include/openssl/ssl.h` and `lib/libssl.dylib` under that prefix. Correct
+the reported path or install OpenSSL before retrying. Without the wrapper a
+build can succeed with a local-only stub.
+
+Blood 0.0.25 cleared `CPATH` for the adapter. It accepted copied headers in a
+temporary SDK for a workspace build but refused them outside the package root
+for the Git consumer. Use the installed SDK. Changing just the prefix and output
+name can reuse a cached adapter: a build with a missing header still contained
+the previous library path. After changing SDKs, use a fresh checkout or an unused
+Blood store slot. For example, to retest the Homebrew SDK explicitly:
+
+~~~sh
+export BLOOD_CC="$PWD/scripts/openssl-cc"
+OPENSSL_PREFIX=$(brew --prefix openssl) && export OPENSSL_PREFIX
+blood pkg fetch
+mkdir -p dist
+blood --slot sdk-retest check
+blood --slot sdk-retest build magi.tui.main --release --frozen -o dist/magi-code-blood
+~~~
+
+Use the same slot for the desktop build. Pick a new name for another SDK.
+
+**Runtime.** The apps never run Homebrew or its CLI. The parent loads the fixed
+library on demand and checks its symbols and major version. Restore matching
+libraries at that path and restart, or rebuild after a move or major upgrade.
+Homebrew users run `brew upgrade openssl` for security fixes. Other installations
+need equivalent updates from their maintainer. No bundled library or runtime
+prefix override. Bundling would make us responsible for patches, relocation and
+license review without fixing a failed SDK lookup for source builds.
+
+**Trust.** If the roots cannot load, repair macOS `/etc/ssl/cert.pem`. Never
+disable verification or install test CAs. Drafts, settings and history remain
+local when sign-in is unavailable. The engine reports `codex.live_notice()` on
+startup in both apps. A successful readiness check isn't a provider connection.
+
+**Tests only.** The [HTTPS fixture](../scripts/check-https.py) needs the selected
+prefix's `bin/openssl x509 -help` to list both `-not_before` and `-not_after`.
+A missing flag blocks certificate generation, not app startup.
 
 | Consumer | Composition | Evidence / limit |
 |---|---|---|
