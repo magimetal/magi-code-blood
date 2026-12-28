@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import socket
 import ssl
@@ -31,6 +32,41 @@ TOKEN = json.dumps(dict(access_token=JWT, refresh_token='rotated-synthetic', exp
 MARKERS = ['synthetic-'+key for key in ('access', 'refresh', 'account', 'code', 'verifier', 'state',
                                         'callback', 'cookie', 'response')] + ['rotated-synthetic', JWT]
 ECHO = ' '.join(MARKERS)
+
+
+FAILURE = 'test failed: see diagnostic.log\n' + 'trace '*400
+VALUE = 'historic-74193'
+DIAGNOSTIC = 'expected ' + VALUE + '\n' + 'trace 🩸 '*500
+OTHER = 'irrelevant 🩸 '*1800
+RAW = '{"type":"reasoning", "id":"opaque"}'
+
+
+def diagnostic_history(path, project):
+    log = project/'diagnostic.log'
+    log.write_text(DIAGNOSTIC)
+    events = [dict(Opened=dict(id=path.stem, cwd=str(project), at_ms=1))]
+    for prompt, output in [('run test', FAILURE), ('inspect diagnostic.log', log.read_text()),
+                           ('inspect diagnostic.log again', OTHER)]:
+        code = "bash('test')" if output == FAILURE else "return read('diagnostic.log')"
+        events += ['TurnStarted', dict(Said=dict(role='User', text=prompt)),
+                   dict(Called=dict(id='repeat', name='code_mode', args=json.dumps(dict(code=code)))),
+                   dict(Returned=dict(id='repeat', output=output, ok=output != FAILURE)),
+                   dict(TurnEnded=dict(end='Done'))]
+    for _ in range(3):
+        events += ['TurnStarted', dict(Said=dict(role='User', text='keep')),
+                   dict(Said=dict(role='Assistant', text='ok')), dict(TurnEnded=dict(end='Done'))]
+    events.insert(8, dict(Kept=dict(json=RAW)))
+    path.write_text(''.join(json.dumps(e, ensure_ascii=False)+'\n' for e in events))
+    log.write_text('wrong now')
+    (project/'src').write_text('old')
+
+
+def dependent(body):
+    outputs = [i['output'] for i in json.loads(body)['input'] if i.get('type') == 'function_call_output']
+    if DIAGNOSTIC not in outputs or len(outputs) != 3:
+        return FINAL
+    edit = fixture['call']('fix', f"return edit('src','old','{VALUE}')")
+    return fixture['stream'](edit, fixture['completed']())
 
 
 def certificates(root):
@@ -168,6 +204,8 @@ class HTTPS(unittest.TestCase):
                     status, body = replies.pop(self.path.split('?')[0], (400, 'unexpected'))
                 else:
                     status, body = replies.pop(0) if replies else (400, 'unexpected')
+                if callable(body):
+                    body = body(payload)
                 if body == 'pause' or isinstance(body, tuple):
                     owner.ready.set()
                     if not owner.release.wait(8):
@@ -2324,8 +2362,11 @@ class HTTPS(unittest.TestCase):
         original = path.read_bytes()
         a = self.reopen()
         check(a, 'continue', 'History sharing')
+        self.assertIn('With result:', check(a, 'results', '['))
+        check(a, 'include', 'Event 4 included')
         check(a, 'inspect long', 'cuts 9')
         check(a, 'fork 8', 'ok')
+        self.assertNotIn('once #', check(a, 'context', '['))
         child, = set(path.parent.glob('*.jsonl')) - {path}
         before = child.read_bytes()
         self.assertNotIn(b'Checkpoint', before)
@@ -2453,6 +2494,133 @@ class HTTPS(unittest.TestCase):
         self.case.check_actor(actor, 'send', 'done')
         self.assertNotIn(b'context_omission', self.requests[-1][1])
         self.finish_actor(actor)
+
+    def test_context_reviewed_global_settings(self):
+        path = self.history(6)
+        self.serve([(200, FINAL)])
+        a, b, check = self.reopen(), self.case.actor(), self.case.check_actor
+        check(a, 'continue', 'History sharing')
+        check(a, 'preview', 'Wire:')
+        check(a, 'apply', 'Context reduced')
+        check(b, 'set policy global 1:50000', 'ok')
+        check(a, 'results', '[')
+        check(a, 'include', 'Event 4 included')
+        check(a, 'send', 'done')
+        self.assertEqual(len(self.requests), 1)
+        outputs = [i for i in json.loads(self.requests[0][1])['input'] if i.get('type') == 'function_call_output']
+        self.assertEqual([i['call_id'] for i in outputs], ['item%d' % n for n in range(6)])
+        self.assertEqual(outputs[0]['output'], 'bulk 🩸 '*1200)
+        self.assertEqual([json.loads(i['output'])['source_event'] for i in outputs[1:3]], [11, 18])
+        saved = path.read_bytes()
+        check(a, 'results', '[')
+        check(a, 'include', 'Event 4 included')
+        check(b, 'set policy global 1:60000', 'ok')
+        check(a, 'send', 'rejected')
+        check(a, 'edit', 'edited')
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_context_stale_inclusion(self):
+        path = self.history(6)
+        self.serve([(200, FINAL)])
+        actor, check = self.reopen(), self.case.check_actor
+        check(actor, 'continue', 'History sharing')
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        saved = path.read_bytes()
+        check(actor, 'results', '[')
+        rules = self.root/'AGENTS.md'
+        rules.write_text('changed before apply')
+        check(actor, 'include', 'Context changed')
+        check(actor, 'results', '[')
+        check(actor, 'include', 'Event 4 included')
+        check(actor, 'results', '[')
+        check(actor, 'next-result', '[')
+        rules.write_text('stale replacement')
+        check(actor, 'include', 'Context changed')
+        rules.write_text('changed before apply')
+        self.assertIn('• selected', check(actor, 'results', '['))
+        check(actor, 'next-result', '[')
+        check(actor, 'include', 'Event 11 included')
+        self.assertNotIn('• selected', check(actor, 'results', '['))
+        self.assertIn('• selected', check(actor, 'next-result', '['))
+        check(actor, 'include', 'Event 11 included')
+        rules.write_text('changed before send')
+        check(actor, 'send', 'rejected')
+        self.assertEqual(self.connections, 0)
+        self.assertEqual(path.read_bytes(), saved)
+        check(actor, 'edit', 'edited')
+        check(actor, 'submit', 'done')
+        self.assertEqual(self.requests[-1][1].count(b'context_omission'), 3)
+
+    def test_context_selective(self):
+        path = self.case.session('long')
+        diagnostic_history(path, self.root)
+        (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
+        self.serve([(200, dependent)] + [(200, dependent), (200, 'abort'), (200, FINAL), (200, FINAL)]*2)
+        actor, check = self.reopen(), self.case.check_actor
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'apply', 'Context reduced')
+        self.finish_actor(actor)
+        saved = path.read_bytes()
+        bodies = []
+        for view in ('reduced', 'selective', 'full'):
+            path.write_bytes(saved)
+            src = self.root/'src'
+            src.write_text('old')
+            before = len(self.requests)
+            actor = self.reopen()
+            check(actor, 'continue', 'History sharing')
+            if view == 'full':
+                check(actor, 'preview', 'Wire:')
+                check(actor, 'restore', 'Original context')
+            if view == 'selective':
+                check(actor, 'draft go', 'cost')
+                self.assertIn(VALUE, check(actor, 'results', '['))
+                self.assertIn('irrelevant', check(actor, 'next-result', '['))
+                for attempt in range(2):
+                    self.assertIn('With result:', check(actor, 'results', '['))
+                    check(actor, 'include', 'Event 10 included')
+                    if not attempt:
+                        self.assertIn('selected', check(actor, 'results', '['))
+                        check(actor, 'undo', 'Selection cleared')
+                self.assertEqual(path.read_bytes(), saved)
+            cost = check(actor, 'draft go', 'cost')
+            size, ordinary = map(int, re.search(r'(\d+) bytes; (\d+) ordinary', cost).groups())
+            self.assertEqual((len(self.requests), src.read_text()), (before, 'old'))
+            check(actor, 'submit', 'done' if view == 'reduced' else 'review edit')
+            body = self.requests[before][1]
+            bodies.append(body)
+            items = json.loads(body)['input']
+            self.assertEqual(size, len(body))
+            self.assertIn(RAW.encode(), body)
+            self.assertEqual(items[2]['output'], FAILURE)
+            adjusted = ordinary + 256 + 16*len(items) + 512
+            self.assertIn(f'~{adjusted} next', cost)
+            print(view, 'wire bytes, ordinary, adjusted:', size, ordinary, adjusted)
+            if view == 'reduced':
+                self.assertNotIn(VALUE.encode(), body)
+                self.assertEqual(body.count(b'context_omission'), 2)
+                self.assertEqual(src.read_text(), 'old')
+            else:
+                check(actor, 'allow', 'done')
+                self.assertEqual(src.read_text(), VALUE)
+                self.assertEqual(path.read_bytes().count(b'ToolOutcome'), 1)
+                self.assertEqual(path.read_bytes().count(b'Used'), 2)
+                self.assertEqual(self.requests[-2][1], self.requests[-1][1])
+                self.assertIn(VALUE.encode(), self.requests[-1][1])
+                check(actor, 'send', 'done')
+                follow = self.requests[-1][1]
+                self.assertIn(b'"call_id":"fix"', follow)
+                self.assertEqual(follow.count(b'context_omission'), 2 if view == 'selective' else 0)
+            self.finish_actor(actor)
+        reduced, selective, full = bodies
+        expected = reduced
+        for index, original, target in [(10, DIAGNOSTIC, selective), (15, OTHER, full)]:
+            ref, = [i['output'] for i in json.loads(reduced)['input'] if i.get('type') == 'function_call_output'
+                    and 'context_omission' in i['output'] and json.loads(i['output'])['source_event'] == index]
+            expected = expected.replace(json.dumps(ref).encode(), json.dumps(original, ensure_ascii=False).encode())
+            self.assertTrue(expected == target, 'unexpected bytes outside selected result')
 
     def test_context_manual(self):
         path = self.history(8)
@@ -2612,6 +2780,9 @@ class HTTPS(unittest.TestCase):
         self.case.check_actor(actor, 'continue', 'History sharing')
         check(actor, 'send', 'done')
         self.assertIn(b'context_omission', self.requests[-1][1])
+        check(actor, 'preview', 'Wire:')
+        check(actor, 'restore', 'Original too large')
+        check(actor, 'set policy session 0:2 1:100000 2:50 3:40', 'ok')
         check(actor, 'preview', 'Wire:')
         check(actor, 'restore', 'Original context')
         check(actor, 'open other', 'ok')

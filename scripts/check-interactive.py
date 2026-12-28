@@ -151,6 +151,8 @@ class Capture(http.server.BaseHTTPRequestHandler):
         require(server.replies, 'extra request')
         route, data = server.replies.pop(0)
         require(request == route, 'route/order')
+        if callable(data):
+            data = data(body)
         if data == 'stop':
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
@@ -608,6 +610,9 @@ def journey(root, server, trap, mode, case, duration=0):
     source.write_text(prefix+'old')
     # Extra inspection decision is a test override, not Supervised's default.
     rules = {} if case in ('defaults', 'trust', 'session') else dict(permissions=[dict(key='Read', value='Ask')])
+    if case == 'selective':
+        rules = dict(context=[dict(key='Mode', value=2), dict(key='Ceiling', value=7000)])
+        replies += [(REPLY, HTTPS['dependent']), (REPLY, F['FINAL']), (REPLY, F['FINAL'])]
     if case == 'isolated':
         rules['execution'] = 'Isolated'
     settings = root/'state/settings.json'
@@ -680,6 +685,13 @@ def journey(root, server, trap, mode, case, duration=0):
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
     exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
+    if case == 'selective':
+        synthetic = store.read_bytes()
+        store.unlink()
+        directory = root/'state/sessions'
+        directory.mkdir(exist_ok=True)
+        parent = directory/'zzzz-diagnostic.jsonl'
+        HTTPS['diagnostic_history'](parent, source.parent)
     if case == 'library':
         store.unlink()
         directory = root/'state/sessions'
@@ -693,6 +705,51 @@ def journey(root, server, trap, mode, case, duration=0):
         original = ''.join(json.dumps(e)+'\n' for e in events).encode()
         parent.write_bytes(original)
     with launch(root, server, trap, mode, exit_case, project) as (wait, buf, proc, slave):
+        if case == 'selective':
+            def step(data, marker):
+                wait('selective '+marker.decode(), lambda: marker in buf, data)
+            def include(outcome="included"):
+                before = len(server.seen)
+                step(b'\r', b'include-held')
+                # Plain rapid Returns also cover terminals without repeat flags.
+                down = b'\x1b[B' if mode == 'terminal' else bytes([14])
+                rules_file = source.parent/'AGENTS.md'
+                if outcome == 'stale':
+                    require(not rules_file.exists(), 'unexpected rules fixture')
+                    rules_file.write_text('updated during review')
+                keys = b'\r\r' + (b'\x03' if outcome == 'stopped' else b'') + down
+                result = ('result:'+outcome).encode()
+                wait('inclusion '+outcome,
+                     lambda: b'include-released' in buf and b'result:finished' in buf and result in buf, keys)
+                if outcome == 'stale':
+                    rules_file.unlink()
+                require(b'cursor:0 ' in buf and b'bytes:2 ' in buf and b'waiting:1 ' not in buf,
+                        'early submit changed the draft')
+                step(b'\r\r\x1b', b'pick:none bytes:2')
+                require(b'cursor:0 ' in buf and len(server.seen) == before and source.read_text() == 'old'
+                        and parent.read_bytes() == saved, 'context review submitted the draft')
+            step(b'\x02', b'library:I read')
+            step(b'\r', b'share:local')
+            step(b'go\x01\x0bc', b'result:preview')
+            step(b'\r\r\r', b'result:reduced')
+            step(b'\x1b', b'pick:none bytes:2')
+            saved = parent.read_bytes()
+            step(b'\x0b', b'result:inspect')
+            step(b'i', b'result:historic')
+            require(b'result:cost' in buf, 'missing cost')
+            step(b'\x1b[C' if mode == 'terminal' else bytes([31]), b'result:rejected')
+            step(b'\ri', b'result:historic')
+            include()
+            step(b'\x0bi', b'result:selected')
+            step(b'u', b'result:undo')
+            step(b'\x1b', b'pick:none bytes:2')
+            step(b'\x0bi', b'result:historic')
+            require(b'cursor:0 ' in buf and b'bytes:2 ' in buf, 'draft lost')
+            step(b'\x1b', b'pick:none bytes:2')
+            require(not server.seen and server.connections == 1 and source.read_text() == 'old'
+                    and saved == parent.read_bytes(), 'inspection had effects')
+            step(b'\x03', b'bytes:0 ')
+            store.write_bytes(synthetic)
         if case == 'library':
             def key(data, marker):
                 wait('library '+marker.decode(), lambda: marker in buf, data)
@@ -950,6 +1007,29 @@ def journey(root, server, trap, mode, case, duration=0):
             require(result['call_id'] == 'prior' and 'Host 1: Completed' in result['output']
                     and 'Host 2: Completion unknown' in result['output'], 'missing recovery evidence')
             wait('new turn committed', lambda: recovered.read_bytes().count(b'TurnEnded') == 2)
+        elif case == 'selective':
+            step(b'\x1b', b'pick:none bytes:0')
+            step(b'/continue \r', b'share:ask')
+            step(bytes([25]), b'share:yes')
+            step(b'go\x01\x0bi', b'result:historic')
+            for outcome in ('stale', 'stopped'):
+                include(outcome)
+                step(b'\x0bi', b'result:historic')
+            include()
+            require(len(server.seen) == 2 and source.read_text() == 'old', 'premature send')
+            step(b'\r', b'review:1 ')
+            outputs = [i['output'] for i in json.loads(server.seen[2][1])['input'] if i.get('type') == 'function_call_output']
+            require(outputs[:2] == [HTTPS['FAILURE'], HTTPS['DIAGNOSTIC']] and len(outputs) == 3
+                    and json.loads(outputs[2])['source_event'] == 15, 'wrong occurrence')
+            wait('approved edit', lambda: len(server.seen) == 4 and parent.read_bytes().count(b'TurnEnded') == 7
+                 and b'running:false counted:true' in buf,
+                 b'\x12\x19')
+            wait('healthy reduced follow-up', lambda: len(server.seen) == 5 and parent.read_bytes().count(b'TurnEnded') == 8,
+                 b'healthy\r')
+            require(source.read_text() == HTTPS['VALUE'] and parent.read_bytes().count(b'ToolOutcome') == 1,
+                    'wrong dependent edit')
+            require([b.count(b'context_omission') for _, b in server.seen[2:]] == [1, 1, 2], 'selection lifetime')
+            parent.unlink()
         elif case == 'selection':
             down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
             wait('close catalog', lambda: b'pick:none' in buf, b'\x1b')
@@ -1269,7 +1349,7 @@ GROUPS = (
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
     (BOTH, ('combined', 'combined-restart')), (BOTH, ('speed', 'speed-restart')),
     (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other')),
-    (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('switch',)),
+    (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)), (BOTH, ('switch',)),
     (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
     (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
     (BOTH, ('relaunch',)), (BOTH, ('idle-login', 'idle-fast', 'idle-abandoned')),

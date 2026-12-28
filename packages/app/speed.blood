@@ -40,7 +40,7 @@ fn Engine.sync_login(e: Engine, client: codex.Client, reset: bool, out: std.sync
 
 fn Engine.selection(e: Engine, local: Choice, speed: codex.Speed) -> Choice {
     e.gate.with_mutex { mut g =>
-        let selected = Choice { model: local.model.clone(), effort: local.effort.clone(), owner: g.catalog.owner.clone() }
+        let selected = Choice { model: local.model.clone(), effort: local.effort.clone(), owner: g.catalog.owner.clone(), login: g.generation, keep: local.keep }
         selected.revision = g.generation
         if speed != .Standard {
             selected.revision = g.catalog.revision

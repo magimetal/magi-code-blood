@@ -91,7 +91,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
         receive_changes(mut s.scene.changes, signal)
         match signal {
-            .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
+            .Account { .. } | .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
             _ => {}
         }
     }
@@ -117,7 +117,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
                 s.settings.saving = false
                 s.settings.error = error.clone()
                 if error.is_empty() {
-                    s.scene.picking = .Nothing
+                    if s.scene.picking == .Settings { s.scene.picking = .Nothing }
                     if s.settings.section == .Permissions {
                         let duration = match s.settings.scope { .Session => "this session", .Workspace => "this project", _ => "all projects" }
                         s.scene.state.receive(.Problem { text: "Permissions saved for $duration. Effective: ${mode(controls)}." })
@@ -286,18 +286,49 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         return .Stay
     }
     if s.scene.picking == .Context && s.review.is_none() {
-        if code == ui.tokens.KEY_ESCAPE { s.scene.picking = .Nothing; s.invalidate_context(); return .Stay }
-        if code == ui.tokens.KEY_UP || code == ui.tokens.KEY_DOWN { s.scene.move_pick(code == ui.tokens.KEY_DOWN); return .Stay }
-        if s.scene.compact && !s.scene.ticket.is_empty() && (code == ui.tokens.KEY_ENTER || code == 'r' || code == 'R') {
-            engine.send(.Compact { ticket: s.scene.ticket.clone(), restore: code != ui.tokens.KEY_ENTER })
-            s.scene.picking = .Nothing
+        if code == ui.tokens.KEY_ESCAPE || (code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) {
+            s.scene.escape(engine)
             s.invalidate_context()
+            return .Stay
         }
+        if code == ui.tokens.KEY_UP || code == ui.tokens.KEY_DOWN { s.scene.move_pick(code == ui.tokens.KEY_DOWN); return .Stay }
+        if repeat || !(s.scene.view_review is .Idle) { return .Stay }
+        if code == 'c' || code == 'C' {
+            s.scene.compact = true
+            s.scene.omission = .None
+            s.scene.picked = 0
+            s.invalidate_context()
+            return .Stay
+        }
+        if code == 'i' || code == 'I' || (s.scene.omission.is_some() && (code == ui.tokens.KEY_LEFT || code == ui.tokens.KEY_RIGHT)) {
+            let n = s.scene.omission ?? 0
+            s.scene.omission = .Some(if code == ui.tokens.KEY_RIGHT { n.saturating_add(1) } else if code == ui.tokens.KEY_LEFT { n.saturating_sub(1) } else { 0 })
+            s.scene.picked = 0
+            s.invalidate_context()
+            return .Stay
+        }
+        let action: ViewAction = if code == 'u' || code == 'U' { .Undo }
+            else if s.scene.ticket.is_empty() { return .Stay }
+            else if code == ui.tokens.KEY_ENTER && s.scene.omission is .Some(ordinal) { .Include { ordinal } }
+            else if !s.scene.compact { return .Stay }
+            else if code == ui.tokens.KEY_ENTER { .Reduce }
+            else if code == 'r' || code == 'R' { .Restore }
+            else { return .Stay }
+        if s.scene.state.running || s.scene.waiting > 0 || s.scene.requested != s.scene.acknowledged { return .Stay }
+        let draft = if action == .Undo { "" } else { context_draft(s.input.text()) }
+        let serial = s.scene.local_serial + 1
+        // Applying gives Esc the right to stop work. Reserve the idle worker first.
+        if !engine.admit_idle(.Compact { session: s.scene.state.id.clone(), serial, ticket: s.scene.ticket.clone(), action, draft }) { return .Stay }
+        s.scene.local_serial = serial
+        s.scene.view_review = .Applying { serial }
+        s.scene.picked = 0
+        s.invalidate_context()
         return .Stay
     }
     if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
         s.invalidate_context()
         s.scene.picking = .Context
+        s.scene.omission = .None
         s.scene.compact = false
         s.scene.picked = 0
         return .Stay
@@ -442,6 +473,138 @@ pub fn Stage.write(mut s: Stage, text: str) {
         if s.settings.section != .Skills { s.settings.type_number(text); return }
         if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.error = "" }
     } else if s.scene.picking == .Nothing && s.input.paste(text) { s.invalidate_context(); s.refresh_slash() }
+}
+
+// A refused Undo must leave the inspector dismissible, not turn Esc into Stop.
+priv fn dismiss_busy_undo(mut s: Stage, engine: Engine) {
+    s.write("unfinished draft")
+    let _ = s.press(engine, ui.tokens.KEY_LEFT, 0)
+    let caret = s.input.caret()
+    let _ = s.press(engine, 'k', ui.tokens.MOD_CTRL)
+    if s.scene.waiting > 0 || s.scene.state.running { s.update_context(engine) }
+    assert s.scene.picking == .Context
+    let _ = s.press(engine, 'u', 0)
+    let _ = s.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    assert s.scene.picking == .Nothing && s.scene.view_review is .Idle
+    assert s.input.text() == "unfinished draft" && s.input.caret() == caret
+}
+
+test "context Undo then Escape leaves the active turn alone" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("run the tests")
+    let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert engine.commands.try_recv() is .Ok(.Send { .. })
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    s.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+    assert s.scene.state.running && s.scene.waiting == 0
+    dismiss_busy_undo(mut s, engine)
+    assert !source.is_cancelled() && engine.commands.try_recv().is_err()
+    let _ = s.press(engine, ui.tokens.KEY_ESCAPE, 0)
+    assert source.is_cancelled()
+}
+
+test "context Undo then Escape leaves the queued prompt alone" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("run the tests")
+    let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+    assert s.scene.waiting == 1
+    dismiss_busy_undo(mut s, engine)
+    assert engine.commands.try_recv() is .Ok(.Send { text: "run the tests", .. })
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    assert !source.is_cancelled() && engine.commands.try_recv().is_err()
+}
+
+test "context Undo then Escape leaves sign-in alone even without a visible turn" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    engine.send(.SignIn)
+    dismiss_busy_undo(mut s, engine)
+    assert engine.commands.try_recv() is .Ok(.SignIn)
+    let .Some(source) = engine.begin(.Global) else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    s.input.clear()
+    dismiss_busy_undo(mut s, engine)
+    assert !source.is_cancelled() && engine.commands.try_recv().is_err()
+}
+
+test "context decisions discard held and rapid Enter until explicit exit" {
+    for manual in [false, true] {
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.scene.state.id = "A"
+        let draft = "hold this unfinished draft"
+        s.write(draft)
+        let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
+        let caret = s.input.caret()
+        let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+        let _ = s.press(e, if manual { 'c' } else { 'i' }, 0)
+        s.scene.ticket = "ready"
+        let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+        let .Ok(.Compact { session: "A", serial, action, draft: reviewed, .. }) = e.commands.try_recv() else { assert false; return }
+        assert reviewed == draft && (if manual { action == .Reduce } else { action is .Include { ordinal: 0 } })
+        s.hear(.Signal { signal: .Problem { text: "Event 4 included" } })
+        s.hear(.Signal { signal: .ViewResult { session: "B", serial, text: "other" } })
+        s.hear(.Signal { signal: .ViewResult { session: "A", serial: serial-1, text: "previous" } })
+        assert s.scene.view_review is .Applying { .. }
+        for finished in [false, true] {
+            if finished {
+                s.hear(.Signal { signal: .ViewResult { session: "A", serial, text: "decision" } })
+                assert s.scene.listing().rows == ["decision"]
+            }
+            for repeated in [true, false, false] { let _ = s.press(e, ui.tokens.KEY_ENTER, 0, repeated) }
+            let _ = s.scene.submit(draft, e)
+            s.choose(e)
+            s.update_context(e)
+            assert s.scene.picking == .Context && s.scene.waiting == 0 && e.commands.try_recv().is_err()
+            assert s.input.text() == draft && s.input.caret() == caret
+        }
+        let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
+        assert e.commands.try_recv().is_err()
+        let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+        assert e.commands.try_recv() is .Ok(.Send { text, .. }) && text == draft
+        assert s.input.is_empty() && s.scene.waiting == 1
+    }
+}
+
+test "context decisions retire across skipped work, failed switches and replacement sessions" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "A"
+    s.write("unfinished")
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, 'u', 0)
+    let .Ok(.Compact { serial, action: .Undo, .. }) = e.commands.try_recv() else { assert false; return }
+    e.send(.New)
+    if e.begin() is .Some(unexpected) { std.tasks.CancelSource.close(move unexpected); assert false; return }
+    s.hear(.Signal { signal: .ViewResult { session: "A", serial, text: "skipped" } })
+    let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
+    assert s.scene.picking == .Nothing && s.scene.view_review is .Idle
+    assert e.commands.try_recv() is .Ok(.New)
+    e.gate.with_mutex { mut g => g.destinations -= 1 }
+    s.scene.requested += 1
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, 'u', 0)
+    assert s.scene.view_review is .Idle && e.commands.try_recv().is_err()
+    s.hear(.Signal { signal: .Destination { serial: 1, events: [], error: "busy", storage_only: false } })
+    let _ = s.press(e, 'u', 0)
+    assert e.commands.try_recv() is .Ok(.Compact { serial: next, action: .Undo, .. }) && next != serial
+    assert e.gate.with_mutex({ mut g => g.unbegun == 1 }) && e.commands.try_recv().is_err()
+    s.hear(.Signal { signal: .ViewResult { session: "A", serial, text: "duplicate" } })
+    assert s.scene.view_review is .Applying { .. }
+    s.hear(.Signal { signal: .Switched { events: [.Opened { id: "B", cwd: "/b", at_ms: 1 }] } })
+    assert s.scene.view_review is .Idle && s.scene.picking == .Nothing && s.input.text() == "unfinished"
 }
 
 test "submitted refusal recovery stays FIFO by session across replay and switching" {

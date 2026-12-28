@@ -15,6 +15,27 @@ test "warm edits match full ordinary encoding and evict without stale counts" {
     assert ordinary(mut counts, t, base) == t.count_ordinary(base)
 }
 
+test "exact Codex evidence, revision and selection bind warm and manual requests" {
+    for model in ["gpt-5.5", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-sol"] {
+        let w = window_for(model)
+        assert automatic(w) && usable_input(w) == 233824 && w.evidence == .Both
+    }
+    for model in ["gpt-6.2-astra", "gpt-6.3-astra", DEFAULT_MODEL] {
+        let w = window_for(model)
+        assert !automatic(w) && w.evidence == .Catalog && w.capacity == (if model == DEFAULT_MODEL { 475000 } else { 258400 })
+    }
+    for model in ["gpt-5.5 ", "gpt-5.6", "GPT-6.2-sol", "gpt-6.3-astra-x"] { assert window_for(model).evidence == .Unknown }
+    let desk = Desk { id: "test", cwd: "/repo", saved: true, history: long_turns(5) }
+    let w = window_for(DEFAULT_MODEL)
+    let route = desk.choice.route_key()
+    let key = projection_key(desk, Settings {}, "rules", magi.core.Controls {}, route, w)
+    w.revision += 1
+    assert key != projection_key(desk, Settings {}, "rules", magi.core.Controls {}, route, w)
+    assert route != Choice { effort: "high" }.route_key() && route != Choice { login: 1 }.route_key()
+    let ticket = review_ticket(desk, key, "go", .Some(0))
+    assert ticket != review_ticket(desk, key, "go", .Some(1)) && ticket != review_ticket(desk, key, "gone", .Some(0))
+}
+
 test "encoding evidence and capacity evidence are independent" {
     let t = magi_tokenizer.Tokenizer.new()?
     let cache = Counts {}

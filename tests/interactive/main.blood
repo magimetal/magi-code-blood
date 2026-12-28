@@ -7,6 +7,10 @@ priv layer Events(release: std.sync.Channel<bool>): magi.app.Observer needs { st
             std.sys.Stdio.eprintln("ack-held")
             if release.recv_timeout(3_000_000_000).is_ok() { std.sys.Stdio.eprintln("ack-released") }
         }
+        if point is .Include {
+            std.sys.Stdio.eprintln("include-held")
+            if release.recv_timeout(5_000_000_000).is_ok() { std.sys.Stdio.eprintln("include-released") }
+        }
         let at = std.sys.Clock.now()
         let tag = match point {
             .Tick => "Tick"
@@ -23,6 +27,7 @@ priv layer Events(release: std.sync.Channel<bool>): magi.app.Observer needs { st
             .Approved => "Approved"
             .Poll => "Poll"
             .Watch => "Watch"
+            .Include => "Include"
         }
         std.sys.Stdio.eprintln("@m:$tag:$value:$at;")
     }
@@ -91,7 +96,18 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if footer.starts_with("gpt-5.5 high ") { row.push(" footer:high") }
     if footer.starts_with("gpt-5.5 medium ") { row.push(" footer:medium") }
     if s.scene.picking == .Context {
-        let rows = s.scene.listing().rows
+        let panel = s.scene.listing()
+        if panel.title == "APPLYING CONTEXT" { row.push(" result:applying") }
+        if panel.title == "CONTEXT RESULT" { row.push(" result:finished") }
+        for line in panel.rows {
+            if line.starts_with("Wire:") { row.push(" result:preview") }
+            if line.contains("I inspect") { row.push(" result:inspect") }
+            if line.starts_with("Recorded:") && line.contains("historic-74193") { row.push(" result:historic") }
+            if line.starts_with("With result: ~") { row.push(" result:cost") }
+            if line.starts_with("Too large.") { row.push(" result:rejected") }
+            if line.contains("• selected") { row.push(" result:selected") }
+        }
+        let rows = panel.rows
         if rows.contains("gpt-5.5 (high)") { row.push(" context:high") }
         if rows.contains("gpt-5.5 (medium)") { row.push(" context:medium") }
         if rows.contains("Last request: 302561 in, 299535 cached (99%), 76551 out") &&
@@ -104,6 +120,11 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if status.contains("Ultrafast ") { row.push(" speed:ultra") }
     if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
     if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.starts_with("Context reduced.") { row.push(" result:reduced") }
+        if text.starts_with("Event 10 included") { row.push(" result:included") }
+        if text.starts_with("Context changed.") { row.push(" result:stale") }
+        if text.starts_with("Stopped. View unchanged.") { row.push(" result:stopped") }
+        if text.starts_with("Selection cleared.") { row.push(" result:undo") }
         if text.contains("Share prior messages") { row.push(" share:ask") }
         if text.contains("History stays local") { row.push(" share:cancel") }
         if text.contains("History sharing enabled") { row.push(" share:yes") }
@@ -140,6 +161,11 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     // transitions separately from those unrelated paints.
     for marker in ["login:refreshing", "login:stranded", "login:ready"] {
         if row.contains(marker) && !last.contains(marker) { std.sys.Stdio.eprintln("transition:$marker") }
+    }
+    // Down is the input fence. The worker cannot finish before the adapter
+    // has processed all preceding key presses and painted this selection.
+    if s.scene.picked == 1 && row.contains(" result:applying") && !(last.contains(" result:applying") && last.contains(" selected:1 ")) {
+        let _ = release.try_send(true)
     }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
     if s.input.text() == "from-B" { let _ = release.try_send(true) }
@@ -252,7 +278,7 @@ priv fn pump_input(host: u64, handles: std.sync.Channel<u64>) -> bool needs { st
                 // Tab and Ctrl-comma use distinct host key events.
                 // Reserve 28 for Ctrl-D (4 exits the feeder); keep Ctrl-O for details.
                 let ctrl = b == 28 || b == 29 || (b < 27 && b != 9 && b != 13 && b != 14)
-                let key = if b == 9 { ui.engine.HOST_KEY_TAB.to_i64() } else if b == 29 { 44 } else if b == 28 { 100 } else if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
+                let key = if b == 9 { ui.engine.HOST_KEY_TAB.to_i64() } else if b == 29 { 44 } else if b == 28 { 100 } else if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if b == 31 { ui.engine.HOST_KEY_RIGHT.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
                 if magi.desktop.WakeSys.post_event(host, kind.to_u64(), if ctrl { 8 } else { 0 }, if b >= 32 { 0 } else { key }, if b >= 32 { b.to_i64() } else { 0 }) != 1 { return false }
             }
         }

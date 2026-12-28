@@ -1,0 +1,285 @@
+namespace magi.app
+
+// Pair at the attempt boundary, before missing usage fields become zero.
+// Only synthetic tests retain a body fingerprint. Reports contain aggregates.
+@derive(Eq, std.Json)
+priv struct Cohort {
+    route: str = "codex-subscription"
+    model: str
+    policy: Window
+    tokenizer: str = "magi_tokenizer/0.2.0:o200k_base"
+    source: str
+    shape: str
+    view_kind: str
+}
+
+@derive(Eq)
+priv struct WireAttempt { id: str, number: u64, body: str }
+
+priv struct Pair {
+    group: Cohort
+    measured: WireAttempt
+    sent: WireAttempt
+    observed: WireAttempt
+    completed: bool = true
+    input: Option<u64>
+    cached: Option<u64> = .None
+    cost: Cost
+    items: u64
+    selected: View
+    unsent_before: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum Exclusion { Duplicate, Mismatch, Partial, Missing, Invalid }
+
+@derive(Copy)
+priv struct Flips { false_yes: u64 = 0, false_no: u64 = 0, compared: u64 = 0 }
+priv struct Errors {
+    signed: Vec<i64> = []
+    absolute: Vec<i64> = []
+    under: u64 = 0
+    trigger: Flips = Flips {}
+    target: Flips = Flips {}
+    oversized: Flips = Flips {}
+}
+
+priv struct Report {
+    ordinary: Errors = Errors {}
+    adjusted: Errors = Errors {}
+    exclusions: Vec<Exclusion> = []
+    unobserved: u64 = 0
+}
+
+priv fn compare_rule(mut flips: Flips, estimated: bool, reported: bool) {
+    flips.compared += 1
+    if estimated && !reported { flips.false_yes += 1 }
+    if !estimated && reported { flips.false_no += 1 }
+}
+
+priv fn score(mut errors: Errors, n: u64, input: u64, w: Window) {
+    let delta = n.to_i64() - input.to_i64()
+    errors.signed.push(delta)
+    errors.absolute.push(if delta < 0 { -delta } else { delta })
+    errors.under = std.num.max(errors.under, input.saturating_sub(n))
+    let room = usable_input(w)
+    if room > 0 { compare_rule(mut errors.oversized, n > room, input > room) }
+    if automatic(w) {
+        let trigger = room * w.trigger / 100
+        let target = room * w.target / 100
+        compare_rule(mut errors.trigger, n >= trigger, input >= trigger)
+        compare_rule(mut errors.target, n <= target, input <= target)
+    }
+}
+
+priv fn median(values: Vec<i64>) -> Option<f64> {
+    if values.is_empty() { return .None }
+    let sorted = values.clone()
+    sorted.sort()
+    .Some((sorted[(sorted.len()-1)/2].to_f64() + sorted[sorted.len()/2].to_f64()) / 2.0)
+}
+
+// Exclude *all* ambiguous completions. An abandoned attempt cannot poison
+// the later, uniquely completed retry. IDs name requests, not entire turns.
+priv fn evaluate(rows: [Pair], group: Cohort) -> Report {
+    let seen: Set<str> = Set.new()
+    let duplicates: Set<str> = Set.new()
+    for row in rows {
+        if row.completed && row.sent == row.observed && !seen.insert(row.sent.id.clone()) {
+            let _ = duplicates.insert(row.sent.id.clone())
+        }
+    }
+    let report = Report {}
+    for row in rows {
+        if row.group != group { continue }
+        if !row.completed { report.exclusions.push(.Partial); continue }
+        if row.measured != row.sent || row.sent != row.observed { report.exclusions.push(.Mismatch); continue }
+        if duplicates.contains(row.sent.id) { report.exclusions.push(.Duplicate); continue }
+        let .Some(input) = row.input else { report.exclusions.push(.Missing); continue }
+        if row.cost.quality == .Unavailable || input > std.i64.MAX.to_u64() || row.cost.next > std.i64.MAX.to_u64() ||
+            row.cost.ordinary > row.cost.next || (row.cached ?? 0) > input {
+            report.exclusions.push(.Invalid)
+            continue
+        }
+        if row.unsent_before { report.unobserved += 1 }
+        score(mut report.ordinary, row.cost.ordinary, input, group.policy)
+        score(mut report.adjusted, row.cost.next, input, group.policy)
+    }
+    report
+}
+
+priv fn results(errors: Errors) -> str {
+    let .Some(signed) = median(errors.signed) else { return "unscored" }
+    let absolute = median(errors.absolute) ?? 0.0
+    let text = "n=${errors.signed.len()} median=$signed median-absolute=$absolute worst-under=${errors.under}"
+    for rule in [errors.trigger, errors.target, errors.oversized] {
+        text.push(" ${rule.false_yes}/${rule.false_no}/${rule.compared}")
+    }
+    text
+}
+
+test "calibration excludes ambiguous, mismatched, partial and missing input, counts cache once" {
+    let group = Cohort { model: DEFAULT_MODEL, policy: window_for(DEFAULT_MODEL), source: "synthetic", shape: "high cache", view_kind: "full" }
+    let attempt = WireAttempt { id: "case", number: 2, body: "hand example" }
+    let pair = Pair { group: group.clone(), measured: attempt.clone(), sent: attempt.clone(), observed: attempt.clone(), input: .Some(10000), cached: .Some(9900),
+        cost: Cost { bytes: 30000, ordinary: 9600, next: 10112, quality: .UnknownEncoding }, items: 16, selected: View {}, unsent_before: false }
+    let rows: Vec<Pair> = [pair.clone()]
+    let abandoned = pair.clone()
+    abandoned.completed = false
+    abandoned.sent.number = 1
+    abandoned.observed.number = 1
+    rows.push(abandoned)
+    let bad = pair.clone()
+    bad.observed.number = 1
+    rows.push(bad.clone())
+    bad.observed.number = 2
+    bad.observed.body = "different bytes"
+    rows.push(bad)
+    let missing = pair.clone()
+    missing.sent.id = "missing"
+    missing.measured = missing.sent.clone()
+    missing.observed = missing.sent.clone()
+    missing.input = .None
+    rows.push(missing)
+    let duplicate = pair.clone()
+    duplicate.sent.id = "twice"
+    duplicate.measured = duplicate.sent.clone()
+    duplicate.observed = duplicate.sent.clone()
+    rows.push(duplicate.clone())
+    rows.push(duplicate)
+    let r = evaluate(rows, group)
+    assert r.exclusions == [.Partial, .Mismatch, .Mismatch, .Missing, .Duplicate, .Duplicate]
+    assert r.ordinary.signed == [-400] && r.adjusted.signed == [112]
+    assert r.ordinary.under == 400 && r.adjusted.under == 0
+    assert median(r.ordinary.absolute) == .Some(400.0) && median([-3, 0, -1, 2]) == .Some(-0.5)
+    assert r.adjusted.trigger.compared == 0 && r.adjusted.oversized.compared == 0
+    provide { std.sys.Host } { print_report(group, r) }
+}
+
+priv fn print_report(group: Cohort, r: Report) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${std.json.encode(group)} room=${usable_input(group.policy)} excluded=${r.exclusions.len()} unsent-before=${r.unobserved}")
+    for reason in r.exclusions { std.sys.Stdio.eprintln("excluded: $reason") }
+    std.sys.Stdio.eprintln("ordinary ${results(r.ordinary)}")
+    std.sys.Stdio.eprintln("adjusted ${results(r.adjusted)}")
+}
+
+priv struct Measurement { winner: Plan, attempt: WireAttempt }
+
+priv fn wire_attempt(id: str, number: u64, request: codex.Request) -> WireAttempt {
+    WireAttempt { id: id.clone(), number, body: fingerprint(request.body()) }
+}
+
+// Bind the final recount to the planner inputs before seeing the sent body.
+priv fn measure_plan(c: Counter, choice: Choice, events: [magi.core.Event], draft: str, manual: bool, w: Window, id: str, number: u64) -> Measurement {
+    let winner = plan(c, choice, "rules", "test", events, draft, manual, w)
+    let projected = projection(choice, "rules", "test", events, draft, winner.selected)
+    let attempt = wire_attempt(id, number, projected)
+    if (winner.reason != .Original && winner.reason != .Results) || estimate(c, move projected, draft, w) != winner.cost {
+        winner.cost.quality = .Unavailable
+    }
+    Measurement { winner, attempt }
+}
+
+priv fn paired(id: str, number: u64, shape: str, request: codex.Request, w: Window, sample: Measurement, accepted: WireAttempt, input: Option<u64>, cached: Option<u64>) -> Pair {
+    let winner = sample.winner
+    let kind = if winner.selected.keep.is_some() { "selective" } else if winner.selected.cut > 0 { "reduced" } else { "full" }
+    let group = Cohort { model: request.model.clone(), policy: w.clone(), source: "synthetic", shape: shape.clone(), view_kind: kind }
+    Pair { group, measured: sample.attempt.clone(), sent: wire_attempt(id, number, request), observed: accepted.clone(),
+        cost: winner.cost.clone(), input, cached, selected: winner.selected, items: request.items.len(), unsent_before: winner.reason == .Results }
+}
+
+test "calibration rejects different equal length bodies and wrong attempts before scoring either estimator" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    let reference = magi_tokenizer.Tokenizer.new()?
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { c.run() }
+            let sample = measure_plan(c, choice, [], "edit", false, w, "coding", 2)
+            c.close()
+            std.tasks.Task.join_ok(move task)
+            for (text, number) in [("a1b2", 2u64), ("edit", 1u64), ("edit", 2u64)] {
+                let sent = projection(choice, "rules", "test", [], text, sample.winner.selected)
+                let accepted = wire_attempt("coding", number, sent)
+                let pair = paired("coding", number, "coding", sent, w, sample, accepted, .Some(10000), .Some(9900))
+                assert sample.winner.cost.bytes == sent.body().len()
+                assert (sample.winner.cost.ordinary == reference.count_ordinary(sent.body())) == (text == "edit")
+                let report = evaluate([pair.clone()], pair.group)
+                if text == "edit" && number == 2 {
+                    assert report.exclusions.is_empty() && report.ordinary.signed.len() == 1 && report.adjusted.signed.len() == 1
+                } else {
+                    assert report.exclusions == [.Mismatch] && report.ordinary.signed.is_empty() && report.adjusted.signed.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "calibration matches the winning serialized request, not the unsent alternative" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let history = long_turns(6)
+    history[4] = .Returned { id: "call0", output: "historical 🩸".repeat(800), ok: true }
+    history.push(.Kept { json: "{  }" })
+    let choice = Choice { model: "gpt-5.5" }
+    let w = window_for(choice.model)
+    let rows: Vec<Pair> = []
+    let reference = magi_tokenizer.Tokenizer.new()?
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { c.run() }
+            for shape in ["coding", "unicode-raw", "compact", "selective-edit"] {
+                let events = if shape == "coding" { history[..0] } else { history.view_of() }
+                let sample = measure_plan(c, choice, events, "edit", shape == "compact", w, shape, 2)
+                let winner = sample.winner
+                let sent = projection(choice, "rules", "test", events, "edit", winner.selected)
+                let accepted = WireAttempt { id: shape.clone(), number: 2, body: fingerprint(sent.body()) }
+                let pair = paired(shape, 2, shape, sent, w, sample, accepted, .Some(10000), .Some(9900))
+                assert pair.cost.ordinary == reference.count_ordinary(sent.body())
+                assert pair.cost.next == pair.cost.ordinary + 256 + 16 * pair.items + 512 * pair.cost.opaque
+                if shape == "compact" {
+                    assert pair.unsent_before && winner.cost.next < winner.before.next
+                    let point = saved_view(history, "test", choice.model, winner.selected.cut, w)
+                    history.push(.Checkpoint { point })
+                    choice.keep = .Some(4)
+                }
+                if shape == "selective-edit" {
+                    assert pair.selected.keep == .Some(4) && sent.body().contains("historical 🩸") && sent.body().contains("context_omission")
+                }
+                rows.push(pair)
+            }
+            c.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    for row in rows {
+        let r = evaluate(rows, row.group)
+        assert r.adjusted.signed == [row.cost.next.to_i64() - 10000] && r.exclusions.is_empty()
+        assert (r.unobserved == 1) == row.unsent_before
+        provide { std.sys.Host } { print_report(row.group, r) }
+    }
+}
+
+test "calibration flips at inclusive trigger and target, strict fit in both directions" {
+    let w = window_for("gpt-5.5")
+    let e = Errors {}
+    for n in [210441u64, 175368u64, 233824u64] {
+        for estimate in n-1..=n+1 {
+            score(mut e, estimate, n, w)
+            score(mut e, n, estimate, w)
+        }
+    }
+    for rule in [e.trigger, e.target, e.oversized] {
+        assert rule.compared == 18 && rule.false_yes == 1 && rule.false_no == 1
+    }
+    w.mode = .Off
+    score(mut e, 233824, 233825, w)
+    assert e.trigger.compared == 18 && e.oversized.false_no == 2
+    let local = window_for(DEFAULT_MODEL)
+    local.mode = .Local
+    local.ceiling = 100
+    score(mut e, 89, 90, local)
+    assert e.trigger.false_no == 2 && e.trigger.compared == 19
+}

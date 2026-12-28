@@ -1,7 +1,7 @@
 namespace magi.app
 
 @derive(Copy, Eq)
-priv struct View { cut: u64 = 0, minimum: u64 = 2048 }
+priv struct View { cut: u64 = 0, minimum: u64 = 2048, keep: Option<u64> = .None }
 
 /// Prefix ends after a closed turn; keep the configured recent turns and
 /// everything newer. Refuse cuts across incomplete or misordered groups.
@@ -39,6 +39,32 @@ priv fn reducible(history: [magi.core.Event], index: u64) -> bool {
         i += 1
     }
     false
+}
+
+// Both the inspector and projection feed this cursor the same typed events.
+@derive(Copy)
+priv struct Omissions { reducing: bool = false }
+
+priv fn omission_at(mut cursor: Omissions, history: [magi.core.Event], i: u64, selected: View) -> bool {
+    match history[i] {
+        .TurnStarted => cursor.reducing = i < selected.cut && reducible(history, i)
+        .TurnEnded { .. } => cursor.reducing = false
+        .Returned { ok: true, output, .. } => return cursor.reducing && output.len() > selected.minimum
+        _ => {}
+    }
+    false
+}
+
+priv fn occurrence(history: [magi.core.Event], selected: View, ordinal: u64) -> Option<u64> {
+    let cursor = Omissions {}
+    let n: u64 = 0
+    for i in 0..selected.cut {
+        if omission_at(mut cursor, history, i, selected) {
+            if n == ordinal { return .Some(i) }
+            n += 1
+        }
+    }
+    .None
 }
 
 priv fn omitted(index: u64, text: str) -> str {
@@ -119,21 +145,30 @@ priv fn mandatory_plan(counter: Counter, choice: Choice, rules: str, session: st
 // Only previews can yield at phase boundaries. Never abandon a paired receive.
 priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, history: [magi.core.Event], draft: str, manual: bool, w: Window, fast: bool, proceed: |u64| -> bool) -> Plan {
     let current = retained(history, session, choice.model, w)
+    current.keep = choice.keep
     let request = projection(choice, rules, session, history, draft, current)
     let before = estimate(counter, move request, draft, w)
     let answer = Plan { selected: current, before: before.clone(), cost: before.clone(), reason: .Original }
     if !proceed(current.cut) { answer.reason = .Superseded; return answer }
     if !coherent(history) { answer.reason = .Invalid; return answer }
+    if current.keep is .Some(index) {
+        let cursor = Omissions {}
+        if index >= current.cut { answer.reason = .Invalid; return answer }
+        for i in 0..=index {
+            let eligible_result = omission_at(mut cursor, history, i, current)
+            if i == index && !eligible_result { answer.reason = .Invalid; return answer }
+        }
+    }
     if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
     let room = usable_input(w)
-    if !manual && (!automatic(w) || before.next < room * w.trigger / 100) {
+    if w.preserve || (!manual && (!automatic(w) || before.next < room * w.trigger / 100)) {
         if !fits(w, before.next) { answer.reason = .Oversized }
         return answer
     }
-    if w.preserve { return answer }
+
     let cut = protected_cut(history, w.recent)
     if cut > current.cut {
-        let selected = View { cut, minimum: w.minimum }
+        let selected = View { cut, minimum: w.minimum, keep: current.keep }
         let smaller = projection(choice, rules, session, history, draft, selected)
         let cost = estimate(counter, move smaller, draft, w, fast && !manual)
         if !proceed(cut) { answer.reason = .Superseded; return answer }
@@ -150,7 +185,7 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
                     let mid = low + (high - low) / 2
                     while mid > low && !(history[mid-1] is .TurnEnded { .. }) { mid -= 1 }
                     if mid <= low { break }
-                    let option = View { cut: mid, minimum: w.minimum }
+                    let option = View { cut: mid, minimum: w.minimum, keep: current.keep }
                     let body = projection(choice, rules, session, history, draft, option)
                     let sample = estimate(counter, move body, draft, w, fast)
                     if !proceed(mid) { answer.reason = .Superseded; return answer }
@@ -173,6 +208,6 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
         }
         answer.cost = full
     }
-    if !manual && !fits(w, answer.cost.next) { answer.reason = .Oversized }
+    if !fits(w, answer.cost.next) { answer.reason = .Oversized }
     answer
 }
