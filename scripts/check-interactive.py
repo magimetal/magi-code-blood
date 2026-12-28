@@ -333,6 +333,19 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
             if mode == 'window':
                 require(proc.wait(5) == 0, 'window exit')
                 return
+            if exit_case == 'pressure-exit':
+                # Ctrl-C is Stop while busy. Exercise terminal loss, not Stop.
+                start = time.monotonic()
+                if terminal:
+                    sources.remove(master)
+                    os.close(master)
+                    master = None
+                wait('shutdown', exited, b'' if terminal else b'\x04', timeout=3)
+                check_attempts()
+                print(mode, 'pressure exit', proc.returncode, round((time.monotonic()-start)*1000, 3), flush=True)
+                require(proc.returncode == (1 if terminal else 0), 'unexpected close status')
+                require(re.search(rb'closing\npump-released\n.*@m:Joined:', buf, re.S), 'missed close or watchdog')
+                return
             if mode == 'desktop' and exit_case:
                 if exit_case == 'eof':
                     proc.stdin.close()
@@ -369,7 +382,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                 proc.stdout.close()
     finally:
         os.close(slave)
-        os.close(master)
+        if master is not None:
+            os.close(master)
 
 
 MODELS = ('GET', '/models?client_version=0.177.3')
@@ -929,6 +943,15 @@ def journey(root, server, trap, mode, case, duration=0):
         replies += [(MODELS, json.dumps(dict(models=[offer('gpt-6.3-astra', ['fast'])]))), (REPLY, F['FINAL'])]
     if case == 'redirect':
         replies[1] = (MODELS, 'redirect')
+    if case == 'pressure-exit':
+        (root/'trace').touch()
+        (root/'slow').touch()
+        # Entire response available. The blocked edge, not a silent peer,
+        # prevents the speculative call reaching acceptance.
+        data = F['stream'](dict(type='response.reasoning_summary_text.delta', delta='thinking'),
+                           *([dict(type='response.output_text.delta', delta='streaming')]*128),
+                           F['call']('late', "return edit('src','old','new')"), F['completed']())
+        replies.append((REPLY, data))
     if case == 'pressure':
         (root/'trace').touch()
         (root/'slow').touch()
@@ -1028,7 +1051,7 @@ def journey(root, server, trap, mode, case, duration=0):
                                      expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
     if case == 'stream':
         return stream_trial(root, server, trap, mode, *server.shape)
-    exit_case = case if case in ('quit','pending','invalid','eof','partial') else ''
+    exit_case = case if case in ('pressure-exit','quit','pending','invalid','eof','partial') else ''
     if case == 'selective':
         synthetic = store.read_bytes()
         store.unlink()
@@ -1295,6 +1318,10 @@ def journey(root, server, trap, mode, case, duration=0):
                 wait('suffix '+str(i), lambda: f'bytes:{len(draft)} '.encode() in buf, value[i:]+b'b')
             wait('submit split text', lambda: len(server.seen) == 3, b'\r')
             require(server.seen[-1][1].count(draft) == 1, 'split UTF-8 ownership')
+        elif case == 'pressure-exit':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('pump paused', lambda: b'pump-held' in buf and b'pressure-ready' in buf, b'busy\r')
+            require(not footprint(proc.pid)[2] and b'pump-released' not in buf, 'premature dispatch')
         elif case == 'pressure':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('pump paused', lambda: b'pump-held' in buf and b'pressure-ready' in buf, b'busy\r')
@@ -1685,9 +1712,41 @@ def journey(root, server, trap, mode, case, duration=0):
                 return sum('TurnEnded' in json.loads(line) for line in journal.read_text().splitlines()) == wanted
             wait('healthy journal', healthy)
             require(server.seen[-1][1].count(b'healthy') == 1, 'wrong next request')
-        time.sleep(.2)
+        if case != 'pressure-exit':
+            time.sleep(.2)
+    if case == 'pressure-exit':
+        (root/'trace').unlink()
+        (root/'slow').unlink()
+        journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+        events = list(map(json.loads, journal.read_bytes().splitlines()))
+        require(events[-1] == dict(TurnEnded=dict(end='Cancelled')) and
+                [e['Said']['text'] for e in events if 'Said' in e] == ['busy'] and
+                not any(k in e for e in events for k in ('Used', 'Called', 'ToolStep')) and
+                source.read_text() == 'old', 'shutdown journal or late effect')
     require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    if case == 'pressure-exit':
+        saved = journal.read_bytes()
+        server.connections = 0
+        server.seen.clear()
+        server.replies = [(REPLY, F['FINAL'])]
+        with launch(root, server, trap, mode) as (wait, buf, proc, _):
+            wait('history', lambda: b'library:I read' in buf, b'\x02')
+            index = sorted(journal.parent.glob('*.jsonl'), reverse=True).index(journal)
+            for i in range(index):
+                wait('select cancelled', lambda: f'selected:{i+1} '.encode() in buf,
+                     b'\x1b[B' if mode == 'terminal' else bytes([14]))
+            wait('cancelled session', lambda: b'share:local' in buf, b'\r')
+            wait('confirm', lambda: b'share:ask' in buf, b'\x10')
+            wait('authorize', lambda: b'share:yes' in buf, b'\x19')
+            wait('healthy', lambda: server.seen and b'running:false counted:true' in buf and
+                 journal.read_bytes().count(b'TurnEnded') == 2, b'healthy\r')
+            require(not footprint(proc.pid)[2] and b'review:0 ' in buf, 'stale authority')
+        require(server.connections == 2 and not server.failed and len(server.seen) == 1 and
+                b'healthy' in server.seen[0][1] and b'streaming' not in server.seen[0][1] and
+                journal.read_bytes().startswith(saved) and source.read_text() == 'old' and
+                json.loads(journal.read_bytes().splitlines()[-1]) == dict(TurnEnded=dict(end='Done')),
+                'unhealthy relaunch')
     if case == 'recovery':
         recovered.unlink()
     if case in ('defaults', 'trust', 'restart', 'other', 'session', 'expired'):
@@ -1729,7 +1788,7 @@ GROUPS = (
     (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other')),
     (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)), (BOTH, ('switch',)),
     (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
-    (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('daily',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
+    (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('pressure-exit',)), (BOTH, ('daily',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
     (BOTH, ('relaunch',)), (BOTH, ('idle-login', 'idle-fast', 'idle-abandoned')),
 )
 

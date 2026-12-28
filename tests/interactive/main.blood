@@ -79,6 +79,7 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             std.sys.Stdio.eprintln("include-held")
             if release.recv_timeout(5_000_000_000).is_ok() { std.sys.Stdio.eprintln("include-released") }
         }
+        if point is .Closing && slow { std.sys.Stdio.eprintln("closing") }
         let at = std.sys.Clock.now()
         let tag = match point {
             .Decode | .Sent | .Forward | .Posted | .Receive => {
@@ -94,6 +95,12 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             }
             .Layout | .Laid | .Plan | .Planned | .Admit if !trace => return
             .Wake if trace => return
+            .Closing => {
+                if slow { let _ = release.try_send(true) }
+                return
+            }
+            .Joined if !slow => return
+            .Joined => "Joined"
             .Layout => "Layout"
             .Laid => "Laid"
             .Plan => "Plan"
