@@ -54,6 +54,17 @@ class Feedback(unittest.TestCase):
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
 
+    def test_panel_presentation(self):
+        ready = ui['panel_ready']
+        state = b'pick:context bytes:13 cursor:13 estimate:880\n'
+        watch = b'@m:Watch:0:123;\n'
+        self.assertTrue(ready('desktop', state+watch))
+        self.assertFalse(ready('terminal', state+watch))
+        frame = b'75% cached Sess'
+        self.assertFalse(ready('terminal', state+frame))
+        self.assertFalse(ready('terminal', state+watch+frame[:-1]))
+        self.assertTrue(ready('terminal', state+watch+frame))
+
     def test_stream_accounting(self):
         check = ui['stream_stats']
         sample = (b'@m:Admit:0:1;\n@m:Plan:0:2;\n@m:Planned:0:3;\n'

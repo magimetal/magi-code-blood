@@ -425,6 +425,14 @@ def resources(pid):
     return int(minutes)*60+float(seconds), int(rss)
 
 
+def panel_ready(mode, buf):
+    # The turn marker is written inside draw, before the PTY diff. At 120x40
+    # the counted panel's last changed cells are in the usage footer.
+    return (re.search(rb'pick:context bytes:13 [^\n]*cursor:13 estimate:[1-9][^\n]*\n', buf)
+            and any(tag == b'Watch' for tag, _, _ in PULSE.findall(buf))
+            and (mode == 'desktop' or b'75% cached Sess' in buf))
+
+
 def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     wait('close picker', lambda: True, b'\x1b')
     time.sleep(.2)
@@ -458,8 +466,7 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     after, end_rss = resources(proc.pid)
     print(json.dumps(dict(mode=mode, scenario='watched', seconds=duration, warmup=9,
         cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss], emitted_bytes=len(buf))), flush=True)
-    wait('inspect retained draft', lambda: re.search(rb'pick:context bytes:13 [^\n]*cursor:13 estimate:[1-9]', buf)
-         and b'@m:Watch:' in buf, b'\x0b')
+    wait('inspect retained draft', lambda: panel_ready(mode, buf), b'\x0b')
     cpu, rss = resources(proc.pid)
     pause(mode, wait, buf, 'panel', 3, 'Watch')
     after, end_rss = resources(proc.pid)
