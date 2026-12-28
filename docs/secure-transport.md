@@ -219,10 +219,23 @@ power-loss test or guarantee against filesystem rollback. Sign-out is a locked
 unlink followed by a directory sync, not a guarantee of durable erasure.
 The writer removes its own unpublished file on a handled failure. A name alone
 doesn't prove ownership after a crash. Leftover siblings are inert and can
-contain secrets. Keep the directory private. The lock must be a regular,
-owner-only file. If upgrading from a permissive lock, stop all clients and
-check its ownership and permissions before correcting its mode. Don't delete
-a live lock.
+contain secrets. Keep the directory private.
+
+New locks start at 0600. The previous release could leave an empty 0644
+lock under umask 022. The first writer opens it without following symlinks,
+checks for a regular empty file with exactly one link and rechecks after
+acquiring the exclusive lock. If still 0644, the writer narrows it to 0600
+and verifies the result on the same descriptor. It never replaces the lock.
+Blood's Stat has no owner UID. This assumes a trusted local store and relies
+on the OS to enforce descriptor permission changes. For an unsupported mode,
+linked or nonempty file, or failed migration, stop all clients and check
+ownership and permissions. Don't delete a live lock.
+
+Logout captures the login the app displayed before cancelling work. Under the
+writer lock, removal requires the same account and login stamp, including for
+an abandoned Pending record. A normal renewal still matches. A fresh explicit
+login does not. Legacy records with empty stamps cannot distinguish two
+unstamped logins to the same account.
 
 | Last confirmed step | What to do |
 | --- | --- |

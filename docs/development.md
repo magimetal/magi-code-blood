@@ -78,7 +78,7 @@ blood build interactive.main --release -o dist/interactive --frozen
 python3 -B scripts/check-interactive.py
 ```
 
-The HTTPS fixture checks pre-submit TLS failure, interrupted publication, a second writer, delayed approval, queue order and a stale history choice. The plain fixture checks the combined send boundary. Both adapters exercise renewal, replacement, explicit continuation, Standard fallback and draft-preserving cancel. These are process and visibility tests, not live-account or power-loss tests.
+The HTTPS fixture checks pre-submit TLS failure, interrupted publication, a second writer, delayed approval, queue order and a stale history choice. Add `-k deadline` for the one-second turn and approval checks against a held writer. Use `-k recovery_legacy -k unsafe_locks` for descriptor migration and `-k delayed_logout -k account_idle` for replacement and idle status. The guarded adapters also observe a writer without submitting any commands. The plain fixture checks the combined send boundary. Both adapters exercise renewal, replacement, explicit continuation, Standard fallback and draft-preserving cancel. These are process and visibility tests, not live-account or power-loss tests.
 
 ## Execution controls verification
 

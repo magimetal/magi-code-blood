@@ -7,11 +7,11 @@
 
 Enter `/login` and submit it. magi-code opens the ChatGPT sign-in page in your browser and also shows its address. The browser returns to port 1455 on your computer, so that port must be free. Press Esc to cancel.
 
-`/logout` deletes the saved sign-in. Stop any active sign-in or refresh before retrying a busy sign-out. Keep the browser address and clipboard private. Do not paste a callback into a prompt.
+`/logout` removes the sign-in you saw when you requested it. A newer login stays in place, even for the same account. If the store is busy, wait for the other operation to finish and check the sign-in before retrying. Keep the browser address and clipboard private. Do not paste a callback into a prompt.
 
 If the account changed, check the active account and conversation before sending again. A new request can send prior conversation history to that account. Use `/new` to start without it. Signing in does not resend a failed prompt or clear a draft.
 
-If refresh was not confirmed, let any active refresh finish. Otherwise use `/login`. An interrupted refresh can require sign-in even if you pressed Stop or no data reached the server. If storage failed, check directory permissions and free space first. Do not restore an old token file. `/logout` also clears pending recovery state.
+If another window is renewing your login, the app shows “Refreshing sign-in” and clears it automatically. If it shows “Refresh incomplete”, use `/login`. An interrupted refresh can require sign-in even if you pressed Stop or no data reached the server. If storage failed, check directory permissions and free space first. Do not restore an old token file. `/logout` can also clear a matching interrupted refresh. An older empty lock file is upgraded automatically. If the app reports a private lock error, see [lock recovery](secure-transport.md#credential-continuity-and-recovery).
 
 If secure transport is unavailable, history and local settings still work. Check the [OpenSSL installation and system roots](secure-transport.md). For certificate failures, check the clock and network. Do not disable verification. No proxy support.
 
