@@ -156,11 +156,16 @@ class Capture(http.server.BaseHTTPRequestHandler):
         if isinstance(data, Burst):
             data.send(self)
             return
-        if data == 'stop':
+        if data in ('stop', 'pressure'):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
-            self.wfile.write(F['stream'](dict(type='response.output_text.delta', delta='streaming')).encode())
+            delta = dict(type='response.output_text.delta', delta='streaming')
+            if data == 'pressure':
+                thought = dict(type='response.reasoning_summary_text.delta', delta='thinking')
+                self.wfile.write(F['stream'](thought, *([delta]*128)).encode())
+            else:
+                self.wfile.write(F['stream'](delta).encode())
             server.streaming.set()
             if self.connection.recv(1) == b'':
                 server.stopped.set()
@@ -284,6 +289,18 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                 require(attempts == server.connections-1,
                         f'connection observer: {attempts} vs {server.connections-1}')
 
+            def exited():
+                # As in measure-controls: reap only this guarded process. Keep
+                # the existing read loop draining both pipes until it exits.
+                if not capture or proc.returncode is not None:
+                    return proc.poll() is not None
+                pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                if not pid:
+                    return False
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                server.peak_bytes = usage.ru_maxrss
+                return True
+
             def wait(phase, test, send=b'', timeout=8):
                 buf.clear()
                 if send:
@@ -291,7 +308,7 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                 end = time.monotonic()+timeout
                 while time.monotonic() < end:
                     require(not server.failed, f'server failure: {phase}, requests={len(server.seen)}')
-                    if proc.poll() is not None:
+                    if exited():
                         break
                     if test():
                         return
@@ -331,7 +348,7 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None)
                 check_attempts()
                 return
             start = time.monotonic()
-            wait('shutdown', lambda: proc.poll() is not None, b'\x03\x03' if terminal else b'\x04')
+            wait('shutdown', exited, b'\x03\x03' if terminal else b'\x04')
             require(proc.wait(2) == 0, 'exit status')
             check_attempts()
             print(json.dumps(dict(mode=mode, scenario='shutdown',
@@ -413,7 +430,10 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     time.sleep(.2)
     until = time.monotonic()+9
     wait('quiet settle', lambda: time.monotonic() >= until, timeout=12)
+    cpu, rss = resources(proc.pid)
     pause(mode, wait, buf, 'quiet', 2.2)
+    after, end_rss = resources(proc.pid)
+    print(json.dumps(dict(mode=mode, scenario='empty cost', cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss])))
     def closed():
         paths = set((root/'state/sessions').glob('*.jsonl')) - previous
         return len(paths) == 1 and b'TurnEnded' in next(iter(paths)).read_bytes()
@@ -438,6 +458,13 @@ def rest(mode, wait, proc, buf, slave, duration, server, root, previous):
     after, end_rss = resources(proc.pid)
     print(json.dumps(dict(mode=mode, scenario='watched', seconds=duration, warmup=9,
         cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss], emitted_bytes=len(buf))), flush=True)
+    wait('inspect retained draft', lambda: re.search(rb'pick:context bytes:13 [^\n]*cursor:13 estimate:[1-9]', buf)
+         and b'@m:Watch:' in buf, b'\x0b')
+    cpu, rss = resources(proc.pid)
+    pause(mode, wait, buf, 'panel', 3, 'Watch')
+    after, end_rss = resources(proc.pid)
+    print(json.dumps(dict(mode=mode, scenario='panel cost', cpu_s=round(after-cpu, 3), rss_KiB=[rss, end_rss])))
+    wait('dismiss inspector', lambda: b'pick:none bytes:13' in buf and b'cursor:13 ' in buf, b'\x1b')
     settings = root/'state/settings.json'
     original = settings.read_bytes()
     settings.write_bytes(b'{')
@@ -625,7 +652,7 @@ class Burst:
         write(self.tail)
 
 
-def stream_stats(observer, count, size, slow):
+def stream_stats(observer, count, size, slow, attempts=1):
     stats = {}
     points = [(tag, int(n), int(at)) for tag,n,at in PULSE.findall(observer)]
     for name, begin, end in [('layout', b'Layout', b'Laid'), ('plan', b'Plan', b'Planned')]:
@@ -640,10 +667,10 @@ def stream_stats(observer, count, size, slow):
         stats[name] = [len(elapsed), round(sum(elapsed), 3), round(max(elapsed), 3)]
     stats['live'] = sum(n for tag,n,_ in points if tag == b'Layout')
     stats['draws'] = sum(tag == b'Draw' for tag,_,_ in points)
-    admit, = [t for tag,_,t in points if tag == b'Admit']
-    plan, = [t for tag,_,t in points if tag == b'Plan']
-    require(admit <= plan, 'admission order')
-    stats['to_plan_ms'] = round((plan-admit)/1e6, 3)
+    jobs = [(tag,t) for tag,_,t in points if tag in (b'Admit', b'Plan', b'Planned')]
+    require([tag for tag,_ in jobs] == [b'Admit', b'Plan', b'Planned']*attempts and
+            all(a[1] <= b[1] for a,b in zip(jobs, jobs[1:])), 'admission order')
+    stats['to_plan_ms'] = round((jobs[1][1]-jobs[0][1])/1e6, 3)
     layouts = [(n,t) for tag,n,t in points if tag == b'Layout' and n > 8]
     gaps = [b-a for (n,a),(m,b) in zip(layouts, layouts[1:]) if m > n]
     require(gaps and stats['draws'], 'missing live progress')
@@ -652,22 +679,22 @@ def stream_stats(observer, count, size, slow):
     for tag in (b'signals', b'inbox'):
         row, = re.findall(b'@edge:'+tag+rb':([0-9:]+);', observer)
         items, total, high, peak, longest, at, left, pending = map(int, row.split(b':'))
-        require((items, total, left, pending) == (count+1, size+8, 0, 0) and 1 <= high <= 18,
+        require((items, total, left, pending) == ((count+1)*attempts, (size+8)*attempts, 0, 0) and 1 <= high <= 18,
                 f'stream drain {tag}: {items}/{total} high={high} left={left}/{pending}')
         stats[tag.decode()] = [high,peak,round(longest/1e6, 3)]
         first.append(at)
     received, = re.findall(rb'@received:(\d+):(\d+);', observer)
-    require(int(received[0]) == count+1, 'lost update')
+    require(int(received[0]) == (count+1)*attempts, 'lost update')
     first.append(int(received[1]))
     require(first[0] and first == sorted(first), 'delivery order')
     stats['hop_ms'] = [round((b-a)/1e6, 3) for a,b in zip(first,first[1:])]
     if slow:
-        require(b'pump-held' in observer and b'pump-released' in observer and stats['signals'][0] >= 17,
+        require(b'pressure-ready' in observer and b'pump-held' in observer and b'pump-released' in observer and stats['signals'][0] >= 17,
                 'watchdog or no pressure')
     return stats
 
 
-def stream_trial(root, server, trap, mode, turns, count, slow):
+def stream_trial(root, server, trap, mode, turns, count, slow, repeat):
     (root/'trace').touch()
     if slow:
         (root/'slow').touch()
@@ -691,6 +718,14 @@ def stream_trial(root, server, trap, mode, turns, count, slow):
     saved = target.read_bytes()
     burst = Burst(count)
     server.replies.append((REPLY, burst))
+    warm = []
+    if repeat:
+        # Same answer and pacing, different history. No second first-paint
+        # claim: earlier markers can still be visible on subsequent turns.
+        for _ in range(2):
+            reply = Burst(count)
+            reply.visible.set()
+            server.replies.append((REPLY, reply))
     times = {}
     pty_tail = b''
     observer = bytearray()
@@ -754,7 +789,7 @@ def stream_trial(root, server, trap, mode, turns, count, slow):
         for name, at in [('answer', burst.first), ('edit', edit), ('final', submit)]:
             require(times.get(name, 0) > at, 'missing or stale '+name)
             times[name] = (times[name]-at)*1000
-        if hasattr(server, 'reference') and isinstance(server.reference, bytes):
+        if hasattr(server, 'reference'):
             require(server.reference == server.seen[2][1], 'request drift')
         server.reference = server.seen[2][1]
         body = json.loads(server.seen[2][1])
@@ -765,8 +800,19 @@ def stream_trial(root, server, trap, mode, turns, count, slow):
         require(journal.startswith(saved) and [e['Said']['text'] for e in events if 'Said' in e] ==
                 ['go', burst.answer] and sum('Used' in e for e in events) == 1 and
                 events[-1] == dict(TurnEnded=dict(end='Done')), 'stream journal')
-    require(not server.failed and not server.replies and server.connections == 4, 'stream routes')
-    trace = stream_stats(observer, count, len(burst.answer.encode()), slow)
+        if repeat:
+            key('clear retained edit', b'\x03', b'cursor:0 ')
+        for turn in ((1, 2) if repeat else ()):
+            prompt = f'warm{turn}'
+            started = time.monotonic()
+            wait(prompt, lambda: len(server.seen) == 3+turn and b'running:false counted:true' in buf and
+                 target.read_bytes().count(b'TurnEnded') == turns+1+turn, prompt.encode()+b'\r')
+            events = list(map(json.loads, target.read_bytes()[len(saved):].splitlines()))
+            require([e['Said']['text'] for e in events if 'Said' in e][-2:] == [prompt, burst.answer] and
+                    sum('Used' in e for e in events) == turn+1, 'repeated output')
+            warm.append([round((time.monotonic()-started)*1000, 2), resources(proc.pid)[1]])
+    require(not server.failed and not server.replies and server.connections == 4+len(warm), 'stream routes')
+    trace = stream_stats(observer, count, len(burst.answer.encode()), slow, 1+len(warm))
     shutil.rmtree(directory)
     if (root/'previous').exists():
         (root/'previous').rename(directory)
@@ -775,8 +821,78 @@ def stream_trial(root, server, trap, mode, turns, count, slow):
         (root/'slow').unlink()
     print(json.dumps(dict(mode=mode, scenario='stream', turns=turns, events=count, wire=burst.size, trace=trace,
               output=len(burst.answer.encode()), request=len(server.seen[2][1]), rss=[rss, end_rss],
+              peak_bytes=server.peak_bytes, warm=warm,
               cpu_ms=round((after-cpu)*1000), dispatch_ms=round(1000*(burst.received-submit), 2),
               ms={k: round(v, 3) for k,v in times.items()})), flush=True)
+
+
+def footprint(pid):
+    # Numeric descriptors only; exclude cwd, executable mappings and child FDs.
+    lines = subprocess.check_output(['/usr/sbin/lsof', '-nP', '-a', '-p', str(pid), '-Ff'], timeout=3)
+    fds = len(re.findall(rb'^f[0-9]+$', lines, re.M))
+    children = subprocess.run(['/usr/bin/pgrep', '-P', str(pid)], capture_output=True, timeout=2)
+    require(fds and children.returncode in (0, 1), 'resource sample')
+    return [resources(pid)[1], fds, len(children.stdout.split())]
+
+
+def daily(mode, wait, buf, proc, source, server, previous):
+    wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+    samples = [footprint(proc.pid)]
+    elapsed = []
+    painted = {}
+    delays = []
+    def step(name, keys, seen):
+        start = time.monotonic()
+        wait(name, seen, keys)
+        elapsed.append(round((time.monotonic()-start)*1000, 2))
+        if len(painted) > len(delays):
+            delays.append(round((time.monotonic()-painted[len(painted)])*1000, 2))
+    # A draw is not authority to approve. Also wait for the UI turn fence.
+    def review(n):
+        def visible():
+            if mode == 'desktop' and f'@m:ReviewDraw:{n}:'.encode() in buf:
+                painted.setdefault(n, time.monotonic())
+            return f'review:{n} '.encode() in buf and (mode == 'terminal' or n in painted)
+        return visible
+    approve = b'\x12\x19'
+    step('mixed shell', b'check\r', review(1))
+    step('edit', approve, review(2))
+    require(source.read_text() == 'old', 'unapproved edit')
+    step('test', approve, review(3))
+    require(source.read_text() == 'new', 'wrong replacement')
+    step('test saved', approve, lambda: len(server.seen) == 6 and b'running:false counted:true' in buf)
+    result = call_output(server.seen[3][1], 'mixed')
+    require('bad-check' in result and result.count('old') == 3 and 'passed-check' in
+            call_output(server.seen[5][1], 'test'), 'tool output')
+    samples.append(footprint(proc.pid))
+    ready = source.parent/'shell-pid'
+    step('long shell', b'hold\r', review(4))
+    step('child ready', approve, lambda: ready.exists() and ready.stat().st_size)
+    shell = int(ready.read_text())
+    samples.append(footprint(proc.pid))
+    step('queued', b'after\r', lambda: b'waiting:1 running:true' in buf)
+    step('stop to next request', b'\x03', lambda: len(server.seen) == 8)
+    step('next edit', b'x', lambda: b'cursor:1 ' in buf and b'running:false counted:true' in buf)
+    samples.append(footprint(proc.pid))
+    require(samples[2][2] and not samples[-1][2] and not (source.parent/'late').exists(), 'child cleanup')
+    try:
+        os.kill(shell, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise RuntimeError('shell still live')
+    ready.unlink()
+    journal, = set((source.parents[1]/'state/sessions').glob('*.jsonl')) - previous
+    events = list(map(json.loads, journal.read_bytes().splitlines()))
+    require([e['Said']['text'] for e in events if 'Said' in e and e['Said']['role'] == 'User'] ==
+            ['check', 'hold', 'after'] and [e['TurnEnded']['end'] for e in events if 'TurnEnded' in e] ==
+            ['Done', 'Cancelled', 'Done'], 'queue ownership')
+    require([e['ToolStep']['tool'] for e in events if 'ToolStep' in e] ==
+            ['bash', 'read', 'read', 'read', 'edit', 'bash', 'bash'] and
+            [e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e] ==
+            ['Failed']+['Completed']*5+['Cancelled'], 'mixed outcomes')
+    require(b'after' in server.seen[-1][1] and source.read_text() == 'new', 'healthy follow-up')
+    print(json.dumps(dict(mode=mode, scenario='daily', steps_ms=elapsed, fence_ms=delays, samples=samples)))
 
 
 def journey(root, server, trap, mode, case, duration=0):
@@ -806,8 +922,12 @@ def journey(root, server, trap, mode, case, duration=0):
         replies += [(MODELS, json.dumps(dict(models=[offer('gpt-6.3-astra', ['fast'])]))), (REPLY, F['FINAL'])]
     if case == 'redirect':
         replies[1] = (MODELS, 'redirect')
+    if case == 'pressure':
+        (root/'trace').touch()
+        (root/'slow').touch()
+        replies += [(REPLY, 'pressure'), (REPLY, F['FINAL'])]
     if case == 'run':
-        replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop')]
+        replies += [(REPLY, F['PARTIAL']), (REPLY, F['FINAL']), (REPLY, 'stop'), (REPLY, F['FINAL'])]
     project = {'trust': '東京', 'restart': '東京', 'other': 'other', 'session': '東京', 'expired': '東京'}.get(case, 'work')
     source = root/project/'src'
     sentinel = 'LOCAL_ONLY_7829'
@@ -815,6 +935,16 @@ def journey(root, server, trap, mode, case, duration=0):
     source.write_text(prefix+'old')
     # Extra inspection decision is a test override, not Supervised's default.
     rules = {} if case in ('defaults', 'trust', 'session') else dict(permissions=[dict(key='Read', value='Ask')])
+    if case == 'daily':
+        rules = {}
+        def tool(name, code):
+            return REPLY, F['stream'](F['call'](name, code), F['completed']())
+        replies += [tool('mixed', "const r=bash('printf bad-check; exit 1'); if(r.code!==1) throw 'status'; "
+                                  "return [r,read('src'),read('src'),read('src')]"),
+                    tool('change', "return edit('src','old','new')"),
+                    tool('test', "return bash('grep -qx new src && printf passed-check')"),
+                    (REPLY, F['FINAL']), tool('long', "return bash('echo $$ > shell-pid; sleep 8; touch late')"),
+                    (REPLY, F['FINAL'])]
     if case == 'selective':
         rules = dict(context=[dict(key='Mode', value=2), dict(key='Ceiling', value=7000)])
         replies += [(REPLY, HTTPS['dependent']), (REPLY, F['FINAL']), (REPLY, F['FINAL'])]
@@ -846,7 +976,7 @@ def journey(root, server, trap, mode, case, duration=0):
     if case in ('stale', 'authority', 'stop-review'):
         edit = F['call']('invalidate', "return edit('src','old','new')")
         replies.append((REPLY, F['stream'](edit, F['completed']())))
-        if case == 'stale':
+        if case in ('stale', 'stop-review'):
             replies.append((REPLY, F['FINAL']))
     if case in ('review', 'isolated'):
         for key in (('blocked',) if case == 'isolated' and not server.nested else ('deny', 'allow')):
@@ -1145,6 +1275,8 @@ def journey(root, server, trap, mode, case, duration=0):
             saved = json.loads(settings.read_text())
             require((saved['model'], saved['effort'], saved['speed']) == ('both', 'high', 'Standard'), 'speed persistence')
             print(mode, case, 'verified', flush=True)
+        elif case == 'daily':
+            daily(mode, wait, buf, proc, source, server, previous)
         elif case == 'unicode':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             draft = b''
@@ -1156,6 +1288,26 @@ def journey(root, server, trap, mode, case, duration=0):
                 wait('suffix '+str(i), lambda: f'bytes:{len(draft)} '.encode() in buf, value[i:]+b'b')
             wait('submit split text', lambda: len(server.seen) == 3, b'\r')
             require(server.seen[-1][1].count(draft) == 1, 'split UTF-8 ownership')
+        elif case == 'pressure':
+            wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
+            wait('pump paused', lambda: b'pump-held' in buf and b'pressure-ready' in buf, b'busy\r')
+            before = footprint(proc.pid)
+            start = time.monotonic()
+            # Stop stays direct. The next edit releases the pump, not the watchdog.
+            wait('cancel under pressure', lambda: b'pump-released' in buf and server.stopped.is_set() and
+                 re.search(rb'bytes:3 [^\n]*running:false [^\n]*cursor:3 ', buf), b'\x03'+'鍵'.encode())
+            drained = time.monotonic()
+            journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+            wait('retained draft', lambda: len(server.seen) == 4 and journal.read_bytes().count(b'TurnEnded') == 2,
+                 b'\r')
+            events = list(map(json.loads, journal.read_bytes().splitlines()))
+            require([e['TurnEnded']['end'] for e in events if 'TurnEnded' in e] == ['Cancelled', 'Done'] and
+                    [e['Said']['text'] for e in events if 'Said' in e] == ['busy', '鍵', 'final'] and
+                    sum('Used' in e for e in events) == 1 and b'streaming' not in server.seen[3][1], 'cancel order')
+            print(json.dumps(dict(mode=mode, scenario='pressure', stop_ms=round((drained-start)*1000, 2),
+                                  samples=[before, footprint(proc.pid)])))
+            (root/'trace').unlink()
+            (root/'slow').unlink()
         elif case == 'run':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('retry', lambda: len(server.seen) == 4, b'hello\r')
@@ -1335,6 +1487,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 else:
                     (root/'state/settings.json').write_bytes(b'{')
                     keys = b''
+            start = time.monotonic()
             wait('dismiss decision', lambda: b'review:0 ' in buf and b'running:false' in buf, keys)
             require(source.read_text() == expected, 'invalidated write')
         elif case == 'restore':
@@ -1507,6 +1660,17 @@ def journey(root, server, trap, mode, case, duration=0):
         else:
             require(exit_case or case in ('redirect', 'relaunch'), 'unexpected journey')
             wait('dismiss', lambda: server.connections == 3, b'\x1b')
+        if case in ('run', 'stop-review'):
+            ack = time.monotonic()
+            wait('editable after Stop', lambda: b'cursor:7 ' in buf and b'running:false' in buf, b'healthy')
+            usable = time.monotonic()
+            wait('next request', lambda: len(server.seen) == len(replies), b'\r')
+            received = time.monotonic()
+            journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+            wait('healthy completion', lambda: journal.read_bytes().count(b'TurnEnded') == (3 if case == 'run' else 2))
+            require(b'healthy' in server.seen[-1][1] and source.read_text() == 'old', 'wrong recovery')
+            print(json.dumps(dict(mode=mode, scenario=case, stop_ms=[round((t-start)*1000, 2)
+                                                                     for t in (ack, usable, received)])))
         if case in ('review', 'isolated'):
             wanted = 2 if case == 'isolated' and not server.nested else 3
             def healthy():
@@ -1558,7 +1722,7 @@ GROUPS = (
     (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other')),
     (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)), (BOTH, ('switch',)),
     (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
-    (BOTH, ('stream',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
+    (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('daily',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
     (BOTH, ('relaunch',)), (BOTH, ('idle-login', 'idle-fast', 'idle-abandoned')),
 )
 
@@ -1567,6 +1731,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog='check-interactive.py' if argv is None else './dev ui', allow_abbrev=False)
     parser.add_argument('group', nargs='?', help='see --list; library is signed out, session tests permissions')
     parser.add_argument('--frontend', choices=(*BOTH, 'both'), help='default: both')
+    parser.add_argument('--repeat', action='store_true', help='stream: append two identical answers')
     parser.add_argument('--slow', action='store_true', help='stream: hold pump until active edit')
     parser.add_argument('--turns', type=int, choices=(2, 200))
     parser.add_argument('--events', type=int, choices=(16, 1024, 4096))
@@ -1576,8 +1741,8 @@ def parse_args(argv=None):
     mode.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
     mode.add_argument('--isolated', choices=('positive', 'refusal'), help='require one specific outcome on both adapters')
     args = parser.parse_args(argv)
-    if (args.slow or args.events or args.turns) and args.group != 'stream':
-        parser.error('--slow, --events and --turns require stream')
+    if (args.repeat or args.slow or args.events or args.turns) and args.group != 'stream':
+        parser.error('--repeat, --slow, --events and --turns require stream')
     if args.slow and args.events == 16:
         parser.error('--slow needs a burst')
     if args.list or args.window or args.isolated or args.idle is not None:
@@ -1600,7 +1765,7 @@ def parse_args(argv=None):
 
 
 def dispatch(root, server, trap, options):
-    server.shape = (options.turns or 200, options.events or 1024, options.slow)
+    server.shape = (options.turns or 200, options.events or 1024, options.slow, options.repeat)
     for fault in ('factory', 'missing', 'port', 'browser'):
         refusal(root, server, trap, fault)
     if options.window:

@@ -13,7 +13,7 @@ watchdog = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watchdog)
 
 
-def run(workload):
+def run(workload, phases=None):
     case = watchdog.Integrity()
     case.setUp()
     try:
@@ -52,6 +52,8 @@ def run(workload):
             start = time.monotonic()
             if workload.startswith('revoke'):
                 check(second, 'set global readonly', 'ok readonly')
+                if phases is not None:
+                    phases['writer_ms'] = round((time.monotonic()-start)*1000, 2)
                 check(proc, 'wait', 'cancelled')
             else:
                 check(proc, 'stop', 'cancelled')
@@ -81,6 +83,16 @@ def run(workload):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--paired']:
+        baseline, candidate = sys.argv[2:]
+        for i in range(4):
+            for name in ('stop', 'stop-many', 'revoke', 'revoke-many'):
+                for side in ((0, 1) if i%2 == 0 else (1, 0)):
+                    watchdog.EXE = Path((baseline, candidate)[side]).resolve()
+                    row = dict(pair=i, side=side, workload=name)
+                    row['elapsed_ms'] = round(run(name, row)[0], 2)
+                    print(json.dumps(row), flush=True)
+        sys.exit(0)
     for binary in sys.argv[1:] or ['dist/integrity']:
         watchdog.EXE = Path(binary).resolve()
         print(binary, 'median of 3: turn_ms cpu_ms peak_MiB journal_bytes block_in block_out', flush=True)

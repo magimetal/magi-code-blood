@@ -52,7 +52,8 @@ priv fn Traffic.note(mut t: Traffic, point: magi.app.Pulse, n: u64, now: u64) ->
         }
         _ => {}
     }
-    point is .Forward && t.inbox.count == 66
+    // One thought and the first 64 text deltas have already passed.
+    (point is .Forward && t.inbox.count == 66) || (point is .Decode && t.signals.count == 83)
 }
 
 priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
@@ -83,7 +84,8 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             .Decode | .Sent | .Forward | .Posted | .Receive => {
                 if trace {
                     let first = traffic.with_mutex { mut t => t.note(point, value, at) }
-                    if slow && first {
+                    if slow && first && point is .Decode { std.sys.Stdio.eprintln("pressure-ready") }
+                    if slow && first && point is .Forward {
                         std.sys.Stdio.eprintln("pump-held")
                         if release.recv_timeout(3_000_000_000).is_ok() { std.sys.Stdio.eprintln("pump-released") }
                     }
@@ -101,6 +103,7 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, traf
             .Wake => "Wake"
             .BeginDraw => "BeginDraw"
             .Draw => "Draw"
+            .ReviewDraw => "ReviewDraw"
             .Enqueue => "Enqueue"
             .Start => "Start"
             .Delivery => "Delivery"

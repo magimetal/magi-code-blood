@@ -3,7 +3,7 @@ namespace magi.app
 /// Scalar events only. Live roots supply no clock, output or storage here.
 @derive(Copy)
 pub enum Pulse { Tick, Wake, BeginDraw, Draw, Enqueue, Start, Delivery, Destination, Job, Counted, Diff, Approved, Poll, Watch, Include,
-    Admit, Plan, Planned, Decode, Sent, Forward, Posted, Receive, Layout, Laid }
+    Admit, Plan, Planned, Decode, Sent, Forward, Posted, Receive, Layout, Laid, ReviewDraw }
 
 pub shareable service Observer {
     fn painted(rows: [Row], prompt: [str]);
