@@ -61,7 +61,7 @@ class Feedback(unittest.TestCase):
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
             cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '
-                      'isolated queue selection selective switch recovery review stale authority stop-review run redirect logout relaunch')
+                      'isolated queue selection selective switch recovery review stale authority stream stop-review run redirect logout relaunch')
             expected.extend(('journey', mode, case) for case in cases.split())
             expected.extend([('login', mode, 'Standard', False), ('login', mode, 'Fast', False),
                              ('login', mode, 'Standard', True)])
