@@ -17,7 +17,7 @@ priv struct Window {
     capacity: u64
     mapped: bool
     evidence: Evidence = .Unknown
-    revision: u64 = 2
+    revision: u64 = 3
     mode: Automatic = .Verified
     ceiling: u64 = 0
     reserve: u64 = 16384

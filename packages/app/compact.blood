@@ -13,14 +13,33 @@ priv fn explain(decision: Plan) -> str {
 
 fn Choice.route_key(choice: Choice) -> str {
     let tier = if choice.tier is .Some(t) { t.id().to_owned() } else { "" }
-    "${choice.revision}:$tier:${std.json.encode(choice.model)}:${std.json.encode(choice.effort)}"
+    "codex:${choice.login}:${choice.revision}:$tier:${std.json.encode(choice.model)}:${std.json.encode(choice.effort)}"
+}
+
+// A one-turn exception, never a journal event or permission to share.
+priv struct Inclusion { event: u64, stamp: str }
+
+// The engine is the only writer. Edits reuse the prefix between commands,
+// but any decision that can change a view must also bind the exact events.
+priv fn projection_key(desk: Desk, settings: Settings, rules: str, controls: magi.core.Controls, route: str, w: Window) -> str {
+    fingerprint("$route:${std.json.encode(w)}:${desk.id}:${desk.cwd}:${controls.identity}:${desk.history.len()}:${controls.revision}:${controls.backend}:${std.json.encode(controls.session.context)}:${std.json.encode(settings)}:${tool_list()}:$rules")
 }
 
 priv fn view_ticket(desk: Desk, settings: Settings, rules: str, controls: magi.core.Controls, route: str = "0:") -> str {
-    fingerprint("$route:${prefix_digest(desk.history)}:${controls.revision}:${controls.backend}:${std.json.encode(controls.session.context)}:${std.json.encode(settings)}:$rules")
+    let key = projection_key(desk, settings, rules, controls, route, policy(desk.choice.model, controls))
+    fingerprint("$key:${prefix_digest(desk.history)}")
 }
 
-priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.core.Controls, counter: Counter, ticket: str, restore: bool, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn review_ticket(desk: Desk, stamp: str, draft: str, ordinal: Option<u64>) -> str {
+    let prior = if desk.included is .Some(pin) { pin.event } else { 0u64 }
+    fingerprint("$stamp:$prior:${std.json.encode(ordinal)}:$draft")
+}
+
+priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.core.Controls, counter: Counter, ticket: str, action: ViewAction, draft: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if action == .Undo {
+        desk.included = .None
+        return "Selection cleared. Saved view unchanged."
+    }
     let stale = "Context changed. Review /compact again."
     if workspace_id(desk.cwd) != controls.identity { return stale }
     let .Ok(settings) = try context_settings(setup) else { return stale }
@@ -28,23 +47,35 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
     if choice.pending { return stale }
     let effective = live_controls(setup, desk.cwd, settings, controls)
     let rules = instructions(desk.cwd, setup.user_home, settings, effective)
-    if ticket != view_ticket(desk, settings, rules, effective, choice.route_key()) { return stale }
+    let stamp = view_ticket(desk, settings, rules, effective, choice.route_key())
+    let ordinal: Option<u64> = if action is .Include { ordinal: n } { .Some(n) } else { .None }
+    if ticket != review_ticket(desk, stamp, draft, ordinal) { return stale }
     let w = policy(choice.model, effective)
     if !valid_policy(w) { return "Invalid policy. Review /context settings." }
-    let selected = View {}
-    if restore {
-        if retained(desk.history, desk.id, choice.model, w).cut == 0 { return "Already using original history." }
-    } else {
-        let result = mandatory_plan(counter, choice, rules, desk.id, desk.history, "", true, w, cancel)
-        if result.reason != .Results { return explain(result) }
-        selected = result.selected
+    let current_view = retained(desk.history, desk.id, choice.model, w)
+    let cut: u64 = 0
+    if ordinal is .Some(n) {
+        let .Some(event) = occurrence(desk.history, current_view, n) else { return stale }
+        choice.keep = .Some(event)
     }
-    let point = saved_view(desk.history, desk.id, choice.model, selected.cut, w)
-    let .Ok(current) = try context_settings(setup) else { return stale }
-    if setup.client.identity() != choice.owner || settings != current || live_controls(setup, desk.cwd, current, controls).backend != effective.backend ||
-        workspace_id(desk.cwd) != controls.identity ||
-        instructions(desk.cwd, setup.user_home, current, effective) != rules { return stale }
+    if action == .Restore {
+        if current_view.cut == 0 { return "Already using original history." }
+        let cost = estimate(counter, projection(choice, rules, desk.id, desk.history, draft, View {}), draft, w)
+        if cost.quality == .Unavailable { return "Tokenizer unavailable. View unchanged." }
+        if !fits(w, cost.next) { return "Original too large. Saved view unchanged." }
+    } else {
+        if action == .Reduce && desk.included.is_some() { return "Undo the selected result with U before reducing again." }
+        let result = mandatory_plan(counter, choice, rules, desk.id, desk.history, draft, action == .Reduce, w, cancel)
+        if result.reason != .Results && !(ordinal.is_some() && result.reason == .Original) { return explain(result) }
+        cut = result.selected.cut
+    }
+    if !same_inputs(engine, setup, desk, controls, settings, choice, effective.backend, rules) { return stale }
     if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.destinations != 0 || g.closing }) { return "Stopped. View unchanged." }
+    if choice.keep is .Some(event) {
+        desk.included = .Some(Inclusion { event, stamp })
+        return "Event $event included for next turn only. Ctrl-K then U to undo."
+    }
+    let point = saved_view(desk.history, desk.id, choice.model, cut, w)
     provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), desk.id)) } {
         if (try magi.core.publish_view(mut desk.history, mut desk.pending, point, out)).is_err() {
             tell(out, .Unsaved { text: "Unsaved context. /save retries storage only." })
@@ -52,7 +83,8 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, controls: magi.cor
         }
     }
     Desk.refresh_entry(desk, setup, out)
-    if restore { "Original context restored. Capacity checked before sending." }
+    desk.included = .None
+    if action == .Restore { "Original context restored. Capacity checked before sending." }
     else { "Context reduced. Original history retained. /compact then R restores it." }
 }
 

@@ -79,6 +79,16 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.write(msg[6..])
                 stage.update_context(engine)
             }
+            else if msg == "results" || msg == "next-result" || msg == "draft-panel" {
+                if stage.scene.picking == .Nothing { let _ = stage.press(engine, 'k', ui.tokens.MOD_CTRL) }
+                if msg != "draft-panel" { let _ = stage.press(engine, if msg == "results" { 'i' } else { ui.tokens.KEY_RIGHT }, 0) }
+                pending = "context"
+                stage.update_context(engine)
+            }
+            else if msg == "include" || msg == "undo" {
+                let _ = stage.press(engine, if msg == "include" { ui.tokens.KEY_ENTER } else { 'u' }, 0)
+                pending = "apply"
+            }
             else if msg == "watch-context" {}
             else if msg == "watch-login" {
                 // Observe the inbox only. No command or input to the app.
@@ -96,7 +106,7 @@ fn drive(engine: magi.app.Engine, signals: std.sync.Channel<magi.core.Signal>) -
                 stage.update_context(engine)
             }
             else if msg == "apply" || msg == "restore" {
-                engine.send(.Compact { ticket: ticket.clone(), restore: msg == "restore" })
+                engine.send(.Compact { ticket: ticket.clone(), action: if msg == "restore" { .Restore } else { .Reduce } })
                 stage.scene.picking = .Nothing
             }
             else if msg == "edit" || msg == "empty" {

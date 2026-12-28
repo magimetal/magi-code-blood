@@ -8,7 +8,9 @@ One Codex request projection feeds the existing serializer. The input includes c
 
 Ordinary o200k_base tokens cover the entire uncompressed JSON body, not the provider's internal representation. The estimate adds 256 tokens plus 16 per item and 512 per raw item for uncertain framing. These are policy margins, not measured overhead or an upper bound. Opaque input is explicitly uncertain; keep it byte-for-byte. Component counts are independent diagnostics. Only accepted provider usage charges Meter; cached input is part of reported input, not a second charge or a discount against capacity.
 
-### Evidence (policy revision 2)
+### Evidence (policy revision 3)
+
+Audit: 2026-12-28, ChatGPT subscription through Codex Responses only. The revision binds evidence to previews and apply decisions. No mapping or margin changed.
 
 The [Codex catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/models.json) gives nominal context_window. Codex [defaults to 95%](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs#L410-L412) and [computes usable context](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs#L621-L625) once. For gpt-6.2-sol use 500000, not max_context_window 872000 or the [public API](https://developers.openai.com/api/docs/models/gpt-6.2-sol) window 1050000. These are not interchangeable routes or an account-specific guarantee. Discovery reads slug, visibility and reasoning levels, not authoritative capacity or tokenizer metadata. It cannot expand this list.
 
@@ -21,6 +23,10 @@ The [Codex catalog](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d
 | all others | unknown | unknown |
 
 [Official tiktoken mapping](https://github.com/openai/tiktoken/blob/79dc2c0533685b893616c78160b5d9e40876e724/tiktoken/model.py#L6-L38) and [lookup](https://github.com/openai/tiktoken/blob/79dc2c0533685b893616c78160b5d9e40876e724/tiktoken/model.py#L88-L106) resolve the four catalog GPT-5 IDs via its published gpt-5 rule, not individual literal entries. No runtime prefix matching here. No verified GPT-6 encoding. A vocabulary being available does not prove a model uses it.
+
+To repeat the audit, check out the revisions linked above. In codex-rs/models-manager/models.json compare each literal slug and context_window. Check effective_context_window_percent overrides before applying the protocol default. The three additional catalog slugs are outside this app's capacity allowlist: gpt-daybreak-blue-latest and codex-auto-review (272000 nominal), gpt-daybreak-red-latest (372000). The app treats both facts as unknown for those names. In tiktoken/model.py check literal entries before the prefix table. gpt-4o and gpt-5 are literal mappings without pinned route limits. Keep the app lookup exact. Update the table, Window revision and boundary tests together after review.
+
+Why use o200k_base locally? [Tokenizer #34](https://github.com/magimetal/magi-tokenizer/issues/34) reports agreement on 32 ordinary IDs from [OpenAI's grouped tokenizer](https://developers.openai.com/api/docs/tokenizer). [LiteLLM](https://github.com/BerriAI/litellm/blob/4a4cab0f7208aea1fc55b2d0c9475962a42af02a/litellm/litellm_core_utils/token_counter.py#L1743-L1760) and [TiktokenSharp](https://github.com/aiqinxuancai/TiktokenSharp/blob/cae309ccee8905e36501f5178f92688dcf0d42f4/TiktokenSharp/Services/EncodingManager.cs#L57) use a fallback. The [31-text comparison](https://github.com/williamliu-ai/token-count-compare/blob/c66f57da4ba4f9980d3002a30a448fa6fac8e143/README.md) did not test 6.2 or 6.3. These checks cannot verify special tokens, service framing or a subscription mapping. [OpenCode](https://github.com/anomalyco/opencode/blob/a8fe768419b218adf18861efc1f11dd5c4de6dad/packages/core/src/session/compaction.ts#L1241-L1271) and [Pi](https://github.com/earendil-works/pi/blob/d5c6ac060b2949b62a0ff274da7e27fb10ed0cbb/packages/coding-agent/src/core/compaction/compaction.ts#L192-L265) estimate additions after measured usage. Here we can recount the actual next serialization, even when a view changes.
 
 Verified only (default) needs both values for automatic reduction. Off still checks known comparable limits. With either value unknown, manual review works. Local explicitly uses the reference estimate against a user-specified input ceiling, not a provider denominator. The ceiling already represents usable input. Clamp it to verified usable input when both values are known. Never subtract reserves twice. Tokenizer failure blocks reduction and dispatch under an enforced limit. [Ranges, scope and reset](usage.md#change-context-settings).
 
@@ -53,6 +59,30 @@ Keep the active chain and three newest closed turns by default. Require ordered 
 Read checkpoints newest first. Validate session, prefix length, model for reductions, complete-turn cut and BLAKE3 of typed JSON events with newlines. Ignore v1 summarize=true. Accept other v1 reductions only for the original retention defaults and recomputed eligible cut. A v1 zero cut restores across models. New v2 reductions bind the prefix digest to cut, protected turns and minimum bytes. Changing those settings excludes incompatible views, not the original events. Stale or unsupported points fall back to earlier valid history. Invalid committed JSON remains a journal error. The digest does not authenticate history.
 
 Manual tickets bind history, disk settings, session context, control revision and instructions. Revalidate before publication. One acknowledged checkpoint at most per step. Failed append follows pending repair; no model or tool work during repair. Older binaries cannot read the checkpoint event. Compaction never deletes original data.
+
+### One-turn exception
+
+The worker pages through eligible returns using the projection's typed predicate. Only the selected event index and an input fingerprint live on the desk. The ticket also binds the reviewed ordinal, current selection and draft. Apply resolves the occurrence again and plans the actual draft. Manual reduction and full restore must fit too. At send the worker consumes the exception, checks the original prefix and pins the occurrence through search and every model step. A stale or unfit choice cannot silently drop the event. Automatic checkpoints record only the ordinary cut. Existing v1 and v2 records describe retention, not estimates, so compatible cuts survive evidence revisions. Forks strip checkpoints and start without a selection or sharing permission.
+
+Run `./dev native https test_context_selective` and `./dev ui selective --frontend both`. On Apple silicon, Blood 0.0.25, the local HTTPS fixture used the same project, thread, model (gpt-5.5), draft and journal prefix. Each branch started with an unchanged edit target. The path in instructions varies between runs, so absolute token counts can vary.
+
+| Captured first request | Bytes | Ordinary | Adjusted | Edit |
+| --- | ---: | ---: | ---: | --- |
+| Reduced | 6428 | 1362 | 2402 | No |
+| Event 10 | 11791 | 3335 | 4375 | Once |
+| Full | 40428 | 10503 | 11543 | Once |
+
+The failed test stayed intact. Only event 10 supplied the old diagnostic after the file changed. The selective body kept event 15 as a reference. Replacing just the two references in sequence reproduced each next body byte for byte, including raw JSON and repeated IDs. The selective edit cost 1973 more estimated tokens than reduced and saved 7168 versus full (62%). That saving and the successful edit justify a single exception in this case. The fixture does not establish general task success. It also checks a post-edit retry, one tool outcome, two accepted usages and the following reduced request.
+
+## Offline calibration
+
+**0 independent samples** and 0 independent exclusions. Accuracy remains unknown. No authorized accepted subscription pairs were available. The [API counter](https://developers.openai.com/api/docs/guides/token-counting) is another route. Generic provider errors have no established cause. Keep the margins until independent data and a held-out comparison support a change.
+
+Run `./dev test packages/app/calibration_tests.blood --show-output`. Five synthetic rows scored across separate groups: a high-cache hand example, coding, large Unicode plus raw input, compacted and selective. Six exclusions: one partial attempt, two mismatches, one missing input and both duplicate completions. The hand example has 10000 input including 9900 cached. Ordinary 9600 and adjusted 10112 give signed errors −400 and +112, absolute errors 400 and 112, worst undercounts 400 and 0. These single-row medians test arithmetic only.
+
+Each group prints the sample count, median signed and absolute errors, worst undercount and three false-yes/false-no/comparable triples for trigger, target and oversize. These compare hypothetical decisions against reported input, not provider refusals. Unknown room scores no decisions. Off checks only applicable fit. Local uses its own ceiling. Usage for the winning Plan.cost never scores an unsent Plan.before.
+
+For a future authorized run, pair each request at the source. Use a unique synthetic request ID, attempt number and a transient fingerprint of the exact uncompressed Request.body(). Capture completion and optional input and cached fields before reply conversion can default them to zero. Reject incomplete attempts, mismatches and ambiguous duplicates. Do not substitute a journal Used event, cumulative turn totals or output. Verify the winning projection against that body. Use a separate source label in the test evaluator. Export only sanitized measurements and provenance grouped by route, model, policy, tokenizer revision, shape and view. Do not retain fingerprints, payloads or account details.
 
 ## Reproduce
 

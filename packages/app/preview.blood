@@ -4,6 +4,7 @@ namespace magi.app
 const PREVIEW_BYTES: u64 = 1_048_576
 priv struct Preview {
     revision: u64, session: str, draft: str, watch: bool, manual: bool,
+    omission: Option<u64> = .None
     epoch: u64 = 0, generation: u64 = 0, oversized: bool = false, panel: bool = false
 }
 
@@ -56,15 +57,17 @@ pub fn Stage.schedule(mut s: Stage, e: Engine) needs { Observer } {
     s.admit(e, { revision => Observer.mark(.Enqueue, revision) })
 }
 
+priv fn context_draft(text: str) -> str { match read_entry(text) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
+
 priv fn Stage.admit(mut s: Stage, e: Engine, enqueue: |u64| -> ()) {
     if !s.dirty || s.scene.state.id.is_empty() || s.scene.waiting != 0 || s.scene.state.running || s.scene.unsaved || s.scene.requested != s.scene.acknowledged { return }
     s.dirty = false
     let text = s.input.text()
     let oversized = text.len() > PREVIEW_BYTES
-    let draft = if oversized { "" } else { match read_entry(text) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
+    let draft = if oversized { "" } else { context_draft(text) }
     let panel = s.scene.picking == .Context
     let watch = !draft.is_empty() || panel
-    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, oversized, panel, manual: panel && s.scene.compact }
+    let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, oversized, panel, omission: if panel { s.scene.omission } else { .None }, manual: panel && s.scene.compact && s.scene.omission.is_none() }
     enqueue(update.revision)
     let epoch = e.gate.with_mutex { mut g =>
         g.stats.submitted += 1
@@ -104,7 +107,7 @@ priv fn usage_rows(history: [magi.core.Event], controls: magi.core.Controls, mut
 priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
     if c.quality == .Unavailable { rows.push("Tokenizer unavailable"); return "estimate unavailable | " }
     let label = "~${c.next} next"
-    if c.quality == .UnknownEncoding { label = "Unknown encoding: estimate unavailable" }
+    if c.quality == .UnknownEncoding { label = "Local estimate ~${c.next} next; encoding unverified" }
     if w.mode == .Local { label = "Local ~${c.next} next (wire + allowances)" }
     if c.opaque != 0 { label.push(" (${c.opaque} opaque, uncertain)") }
     rows.push(label)
@@ -119,10 +122,10 @@ priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
         rows.push("${c.next.saturating_mul(100) / room}% $basis usable input; ${room.saturating_sub(c.next)} left")
     }
     if w.mode == .Local { return "local ~${c.next} | " }
-    if !w.mapped { "context ? | " } else { "~${c.next} next | " }
+    if !w.mapped || w.capacity == 0 { "context ? | " } else { "~${c.next} next | " }
 }
 
-priv struct Warm { key: str, base: Cost, cut: u64, usage: Vec<str> }
+priv struct Warm { key: str, base: Cost, cut: u64, usage: Vec<str>, keep: Option<u64> = .None }
 
 priv fn draft_cost(base: Cost, tail: Cost) -> Cost {
     let cost = base.clone()
@@ -148,10 +151,10 @@ priv fn publish_context(e: Engine, work: Preview, out: std.sync.Sink<magi.core.S
 
 // The engine owns history and choice; only external inputs can change while
 // waiting for a count. Rebuild those inputs before releasing a ticket or cost.
-priv fn same_inputs(setup: Setup, desk: Desk, controls: magi.core.Controls, settings: Settings, backend: magi.core.Backend, rules: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn same_inputs(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Controls, settings: Settings, choice: Choice, backend: magi.core.Backend, rules: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if workspace_id(desk.cwd) != controls.identity { return false }
     let .Ok(now) = try context_settings(setup) else { return false }
-    if now != settings { return false }
+    if now != settings || setup.client.identity() != choice.owner || e.selection(desk.choice, settings.speed).route_key() != choice.route_key() { return false }
     let effective = live_controls(setup, desk.cwd, now, controls)
     effective.backend == backend && instructions(desk.cwd, setup.user_home, now, effective) == rules
 }
@@ -190,48 +193,93 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, controls: magi.core.Co
     let effective = live_controls(setup, desk.cwd, settings, controls)
     let rules = instructions(desk.cwd, setup.user_home, settings, effective)
     let w = policy(choice.model, effective)
-    let key = fingerprint("codex:${choice.route_key()}:${std.json.encode(w)}:${desk.id}:${desk.cwd}:${controls.revision}:${effective.backend}:${std.json.encode(settings)}:${desk.history.len()}:${tool_list()}:$rules")
+    let prior = if desk.included is .Some(pin) { pin.event } else { 0u64 }
+    let inputs = projection_key(desk, settings, rules, effective, choice.route_key(), w)
+    let key = "$prior:$inputs"
     if previous == key { return true }
     previous = key.clone()
     if !valid_policy(w) {
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "policy invalid | ", rows: ["Invalid policy. Review /context settings."], ticket: "" })
     }
     if !current_preview(e, work) { return true }
-    let editing = !work.manual && !work.draft.is_empty()
+    let editing = !work.manual && work.omission.is_none() && !work.draft.is_empty()
     if editing && warm is .Some(found) && found.key == key {
         let tail = draft_tail(counter, choice, desk.id, work.draft)
         if !current_preview(e, work) { return true }
         let cost = draft_cost(found.base, tail)
         if tail.quality != .Unavailable && (usable_input(w) == 0 || cost.next < usable_input(w) * w.trigger / 100) {
-            if setup.client.identity() != choice.owner || !same_inputs(setup, desk, controls, settings, effective.backend, rules) { return false }
+            if !same_inputs(e, setup, desk, controls, settings, choice, effective.backend, rules) { return false }
+            choice.keep = found.keep
             return show_cost(e, work, choice, cost, w, found.cut, found.usage, [], "", out)
         }
     }
     warm = .None
+    let current = retained(desk.history, desk.id, choice.model, w)
+    let stamp = if work.manual || work.omission.is_some() || desk.included.is_some() { fingerprint("$inputs:${prefix_digest(desk.history)}") } else { "" }
+    let changes: Vec<str> = []
+    if work.omission is .Some(n) {
+        let .Some(event) = occurrence(desk.history, current, n) else {
+            let hint = if n == 0 { "No omitted results. Apply /compact first." } else { "End of omissions. Left for previous, I for first." }
+            return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "", rows: [hint], ticket: "" })
+        }
+        choice.keep = .Some(event)
+        let selected = desk.included is .Some(pin) && pin.stamp == stamp && prior == event
+        describe_result(desk.history, event, n, selected, mut changes)
+    } else if desk.included is .Some(pin) {
+        if pin.stamp != stamp {
+            changes.push("Selection expired. U to clear or I to inspect again. Send blocked.")
+        } else {
+            choice.keep = .Some(pin.event)
+        }
+    }
     let preview = search_plan(counter, choice, rules, desk.id, desk.history, work.draft, work.manual, w, true, { _ => current_preview(e, work) })
     if !current_preview(e, work) { return true }
     let cost = preview.cost.clone()
-    let changes: Vec<str> = []
-    let current = retained(desk.history, desk.id, choice.model, w)
+    if work.omission.is_some() && cost.quality != .Unavailable { changes.push("With result: ~${cost.next} next, ${cost.bytes} bytes") }
     if work.manual || preview.reason != .Original {
         changes.push("Wire: ${preview.before.bytes} -> ${cost.bytes} bytes; ${preview.before.ordinary} -> ${cost.ordinary} ordinary")
         changes.push(explain(preview))
     }
     let usage: Vec<str> = []
     usage_rows(desk.history, effective, mut usage)
-    if editing && preview.reason == .Original {
+    if editing && preview.reason == .Original && (prior == 0 || choice.keep.is_some()) {
         let tail = draft_tail(counter, choice, desk.id, work.draft)
         if tail.quality != .Unavailable {
             let base = cost.clone()
             base.ordinary = base.ordinary.saturating_sub(tail.ordinary)
             base.next = base.next.saturating_sub(tail.ordinary)
             base.bytes = base.bytes.saturating_sub(tail.bytes)
-            warm = .Some(Warm { key: previous.clone(), base, cut: current.cut, usage: usage.clone() })
+            warm = .Some(Warm { key: previous.clone(), keep: choice.keep, base, cut: current.cut, usage: usage.clone() })
         }
     }
-    let ticket = if work.manual { view_ticket(desk, settings, rules, effective, choice.route_key()) } else { "" }
-    if setup.client.identity() != choice.owner || !same_inputs(setup, desk, controls, settings, effective.backend, rules) { return false }
+    let applicable = work.manual || (work.omission.is_some() && (preview.reason == .Original || preview.reason == .Results))
+    let ticket = if applicable { review_ticket(desk, stamp, work.draft, work.omission) } else { "" }
+    if !same_inputs(e, setup, desk, controls, settings, choice, effective.backend, rules) { return false }
     show_cost(e, work, choice, cost, w, current.cut, usage, changes, ticket, out)
+}
+
+// Keep untrusted history on one bounded, escaped line per field.
+priv fn excerpt(text: str) -> str {
+    let end = text.floor_char_boundary(std.num.min<u64>(text.len(), 96))
+    let value = std.json.encode(text[0..end])
+    if end < text.len() { value.push("…") }
+    value
+}
+
+priv fn describe_result(history: [magi.core.Event], event: u64, n: u64, selected: bool, mut rows: Vec<str>) {
+    let .Returned { id, output, .. } = history[event] else { return }
+    let label = if selected { "selected" } else { "omitted" }
+    rows.push("Result ${n+1} • event $event • ${output.len()} bytes • $label")
+    let i = event
+    while i > 0 {
+        i -= 1
+        if history[i] is .TurnStarted { break }
+        if history[i] is .Called { id: call, name, args } && call == id {
+            rows.push("${excerpt(name)} ${excerpt(args)}")
+            break
+        }
+    }
+    rows.push("Recorded: ${excerpt(output)}")
 }
 
 priv fn show_cost(e: Engine, work: Preview, choice: Choice, cost: Cost, w: Window, cut: u64, usage: [str], changes: [str], ticket: str, out: std.sync.Sink<magi.core.Signal>) -> bool {
@@ -244,7 +292,10 @@ priv fn show_cost(e: Engine, work: Preview, choice: Choice, cost: Cost, w: Windo
     if automatic(w) { rows.push("Auto ${w.trigger}%, target ${w.target}%; last ${w.recent} turns protected") }
     else { rows.push("Auto off • /context settings") }
     if w.mode == .Local { rows.push("Local ceiling ${w.ceiling}; input limit ${usable_input(w)}") }
+    if choice.keep is .Some(event) && work.omission.is_none() { rows.push("Event $event included for next turn only. U to undo.") }
+    if cut > 0 { rows.push("I inspect omitted results • local only") }
     let status = context_rows(cost, w, mut rows)
+    if choice.keep is .Some(event) && work.omission.is_none() { status = "once #$event | $status" }
     for line in usage { rows.push(line.clone()) }
     publish_context(e, work, out, .Context { selection: .Some((choice.model.clone(), effort.clone())), revision: work.revision, session: work.session.clone(), status, rows, ticket: ticket.clone() })
 }

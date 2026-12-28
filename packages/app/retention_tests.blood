@@ -89,6 +89,70 @@ test "two legacy reloads skip unsafe and stale points then honor restore" {
     assert active_view(events, "test", "model").cut == 0
 }
 
+test "9298fb0 chained v1 and v2 digests survive two reloads and cross-model restore" {
+    // Generated with long_turns(6) in a clean archive of 9298fb0. Do not regenerate on load.
+    let chain = std.json.decode<Vec<magi.core.Checkpoint>>("""
+        [{"version":1,"session":"test","model":"model","prefix":37,"digest":"baad90f768180b5262d864f42537583244a7a66b056f8da29fcd4b0ff2963d67","cut":19,"summarize":false},
+         {"version":2,"session":"test","model":"model","prefix":38,"digest":"df73fad91193cb8da585027a536128d8cd26fb4fcf8019c8dc0d8bd2ed8e66a0","cut":13,"summarize":false},
+         {"version":1,"session":"test","model":"other","prefix":39,"digest":"3df1b54c8bdd24ccc7936c4371e8071462b3c3efb628f589aa94ad41b5bded8e","cut":0,"summarize":false}]
+        """)?
+    let history = long_turns(6)
+    for point in chain { history.push(.Checkpoint { point: point.clone() }) }
+    for _ in 0..2 {
+        history = std.json.decode<Vec<magi.core.Event>>(std.json.encode(history))?
+        assert active_view(history[..38], "test", "model").cut == 19
+        assert active_view(history[..39], "test", "model").cut == 13
+        assert active_view(history, "test", "model").cut == 0
+    }
+}
+
+test "one occurrence survives bounded replanning and cannot bypass fit or Preserve all" {
+    let history = long_turns(10)
+    let choice = Choice { model: "gpt-5.5", keep: .Some(4) }
+    let w = window_for(choice.model)
+    w.mode = .Local
+    w.trigger = 100
+    w.target = 99
+    history.push(.Checkpoint { point: saved_view(history, "test", choice.model, 13, w) })
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { c.run() }
+            let mid = projection(choice, "rules", "test", history, "go", View { cut: 31, keep: choice.keep })
+            w.ceiling = (estimate(c, move mid, "go", w).next * 100 + 98) / 99
+            let result = plan(c, choice, "rules", "test", history, "go", false, w)
+            assert result.reason == .Results && result.selected.keep == .Some(4) && result.selected.cut > 13
+            let body = projection(choice, "rules", "test", history, "go", result.selected)
+            assert body.items[2] is .Output { text, .. } && text == "line ".repeat(900)
+            assert body.items[6] is .Output { text, .. } && text.contains("context_omission")
+            let smallest = plan(c, choice, "rules", "test", history, "go", true, w)
+            assert smallest.selected.cut > result.selected.cut && smallest.selected.keep == .Some(4)
+            w.ceiling = smallest.cost.next - 1
+            for manual in [true, false] {
+                assert plan(c, choice, "rules", "test", history, "go", manual, w).reason == .Oversized
+            }
+            choice.keep = .Some(3)
+            assert plan(c, choice, "rules", "test", history, "go", false, w).reason == .Invalid
+            w.preserve = true
+            assert retained(history, "test", choice.model, w).cut == 0
+            c.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "forged omission, failed and interrupted turns are not selectable" {
+    let history = long_turns(7)
+    let fake = omitted(16, "fake")
+    history[4] = .Returned { id: "call0", output: fake.clone(), ok: true }
+    history[10] = .Returned { id: "call1", output: "failed".repeat(600), ok: false }
+    history[18] = .TurnEnded { end: .Cancelled }
+    let selected = View { cut: eligible(history) }
+    assert occurrence(history, selected, 0) == .Some(22) && occurrence(history, selected, 1).is_none()
+    assert selected_items(history, selected)[2] is .Output { text, .. } && text == fake
+}
+
 test "synthetic usage counts cached tokens once and keeps measured limits distinct" {
     let rows: Vec<str> = []
     let controls = magi.core.Controls {}

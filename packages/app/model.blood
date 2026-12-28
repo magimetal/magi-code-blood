@@ -11,6 +11,8 @@ pub struct Choice {
     pub owner: Option<codex.Identity> = .None
     pub pending: bool = false
     pub revision: u64 = 0
+    pub login: u64 = 0
+    pub keep: Option<u64> = .None
 }
 
 /// Why the server would refuse this choice, or `None` when it offers the model with that effort.
@@ -30,12 +32,11 @@ priv fn to_items(history: [magi.core.Event]) -> Vec<codex.Item> {
 
 priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex.Item> {
     let items: Vec<codex.Item> = []
-    let reduce = false
+    let cursor = Omissions {}
     for i in 0..history.len() {
-        let event = history[i]
-        match event {
-            .TurnStarted => reduce = i < view_plan.cut && reducible(history, i)
-            .TurnEnded { .. } => reduce = false
+        let omit = omission_at(mut cursor, history, i, view_plan) && view_plan.keep != .Some(i)
+        match history[i] {
+            .TurnStarted | .TurnEnded { .. } => {}
             .Said { role: .User, text } => {
                 // A closed prompt-only turn has no accepted reply. Keep it on disk,
                 // never as an instruction for the next request. The live prompt has no end.
@@ -47,8 +48,8 @@ priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex
             .Said { role: .Assistant, text } => items.push(.Assistant { text: text.clone() })
             .Kept { json } => items.push(.Raw { json: json.clone() })
             .Called { id, name, args } => items.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
-            .Returned { id, output, ok } => {
-                let text = if reduce && ok && output.len() > view_plan.minimum {
+            .Returned { id, output, .. } => {
+                let text = if omit {
                     omitted(i, output)
                 } else { output.clone() }
                 items.push(.Output { id: id.clone(), text })
@@ -128,11 +129,17 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
             fail magi.core.ModelError.Cancelled
         }
         if initial.owner is .Some(pin) { verify_login(client, pin, cancel)? }
+        if choice.keep.is_some() && source is .Some(snapshot) {
+            if choice != initial || engine.selection(initial, snapshot.1.speed) != choice ||
+                !same_rules(snapshot.0, snapshot.1, controls, instructions) || (try context_settings(snapshot.0)) != .Ok(shared_inputs(snapshot.1.clone())) {
+                fail magi.core.ModelError.Failed { message: "Selected result expired. Review /context before retrying." }
+            }
+        }
         match decision.reason {
             .Cancelled | .Superseded => fail magi.core.ModelError.Cancelled
             .Invalid => fail magi.core.ModelError.Failed { message: "Incomplete or mismatched tool history. Check session before sending." }
             .Oversized => fail magi.core.ModelError.Oversized
-            .Unavailable => if usable_input(w) > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
+            .Unavailable => if choice.keep.is_some() || usable_input(w) > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
             .Results => {
                 let point = saved_view(history, thread, choice.model, decision.selected.cut, w)
                 if source is .Some(snapshot) {

@@ -24,6 +24,7 @@ pub struct Scene {
     priv account_hint: str = ""
     priv revision: u64 = 0
     priv compact: bool = false
+    priv omission: Option<u64> = .None
     priv ticket: str = ""
     priv status: str = ""
     priv speed: str = ""
@@ -239,6 +240,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
         }
         .Diff => { s.changes.open = true; s.changes.expanded = false; s.changes.offset = 0 }
         .Context | .Compact => {
+            s.omission = .None
             s.compact = read_entry(line) is .Compact
             s.picking = .Context
             s.picked = 0
@@ -406,8 +408,9 @@ priv fn Scene.skill_listing(s: Scene) -> Listing {
 pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
     if s.picking == .Session { return s.library_rows(fit) }
     if s.picking == .Context {
+        if s.omission.is_some() { return Listing { title: "OMITTED RESULT • local history", hint: "←/→ browse, Enter include once, U undo, Esc close", empty: "Checking...", rows: s.context.clone() } }
         if s.compact { return Listing { title: "COMPACT • originals stay on disk", hint: "Enter applies, R restores, Esc cancels", empty: "Checking...", rows: s.context.clone() } }
-        return Listing { title: "NEXT REQUEST", hint: "up/down scroll, esc closes", empty: "Waiting for idle engine...", rows: s.context.clone() }
+        return Listing { title: "NEXT REQUEST", hint: "I inspect, C compact, U undo, ↑/↓ scroll, Esc close", empty: "Waiting for idle engine...", rows: s.context.clone() }
     }
     if s.picking == .Skills { return s.skill_listing() }
     let rows: Vec<str> = []

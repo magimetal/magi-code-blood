@@ -91,7 +91,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
         receive_changes(mut s.scene.changes, signal)
         match signal {
-            .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
+            .Account { .. } | .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
             _ => {}
         }
     }
@@ -288,16 +288,38 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     if s.scene.picking == .Context && s.review.is_none() {
         if code == ui.tokens.KEY_ESCAPE { s.scene.picking = .Nothing; s.invalidate_context(); return .Stay }
         if code == ui.tokens.KEY_UP || code == ui.tokens.KEY_DOWN { s.scene.move_pick(code == ui.tokens.KEY_DOWN); return .Stay }
-        if s.scene.compact && !s.scene.ticket.is_empty() && (code == ui.tokens.KEY_ENTER || code == 'r' || code == 'R') {
-            engine.send(.Compact { ticket: s.scene.ticket.clone(), restore: code != ui.tokens.KEY_ENTER })
-            s.scene.picking = .Nothing
+        if repeat { return .Stay }
+        if code == 'c' || code == 'C' {
+            s.scene.compact = true
+            s.scene.omission = .None
+            s.scene.picked = 0
             s.invalidate_context()
+            return .Stay
         }
+        if code == 'i' || code == 'I' || (s.scene.omission.is_some() && (code == ui.tokens.KEY_LEFT || code == ui.tokens.KEY_RIGHT)) {
+            let n = s.scene.omission ?? 0
+            s.scene.omission = .Some(if code == ui.tokens.KEY_RIGHT { n.saturating_add(1) } else if code == ui.tokens.KEY_LEFT { n.saturating_sub(1) } else { 0 })
+            s.scene.picked = 0
+            s.invalidate_context()
+            return .Stay
+        }
+        let action: ViewAction = if code == 'u' || code == 'U' { .Undo }
+            else if s.scene.ticket.is_empty() { return .Stay }
+            else if code == ui.tokens.KEY_ENTER && s.scene.omission is .Some(ordinal) { .Include { ordinal } }
+            else if !s.scene.compact { return .Stay }
+            else if code == ui.tokens.KEY_ENTER { .Reduce }
+            else if code == 'r' || code == 'R' { .Restore }
+            else { return .Stay }
+        let draft = if action == .Undo { "" } else { context_draft(s.input.text()) }
+        engine.send(.Compact { ticket: s.scene.ticket.clone(), action, draft })
+        s.scene.picking = .Nothing
+        s.invalidate_context()
         return .Stay
     }
     if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
         s.invalidate_context()
         s.scene.picking = .Context
+        s.scene.omission = .None
         s.scene.compact = false
         s.scene.picked = 0
         return .Stay

@@ -233,6 +233,7 @@ priv struct Desk {
     priv saved: bool
     /// Never saved: a loaded transcript has no proven recipient.
     priv authorized: u64 = 0
+    priv included: Option<Inclusion> = .None
     /// A first submit needs a selectable origin. Only Stage tracks unsent text.
     priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
@@ -503,11 +504,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     previous.clear()
                 } else if !work.watch || work.oversized { watching = .None }
             }
-            .Compact { ticket, restore } => {
+            .Compact { ticket, action, draft } => {
                 let .Some(source) = e.begin() else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 let message = if lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
-                    else { compact(e, setup, mut desk, controls, counter, ticket, restore, source.token(), out) }
+                    else { compact(e, setup, mut desk, controls, counter, ticket, action, draft, source.token(), out) }
                 e.rest()
                 tell(out, .Problem { text: message })
                 watching = .None
@@ -527,6 +528,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 tell(out, .Problem { text })
             }
             .Send { text, generation } => {
+                let included = std.mem.take(mut desk.included)
                 if !desk.saved { desk.needs_listing = true }
                 let .Some(source) = e.begin() else {
                     tell(out, .Rejected { prompt: text.clone() })
@@ -551,7 +553,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     let backend_changed = controls.execution().0 == .Isolated && magi.tools.backend(desk.cwd, setup.home) != controls.backend
                     ready = !backend_changed && same_authority(settings, latest, controls)
                     if latest != settings || backend_changed {
-                        let next = resolve(setup, latest, desk.cwd, controls.revision + 1)
+                        let default_only = !backend_changed && shared_inputs(latest.clone()) == shared_inputs(settings.clone())
+                        let next = resolve(setup, latest, desk.cwd, if default_only { controls.revision } else { controls.revision + 1 })
                         next.session = controls.session.clone()
                         controls = move next
                         settings = latest.clone()
@@ -586,8 +589,18 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: "$reason Prompt stayed here. Use /restore to review or /new to start fresh." })
                     continue
                 }
+                let rules = instructions(desk.cwd, setup.user_home, settings, controls)
+                if included is .Some(pin) {
+                    if pin.stamp != view_ticket(desk, shared_inputs(settings.clone()), rules, controls, route.route_key()) {
+                        e.rest()
+                        tell(out, .Rejected { prompt: text.clone() })
+                        tell(out, .Problem { text: "Selected result expired. Use /restore and inspect again with Ctrl-K." })
+                        continue
+                    }
+                    route.keep = .Some(pin.event)
+                }
                 desk.authorized = generation
-                e.turn(setup, route, settings, controls, counter, mut desk, text, source.token(), out)
+                e.turn(setup, route, settings, controls, counter, mut desk, text, rules, source.token(), out)
                 if e.sync_login(setup.client, false, out) {
                     e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                     tell(out, .Problem { text: SHARE.clone() })
@@ -947,7 +960,7 @@ fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Met
     }
 }
 
-priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, rules: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
     let finished = std.tasks.CancelSource.new()
@@ -978,7 +991,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), instructions(desk.cwd, setup.user_home, settings, controls), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
+            Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
         } {
             desk.execute(e, text, mut meter, cancel, out)
         }
@@ -1096,7 +1109,7 @@ test "failed fresh origin save keeps the opening pending for storage-only recove
 test "compact stop and workspace switch invalidate pending publication" {
     let engine = Engine.new()
     defer Engine.release(move engine)
-    engine.send(.Compact { ticket: "test", restore: false })
+    engine.send(.Compact { ticket: "test", action: .Reduce })
     let .Some(source) = engine.begin() else { assert false; return }
     defer std.tasks.CancelSource.close(move source)
     engine.send(.New)
@@ -1112,7 +1125,8 @@ test "compact stop and workspace switch invalidate pending publication" {
         }
         let desk = Desk { history, id: "test", cwd: "/repo", saved: true }
         let controls = magi.core.Controls {}
-        let ticket = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls, engine.selection(desk.choice, .Standard).route_key())
+        let stamp = view_ticket(desk, Settings {}, instructions(desk.cwd, setup.user_home, Settings {}), controls, engine.selection(desk.choice, .Standard).route_key())
+        let ticket = review_ticket(desk, stamp, "", .None)
         let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move ch)
         let out = ch.sink()
@@ -1123,7 +1137,7 @@ test "compact stop and workspace switch invalidate pending publication" {
         for n in [8000u64, 4000u64] {
             assert counter.results.send(Cost { bytes: n, ordinary: n, next: n, quality: .UnknownEncoding }).is_ok()
         }
-        assert compact(engine, setup, mut desk, controls, counter, ticket, false, source.token(), out) == "Stopped. View unchanged."
+        assert compact(engine, setup, mut desk, controls, counter, ticket, .Reduce, "", source.token(), out) == "Stopped. View unchanged."
         assert desk.history.len() == 17 && desk.pending.is_empty() && ch.try_recv().is_err()
     }
     engine.send(.Stop)
@@ -1137,7 +1151,7 @@ test "mandatory Stop drains exactly one held reply and skips later search" {
         let c = Counter.new()
         defer Counter.release(move c)
         let manual = phase == "manual"
-        e.send(if manual { Command.Compact { ticket: "current", restore: false } } else { Command.Send { text: "question" } })
+        e.send(if manual { Command.Compact { ticket: "current", action: .Reduce } } else { Command.Send { text: "question" } })
         let _ = e.commands.try_recv()
         let .Some(source) = e.begin() else { assert false; return }
         defer std.tasks.CancelSource.close(move source)

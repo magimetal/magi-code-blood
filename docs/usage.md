@@ -87,6 +87,18 @@ To opt in on the default model, select Local and enter a local input ceiling (fo
 
 Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels. Enter applies the proposed view; R restores the original view. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
 
+### Include one recorded result
+
+Suppose a test failed and a later successful inspection showed the value you need. The file has since changed. To use the recorded output in either app:
+
+1. Type your follow-up. Press Ctrl-K, then I. You can also press I in `/context` or `/compact`. With a draft, Ctrl-K then C opens the compact preview without clearing it.
+2. Use Left and Right to browse one omission at a time. I returns to the first. Check the zero-based event number, byte length, call and recorded excerpt. Long fields show up to 96 bytes. Ctrl-O still expands transcript details outside the panel.
+3. Check **With result** for the estimated whole request including your draft. If it is too large, Enter won't apply it. Press Esc to close without changing the draft or cursor.
+4. Press Enter to include that event for the next turn. Wait for confirmation. This replaces any earlier selection. Ctrl-K then U clears it. Inspection and selection work signed out. Neither sends a request, runs a tool nor reads the source file again.
+5. After signing in or changing accounts, select again. Use `/continue` and confirm sharing separately if needed. Submit the draft yourself. Review edits as usual.
+
+The selection lasts through that submission's model steps and retries. A failed, stopped or rejected send also consumes it. Later turns use the saved view again. Switching, reopening, forking or restoring the full view does not carry a selection forward. Changed rules, settings or history can invalidate it. Review again before sending. For another manual reduction, undo the selection first.
+
 To keep originals on the next request, set Off **before** restoring. Off alone keeps a compatible saved view. R on a reduced view appends a restore for all models in this session. R on an original view does nothing. Preserve all bypasses reductions. Changing protected turns or minimum bytes excludes incompatible checkpoints. Returning to old settings can reactivate a matching view. If originals exceed a limit, shorten input, review compaction or use `/new`.
 
 Local size rejection before dispatch → prompt not sent. Provider context refusal → prompt already submitted. In either case, if no model step succeeded, use `/restore` to edit the oldest available prompt for this session. Existing typing stays intact. Recovery is in memory. Check the text and press Enter to submit it yourself. Failed prompt-only turns stay in local history, not future requests. After tool work, inspect effects before continuing. No automatic retry or whole-task recovery then. On a storage failure, `/save` retries storage only. Review a changed preview before applying again.
