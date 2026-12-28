@@ -1069,7 +1069,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 step(b'\r\r\x1b', b'pick:none bytes:2')
                 require(b'cursor:0 ' in buf and len(server.seen) == before and source.read_text() == 'old'
                         and parent.read_bytes() == saved, 'context review submitted the draft')
-            step(b'\x02', b'library:I read')
+            step(b'\x02', b'library:diagnostic-selected')
             step(b'\r', b'share:local')
             step(b'go\x01\x0bc', b'result:preview')
             step(b'\r\r\r', b'result:reduced')

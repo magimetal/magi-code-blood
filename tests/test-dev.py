@@ -72,7 +72,7 @@ class Feedback(unittest.TestCase):
     def test_default_order(self):
         expected = []
         for mode in ('terminal', 'desktop'):
-            cases = 'wrong-ca library restore grant '
+            cases = 'provider wrong-ca library restore grant '
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
             cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '

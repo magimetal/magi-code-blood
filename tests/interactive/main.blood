@@ -140,6 +140,9 @@ priv fn frame(s: magi.app.Stage, mut last: str, mut turns: u64, release: std.syn
     if s.input.text() == "second-unsent" { row.push(" restore:second") }
     if s.scene.picking == .Session {
         let list = s.scene.listing(12)
+        if list.rows.get_view(s.scene.picked) is .Some(selected) && selected.contains("  zzzz-diagnostic  modified ") {
+            row.push(" library:diagnostic-selected")
+        }
         for marker in ["I read", "F fork", "Ctrl-Y confirm", "Ctrl-Y fork", "Removed local"] {
             if list.hint.contains(marker) { row.push(" library:$marker") }
         }
