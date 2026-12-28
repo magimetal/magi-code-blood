@@ -181,6 +181,37 @@ The private observer emits numeric event markers only on existing work. Shipping
 
 For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
 
+## Daily performance replay
+
+For M15 start with `./dev ui stream`. Follow the interactive prerequisites above. Use `./dev ui daily` for mixed results, a supervised change and Stop, or `./dev ui pressure` for Stop behind a blocked pump. All three run in the existing interactive lane. No speed threshold. For more shapes on that same build:
+
+~~~sh
+./dev ui --run-only stream --turns 2 --events 16
+./dev ui --run-only stream --turns 2 --events 1024
+./dev ui --run-only stream --turns 200 --events 16
+./dev ui --run-only stream --slow
+./dev ui --run-only stream --events 4096 --repeat
+./dev ui --run-only run
+./dev ui --run-only stop-review
+./dev ui --run-only queue
+./dev ui --run-only selective
+./dev ui --run-only --idle 5
+~~~
+
+Seed M14 is fixed in [Burst and stream_trial](../scripts/check-interactive.py). Default 200 turns and 1024 text deltas. The split write in block two crosses a UTF-8 scalar, not an SSE event boundary. The first block waits for the actual marker before scrolling it away. Slow holds the pump after the first block until the Unicode edit. Repeat adds two submissions. Only the first has unique paint markers. Read warm pairs as submit to observed journal and counted state (ms), then parent RSS (KiB). Layout and plan triples are count, total and max ms. Live is input offered to layout, not bytes necessarily rewrapped. Edge triples are high outstanding updates, high logical bytes and longest send interval (ms). See [the report](frontend-measurements.md#daily-performance-2026-12-28) for clock and scope limits.
+
+For the paired run use three clean worktrees: BASE at d2044af, TRACE at 0aec12e and the candidate. In each run Quick start through fetch, resetting BLOOD_CC. Build integrity and tui in BASE and candidate, interactive in TRACE and candidate. Use `./dev build` with one target at a time. Do not substitute the shipping apps for interactive. From the candidate with absolute paths in BASE and TRACE:
+
+~~~sh
+python3 -B scripts/probe-frontend.py --stream 4096 --processes 3 "$TRACE" "$TRACE"
+python3 -B scripts/probe-frontend.py --stream 4096 --processes 10 "$TRACE" .
+python3 -B scripts/probe-frontend.py --processes 10 "$BASE" .
+python3 -B scripts/measure-controls.py --paired "$BASE/dist/integrity" dist/integrity
+blood profile integrity.layout_profile --lines --release --limit 8
+~~~
+
+Run the last command in TRACE too. This pure layout profile uses no account, provider or UI. The paired stream driver alternates trial order. Each `trial index side` precedes one fresh guarded process per adapter. Pair side 1 minus side 0 by index and adapter, not line number. Require both outcomes and a successful exit. Discard no failed trials. Compare actual bytes in memory inside a single disposable project. Don't compare request lengths from different temporary paths as if the bodies were identical. The controls command prints four paired samples per shape. Writer time ends at the second actor's acknowledgement, before the first actor reports cancellation.
+
 ## File review verification
 
 Blood 0.0.25 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
