@@ -84,7 +84,7 @@ priv fn Book.gap(mut b: Book) {
 }
 
 /// Wraps `text`. The first row starts with `first` and the others with `rest`.
-priv fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
+fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
     let width = if ink.is_header() { b.header_width } else { b.width }
     let lead = first.clone()
     for line in text.split_views("\n") {

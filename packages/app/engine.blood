@@ -105,7 +105,7 @@ pub fn Engine.send(e: Engine, command: Command) {
             if g.preview.is_some() { g.stats.rejected += 1; g.preview = .None }
         }
     }
-    if command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
+    if command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } || command is .Compact { .. } || command is .Continue { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     if command is .Send { .. } || command is .SignIn || command is .ListModels || command is .Use { .. } || command is .SetEffort { .. } { e.gate.with_mutex { mut g => g.unbegun += 1 } }
     // Only a closed engine refuses, and then nobody waits for the answer.
     let queued = match command {
@@ -270,9 +270,13 @@ priv fn release_lease(move lease: Option<std.os.Fd>) needs { std.sys.Fs } {
     match move lease { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 
-fn Desk.load(setup: Setup, id: str) -> Option<Desk> needs { std.sys.Fs } {
+fn Desk.load(setup: Setup, id: str, version: str = "") -> Option<Desk> needs { std.sys.Fs } {
     if id.is_empty() || id.contains("/") { return .None }
     let path = magi.core.session_path(setup.sessions(), id)
+    if !version.is_empty() {
+        let .Ok(st) = try checked_file(path) else { return .None }
+        if magi.core.journal_version(st) != version { return .None }
+    }
     let loaded: Option<magi.core.Loaded> = try magi.core.load_session(path, .Some(id.clone()))
     let .Some(found) = move loaded else { return .None }
     let history = move found.events
@@ -388,6 +392,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         }
         if e.gate.with_mutex({ mut g => g.closing }) {
             if command is .Send { text, .. } { tell(out, .Rejected { prompt: text.clone() }) }
+            continue
+        }
+        if command is .Browse { .. } || command is .Inspect { .. } || command is .Remove { .. } {
+            let _ = out.send(e.local(setup, desk, command))
             continue
         }
         if e.sync_login(setup.client, false, out) {
@@ -523,7 +531,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.rest()
                 tell(out, .Sessions { list: magi.core.list_sessions(setup.sessions(), LISTED) })
             }
-            .Stop | .Decide { .. } => {}
+            .Browse { .. } | .Inspect { .. } | .Remove { .. } | .Stop | .Decide { .. } => {}
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command)
@@ -554,7 +562,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 }
                 let before = desk.id.clone()
                 let candidate: Option<std.os.Fd> = .None
-                if command is .Open { id } && desk.pending.is_empty() && (id != before || lease.is_none()) {
+                if command is .Open { id, .. } && desk.pending.is_empty() && (id != before || lease.is_none()) {
                     match (try claim(setup, id, false)) {
                         .Err(_) => {
                             tell(out, .Destination { serial, events: [], storage_only: false, error: "Session busy or unavailable. Still in ${desk.cwd}. Check before sending." })
@@ -729,7 +737,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
         }
     } else {
         match command {
-            .Open { id } => match Desk.load(setup, id) {
+            .Open { id, version } => match Desk.load(setup, id, version) {
                 .Some(found) => d = move found
                 .None => error = "Cannot verify or repair session $id."
             }

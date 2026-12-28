@@ -120,6 +120,7 @@ priv fn arrange(mut d: Desk) {
     d.link = if url.is_empty() { [] } else { lay_prompt(url, 0, wide).rows }
     let available = space_above_status(d)
     let room = available - slash_rows(d, available).to_f32() * LINE
+    d.stage.scene.lay_library(cells_in(d.width * 0.8 - 48.0, d.cell))
     d.stage.scene.lay_book(wide, cells_in(book_width(d), d.header_cell))
     let (from, to) = transcript_window(d.stage.scene.book.rows, d.stage.scene.back, room)
     d.stage.scene.back = d.stage.scene.book.rows.len() - to

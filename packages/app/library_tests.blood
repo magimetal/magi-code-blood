@@ -1,0 +1,45 @@
+namespace magi.app
+
+test "reading a pinned row keeps the draft and ignores stale replies and reordered lists" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let stage = Stage.new(1, 0)
+    stage.write("keep 🩸")
+    let saved = magi.core.Saved { id: "B", cwd: "/b", title: "same", at_ms: 1, version: "stamp" }
+    stage.scene.state.sessions = [saved.clone()]
+    let _ = stage.press(e, 'b', ui.tokens.MOD_CTRL)
+    stage.hear(.Signal { signal: .Sessions { list: [] } })
+    let _ = stage.press(e, 'i', 0)
+    assert e.commands.try_recv() is .Ok(.Inspect { serial: 1, id: "B", version: "stamp" })
+    let events: Vec<magi.core.Event> = [.Opened { id: "B", cwd: "/b", at_ms: 1 }]
+    for serial in [0u64, 1u64] {
+        stage.hear(.Signal { signal: .Inspection { serial, path: "/s/B.jsonl", events: events.clone(), token: "version", notice: "" } })
+        stage.scene.lay_library(9)
+        assert (stage.scene.library.panel == .Read) == (serial == 1)
+    }
+    stage.scene.lay_library(48)
+    let _ = stage.press(e, 'd', 0)
+    assert stage.scene.library.panel == .Delete
+    let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0)
+    assert stage.scene.library.panel == .Read
+    stage.rejected.push(("B", "private"))
+    let _ = stage.press(e, 'd', 0)
+    assert stage.scene.listing().hint.contains("/restore")
+    assert stage.input.text() == "keep 🩸" && stage.scene.state.id.is_empty() && e.commands.try_recv().is_err()
+}
+
+test "older pages sample committed titles without reading long bodies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        for i in 100..152 {
+            provide { magi.core.Journal.File("/s/$i.jsonl") } {
+                magi.core.Journal.append(.Opened { id: "$i", cwd: "/$i", at_ms: i })?
+                if i > 100 { magi.core.Journal.append(.Said { role: .User, text: "🩸".repeat(if i == 101 { 6000 } else { 1 }) })? }
+            }
+        }
+        let first = magi.core.session_page("/s", 50, 0)?
+        assert first.len() == 50 && first[0].title == "🩸"
+        let old = magi.core.session_page("/s", 50, 50)?
+        assert old.len() == 2 && old[0].title == "(long entry)" && old[1].title == ""
+    }
+}

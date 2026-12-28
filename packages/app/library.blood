@@ -1,0 +1,171 @@
+namespace magi.app
+
+@derive(Copy, Eq)
+priv enum Panel { Index, Waiting, Read, Delete, Fresh }
+
+priv struct Library {
+    priv panel: Panel = .Index
+    priv offset: u64 = 0
+    priv list: Vec<magi.core.Saved> = []
+    priv selected: u64 = 0
+    priv token: str = ""
+    priv notice: str = ""
+    priv transcript: magi.core.State = magi.core.State {}
+    priv book: Book = Book {}
+}
+
+fn Scene.library_reply(mut s: Scene, signal: magi.core.Signal) {
+    if s.picking != .Session || s.library.panel != .Waiting { return }
+    match signal {
+        .Page { serial, offset, list, notice } if serial == s.local_serial => {
+            s.library = Library { offset, list: list.clone(), notice: notice.clone() }
+            if offset == 0 { s.state.sessions = list.clone() }
+            s.picked = 0
+        }
+        .Inspection { serial, path, events, token, notice } if serial == s.local_serial => {
+            let lib = s.library
+            let state = magi.core.State.new()
+            if !notice.is_empty() { state.blocks.push(.Notice { text: notice.clone() }) }
+            if !events.is_empty() {
+                let entry = lib.list[lib.selected]
+                state.blocks.push(.Notice { text: "${entry.cwd}\n$path\nModified ${entry.modified}\nPlain text: messages, scripts, results and usage. Compaction keeps originals. Drafts, review patches and grants are transient." })
+                let turn: u64 = 0
+                for event in events {
+                    if event is .TurnStarted { turn += 1; state.blocks.push(.Notice { text: "Turn $turn" }) }
+                    state.apply(event)
+                }
+                state.running = false
+            }
+            s.library.transcript = move state
+            s.library.token = token.clone()
+            s.library.book = Book {}
+            s.library.panel = .Read
+            s.library.notice = ""
+            s.picked = 0
+        }
+        _ => {}
+    }
+}
+
+/// Keep the independent transcript wrapped across key presses and resize on demand.
+pub fn Scene.lay_library(mut s: Scene, cells: u64) {
+    if s.picking != .Session || s.library.panel == .Index { return }
+    let width = std.num.max(cells, 1u64)
+    if s.library.panel == .Read {
+        s.library.book.lay(s.library.transcript, width, true)
+    } else {
+        let text = s.library.notice.clone()
+        s.library.book.reset()
+        s.library.book.width = width
+        s.library.book.wrap("", "", text, .Notice)
+    }
+    s.picked = std.num.min(s.picked, s.library.book.rows.len().saturating_sub(1))
+}
+
+fn Scene.library_rows(s: Scene, fit: u64) -> Listing {
+    let rows: Vec<str> = []
+    let lib = s.library
+    if lib.panel == .Index {
+        for saved in lib.list {
+            let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
+            rows.push("$title  [${saved.cwd}]  ${saved.id}  modified ${saved.modified}".replace("\n", " ").replace("\r", " "))
+        }
+        let hint = if lib.notice.is_empty() { "I read · Enter open · ←/→ pages · R refresh · Esc" } else { lib.notice.clone() }
+        return Listing { title: "THE BURIED · ${lib.offset / LISTED + 1}", hint, empty: "No entries here. Left goes back.", rows }
+    }
+    let first = (s.picked + 1).saturating_sub(fit)
+    for i in first..std.num.min(lib.book.rows.len(), first.saturating_add(fit)) {
+        rows.push(lib.book.rows[i].text.clone())
+    }
+    let hint = match lib.panel {
+        .Waiting => "Please wait"
+        .Read => "↑↓ scroll · D delete · N new · Esc back"
+        .Delete | .Fresh => "Ctrl-Y confirm · Esc cancel"
+        .Index => ""
+    }
+    Listing { title: "LOCAL", hint, rows, first, empty: "" }
+}
+
+priv fn Scene.wait_local(mut s: Scene, engine: Engine, command: Command) {
+    s.library.panel = .Waiting
+    s.library.notice = "Waiting for the worker…"
+    s.picked = 0
+    engine.send(command)
+}
+
+fn Stage.library_key(mut stage: Stage, engine: Engine, code: u32, mods: u8, repeat: bool) {
+    let panel = stage.scene.library.panel
+    let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
+    if ctrl && code == 'c' { engine.send(.Stop); return }
+    if code == ui.tokens.KEY_ESCAPE {
+        if panel == .Index { stage.scene.escape(engine); stage.scene.library = Library {} }
+        else if panel == .Read || panel == .Waiting {
+            stage.scene.picked = stage.scene.library.selected
+            stage.scene.library.panel = .Index
+            stage.scene.library.book = Book {}
+            stage.scene.library.transcript = magi.core.State.new()
+            stage.scene.library.notice = ""
+        } else { stage.scene.library.panel = .Read; stage.scene.library.book = Book {}; stage.scene.picked = 0 }
+        return
+    }
+    if panel == .Waiting { return }
+    if code == ui.tokens.KEY_UP || code == ui.tokens.KEY_DOWN { stage.scene.move_pick(code == ui.tokens.KEY_DOWN); return }
+    if code == ui.tokens.KEY_PAGE_UP || code == ui.tokens.KEY_PAGE_DOWN { stage.scene.scroll(code == ui.tokens.KEY_PAGE_UP, 10); return }
+    if repeat { return }
+    if panel == .Index {
+        if code == ui.tokens.KEY_ENTER { stage.choose(engine); return }
+        if stage.scene.state.running || stage.scene.waiting > 0 || stage.scene.requested != stage.scene.acknowledged {
+            stage.scene.library.notice = "Wait for work to finish before inspecting."
+            return
+        }
+        let at = stage.scene.picked
+        stage.scene.library.selected = at
+        stage.scene.local_serial += 1
+        let serial = stage.scene.local_serial
+        let offset = stage.scene.library.offset
+        if code == ui.tokens.KEY_LEFT || code == ui.tokens.KEY_RIGHT || code == 'r' {
+            let next = if code == ui.tokens.KEY_LEFT { offset.saturating_sub(LISTED) } else if code == 'r' { 0u64 } else { offset + LISTED }
+            stage.scene.wait_local(engine, .Browse { serial, offset: next })
+        } else if code == 'i' && at < stage.scene.library.list.len() {
+            let saved = stage.scene.library.list[at]
+            let command = Command.Inspect { serial, id: saved.id.clone(), version: saved.version.clone() }
+            stage.scene.wait_local(engine, command)
+        }
+        return
+    }
+    if panel == .Read && code == 'n' {
+        stage.scene.library.panel = .Fresh
+        stage.scene.library.notice = "Start /new in ${stage.scene.origin}? The original stays on disk. Nothing sent."
+        stage.scene.picked = 0
+        return
+    }
+    if panel == .Fresh && ctrl && code == 'y' {
+        stage.scene.picking = .Nothing
+        stage.scene.library = Library {}
+        stage.invalidate_context()
+        let _ = stage.scene.submit("/new", engine)
+        return
+    }
+    let at = stage.scene.library.selected
+    if at >= stage.scene.library.list.len() || stage.scene.library.token.is_empty() { return }
+    let saved = stage.scene.library.list[at]
+    let id = saved.id.clone()
+    if (panel == .Read && code == 'd') || (panel == .Delete && ctrl && code == 'y') {
+        let notice = if stage.scene.unsaved { "Use /save or /abandon before deletion." }
+            else if id == stage.scene.state.id { "Active session. Switch away first." } else { "" }
+        for pair in stage.rejected { if pair.0 == id { notice = "Unsent text. Open this session and /restore first." } }
+        if !notice.is_empty() {
+            stage.scene.library.panel = .Index
+            stage.scene.library.notice = notice
+            stage.scene.picked = at
+        } else if panel == .Read {
+            stage.scene.library.panel = .Delete
+            stage.scene.library.notice = "Remove this local journal only?\n$id\n${saved.cwd}\n${saved.title}\nProject files, other sessions and forks remain. No undo."
+            stage.scene.picked = 0
+        } else {
+            stage.scene.local_serial += 1
+            let command = Command.Remove { serial: stage.scene.local_serial, id, token: stage.scene.library.token.clone() }
+            stage.scene.wait_local(engine, command)
+        }
+    }
+}

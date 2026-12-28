@@ -16,6 +16,9 @@ pub enum Pick { Nothing, Session, Model, Effort, Settings, Skills, Context }
 /// Everything a front end draws, and what its input does. It is the same for every front end.
 pub struct Scene {
     pub state: magi.core.State
+    priv library: Library = Library {}
+    priv local_serial: u64 = 0
+    priv origin: str = ""
     priv sharing: Option<Command> = .None
     priv generation: u64 = 1
     priv account_hint: str = ""
@@ -72,6 +75,8 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         }
         .Signal { signal } => {
             match signal {
+                .Inspection { .. } | .Page { .. } => { s.library_reply(signal); return }
+                .Sessions { list } if s.picking == .Session && s.library.panel == .Index && s.library.list.is_empty() && s.library.offset == 0 => s.library.list = list.clone()
                 .Account { generation, hint, .. } => {
                     if generation != 0 { s.generation = generation }
                     s.account_hint = hint.clone()
@@ -125,7 +130,8 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.pool.gush()
                 }
                 .Fact { event: .Returned { ok: false, .. } } => s.pool.gush()
-                .Switched { .. } => {
+                .Switched { events } => {
+                    if !events.is_empty() && events[0] is .Opened { cwd, .. } { s.origin = cwd.clone() }
                     s.sharing = .None
                     s.warmth = 1.0
                     s.back = 0
@@ -173,7 +179,11 @@ pub fn Scene.window(mut s: Scene, width: u64, height: u64) -> (u64, u64) {
 }
 
 /// Scrolls by `rows`. The next layout stops at the ends.
-pub fn Scene.scroll(mut s: Scene, up: bool, rows: u64) { s.back = if up { s.back + rows } else { s.back.saturating_sub(rows) } }
+pub fn Scene.scroll(mut s: Scene, up: bool, rows: u64) {
+    if s.picking == .Session {
+        s.picked = if up { s.picked.saturating_sub(rows) } else { std.num.min(s.picked + rows, s.pick_count().saturating_sub(1)) }
+    } else { s.back = if up { s.back + rows } else { s.back.saturating_sub(rows) } }
+}
 
 /// Handles one submitted line.
 pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
@@ -224,6 +234,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
             s.picked = 0
         }
         .ShowSessions => {
+            s.library = Library { list: s.state.sessions.clone() }
             s.picking = .Session
             s.picked = 0
         }
@@ -273,7 +284,7 @@ priv fn Scene.pick_count(s: Scene) -> u64 {
         .Nothing | .Settings => 0
         .Context => s.context.len()
         .Skills => if s.skills is .Some(catalog) { catalog.list.len() + 1 } else { 0 }
-        .Session => s.state.sessions.len()
+        .Session => if s.library.panel == .Index { s.library.list.len() } else { s.library.book.rows.len() }
         .Model => s.state.models.len()
         .Effort => s.effort_levels().len()
     }
@@ -332,6 +343,7 @@ fn Scene.change_skill(mut s: Scene, engine: Engine, reset: bool) -> bool {
 
 /// Acts on the marked row. Only the skills list stays open after a choice.
 pub fn Scene.choose(mut s: Scene, engine: Engine) {
+    if s.picking == .Session && s.library.panel != .Index { return }
     let kind = s.picking
     if kind == .Skills { let _ = s.change_skill(engine, false); return }
     let exists = s.picked < s.pick_count()
@@ -342,7 +354,9 @@ pub fn Scene.choose(mut s: Scene, engine: Engine) {
         .Nothing | .Settings | .Skills => {}
         .Session => {
             s.requested += 1
-            engine.send(.Open { id: s.state.sessions[s.picked].id.clone() })
+            let saved = s.library.list[s.picked]
+            engine.send(.Open { id: saved.id.clone(), version: saved.version.clone() })
+            s.library = Library {}
         }
         .Model => {
             let offer = s.state.models[s.picked]
@@ -355,7 +369,7 @@ pub fn Scene.choose(mut s: Scene, engine: Engine) {
 }
 
 /// The open list as text.
-pub struct Listing { pub title: str, pub hint: str, pub empty: str, pub rows: Vec<str> }
+pub struct Listing { pub first: u64 = 0, pub title: str, pub hint: str, pub empty: str, pub rows: Vec<str> }
 
 priv fn skill_switch(enabled: bool) -> str { if enabled { "ON" } else { "OFF" } }
 
@@ -378,7 +392,8 @@ priv fn Scene.skill_listing(s: Scene) -> Listing {
     Listing { title: "SKILLS", hint, empty: "", rows }
 }
 
-pub fn Scene.listing(s: Scene) -> Listing {
+pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
+    if s.picking == .Session { return s.library_rows(fit) }
     if s.picking == .Context {
         if s.compact { return Listing { title: "COMPACT • originals stay on disk", hint: "Enter applies, R restores, Esc cancels", empty: "Checking...", rows: s.context.clone() } }
         return Listing { title: "NEXT REQUEST", hint: "up/down scroll, esc closes", empty: "Waiting for idle engine...", rows: s.context.clone() }
@@ -406,11 +421,7 @@ pub fn Scene.listing(s: Scene) -> Listing {
             else { "Asking the server..." }
         return Listing { title: "REASONING EFFORT", hint: "up/down, enter chooses, esc leaves", empty, rows }
     }
-    for saved in s.state.sessions {
-        let title = if saved.title.is_empty() { "(no words)" } else { saved.title }
-        rows.push("$title  [${saved.cwd}]".replace("\n", " "))
-    }
-    Listing { title: "THE BURIED", hint: "up/down, enter raises, esc leaves", empty: "No session is buried here.", rows }
+    Listing { title: "", hint: "", empty: "", rows }
 }
 
 fn Scene.confirm_directory(mut s: Scene, engine: Engine) {

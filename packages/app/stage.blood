@@ -327,6 +327,14 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         s.control(engine, action, id)
         return .Stay
     }
+    if s.scene.picking == .Session {
+        s.library_key(engine, code, mods, repeat)
+        return .Stay
+    }
+    if code == 'b' && (mods & ui.tokens.MOD_CTRL) != 0 && s.scene.picking == .Nothing {
+        let _ = s.scene.submit("/sessions", engine)
+        return .Stay
+    }
     if code == ',' && (mods & ui.tokens.MOD_CTRL) != 0 && s.scene.picking != .Settings {
         s.scene.picking = .Settings
         s.settings.open(.Skills, "")
