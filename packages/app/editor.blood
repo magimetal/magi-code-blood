@@ -5,7 +5,7 @@ pub enum Section { Skills, Permissions, Budgets, Execution, Context }
 
 fn sections_list() -> Vec<Section> { [.Skills, .Permissions, .Budgets, .Execution, .Context] }
 
-/// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
+/// Buttons and keys share this vocabulary. Pointer messages also carry the displayed button generation.
 @derive(Copy, Eq, Show)
 pub enum Control {
     Details { row: u64, line: u64 }, Visit { section: Section }, Target { scope: magi.core.Scope }, Field { row: u64 },
@@ -277,17 +277,26 @@ pub fn Stage.review_id(s: Stage) -> u64 { if s.review is .Some(r) { r.id } else 
 
 pub fn Stage.grant_count(s: Stage) -> u64 { s.settings.grants.len() }
 
+/// Toolkit clicks can arrive before a gesture is safe to apply. Keep Stop
+/// immediate, but never grant permission on pointer down.
+pub fn Stage.wait_for_release(s: Stage, action: Control) -> bool {
+    if s.reviewing() { return action == .Once || action == .Remember }
+    action is .Details { .. } || s.scene.picking == .Settings
+}
+
 /// A window can change without changing the sheet's cell dimensions.
-pub fn Stage.cancel_settings_press(mut s: Stage) {
+pub fn Stage.cancel_press(mut s: Stage) {
+    if s.review.is_some() { s.review_epoch += 1 }
     if s.scene.picking == .Settings { s.settings.epoch += 1 }
 }
 
-/// Bind clicks to the displayed settings preview, including close/reopen cycles.
+/// Bind clicks to a particular presentation, not just the worker request.
 pub fn Stage.button_id(s: Stage) -> u64 {
+    if s.review.is_some() { return s.review_epoch }
     if !s.reviewing() && s.scene.picking == .Settings {
         return 1_000_000_000 + s.settings.epoch
     }
-    s.review_id()
+    0
 }
 
 pub fn Stage.click(mut s: Stage, engine: Engine, action: Control, id: u64) {

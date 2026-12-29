@@ -20,7 +20,7 @@ const BOLD_FACE: u8 = ui.FACE_USER + 1
 priv struct Faces { priv plain: u8 = ui.FACE_MONO, priv bold: u8 = ui.FACE_MONO }
 
 pub enum Msg {
-    Focus, WindowChanged,
+    Focus, WindowChanged, ReviewReady,
     Key { code: u32, mods: u8, repeat: bool },
     Text { text: str },
     /// Text that an input method has not finished.
@@ -39,6 +39,9 @@ priv enum Clip { Idle, Paste, Copy }
 priv struct Desk {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv review_fence: u32 = 0
+    priv review_ready: bool = true
+    priv marker_posts: u8 = 0
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -157,16 +160,20 @@ priv fn arrange(mut d: Desk) {
 }
 
 priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { magi.app.Observer } {
+    // Presentation sends Focus. Allow one post and one retry, then require
+    // new input before posting again. Only the FIFO marker grants readiness.
+    if !d.review_ready { d.marker_posts = 2 }
     match move msg {
+        .ReviewReady => d.review_ready = true
         .Focus => cmds.focus(ui.key("root"))
         .WindowChanged => {
-            d.stage.cancel_settings_press()
+            d.stage.cancel_press()
             // Invalidation retires the pressed node. Route paging and Esc
             // back to the sheet rather than leaving focus on that old key.
-            if d.stage.scene.picking == .Settings && !d.stage.reviewing() { cmds.focus(ui.key("root")) }
+            if d.stage.scene.picking == .Settings || d.stage.reviewing() { cmds.focus(ui.key("root")) }
         }
         .Key { code, mods, repeat } => {
-            if d.displayed != d.stage.review_id() && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }
+            if (!d.review_ready || d.displayed != d.stage.review_id()) && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }
             if code >= ui.tokens.KEY_F1 && code < ui.tokens.KEY_F1+35 && d.stage.scene.picking != .Settings { return }
             let cmd = (mods & ui.tokens.MOD_SUPER) != 0
             if cmd && code == 'v' {
@@ -195,6 +202,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {
+            if !d.review_ready && d.stage.wait_for_release(action) { return }
             d.stage.click(engine, action, id)
             cmds.focus(ui.key("root"))
         }
@@ -218,10 +226,15 @@ priv fn copied(d: Desk) -> str {
     last
 }
 
-// Only route events handled below. Clicks use on_click, not raw pointer input.
-priv fn listen(mut v: ui.View<Msg>) {
+// Swallow a stale press, including its matching release. The input probe
+// reads current state, even when the marker and a fresh Down share a poll.
+priv fn listen(mut v: ui.View<Msg>, block_press: bool = false) {
     let mask = ui.InputMask.of(.Key).with(.Text).with(.Composing).with(.Wheel)
-    v.on_input_masked(mask, on_input)
+    if block_press {
+        v.on_input_masked(mask.with(.Down)) { move e =>
+            if e.kind is .Down { .. } { .Send(.Focus) } else { on_input(move e) }
+        }
+    } else { v.on_input_masked(mask, on_input) }
 }
 
 priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {

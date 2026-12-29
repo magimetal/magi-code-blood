@@ -29,7 +29,7 @@ priv fn replay_input(mut route: magi.app.CancelledRoute, input: Msg, stage: magi
     match input {
         .Key { code, mods, .. } => route.route_key(stage, engine, code, mods)
         .Text { .. } | .Compose { .. } | .Wheel { .. } => route == .Prompt
-        .Control { action: .Details { .. }, .. } | .WindowChanged => false
+        .Control { action: .Details { .. }, .. } | .WindowChanged | .ReviewReady => false
         .Control { .. } | .Raise { .. } | .Focus => {
             if route == .Prompt { route = .Discard }
             false
@@ -50,6 +50,11 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     let _ = r.with_window(ui.app.MAIN, { mut w => upload_blood(mut d, mut w) })
     let host = r.window_handle(ui.app.MAIN)
     if d.displayed != d.stage.review_id() && r.is_open(ui.app.MAIN) {
+        d.review_ready = d.stage.review_id() == 0
+        if !d.review_ready {
+            d.review_fence += 1
+            r.wake_now()
+        }
         r.send(mut d, ui.app.MAIN, .Focus, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
         r.invalidate(ui.app.MAIN)
     }
@@ -88,7 +93,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
                     cancelled = .Some(if prompt { .Prompt } else { .StopOnly })
                 }
                 act(mut s, engine, move msg, mut cmds)
-            } else if !deferred.is_empty() || (msg is .Control { action, .. } && (action is .Details { .. } || s.stage.scene.picking == .Settings) && !s.stage.reviewing()) {
+            } else if !deferred.is_empty() || (msg is .Control { action, .. } && s.stage.wait_for_release(action)) {
                 deferred.push(move msg)
             } else { act(mut s, engine, move msg, mut cmds) }
         },
@@ -96,10 +101,18 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     if alive && !deferred.is_empty() {
         let route = cancelled ?? magi.app.CancelledRoute.Discard
         for msg in move deferred {
-            if cancelled.is_some() && !replay_input(mut route, msg, d.stage, engine) { continue }
+            // A retired review button fails Stage.click's generation check.
+            // Keep subsequent review keys (especially Stop) in order.
+            if cancelled.is_some() && !d.stage.reviewing() && !replay_input(mut route, msg, d.stage, engine) { continue }
             let _ = r.send(mut d, ui.app.MAIN, move msg, { mut s, move input, mut cmds => act(mut s, engine, move input, mut cmds) })
         }
         r.invalidate(ui.app.MAIN)
+    }
+    // EV_HOTKEY can be rejected or evicted from a full inbox. Repost the
+    // same window-local marker at most once per turn, without a timer.
+    if alive && !d.review_ready && d.marker_posts > 0 {
+        d.marker_posts -= 1
+        let _ = WakeSys.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0, d.review_fence.to_i64(), 0)
     }
     d.displayed = d.stage.review_id()
     alive

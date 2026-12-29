@@ -73,6 +73,7 @@ pub struct Stage {
     priv rejected: Vec<(str, str)> = []
     priv recovered: Map<str, u64> = Map.new()
     priv review: Option<magi.core.Proposal> = .None
+    priv review_epoch: u64 = 0
     priv armed: bool = false
     priv submitted: Option<magi.core.Decision> = .None
     priv dirty: bool = true
@@ -108,6 +109,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         .Signal { signal: .Review { proposal } } => {
             s.settings.confirm = false
             s.settings.epoch += 1
+            s.review_epoch += 1
             s.review = .Some(proposal.clone()); s.page = 0
             s.armed = false; s.submitted = .None
         }

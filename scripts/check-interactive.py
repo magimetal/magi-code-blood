@@ -1279,8 +1279,9 @@ def journey(root, server, trap, mode, case, duration=0):
             replies += [(REPLY, F['stream'](F['call'](key, code), F['completed']())), (REPLY, F['FINAL'])]
         replies.append((REPLY, F['FINAL']))
     if case == 'grant':
-        read = F['call']('remember', "return read('src')")
-        replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
+        for key in ('remember', 'again'):
+            read = F['call'](key, "return read('src')")
+            replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
     if case == 'restore':
         replies += [(TOKEN, HTTPS['TOKEN']), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
@@ -1908,7 +1909,23 @@ def journey(root, server, trap, mode, case, duration=0):
         elif case == 'grant':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('read proposal', lambda: b'review:1 ' in buf, b'read\r')
-            wait('remember read', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf), b'\x12\x07')
+            if mode == 'terminal':
+                # Remember, 120x40. With no intervening key, even the eventual
+                # primary release must not revive a mismatched gesture.
+                primary = b'\x1b[<0;27;23M'
+                release = b'\x1b[<0;27;23m'
+                secondary_up = b'\x1b[<2;27;23m'
+                cancelled = (b'\x1b[<2;27;23M' + secondary_up +
+                             primary + b'\x1b[<0;1;1m' +
+                             primary + b'\x1b[<32;1;1M\x1b[<0;1;1m' +
+                             primary + secondary_up + release)
+                wait('cancel Remember', lambda: b'Armed:' in buf or b'grants:1' in buf, cancelled+b'\x12')
+                require(b'Armed:' in buf and b'grants:1' not in buf and len(server.seen) == 3,
+                        'cancelled release granted a read')
+            wait('remember read', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf),
+                 primary+release if mode == 'terminal' else b'\x12\x07')
+            require(len(server.seen) == 4 and 'old' in call_output(server.seen[3][1], 'remember'),
+                    'granted read did not return the source')
             wait('read draft', lambda: re.search(rb'cursor:13 estimate:[1-9]', buf), b'watched draft')
             before = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
             wait('skills', lambda: b'pick:settings bytes:13' in buf, b'\x1b[44;5u' if mode == 'terminal' else b'\x1d')
@@ -1945,6 +1962,12 @@ def journey(root, server, trap, mode, case, duration=0):
                     snapshot(mode, 'pointer rules', buf)['Delivery'] == 1, 'missed pointer refresh')
             rules.unlink()
             require(len(server.seen) == 4, 'pointer dispatch')
+            # Revocation must force another review. Keep keyboard approval
+            # coverage independent of the first terminal pointer grant.
+            wait('revoked read', lambda: b'review:2 ' in buf, b'\x15read\r')
+            wait('keyboard grant', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf), b'\x12\x07')
+            require(len(server.seen) == 6 and 'old' in call_output(server.seen[5][1], 'again'),
+                    'missing read after revocation')
         elif case == 'logout':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
             wait('signed out', lambda: b'signed:false' in buf and not store.exists(), b'/logout \r')
@@ -2061,11 +2084,12 @@ def journey(root, server, trap, mode, case, duration=0):
                 'unhealthy relaunch')
     if case == 'recovery':
         recovered.unlink()
-    if case in ('defaults', 'trust', 'restart', 'other', 'return-project', 'session', 'expired'):
+    if case in ('defaults', 'grant', 'trust', 'restart', 'other', 'return-project', 'session', 'expired'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
         outcomes = [e['ToolOutcome'] for e in events if 'ToolOutcome' in e]
-        expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'trust': ['Completed'] * 3,
+        expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'grant': ['Completed'] * 2,
+                    'trust': ['Completed'] * 3,
                     'restart': ['Completed'], 'other': ['Denied'], 'return-project': ['Completed'], 'session': ['Completed'], 'expired': ['Denied']}[case]
         require([end['status'] for end in outcomes] == expected, 'unexpected workflow outcome')
     if case in ('review', 'isolated'):

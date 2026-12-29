@@ -6,6 +6,37 @@ On 4e341bd the script returned normally but its command failed. A twelve-row car
 
 [Settings](settings-review.md) puts the value first. Here the value is the recorded outcome. The second line gives the call number and action. The script’s return is evidence about the script alone. The same distinction matters for the selected model versus the highlighted row. Bone carries the text, lighter Ash keeps secondary information readable, and crimson marks focus and trouble. The terminal keeps its half-block drips. Desktop keeps the wall, larger headings and hover states. At short heights it gives some bottom padding and heading size back to the transcript.
 
+## Approval gestures on Blood 0.0.26
+
+Two automated checks reproduced unintended approvals on bf1553c. Neither changed the look of a button. Check the **decision and grant**, not just the highlighted row.
+
+| Sequence | Before | Expected after cancellation |
+| --- | --- | --- |
+| Terminal, 120×40. In the guarded read review, press Remember at column 27, row 23. Drag to 1,1 and release. | The press granted a session read. | No grant. Ctrl-R still arms this request. Ctrl-G grants the read, and revocation removes it. |
+| Desktop, 980×720. Press Allow once. Deliver resize and release together over the button. | The review reported a sent decision. | Still awaiting review. A fresh click works. Repeat with Remember, blur, and a resize that settles before release. Ctrl-C must still stop. |
+
+Re-review at 71e079b found three more cases:
+
+- Queue a click or just a press before a second desktop proposal replaces the first at the same coordinates. Neither Allow once nor Remember should reach the second request. A fresh click after presentation should reach it exactly once. The headless tests check the engine's answer, including when the queue spans polls.
+- At 40×12, replace 1,500 lines with a 54,000-byte file. The page indicator wraps. Allow once accepts column 13, row 9, not the empty cell above it (one-based). Compare every cell with the rendered hit map, including clipped rows.
+- At Remember in the terminal, press the primary button, release the secondary button there, then release the primary. The review must stay open. Only a fresh primary click grants the read. Revoke and repeat the read: this time approve with Ctrl-R then Ctrl-G. Check both results and the journal.
+
+Run `./dev test packages/tui packages/desktop -k 'M15 '`, `./dev test packages/tui packages/desktop -k PR102` and `./dev ui grant`. These checks do not replace the [independent device pass](#parallel-distribution-work). For that pass, use only supported [guarded reviews](development.md#interactive-frontend-verification) for decisions. Record any sequence the fixture doesn't offer as blocked.
+
+### Desktop input queued across proposals
+
+On f4d2a44, the desktop could arm a replacement request before its input marker arrived. It could also lose that marker or ignore a fresh click in the same poll. These headless tests use two read proposals at the same coordinates and check the second request's engine answer for both **Allow once** and **Remember**.
+
+| Generated sequence | Before | Retest |
+| --- | --- | --- |
+| Queue 80 scroll events and Ctrl-R, with or without Ctrl-Y or Ctrl-G. Replace the proposal before polling. | The second proposal received the decision or stayed armed for a later key. | No answer, even after a fresh decision key alone. A fresh Ctrl-R and decision work. Ctrl-C still stops immediately. |
+| After presentation, append 254 text events and a release. Drain nine turns. | The release evicted the marker. The review ignored subsequent clicks. | The review stays closed to approval until a replacement marker arrives. The next click works. |
+| Queue a click immediately behind the marker. Also try a press before the marker and release after it. | A fresh click needed a second attempt. | The first complete fresh click works. A press spanning the boundary does not. |
+
+The marker belongs to one presentation. The desktop posts it after drawing and can retry once on the next poll. New input while waiting renews that bounded allowance. No timer, elapsed time or poll count enables approval. Button handlers stay registered so the press can be checked in event order.
+
+Run `./dev test packages/desktop -k 'PR102 fence'` and `./dev test packages/desktop packages/tui -k PR102 --release --guard`. The five new tests and four earlier PR102 tests passed. The guarded `./dev ui review` journey recorded zero ticks, wakes and draws during paused review on both adapters. Physical input remains open under #52.
+
 ## PR #99 review fixes
 
 The first version lost a click’s target when a later result grew to 36 rows. The shared viewport now uses the clicked block if normal reflow would hide it. The desktop test also clicks Show details, commits 界 and resizes to 950×710 in one event batch. The stale click is cancelled and the draft reads `draft界`. These captures use the same temporary setup as the gallery, with candidate application sources e9c4d33. The anchor pair sends a synthetic details action to Stage. The adapter tests separately exercise routed clicks.
