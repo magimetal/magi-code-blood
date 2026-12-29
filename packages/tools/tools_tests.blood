@@ -1,32 +1,32 @@
 namespace magi.tools
 
-test "read returns exact text, or the lines asked for" {
-    provide { std.sys.MemFs } {
-        write_file("/d/a.txt", "one\ntwo\nthree\n")?
-        assert read_file("/d/a.txt", .None, .None)? == "one\ntwo\nthree\n"
-        assert read_file("/d/a.txt", .Some(2), .Some(1))? == "two"
-        assert read_file("/d/a.txt", .Some(99), .None)? == ""
-    }
+test "read selects LF-separated lines without normalizing the text" {
+    let text = "one\r\n\n界🩸\n"
+    assert select_lines(text, .None, .None) == text
+    assert select_lines(text, .None, .Some(1)) == "one\r"
+    assert select_lines(text, .Some(0), .Some(2)) == "one\r\n"
+    assert select_lines(text, .Some(2), .None) == "\n界🩸\n"
+    assert select_lines(text, .Some(2), .Some(1)) == ""
+    assert select_lines(text, .Some(3), .Some(1)) == "界🩸"
+    assert select_lines(text, .Some(3), .Some(2)) == "界🩸\n"
+    assert select_lines(text, .Some(3), .Some(std.u64.MAX)) == "界🩸\n"
+    assert select_lines(text, .Some(4), .None) == ""
+    assert select_lines(text, .Some(std.u64.MAX), .Some(1)) == ""
+    assert select_lines(text, .Some(1), .Some(0)) == ""
+    assert select_lines("", .None, .Some(1)) == ""
+    assert select_lines("\n\n", .None, .Some(2)) == "\n"
+    assert select_lines("a\nb", .Some(2), .Some(1)) == "b"
+    assert select_lines("a\nb", .Some(3), .None) == ""
 }
 
-test "edit refuses missing and ambiguous text and leaves the file alone" {
-    provide { std.sys.MemFs } {
-        write_file("/a.txt", "x y x")?
-        assert (try edit_file("/a.txt", "z", "q", false)).is_err()
-        assert (try edit_file("/a.txt", "x", "q", false)).is_err()
-        assert (try edit_file("/a.txt", "", "q", false)).is_err()
-        assert read_file("/a.txt", .None, .None)? == "x y x"
-        assert edit_file("/a.txt", "y", "z", false)? == 1
-        assert edit_file("/a.txt", "x", "q", true)? == 2
-        assert read_file("/a.txt", .None, .None)? == "q z q"
-    }
+@budget(max_heap_allocs: 0)
+priv fn check_range_allocations(text: str) {
+    assert select_lines(text, .Some(1), .Some(1)) == "a"
+    assert select_lines(text, .Some(1_048_576), .Some(2)) == "a\n"
 }
 
-test "a missing file says so" {
-    provide { std.sys.MemFs } {
-        let .Err(e) = try read_file("/none", .None, .None) else { assert false; return }
-        assert e.message == "cannot read /none: not found"
-    }
+test "a limited read borrows from a million short lines" {
+    check_range_allocations("a\n".repeat(1_048_576))
 }
 
 test "a long result keeps both ends and whole characters" {

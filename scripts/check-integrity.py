@@ -493,6 +493,66 @@ class Integrity(unittest.TestCase):
         review = self.check_actor(actor, 'send', 'review edit')
         return actor, src, journal, review
 
+    def reviewed_file_tools(self, isolated):
+        project, journal = self.project()
+        code = r"""
+        write('src', 'x\n界 y\r\nx\n');
+        const line = read('src', {offset: 2, limit: 1});
+        const one = edit('src', 'y', 'z');
+        const all = edit('src', 'x', 'q', {all: true});
+        return [line, one, all, read('src')];
+        """
+        self.serve([self.operation(code), (200, FINAL)])
+        actor = self.actor()
+        check = self.check_actor
+        check(actor, 'open A', 'ok')
+        if isolated:
+            check(actor, 'set session isolated', 'ok supervised uncapped Isolated')
+        check(actor, 'send', 'review write')
+        self.assertFalse((project/'src').exists())
+        check(actor, 'allow', 'review edit')
+        check(actor, 'allow', 'review edit')
+        check(actor, 'allow', 'done')
+        expected = 'q\n界 z\r\nq\n'
+        self.assertEqual((project/'src').read_bytes(), expected.encode())
+        events = self.events(journal)
+        result, = [e['Returned'] for e in events if 'Returned' in e]
+        self.assertTrue(result['ok'])
+        self.assertEqual(json.loads(result['output']), ['界 y\r', 1, 2, expected])
+        self.assertEqual([e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e], ['Completed'] * 5)
+
+    def test_review_file_tools_direct(self):
+        self.reviewed_file_tools(False)
+
+    def test_review_file_tools_isolated(self):
+        self.reviewed_file_tools(True)
+
+    def test_review_file_tools_refusals(self):
+        project, journal = self.project()
+        src = project/'src'
+        src.write_bytes(b'x y x')
+        (project/'invalid').write_bytes(b'ok\n\xff')
+        with (project/'large').open('wb') as file:
+            file.truncate(16 * 1024 * 1024 + 1)
+        calls = ["write('missing/src','bad')", "read('absent')", "read('invalid',{limit:1})",
+                 "read('large',{limit:1})", "edit('src','x','q')"]
+        self.serve([self.operation(code, str(i)) for i, code in enumerate(calls)] + [(200, FINAL)])
+        actor = self.actor()
+        self.check_actor(actor, 'open A', 'ok')
+        self.check_actor(actor, 'send', 'review edit')
+        self.check_actor(actor, 'allow', 'done')
+        self.assertFalse((project/'missing').exists())
+        self.assertEqual(src.read_bytes(), b'x y x')
+        events = self.events(journal)
+        self.assertEqual([e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e],
+                         ['Refused'] + ['Failed'] * 4)
+        results = [e['Returned'] for e in events if 'Returned' in e]
+        self.assertEqual([r['ok'] for r in results], [False] * len(calls))
+        self.assertIn('I/O failure', results[1]['output'])
+        self.assertIn('not UTF-8 text', results[2]['output'])
+        self.assertIn('file too large', results[3]['output'])
+        self.assertIn('expected a unique match', results[4]['output'])
+
     def test_review_private(self):
         actor, src, journal, review = self.reviewed_edit()
         self.assertIn('LOCAL_ONLY', review)

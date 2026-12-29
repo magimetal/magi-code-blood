@@ -85,6 +85,7 @@ test "bound work before comparison and preserve exact edit semantics" {
     assert supported(block.repeat(1024)) == .Complete && supported(block.repeat(1025)) == .Large
     let old = std.bytes.Bytes.new()
     old.push_str("xx")
+    assert (try intended(.Edit { old: "missing", new: "q", all: true }, old)).is_err()
     assert (try intended(.Edit { old: "x", new: "", all: false }, old)).is_err()
     assert (try intended(.Edit { old: "", new: "", all: true }, old)).is_err()
     let result = intended(.Edit { old: "x", new: "a", all: true }, old)?

@@ -96,7 +96,7 @@ priv fn snapshot(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { 
 
 priv fn contents(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let bytes = snapshot(fd)?
-    bytes.to_str() catch { std.Malformed { .. } => fail Refused { message: "not UTF-8 text" } }
+    std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => fail Refused { message: "not UTF-8 text" } }
 }
 
 /// Path-based rename/exchange cannot compare the destination inode. Stay on the
