@@ -897,3 +897,22 @@ test "M15 desktop details click returns focus to the draft" {
         assert !d.stage.scene.opened && d.stage.input.text() == "draft界"
     }
 }
+
+test "M15 minimum desktop keeps the uncertain write and recovery copy in view" {
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: 420.0, height: 260.0, blood: gore.Wall.new(7) }
+    d.stage.write("plan")
+    let events: Vec<magi.core.Event> = [
+        .TurnStarted, .Said { role: .User, text: "inspect the route" },
+        .Called { id: "x", name: "code_mode", args: "{}" },
+        .ToolStep { call_id: "x", tool: "edit", detail: "src" },
+        .ToolOutcome { call_id: "x", ordinal: 1, status: .Unknown, elapsed_ms: 12 },
+        .Returned { id: "x", ok: false, output: "Interrupted" }, .TurnEnded { end: .Cancelled },
+    ]
+    d.stage.hear(.Signal { signal: .Switched { events } })
+    for height in [260.0f32, 300.0] {
+        d.height = height
+        arrange(mut d)
+        assert d.from <= 2 && d.to == d.stage.scene.book.rows.len()
+        assert d.stage.scene.book.rows[2].text.contains("outcome unknown")
+    }
+}

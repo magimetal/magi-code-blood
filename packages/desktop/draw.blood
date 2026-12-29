@@ -114,7 +114,7 @@ priv fn draw_prompt(mut v: ui.View<Msg>, d: Desk) {
     let glow = ui.Color.mix_srgb(ink(magi.app.SCAB), ink(magi.app.BLOOD), d.stage.scene.pool.breath())
     let frame = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(glow), border_w: 1.5, radius: 9.0 })
     let wide = prompt_width(d)
-    v.col("prompt-edge", ui.Box { pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: EDGE } }) { mut v =>
+    v.col("prompt-edge", ui.Box { pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: bottom_pad(d) } }) { mut v =>
         v.stack("prompt", ui.Box { h: .Fixed(rows.to_f32() * LINE + 2.0 * PROMPT_PAD), style: frame, pad: ui.Insets.all(PROMPT_PAD) }) { mut v =>
             // The caret stands in the gap before a letter, not on it.
             v.col("rows", ui.Box { pad: ui.Insets { left: 3.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -317,7 +317,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                         let row = scene.book.rows[i]
                         let (hex, bold) = row_look(row.ink)
                         // Leave the blood visible through the transcript, including tool cards.
-                        let style = if row.ink.is_header() {
+                        let style = if large_titles(d) && row.ink.is_header() {
                             v.style(ui.Style { color: .Some(ink(hex)), font: ui.Font.sized(HEADER_PT, d.faces.bold), skip_text_measure: true })
                         } else { text_style(mut v, d.faces, hex, bold) }
                         let height = transcript_line(row.ink)
@@ -328,11 +328,11 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                             if row.runs.is_empty() {
                                 v.text_box("t", if row.text.is_empty() { " " } else { row.text }, .Fixed(wide), .Fixed(height), style)
                             } else {
-                                let cell = if row.ink.is_header() { d.header_cell } else { d.cell }
+                                let cell = if large_titles(d) && row.ink.is_header() { d.header_cell } else { d.cell }
                                 for j in 0..row.runs.len() {
                                     let run = row.runs[j]
                                     let color = if run.code { magi.app.GOLD } else if run.strong { magi.app.BONE } else { hex }
-                                    let face = if row.ink.is_header() { ui.Font.sized(HEADER_PT, d.faces.bold) } else { mono(d.faces, bold || run.strong) }
+                                    let face = if large_titles(d) && row.ink.is_header() { ui.Font.sized(HEADER_PT, d.faces.bold) } else { mono(d.faces, bold || run.strong) }
                                     let inline_style = v.style(ui.Style { color: .Some(ink(color)), font: face, skip_text_measure: true })
                                     v.text_box("run$j", run.text, .Fixed(cell * std.text.str_width(run.text).to_f32()), .Fixed(height), inline_style)
                                 }

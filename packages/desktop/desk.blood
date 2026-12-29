@@ -94,11 +94,15 @@ priv fn transcript_window(rows: [magi.app.Row], back: u64, room: f32) -> (u64, u
 /// Never less than the title bar, because the window buttons lie over it.
 priv fn blood_height(d: Desk) -> f32 { if d.height >= 560.0 { 110.0 } else if d.height >= 340.0 { 48.0 } else { 32.0 } }
 
+// At the minimum keep room for an uncertain card, guidance and Stop.
+fn bottom_pad(d: Desk) -> f32 { if d.height < 340.0 { 8.0 } else { EDGE } }
+fn large_titles(d: Desk) -> bool { d.height >= 340.0 }
+
 priv fn shown_prompt_rows(d: Desk) -> u64 { std.num.clamp<u64>(d.prompt.rows.len(), 1, MAX_PROMPT_ROWS) }
 
 priv fn space_above_status(d: Desk) -> f32 {
     let link = if d.link.is_empty() { 0.0 } else { (d.link.len() + 1).to_f32() * LINE }
-    let prompt = shown_prompt_rows(d).to_f32() * LINE + 2.0 * PROMPT_PAD + EDGE
+    let prompt = shown_prompt_rows(d).to_f32() * LINE + 2.0 * PROMPT_PAD + bottom_pad(d)
     std.num.max<f32>(d.height - blood_height(d) - STATUS_H - prompt - link, 0.0)
 }
 
@@ -144,7 +148,7 @@ priv fn arrange(mut d: Desk) {
     let room = available - slash_rows(d, available).to_f32() * LINE
     d.stage.scene.lay_context(cells_in(list_width(d) - 64.0, d.cell))
     d.stage.scene.lay_library(cells_in(d.width * 0.8 - 48.0, d.cell))
-    d.stage.scene.lay_book(wide, cells_in(book_width(d), d.header_cell))
+    d.stage.scene.lay_book(wide, if large_titles(d) { cells_in(book_width(d), d.header_cell) } else { wide })
     let (from, to) = transcript_window(d.stage.scene.book.rows, d.stage.scene.back, room)
     d.stage.scene.back = d.stage.scene.book.rows.len() - to
     d.from = from
