@@ -30,6 +30,8 @@ pub struct Scene {
     priv compact: bool = false
     priv view_review: ViewReview = .Idle
     priv omission: Option<u64> = .None
+    priv at_end: bool = false
+    priv rewind: u64 = 0
     priv ticket: str = ""
     priv status: str = ""
     priv speed: str = ""
@@ -100,12 +102,14 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.view_review = .Finished { text: text.clone() }
                     s.picked = 0
                 }
-                .Context { revision, session, selection, status, rows, ticket } => {
+                .Context { revision, session, selection, status, rows, ticket, omission_end } => {
                     if s.view_review is .Idle && revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
                         s.preview_model = selection.clone()
                         s.context = rows.clone()
                         s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1))
-                        s.ticket = ticket.clone()
+                        s.at_end = s.omission.is_some() && omission_end.is_some()
+                        if s.at_end { s.omission = omission_end }
+                        s.ticket = if s.at_end { "" } else { ticket.clone() }
                         s.status = status.clone()
                     }
                     return
@@ -437,7 +441,13 @@ pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
         if s.view_review is .Finished { text } {
             return Listing { title: "CONTEXT RESULT", hint: "Esc returns to the draft", empty: "", rows: [text.clone()] }
         }
-        if s.omission.is_some() { return Listing { title: "OMITTED RESULT • local history", hint: "←/→ browse, Enter include once, U undo, Esc close", empty: "Checking...", rows: s.context.clone() } }
+        if s.omission is .Some(n) {
+            let hint = if s.at_end && n == 0 { "I refresh · U undo · Esc" }
+                else if s.at_end { "← back · I first · U undo · Esc" }
+                else if s.ticket.is_empty() { "←/→ browse · U undo · Esc" }
+                else { "←/→ · Enter include · U undo · Esc" }
+            return Listing { title: "OMITTED RESULT · local", hint, empty: "Checking...", rows: s.context.clone() }
+        }
         if s.compact { return Listing { title: "COMPACT • originals stay on disk", hint: "Enter applies, R restores, Esc cancels", empty: "Checking...", rows: s.context.clone() } }
         return Listing { title: "NEXT REQUEST", hint: "I inspect, C compact, U undo, ↑/↓ scroll, Esc close", empty: "Waiting for idle engine...", rows: s.context.clone() }
     }

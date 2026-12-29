@@ -44,6 +44,8 @@ fn Stage.invalidate_context(mut s: Stage) {
     s.scene.revision += 1
     s.scene.status = ""
     s.scene.preview_model = .None
+    s.scene.at_end = false
+    s.scene.rewind = 0
     s.scene.context.clear()
     s.scene.ticket = ""
 }
@@ -218,9 +220,10 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
     let stamp = if work.manual || work.omission.is_some() || desk.included.is_some() { fingerprint("$inputs:${prefix_digest(desk.history)}") } else { "" }
     let changes: Vec<str> = []
     if work.omission is .Some(n) {
-        let .Some(event) = occurrence(desk.history, current, n) else {
-            let hint = if n == 0 { "No omitted results. Apply /compact first." } else { "End of omissions. Left for previous, I for first." }
-            return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "", rows: [hint], ticket: "" })
+        let (found, end) = locate_omission(desk.history, current, n)
+        let .Some(event) = found else {
+            let hint = if end == 0 { "No omitted results." } else { "End of omissions." }
+            return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "", rows: [hint], ticket: "", omission_end: .Some(end) })
         }
         choice.keep = .Some(event)
         let selected = desk.included is .Some(pin) && pin.stamp == stamp && prior == event

@@ -56,15 +56,20 @@ priv fn omission_at(mut cursor: Omissions, history: [magi.core.Event], i: u64, s
 }
 
 priv fn occurrence(history: [magi.core.Event], selected: View, ordinal: u64) -> Option<u64> {
+    locate_omission(history, selected, ordinal).0
+}
+
+// The unsuccessful scan already knows the exact end, even for a large overshoot.
+priv fn locate_omission(history: [magi.core.Event], selected: View, ordinal: u64) -> (Option<u64>, u64) {
     let cursor = Omissions {}
     let n: u64 = 0
     for i in 0..selected.cut {
         if omission_at(mut cursor, history, i, selected) {
-            if n == ordinal { return .Some(i) }
+            if n == ordinal { return (.Some(i), n) }
             n += 1
         }
     }
-    .None
+    (.None, n)
 }
 
 priv fn omitted(index: u64, text: str) -> str {
