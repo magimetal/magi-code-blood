@@ -202,7 +202,10 @@ test "one Left after extra Right returns to the final omission" {
         let (hit, end) = locate_omission(history, view, n)
         s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: "test", selection: .None, status: "", rows: ["local"], ticket: "ready", omission_end: if hit.is_none() { .Some(end) } else { .None } } })
     }
-    assert s.scene.omission == .Some(1)
+    assert s.scene.omission == .Some(1) && e.commands.try_recv().is_err()
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    assert e.commands.try_recv() is .Ok(.Compact { action: .Include { ordinal: 1 }, draft: "draft", .. })
+    assert e.commands.try_recv().is_err()
 }
 
 test "rapid omission browsing bounds empty and overshot scans without dispatch" {
