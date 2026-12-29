@@ -565,7 +565,7 @@ pub fn main() -> u8 {
             if mode == "window" {
                 let r = ui.app.Runner.open<ui.app.Main, magi.desktop.adapter.Msg>()
                 defer r.close()
-                return magi.desktop.adapter.run(setup, mut r, { _ => () }, { _ => () })
+                return magi.desktop.adapter.run(setup, mut r, { _ => () }, { s => frame(s, target, mut last, mut turns, release) })
             }
             if mode != "desktop" { return 64 }
             let r = ui.app.Runner.open_headless<ui.app.Main, magi.desktop.adapter.Msg>()

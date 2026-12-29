@@ -181,7 +181,26 @@ Before installing synthetic state, the harness probes the real worker under the 
 
 The private observer emits numeric event markers only on existing work. Shipping roots provide a no-op layer. Timing arrays contain sample count, median and maximum in milliseconds. Idle checks exclude observer bytes, require a live process, and reject a redundant draw even when the displayed fields do not change. The desktop pipe polls for shutdown every 50 ms without posting idle UI events. The second destination acknowledgement in the switch case waits for draft presentation, with a three-second watchdog.
 
-For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
+For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model` with a trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
+
+### Foreground approvals and Stop
+
+Run one command at a time, in a fresh checkout at the agreed revision. Each builds the frozen test executable and starts a new guarded fixture with Direct execution and Read = Ask. Use only synthetic text. Do not sign in, run the executable yourself or reuse this state with a release app.
+
+~~~sh
+./dev ui --manual terminal
+./dev ui --manual desktop
+~~~
+
+Use a dedicated foreground terminal with no redirection. Start at 120×40. Check that Ctrl-, opens Settings before starting the prompts, then press Esc. If the terminal cannot distinguish Ctrl-, from plain comma, report that limitation. The terminal adapter takes over that tty and receives resize notifications. For desktop, verify the window belongs to the **printed PID** before typing. Stop if the identity, path or command differs. Keep these instructions visible elsewhere. Wait for each proposal and for each turn to finish. Submit the prompt words exactly as shown. Allow once means Ctrl-R then Ctrl-Y or a fresh primary click.
+
+1. Type `/model` followed by a space and Return. Wait for discovery. Press Esc.
+2. Send `read`. Check the disposable `work/src` target. Try pressing Remember, dragging out and releasing. Try a focus change or resize while pressed. The review must stay open. Deliberately choose Remember (Ctrl-R then Ctrl-G). Open Settings with Ctrl-, or `/settings`, then F2. Check the one grant. Ctrl-X revokes it. Press Esc.
+3. Send `again`. Require another read review. Allow once. Send `deny`. Allow Inspect once. Hold Ctrl-Y across the transition. The mutation must still need a decision. Release and press Esc to deny it.
+4. Send `edit`. Approve Inspect and the `old` → `new` replacement separately. Check the proposal after each transition. Use fresh gestures or rearm for each decision.
+5. Send `hold`. Review only `echo $$ > shell-pid; sleep 8; touch late` in the disposable project. Allow once. **While the command runs**, type `plan` without Return, open Settings with Ctrl-, then press Ctrl-C. Expect Stopped. Press Esc if needed. Check the draft and caret. Send that draft with a fresh Return. After the final reply, press Ctrl-C at the empty prompt to quit.
+
+Allow six minutes through denial, four more through the follow-up and one to close. If the shell finishes first, the check fails. Start a new run. The harness checks seven reviews, grants 0 → 1 → 0, both read results, bytes after denial and replacement, the draft around Stop, shell exit before shutdown, absence of `late` and the ordered journal. It does not identify physical input or prove that a particular gesture was intentional. Report any early decision even if the harness passes. The two runs do not share a writer or session.
 
 ## Settings verification
 
@@ -323,4 +342,4 @@ Fresh checkout at db5cf56 on an existing development Mac, not a clean machine. A
 
 In both guarded adapters, project 東京 remembered Workspace after restart. Two file changes needed no decisions. One shell request needed one decision. A different directory still asked before editing. Native desktop startup was a process smoke test, not a visual check.
 
-For [physical QA #52](https://github.com/magimetal/magi-code-blood/issues/52), use the guarded window procedure above with a human present. Record revision, OS, terminal, devices and scaling. Check held keys across Inspect and Allow, grant/revoke, Escape, Stop, Unicode paste and composition, drag-out, focus changes, resize and recovery. Verify final bytes and journal. Do not substitute headless events for physical input or [live account checks #32](https://github.com/magimetal/magi-code-blood/issues/32).
+For [physical QA #52](https://github.com/magimetal/magi-code-blood/issues/52), use the [guarded foreground runs](#foreground-approvals-and-stop) with a human present. Record revision, OS, terminal, devices and scaling. Check held keys across Inspect and Allow, grant/revoke, Escape, Stop, Unicode paste and composition, drag-out, focus changes, resize and recovery. Verify final bytes and journal. Do not substitute headless events for physical input or [live account checks #32](https://github.com/magimetal/magi-code-blood/issues/32).

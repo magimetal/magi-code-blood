@@ -41,7 +41,9 @@ class Feedback(unittest.TestCase):
         run = Mock()
         bad = [('native', 'https', ''), ('native', 'integrity', 'route', 'missing'),
                ('ui', ''), ('ui', 'liibrary'), ('ui', 'restart'), ('ui', 'quit', '--frontend', 'both'),
-               ('ui', 'library', '--window'), ('ui', '--idle', '5', '--isolated', 'refusal')]
+               ('ui', 'library', '--window'), ('ui', '--manual', 'both'),
+               ('ui', 'grant', '--manual', 'desktop'), ('ui', '--manual', 'terminal', '--window'),
+               ('ui', '--manual', 'terminal', '--frontend', 'terminal'), ('ui', '--idle', '5', '--isolated', 'refusal')]
         with patch.dict(dev.__globals__, run=run), redirect_stderr(io.StringIO()):
             for args in bad:
                 with self.subTest(args=args), self.assertRaises(SystemExit) as result:
@@ -67,6 +69,63 @@ class Feedback(unittest.TestCase):
             dispatch(Path('.'), server, None, ui['parse_args'](args))
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
+
+    def test_manual_terminal_refuses_redirected_input_before_spawn(self):
+        with patch('os.isatty', return_value=False), patch('subprocess.Popen') as spawn:
+            server = Mock(server_address=(ui['HOST'], 5555), python='python')
+            with self.assertRaisesRegex(RuntimeError, 'foreground terminal'):
+                trap = Mock()
+                trap.getsockname.return_value = (ui['HOST'], 5556)
+                with ui['launch'](Path('.'), server, trap, 'terminal', 'approvals'):
+                    self.fail('launched without a tty')
+            spawn.assert_not_called()
+
+    def test_manual_approval_order_and_draft(self):
+        verify = ui['verify_approval_frames']
+        def frame(review, count=0):
+            return f'turn:1 review:{review} pick:none grants:{count} offset:0\n'.encode()
+        grant = frame(0, 1) + frame(0)
+        start = frame(1) + frame(1) + grant + frame(2)
+        tail = b''.join(frame(i) for i in range(3, 8))
+        active = b'pick:settings bytes:4 running:true cursor:4 estimate:0\n'
+        idle = b'pick:none bytes:4 running:false cursor:4 estimate:10\n'
+        good = start + tail + active + idle
+        verify(good)
+        for bad in [good.replace(grant, b''), frame(1) + frame(2) + grant + tail + active + idle,
+                    good.replace(frame(3), b''), good + frame(0, 1), good.replace(active, b''),
+                    good.replace(idle, idle.replace(b'cursor:4', b'cursor:0'))]:
+            with self.assertRaises(RuntimeError):
+                verify(bad)
+
+    def test_manual_approval_outcomes_and_bytes(self):
+        verify = ui['verify_approval_history']
+        source, journal = Mock(), Mock()
+        source.read_bytes.return_value = b'new'
+        source.parent = Path('unused')
+        events = []
+        for prompt, key, status in [('read', 'remember', 'Completed'), ('again', 'once', 'Completed'),
+                                    ('deny', 'deny', 'Denied'), ('edit', 'change', 'Completed'),
+                                    ('hold', 'hold', 'Cancelled'), ('plan', None, None)]:
+            events.append(dict(Said=dict(role='User', text=prompt)))
+            if key:
+                events.append(dict(ToolOutcome=dict(call_id=key, status=status)))
+            events.append(dict(TurnEnded=dict(end='Cancelled' if prompt == 'hold' else 'Done')))
+        good = b'\n'.join(json.dumps(event).encode() for event in events)
+        with patch.object(Path, 'exists', return_value=False) as exists:
+            journal.read_bytes.return_value = good
+            verify(journal, source)
+            for field in (b'Denied', b'Cancelled', b'plan', b'once'):
+                journal.read_bytes.return_value = good.replace(field, b'wrong', 1)
+                with self.assertRaises(RuntimeError):
+                    verify(journal, source)
+            journal.read_bytes.return_value = good
+            exists.return_value = True
+            with self.assertRaises(RuntimeError):
+                verify(journal, source)
+            exists.return_value = False
+            source.read_bytes.return_value = b'old'
+            with self.assertRaises(RuntimeError):
+                verify(journal, source)
 
     def test_panel_presentation(self):
         ready = ui['panel_ready']
@@ -197,6 +256,8 @@ class Feedback(unittest.TestCase):
         self.assertEqual(self.dispatch('--idle', '5'),
                          [('journey', 'terminal', 'idle', 5), ('journey', 'desktop', 'idle', 5)])
         self.assertEqual(self.dispatch('--window'), [('journey', 'window', 'manual')])
+        for frontend, mode in [('terminal', 'terminal'), ('desktop', 'window')]:
+            self.assertEqual(self.dispatch('--manual', frontend), [('journey', mode, 'approvals')])
         for outcome in ('refusal', 'positive'):
             self.assertEqual(self.dispatch('--isolated', outcome),
                              [('journey', 'terminal', 'isolated'), ('journey', 'desktop', 'isolated')])
