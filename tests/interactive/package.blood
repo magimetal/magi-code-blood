@@ -3,11 +3,11 @@ Package {
     name: "interactive"
     ffi: Ffi {}
     deps: [
-        Dep { name: "magi.tui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
-        Dep { name: "magi.desktop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "magi.tui.adapter", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "magi.desktop.adapter", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
-        Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

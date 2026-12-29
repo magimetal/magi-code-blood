@@ -6,13 +6,13 @@ Sign in with a ChatGPT subscription, list models, and stream Codex replies from 
 
 ## Install
 
-Use Blood 0.0.25. For a standalone demo, save this as `package.blood`. Replace `FULL_COMMIT_SHA` with the full SHA of a commit that contains this README, then run `blood pkg lock`. For an existing project, copy the dependency and grants into its configuration. In a workspace, put the grants in `workspace.blood`.
+Use Blood 0.0.26. For a standalone demo, save this as `package.blood`. Replace `FULL_COMMIT_SHA` with the full SHA of a commit that contains this README, then run `blood pkg lock`. For an existing project, copy the dependency and grants into its configuration. In a workspace, put the grants in `workspace.blood`.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     deps: [Dep { name: "codex", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"
         rev: "FULL_COMMIT_SHA"

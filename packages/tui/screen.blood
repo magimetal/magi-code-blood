@@ -1,4 +1,4 @@
-namespace magi.tui
+namespace magi.tui.adapter
 
 priv struct Screen {
     priv stage: magi.app.Stage
@@ -90,7 +90,7 @@ priv fn draw_welcome(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, widt
 
 priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width: u64) {
     let t = scene.state
-    let heart = tui.Color.tint(ink(magi.app.BLOOD), ink(magi.app.ARTERY), (scene.pool.breath() * 255.0).to_u8())
+    let heart = ui.tokens.PackedColor.tint(ink(magi.app.BLOOD), ink(magi.app.ARTERY), (scene.pool.breath() * 255.0).to_u8())
     v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, padding: .x(1), gap: 1 }) { mut v =>
         v.text("\u{2665}", .{ foreground: heart, bold: true })
         v.text_untrusted(scene.activity_line(width), .{ foreground: ink(magi.app.BONE), width: .Fill })
@@ -122,7 +122,7 @@ priv fn draw_list(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height:
             let marked = i + list.first == scene.picked
             v.text_untrusted("${if marked { ">" } else { " " }} ${list.rows[i]}", .{
                 foreground: ink(if marked { magi.app.BONE } else { magi.app.ASH }),
-                background: if marked { ink(magi.app.SCAB) } else { tui.Color {} },
+                background: if marked { ink(magi.app.SCAB) } else { ui.tokens.PackedColor.default() },
                 width: .Fill,
             })
         }
@@ -283,7 +283,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
         let glow = (s.scene.pool.breath() * 255.0).to_u8()
         tui.text_input(mut v, "input", mut s.input, "Whisper a task...", tui.TextInputOptions {
             foreground: ink(magi.app.BONE), background: ink(magi.app.CLOT), placeholder_color: ink(magi.app.ASH),
-            border: .Rounded, border_color: tui.Color.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
+            border: .Rounded, border_color: ui.tokens.PackedColor.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
             padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
         })
         if s.reviewing() {

@@ -1,14 +1,10 @@
-/// `magi.desktop`: magi-code in a window.
+/// `magi.desktop.adapter`: magi-code in a window.
 Package {
-    name: "magi.desktop"
-    entry: "magi.desktop.main"
+    name: "magi.desktop.adapter"
     deps: [
         Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
-        Dep { name: "codemode", caps: [.Process, .Clock, .Scheduler, .Stdio] }
-        Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "gore" }
-        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
