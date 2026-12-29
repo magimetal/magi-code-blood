@@ -916,3 +916,55 @@ test "M15 minimum desktop keeps the uncertain write and recovery copy in view" {
         assert d.stage.scene.book.rows[2].text.contains("outcome unknown")
     }
 }
+
+priv fn press_details(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) -> (u64, i64, i64) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    d.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
+    d.stage.scene.state.apply(.Returned { id: "x", ok: false, output: "short failure" })
+    d.stage.scene.state.apply(.Called { id: "y", name: "code_mode", args: "{}" })
+    d.stage.scene.state.apply(.Returned { id: "y", ok: true, output: "later result\n".repeat(36) })
+    d.stage.write("draft")
+    assert open(mut r, mut d, engine)
+    let host = r.window_handle(ui.app.MAIN)
+    flush_review(mut r, mut d, engine)
+    let key = ui.key("root").child("page").child("book").index(1)
+    let rect = check_rect(mut r, key, false)
+    let x = (rect.x + 12.0).to_i64()
+    let y = (rect.y + 9.0).to_i64()
+    click(host, x, y)
+    (host, x, y)
+}
+
+test "PR99 desktop keeps the clicked failure above a long second result" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let (host, x, y) = press_details(mut r, mut d, engine)
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.opened && d.from == 0 && d.to > 5
+        assert d.stage.scene.book.rows[5].text.contains("short failure")
+        let _ = check_rect(mut r, ui.key("root"), true)
+        click(host, x, y)
+        flush_review(mut r, mut d, engine)
+        assert !d.stage.scene.opened && d.from == 0 && d.stage.input.text() == "draft" && d.stage.input.caret() == 5
+    }
+}
+
+test "PR99 desktop resize cancels a details release but keeps committed text" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let (host, _, _) = press_details(mut r, mut d, engine)
+        type_letter(host, '界')
+        poke(host, ui.engine.EV_RESIZE, 950*16, 710*16)
+        flush_review(mut r, mut d, engine)
+        assert !d.stage.scene.opened
+        assert d.stage.input.text() == "draft界"
+        let _ = check_rect(mut r, ui.key("root"), true)
+    }
+}

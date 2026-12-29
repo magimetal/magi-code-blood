@@ -57,6 +57,7 @@ pub struct Scene {
     pub book: Book = Book {}
     /// Rows between the end of the transcript and the bottom of the screen.
     pub back: u64 = 0
+    priv pointed: Option<u64> = .None
     /// Prompts that wait for the running turn.
     pub waiting: u64 = 0
     priv requested: u64 = 0
@@ -151,6 +152,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                         s.warmth = 1.0
                         s.back = 0
                         s.finish = ""; s.pulse = false
+                        s.pointed = .None
                         s.book.reset()
                     }
                 }
@@ -171,6 +173,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.sharing = .None
                     s.warmth = 1.0
                     s.back = 0
+                    s.pointed = .None
                     s.book.reset()
                 }
                 // The notice is in the transcript, and the list would cover it.
@@ -195,6 +198,40 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
             } else { s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1)) }
         }
     }
+}
+
+// Save the block identity, not a row number that expanding earlier cards
+// could change. Keyboard toggles keep the ordinary reading anchor.
+fn Scene.point_card(mut s: Scene, row: u64) {
+    for block in 0..s.book.ends.len() {
+        if row < s.book.ends[block] { s.pointed = .Some(block); return }
+    }
+}
+
+// If reflow would hide the selected card, fill forwards from its title.
+// Only the adapter knows how tall its rows are.
+pub fn Scene.card_window(mut s: Scene, first: u64, last: u64, room: f32, height: |Ink| -> f32) -> (u64, u64) {
+    let .Some(block) = std.mem.take(mut s.pointed) else { return (first, last) }
+    if block >= s.book.ends.len() { return (first, last) }
+    let start = if block == 0 { 0u64 } else { s.book.ends[block-1] }
+    if start < s.book.rows.len() && s.book.rows[start].ink == .Blank { start += 1 }
+    if first <= start && last >= s.book.ends[block] { return (first, last) }
+    let end = start
+    let left = room
+    while end < s.book.rows.len() {
+        let size = height(s.book.rows[end].ink)
+        if size > left { break }
+        left -= size
+        end += 1
+    }
+    while start > 0 {
+        let size = height(s.book.rows[start-1].ink)
+        if size > left { break }
+        left -= size
+        start -= 1
+    }
+    s.back = s.book.rows.len()-end
+    (start, end)
 }
 
 /// Wraps the transcript and keeps the scroll anchor while new rows arrive.
@@ -223,7 +260,7 @@ pub fn Scene.window(mut s: Scene, width: u64, height: u64) -> (u64, u64) {
     let count = s.book.rows.len()
     s.back = std.num.min<u64>(s.back, count.saturating_sub(height))
     let last = count - s.back
-    (last.saturating_sub(height), last)
+    s.card_window(last.saturating_sub(height), last, height.to_f32(), { _ => 1.0 })
 }
 
 /// Scrolls by `rows`. The next layout stops at the ends.

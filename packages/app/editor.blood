@@ -293,6 +293,7 @@ pub fn Stage.button_id(s: Stage) -> u64 {
 pub fn Stage.click(mut s: Stage, engine: Engine, action: Control, id: u64) {
     if action is .Details { row, .. } {
         if !s.reviewing() && s.scene.picking == .Nothing && row < s.scene.book.rows.len() && s.scene.book.rows[row].ink == .CallHint {
+            s.scene.point_card(row)
             let _ = s.press(engine, 'o', ui.tokens.MOD_CTRL)
         }
         return

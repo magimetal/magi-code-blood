@@ -66,12 +66,14 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { mut s, move msg, mut cmds =>
             if msg is .WindowChanged {
-                // Subsequent input aimed at an invalidated target must not
-                // act on the original field or confirm the previous preview.
-                if s.stage.scene.state.running {
-                    // Stop is independent of the pointer target.
-                    deferred.retain({ input => input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0 })
-                } else { deferred.clear() }
+                // A disclosure cannot change the text destination. A Settings
+                // click can, so never retarget its queued edits or decisions.
+                let prompt = !deferred.is_empty() && s.stage.scene.picking == .Nothing && !s.stage.reviewing()
+                if prompt { cmds.focus(ui.key("root")) }
+                deferred.retain({ input =>
+                    if prompt && (input is .Text { .. } || input is .Compose { .. }) { return true }
+                    s.stage.scene.state.running && input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0
+                })
                 act(mut s, engine, move msg, mut cmds)
             } else if !deferred.is_empty() || (msg is .Control { action, .. } && (action is .Details { .. } || s.stage.scene.picking == .Settings) && !s.stage.reviewing()) {
                 deferred.push(move msg)

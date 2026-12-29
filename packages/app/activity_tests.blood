@@ -55,7 +55,7 @@ test "M15 legacy and uncertain edits warn while closed and keep truncated output
     }
 }
 
-test "M15 details anchor the same block and preserve the draft across key and click" {
+test "M15 Ctrl-O anchors the same scrolled block and preserves the draft" {
     let e = Engine.new()
     defer Engine.release(move e)
     let s = Stage.new(1, 0)
@@ -67,7 +67,7 @@ test "M15 details anchor the same block and preserve the draft across key and cl
     let caret = s.input.caret()
     s.scene.lay_book(80, 80)
     s.scene.scroll(true, 2)
-    s.click(e, .Details { row: 1, line: 1 }, 0)
+    let _ = s.press(e, 'o', ui.tokens.MOD_CTRL)
     let (_, last) = s.scene.window(80, 3)
     assert s.scene.opened && s.scene.book.rows[last-1].text == "top"
     let _ = s.press(e, 'o', ui.tokens.MOD_CTRL, true)

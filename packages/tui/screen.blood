@@ -606,3 +606,33 @@ test "M15 terminal details require the displayed line on release" {
         }
     }
 }
+
+test "PR99 terminal anchors expansion and collapse on the clicked failure" {
+    provide { magi.app.Quiet } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        for width in [40u64, 55, 120] {
+            let s = Screen { stage: magi.app.Stage.new(1, 0), columns: width, rows: 12, blood: gore.Canvas.new() }
+            s.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
+            s.stage.scene.state.apply(.Returned { id: "x", ok: false, output: "short failure" })
+            s.stage.scene.state.apply(.Called { id: "y", name: "code_mode", args: "{}" })
+            s.stage.scene.state.apply(.Returned { id: "y", ok: true, output: "later result\n".repeat(36) })
+            s.stage.write("draft")
+            let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+            let rt = tui.Runtime.new<magi.app.Beat>(s.columns.to_u16(), s.rows.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+            for opened in [true, false] {
+                let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+                let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 1, mods: 0 }
+                let .Some(idx) = rt.route_event(event) else { assert false; return }
+                let .Some(.Click { action, id }) = rt.msg_at(idx) else { assert false; return }
+                assert action is .Details { .. } && release_inside(s, action, 5, 1) && !release_inside(s, action, 5, 2)
+                s.stage.click(engine, action, id)
+                let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+                let (first, last) = s.stage.scene.window(width, 8)
+                assert s.stage.scene.opened == opened && first == 0
+                if opened { assert last > 5 && s.stage.scene.book.rows[5].text.contains("short failure") }
+                assert s.stage.input.text() == "draft" && s.stage.input.caret() == 5
+            }
+        }
+    }
+}

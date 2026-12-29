@@ -151,8 +151,9 @@ priv fn arrange(mut d: Desk) {
     d.stage.scene.lay_book(wide, if large_titles(d) { cells_in(book_width(d), d.header_cell) } else { wide })
     let (from, to) = transcript_window(d.stage.scene.book.rows, d.stage.scene.back, room)
     d.stage.scene.back = d.stage.scene.book.rows.len() - to
-    d.from = from
-    d.to = to
+    let window = d.stage.scene.card_window(from, to, room, { ink => transcript_line(ink) })
+    d.from = window.0
+    d.to = window.1
 }
 
 priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { magi.app.Observer } {
