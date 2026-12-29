@@ -64,6 +64,7 @@ For diagnosis on a supported Mac, `./dev full` fetches dependencies and runs the
 | Saved event | `packages/core/event.blood`; old session files must still load |
 | Look of one app | `packages/tui` or `packages/desktop` |
 | Blood | `packages/gore` |
+| Skill metadata and discovery | `packages/skillmd` for parsing and traversal, `packages/app/skills.blood` for roots, preferences and prompt bytes |
 
 ## Capabilities
 
@@ -77,6 +78,8 @@ The [reusable package table](../README.md#reusable-blood-packages) and `packages
 2. Mark exports and their fields `pub`. Use `priv` for new implementation details. Compare `blood map --sig 'gore.*'`, `blood show --sig gore.Wall` and `blood show --callers gore.Wall.paint` with the previous revision. Bare names are public on 0.0.26. Check external consumers too. Document migration separately before removing access.
 3. Follow [gore](../packages/gore/README.md). Under `## Install` and `## Example`, put the manifest and offline main in fenced `blood` blocks. Copy the `deps` block layout, including indentation. Use the canonical Git URL, `rev: "FULL_COMMIT_SHA"` and the package path. Explain versions, grants, opt-ins and limits. Return nonzero if the example fails.
 4. Include the package license and attribution. Add the README link to the root package table, update the [license table](../README.md#license) and mark the package reusable in [architecture](architecture.md#packages). Commit before testing.
+
+Run `./dev test packages/skillmd packages/app/skills_tests.blood` for the [skill metadata library](../packages/skillmd/README.md) and its app integration. The library tests use `MemFs` for ordering and a disposable directory for hard links and symlinks. The app tests check the exact prompt suffix and the separate discovery and prompt limits. Use `./dev native integrity test_isolation_linked_context` to check the repository trust boundary.
 
 Run the distribution check against the commit you plan to share:
 
