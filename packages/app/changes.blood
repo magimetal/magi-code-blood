@@ -169,14 +169,14 @@ priv fn TurnReview.zero_net(t: TurnReview) -> bool {
     last == first
 }
 
-priv fn review_page(rows: [str], width: u64, page: u64, mut lines: Vec<str>) {
+priv fn review_page(rows: [str], width: u64, page: u64, mut lines: Vec<str>, size: u64 = 4) {
     let total: u64 = 0
     for row in rows { total += std.num.max(1u64, (row.len()+width-1)/width) }
-    let pages = std.num.max(1u64, (total+3)/4)
+    let pages = std.num.max(1u64, (total+size-1)/size)
     let current = page % pages
-    lines.push("Page ${current+1}/$pages • ↑↓ inspect")
-    let skip = current*4
-    let left = 4u64
+    lines.push(if width >= 30 { "Page ${current+1}/$pages · ↑↓ inspect · ← target" } else { "Page ${current+1}/$pages • ↑↓ inspect" })
+    let skip = current*size
+    let left = size
     for row in rows {
         let count = std.num.max(1u64, (row.len()+width-1)/width)
         if skip >= count { skip -= count; continue }

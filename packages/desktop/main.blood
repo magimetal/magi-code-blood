@@ -22,6 +22,21 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
     })
 }
 
+// After resize or blur, discard stale pointer targets. A disclosure never
+// changes focus. Wheel motion and text still belong to the same prompt
+// until a keyboard transition or another pointer target intervenes.
+priv fn replay_input(mut route: magi.app.CancelledRoute, input: Msg, stage: magi.app.Stage, engine: magi.app.Engine) -> bool {
+    match input {
+        .Key { code, mods, .. } => route.route_key(stage, engine, code, mods)
+        .Text { .. } | .Compose { .. } | .Wheel { .. } => route == .Prompt
+        .Control { action: .Details { .. }, .. } | .WindowChanged => false
+        .Control { .. } | .Raise { .. } | .Focus => {
+            if route == .Prompt { route = .Discard }
+            false
+        }
+    }
+}
+
 /// One turn of the window: draw, wait for input, handle it. False when the window is gone.
 priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) -> bool needs { magi.app.Observer, ui.WindowHost, WakeSys } {
     if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && (info.w != d.width || info.h != d.height) {
@@ -42,6 +57,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     // rest of this bounded poll batch so a key cannot overtake Cancel or
     // type into the field selected before the click. Nothing crosses turns.
     let deferred: Vec<Msg> = []
+    let cancelled: Option<magi.app.CancelledRoute> = .None
     let alive = r.next(
         mut d,
         { _, mut sh =>
@@ -66,20 +82,21 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { mut s, move msg, mut cmds =>
             if msg is .WindowChanged {
-                // Subsequent input aimed at an invalidated target must not
-                // act on the original field or confirm the previous preview.
-                if s.stage.scene.state.running {
-                    // Stop is independent of the pointer target.
-                    deferred.retain({ input => input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0 })
-                } else { deferred.clear() }
+                if !deferred.is_empty() && cancelled.is_none() {
+                    let prompt = s.stage.scene.picking == .Nothing && !s.stage.reviewing()
+                    if prompt { cmds.focus(ui.key("root")) }
+                    cancelled = .Some(if prompt { .Prompt } else { .StopOnly })
+                }
                 act(mut s, engine, move msg, mut cmds)
-            } else if !deferred.is_empty() || (msg is .Control { .. } && s.stage.scene.picking == .Settings && !s.stage.reviewing()) {
+            } else if !deferred.is_empty() || (msg is .Control { action, .. } && (action is .Details { .. } || s.stage.scene.picking == .Settings) && !s.stage.reviewing()) {
                 deferred.push(move msg)
             } else { act(mut s, engine, move msg, mut cmds) }
         },
     )
     if alive && !deferred.is_empty() {
+        let route = cancelled ?? magi.app.CancelledRoute.Discard
         for msg in move deferred {
+            if cancelled.is_some() && !replay_input(mut route, msg, d.stage, engine) { continue }
             let _ = r.send(mut d, ui.app.MAIN, move msg, { mut s, move input, mut cmds => act(mut s, engine, move input, mut cmds) })
         }
         r.invalidate(ui.app.MAIN)

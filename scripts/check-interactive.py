@@ -38,6 +38,20 @@ def developer_python():
     return path
 
 
+def narrow_footer_painted(data, phase):
+    # Require the 67-cell prompt's bottom edge after the status line, not
+    # just an observer marker or an unchanged fragment of a 120-cell paint.
+    # The held stream's first text delta can race SIGWINCH.
+    activities = ('Turn complete',) if phase == b'idle' else ('Waiting for reply', 'Writing answer')
+    visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data).replace(b' ', b'')
+    edge = ('╰' + '─'*65 + '╯').encode()
+    for activity in activities:
+        footer = f'{activity} · Direct! custom gpt-6.3-astra high Ultrafast╭'.replace(' ', '').encode()
+        if edge in visible.partition(footer)[2]:
+            return True
+    return False
+
+
 def require(ok, phase):
     if not ok:
         raise RuntimeError(phase)
@@ -1299,7 +1313,11 @@ def journey(root, server, trap, mode, case, duration=0):
                   'TurnStarted', call, result, call, dict(Returned=dict(id='repeat', output='two', ok=True))]
         original = ''.join(json.dumps(e)+'\n' for e in events).encode()
         parent.write_bytes(original)
-    with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None) as (wait, buf, proc, slave):
+    # The library advertises shortcuts even before the worker delivers its
+    # rows. Bind Enter to the seeded session, not just the empty hint.
+    target = parent.stem if case == 'selective' else recovered.stem if case == 'recovery' else None
+    with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None,
+                target=target) as (wait, buf, proc, slave):
         if case == 'selective':
             def step(data, marker):
                 wait('selective '+marker.decode(), lambda: marker in buf, data)
@@ -1323,7 +1341,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 step(b'\r\r\x1b', b'pick:none bytes:2')
                 require(b'cursor:0 ' in buf and len(server.seen) == before and source.read_text() == 'old'
                         and parent.read_bytes() == saved, 'context review submitted the draft')
-            step(b'\x02', b'library:I read')
+            wait('selective diagnostic selected', lambda: picker_target(buf) == (0, 0), b'\x02')
             step(b'\r', b'share:local')
             step(b'go\x01\x0bc', b'result:preview')
             step(b'\r\r\r', b'result:reduced')
@@ -1332,7 +1350,21 @@ def journey(root, server, trap, mode, case, duration=0):
             step(b'\x0b', b'result:inspect')
             step(b'i', b'result:historic')
             require(b'result:cost' in buf, 'missing cost')
-            step(b'\x1b[C' if mode == 'terminal' else bytes([31]), b'result:rejected')
+            right = b'\x1b[C' if mode == 'terminal' else bytes([31])
+            left = b'\x1b[D' if mode == 'terminal' else bytes([127])
+            step(right, b'result:rejected')
+            step(right, b'result:end')
+            # End has no ticket. Extra Right and Enter must leave one Left
+            # sufficient to return to the second (over-budget) occurrence.
+            step(right + b'\r' + left, b'result:rejected')
+            step(right * 5, b'result:end')
+            step(left, b'result:rejected')
+            step(b'i', b'result:historic')
+            # Both boundary hits matter: extra Left at the first occurrence
+            # must not absorb the final Right when previews are coalesced.
+            wait('mixed directions return to event 15',
+                 lambda: b'result:second' in buf and b'result:rejected' in buf,
+                 right * 3 + left * 3 + right)
             step(b'\ri', b'result:historic')
             include()
             step(b'\x0bi', b'result:selected')
@@ -1449,7 +1481,7 @@ def journey(root, server, trap, mode, case, duration=0):
                             visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', buf).replace(b' ', b'')
                             return b'gpt-6.3-astrahighUltrafastReq302561in99%cachedSess76551out' in visible
                         resize(67)
-                        wait('narrow paint', lambda: b'[Direct' in buf)
+                        wait('narrow paint '+prompt, lambda: narrow_footer_painted(buf, phase))
                         resize(120)
                         wait('footer paint '+prompt, painted)
                 footer('sample', b'idle')
@@ -1612,12 +1644,22 @@ def journey(root, server, trap, mode, case, duration=0):
                     and b'beta' in server.seen[3][1] and b'streaming' not in server.seen[3][1], 'queue ownership')
         elif case == 'recovery':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
-            wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
-            wait('recovery rows', lambda: b'known:true unknown:true hint:true missing:true' in buf, b'\r')
-            wait('repaired row', lambda: b'library:I read' in buf, b'\x02')
+            wait('recovery session selected', lambda: picker_target(buf) == (0, 0), b'/sessions \r')
+            wait('collapsed recovery summary and warning', lambda: b'recovery:collapsed' in buf, b'\r')
+            repaired = recovered.read_bytes()
+            journal = [json.loads(line) for line in repaired.splitlines()]
+            require(journal[:len(events)] == events and sum('TurnEnded' in e for e in journal) == 1,
+                    'incomplete journal repair')
+            prior, = [e['Returned'] for e in journal if 'Returned' in e]
+            require(prior['id'] == 'prior' and not prior['ok'] and 'Script result missing.' in prior['output'],
+                    'wrong repaired script result')
+            wait('expanded recovery outcomes and missing result', lambda: b'recovery:expanded' in buf, b'\x0f')
+            wait('collapse recovery again', lambda: b'recovery:collapsed' in buf, b'\x0f')
+            wait('repaired row', lambda: picker_target(buf) == (0, 0), b'\x02')
             wait('inspect repaired journal without refresh', lambda: b'library:transcript' in buf, b'i')
             wait('back to repaired row', lambda: b'library:I read' in buf, b'\x1b')
             wait('close repaired picker', lambda: b'pick:none' in buf, b'\x1b')
+            require(recovered.read_bytes() == repaired, 'recovery inspection mutated history')
             require(len(server.seen) == 2, 'recovery requested model work')
             wait('history choice', lambda: b'share:ask' in buf, b'/continue \r')
             wait('allow history', lambda: b'share:yes' in buf, bytes([25]))
@@ -1625,7 +1667,8 @@ def journey(root, server, trap, mode, case, duration=0):
             require(b'.magi-recover-' not in server.seen[-1][1], 'local hint escaped')
             sent = json.loads(server.seen[-1][1])['input']
             result, = [r for r in sent if r.get('type') == 'function_call_output']
-            require(result['call_id'] == 'prior' and 'Host 1: Completed' in result['output']
+            require(result['call_id'] == 'prior' and result['output'] == prior['output']
+                    and 'Host 1: Completed' in result['output']
                     and 'Host 2: Completion unknown' in result['output'], 'missing recovery evidence')
             wait('new turn committed', lambda: recovered.read_bytes().count(b'TurnEnded') == 2)
         elif case == 'selective':

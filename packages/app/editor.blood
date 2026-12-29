@@ -8,7 +8,7 @@ fn sections_list() -> Vec<Section> { [.Skills, .Permissions, .Budgets, .Executio
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
 pub enum Control {
-    Visit { section: Section }, Target { scope: magi.core.Scope }, Field { row: u64 },
+    Details { row: u64, line: u64 }, Visit { section: Section }, Target { scope: magi.core.Scope }, Field { row: u64 },
     WorkspacePreset, Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset,
     Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop, Project, Session, Discard, Confirm
 }
@@ -291,6 +291,13 @@ pub fn Stage.button_id(s: Stage) -> u64 {
 }
 
 pub fn Stage.click(mut s: Stage, engine: Engine, action: Control, id: u64) {
+    if action is .Details { row, .. } {
+        if !s.reviewing() && s.scene.picking == .Nothing && row < s.scene.book.rows.len() && s.scene.book.rows[row].ink == .CallHint {
+            s.scene.point_card(row)
+            let _ = s.press(engine, 'o', ui.tokens.MOD_CTRL)
+        }
+        return
+    }
     if s.button_id() == id { s.control(engine, action, s.review_id()) }
 }
 
@@ -391,17 +398,18 @@ pub fn Stage.buttons(s: Stage) -> Vec<Button> {
     buttons
 }
 
-pub fn Stage.lines(s: Stage, cells: u64) -> Vec<str> {
+pub fn Stage.lines(s: Stage, cells: u64, compact: bool = false) -> Vec<str> {
     let lines: Vec<str> = []
     if s.review is .Some(r) {
-        lines.push("REVIEW ${r.operation} #${r.id} • ← target")
+        let status = if s.submitted.is_some() { "Decision" } else { "Awaiting review" }
+        lines.push("$status · ${r.operation} #${r.id}")
         if s.submitted is .Some(answer) {
             lines.push(match answer { .Once => "Sent: allow once", .Remember => "Sent: session read", .Deny => "Sent: deny", .Interrupted { .. } => "Stop requested" })
         } else {
-            lines.push(if s.armed { if r.remember { "Armed: Ctrl-Y once / Ctrl-G read / Ctrl-L logout" } else { "Armed: Ctrl-Y once / Ctrl-L logout" } } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
+            lines.push(if s.armed && cells < 50 { if r.remember { "Armed: Ctrl-Y once / Ctrl-G read" } else { "Armed: Ctrl-Y once" } } else if s.armed { if r.remember { "Armed: Ctrl-Y once / Ctrl-G read / Ctrl-L logout" } else { "Armed: Ctrl-Y once / Ctrl-L logout" } } else { "Keys: Ctrl-R then Ctrl-Y to allow" })
         }
         let start = std.num.min(s.scene.changes.hunk, s.scene.changes.pending.len())
-        review_page(s.scene.changes.pending[start..], std.num.max(1u64, cells), s.page, mut lines)
+        review_page(s.scene.changes.pending[start..], std.num.max(1u64, cells), s.page, mut lines, if compact { 3 } else { 4 })
         return lines
     }
     if s.scene.changes.open { return change_lines(s.scene.changes, std.num.max(1u64, cells)) }

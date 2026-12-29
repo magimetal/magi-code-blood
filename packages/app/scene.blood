@@ -5,9 +5,9 @@ pub const NIGHT: u32 = 0x0f0507
 pub const CLOT: u32 = 0x260a0e
 pub const SCAB: u32 = 0x5a1219
 pub const BLOOD: u32 = 0xa3101b
-pub const ARTERY: u32 = 0xf0303c
+pub const ARTERY: u32 = 0xff616b
 pub const BONE: u32 = 0xeadcc8
-pub const ASH: u32 = 0x947a74
+pub const ASH: u32 = 0xb89f96
 pub const GOLD: u32 = 0xc9a24b
 
 @derive(Copy, Eq, Show)
@@ -30,11 +30,18 @@ pub struct Scene {
     priv compact: bool = false
     priv view_review: ViewReview = .Idle
     priv omission: Option<u64> = .None
+    priv at_end: bool = false
+    // While a Right is in flight, its ordinal is only an upper bound.
+    // Keep reversals in order until the worker confirms or clamps it.
+    priv rewind: u64 = 0
+    priv moves: Vec<bool> = []
     priv ticket: str = ""
     priv status: str = ""
     priv speed: str = ""
     priv speed_detail: str = "Standard · No service tier requested."
     priv context: Vec<str> = []
+    priv context_width: u64 = 0
+    priv context_lines: Vec<str> = []
     priv preview_model: Option<(str, str)> = .None
     pub pool: gore.Pool
     /// The list that is open.
@@ -50,6 +57,7 @@ pub struct Scene {
     pub book: Book = Book {}
     /// Rows between the end of the transcript and the bottom of the screen.
     pub back: u64 = 0
+    priv pointed: Option<u64> = .None
     /// Prompts that wait for the running turn.
     pub waiting: u64 = 0
     priv requested: u64 = 0
@@ -62,6 +70,8 @@ pub struct Scene {
     priv section: Section = .Skills
     priv profile: str = ""
     priv warmth: f32 = 1.0
+    priv finish: str = ""
+    priv pulse: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -77,6 +87,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
         .Tick => {
             let fall = TICK_MS.to_f32() / 3000.0
             s.warmth = if s.state.running { 1.0 } else { std.num.max<f32>(0.0, s.warmth - fall) }
+            if s.pulse { s.pool.gush(); s.pulse = false }
             s.pool.step(TICK_MS, s.warmth)
         }
         .Signal { signal } => {
@@ -100,12 +111,15 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     s.view_review = .Finished { text: text.clone() }
                     s.picked = 0
                 }
-                .Context { revision, session, selection, status, rows, ticket } => {
+                .Context { revision, session, selection, status, rows, ticket, omission_end } => {
                     if s.view_review is .Idle && revision == s.revision && session == s.state.id && !s.state.running && s.waiting == 0 && s.requested == s.acknowledged {
                         s.preview_model = selection.clone()
+                        s.context_width = 0
                         s.context = rows.clone()
                         s.picked = std.num.min<u64>(s.picked, s.pick_count().saturating_sub(1))
-                        s.ticket = ticket.clone()
+                        s.at_end = s.omission.is_some() && omission_end.is_some()
+                        if s.at_end { s.omission = omission_end }
+                        s.ticket = if s.at_end { "" } else { ticket.clone() }
                         s.status = status.clone()
                     }
                     return
@@ -137,20 +151,29 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                         s.unsaved = false
                         s.warmth = 1.0
                         s.back = 0
+                        s.finish = ""; s.pulse = false
+                        s.pointed = .None
                         s.book.reset()
                     }
                 }
                 .Fact { event: .TurnStarted } => {
                     s.waiting = s.waiting.saturating_sub(1)
-                    s.pool.gush()
+                    s.finish = ""
+                    s.pulse = true
                 }
-                .Fact { event: .Returned { ok: false, .. } } => s.pool.gush()
+                .Fact { event: .ToolOutcome { status, .. } } if status != .Completed => s.pulse = true
+                .Fact { event: .Returned { ok: false, .. } } => s.pulse = true
+                .Fact { event: .TurnEnded { end } } => {
+                    s.finish = match end { .Done => "Turn complete", .Cancelled => "Stopped", .Failed { .. } => "Turn failed" }
+                }
                 .Switched { events } => {
+                    s.finish = ""; s.pulse = false
                     s.reset_review()
                     if !events.is_empty() && events[0] is .Opened { cwd, .. } { s.origin = cwd.clone() }
                     s.sharing = .None
                     s.warmth = 1.0
                     s.back = 0
+                    s.pointed = .None
                     s.book.reset()
                 }
                 // The notice is in the transcript, and the list would cover it.
@@ -177,15 +200,58 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
     }
 }
 
+// Save the block identity, not a row number that expanding earlier cards
+// could change. Keyboard toggles keep the ordinary reading anchor.
+fn Scene.point_card(mut s: Scene, row: u64) {
+    for block in 0..s.book.ends.len() {
+        if row < s.book.ends[block] { s.pointed = .Some(block); return }
+    }
+}
+
+// If reflow would hide the selected card, fill forwards from its title.
+// Only the adapter knows how tall its rows are.
+pub fn Scene.card_window(mut s: Scene, first: u64, last: u64, room: f32, height: |Ink| -> f32) -> (u64, u64) {
+    let .Some(block) = std.mem.take(mut s.pointed) else { return (first, last) }
+    if block >= s.book.ends.len() { return (first, last) }
+    let start = if block == 0 { 0u64 } else { s.book.ends[block-1] }
+    if start < s.book.rows.len() && s.book.rows[start].ink == .Blank { start += 1 }
+    if first <= start && last >= s.book.ends[block] { return (first, last) }
+    let end = start
+    let left = room
+    while end < s.book.rows.len() {
+        let size = height(s.book.rows[end].ink)
+        if size > left { break }
+        left -= size
+        end += 1
+    }
+    while start > 0 {
+        let size = height(s.book.rows[start-1].ink)
+        if size > left { break }
+        left -= size
+        start -= 1
+    }
+    s.back = s.book.rows.len()-end
+    (start, end)
+}
+
 /// Wraps the transcript and keeps the scroll anchor while new rows arrive.
 pub fn Scene.lay_book(mut s: Scene, width: u64, header_width: u64) {
     let before = s.book.rows.len()
     let same = s.book.width == width && s.book.header_width == header_width && s.book.opened == s.opened
+    let block = 0u64
+    let end = before.saturating_sub(s.back)
+    if !same && s.back > 0 {
+        while block < s.book.ends.len() && s.book.ends[block] < end { block += 1 }
+    }
+    let offset = if block == 0 { end } else { end - s.book.ends[block-1] }
     s.book.lay_stream(s.state, width, header_width, s.opened)
     let count = s.book.rows.len()
-    // Preserve the exclusive end while the suffix grows or restarts. Reflow
-    // changes row identity; retain distance from bottom instead.
-    if same && s.back > 0 && before > 0 { s.back = count.saturating_sub(before.saturating_sub(s.back)) }
+    if s.back == 0 || before == 0 { return }
+    if same { s.back = count.saturating_sub(end) }
+    else if block < s.book.ends.len() {
+        let start = if block == 0 { 0u64 } else { s.book.ends[block-1] }
+        s.back = count - std.num.min(s.book.ends[block], start + offset)
+    }
 }
 
 /// Lays out the transcript and returns the rows from first to last that fit a screen of `width` by `height` cells.
@@ -194,12 +260,12 @@ pub fn Scene.window(mut s: Scene, width: u64, height: u64) -> (u64, u64) {
     let count = s.book.rows.len()
     s.back = std.num.min<u64>(s.back, count.saturating_sub(height))
     let last = count - s.back
-    (last.saturating_sub(height), last)
+    s.card_window(last.saturating_sub(height), last, height.to_f32(), { _ => 1.0 })
 }
 
 /// Scrolls by `rows`. The next layout stops at the ends.
 pub fn Scene.scroll(mut s: Scene, up: bool, rows: u64) {
-    if s.picking == .Session {
+    if s.picking == .Session || s.picking == .Context {
         s.picked = if up { s.picked.saturating_sub(rows) } else { std.num.min(s.picked + rows, s.pick_count().saturating_sub(1)) }
     } else { s.back = if up { s.back + rows } else { s.back.saturating_sub(rows) } }
 }
@@ -317,7 +383,7 @@ pub fn Scene.escape(mut s: Scene, engine: Engine) {
 priv fn Scene.pick_count(s: Scene) -> u64 {
     match s.picking {
         .Nothing | .Settings => 0
-        .Context => if s.view_review is .Applying { .. } { 2 } else { s.context.len() }
+        .Context => if s.view_review is .Applying { .. } { 2 } else if s.context_width > 0 { s.context_lines.len() } else { s.context.len() }
         .Skills => if s.skills is .Some(catalog) { catalog.list.len() + 1 } else { 0 }
         .Session => if s.library.panel == .Index { s.library.list.len() } else { s.library.book.rows.len() }
         .Model => s.state.models.len()
@@ -428,6 +494,24 @@ priv fn Scene.skill_listing(s: Scene) -> Listing {
     Listing { title: "SKILLS", hint, empty: "", rows }
 }
 
+pub fn Scene.lay_context(mut s: Scene, cells: u64) {
+    if s.picking != .Context || s.context_width == cells || !(s.view_review is .Idle) { return }
+    let book = Book { width: cells }
+    for line in s.context { book.wrap("", "", line, .Assistant) }
+    s.context_width = cells
+    s.context_lines.clear()
+    for row in move book.rows { s.context_lines.push(row.text) }
+    s.picked = std.num.min(s.picked, s.context_lines.len().saturating_sub(1))
+}
+
+pub fn Scene.panel(s: Scene, fit: u64) -> Listing {
+    let list = s.listing(fit)
+    if s.picking == .Context && s.context_width > 0 && s.view_review is .Idle {
+        list.rows = s.context_lines.clone()
+    }
+    list
+}
+
 pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
     if s.picking == .Session { return s.library_rows(fit) }
     if s.picking == .Context {
@@ -437,9 +521,15 @@ pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
         if s.view_review is .Finished { text } {
             return Listing { title: "CONTEXT RESULT", hint: "Esc returns to the draft", empty: "", rows: [text.clone()] }
         }
-        if s.omission.is_some() { return Listing { title: "OMITTED RESULT • local history", hint: "←/→ browse, Enter include once, U undo, Esc close", empty: "Checking...", rows: s.context.clone() } }
+        if s.omission is .Some(n) {
+            let hint = if s.at_end && n == 0 { "I refresh · U undo · Esc" }
+                else if s.at_end { "← back · I first · U undo · Esc" }
+                else if s.ticket.is_empty() { "←/→ browse · U undo · Esc" }
+                else { "←→ Enter include · U undo · Esc" }
+            return Listing { title: "OMITTED RESULT · local", hint, empty: "Checking...", rows: s.context.clone() }
+        }
         if s.compact { return Listing { title: "COMPACT • originals stay on disk", hint: "Enter applies, R restores, Esc cancels", empty: "Checking...", rows: s.context.clone() } }
-        return Listing { title: "NEXT REQUEST", hint: "I inspect, C compact, U undo, ↑/↓ scroll, Esc close", empty: "Waiting for idle engine...", rows: s.context.clone() }
+        return Listing { title: "NEXT REQUEST", hint: "I inspect · C compact · U undo · Esc", empty: "Waiting for idle engine...", rows: s.context.clone() }
     }
     if s.picking == .Skills { return s.skill_listing() }
     let rows: Vec<str> = []
@@ -448,10 +538,10 @@ pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
             let now = if offer.name == s.state.model { "  (in use)" } else { "" }
             let w = window_for(offer.name)
             let suffix = if w.evidence == .Unknown { "" } else { " • ${planning_label(w)}" }
-            rows.push("${offer.name}  [${std.text.join(offer.efforts, " ")}]$now$suffix")
+            rows.push("${offer.name}$now  [${std.text.join(offer.efforts, " ")}]$suffix")
         }
         let empty = if s.state.running { "The list comes after this turn." } else { "Asking the server..." }
-        return Listing { title: "THE VOICES", hint: "up/down, enter chooses, esc leaves", empty, rows }
+        return Listing { title: "MODEL · this session", hint: "↑↓ move · Enter select · Esc", empty, rows }
     }
     if s.picking == .Effort {
         for effort in s.effort_levels() {
@@ -462,7 +552,7 @@ pub fn Scene.listing(s: Scene, fit: u64 = std.u64.MAX) -> Listing {
         let empty = if s.efforts_ready { "No reasoning levels listed for this model." }
             else if s.state.running { "The list comes after this turn." }
             else { "Asking the server..." }
-        return Listing { title: "REASONING EFFORT", hint: "up/down, enter chooses, esc leaves", empty, rows }
+        return Listing { title: "REASONING EFFORT", hint: "↑↓ move · Enter select · Esc", empty, rows }
     }
     Listing { title: "", hint: "", empty: "", rows }
 }
@@ -484,17 +574,43 @@ pub fn Scene.whisper(s: Scene) -> str {
     if s.confirm { return "Switch failed. Ctrl-S confirms ${t.cwd} or choose another session." }
     if !t.sign_in_url.is_empty() { return "waiting for your mark in the browser" }
     if !t.running && !s.account_hint.is_empty() { return s.account_hint.clone() }
+    if !t.running && !s.finish.is_empty() { return s.finish.clone() }
     if !t.running { return if t.signed_in { "the altar waits" } else { "no pact yet: type /login" } }
-    if !t.calls.is_empty() {
+    if t.calls.len() > t.turn_start {
         let call = t.calls[t.calls.len() - 1]
         if call.result is .None {
-            if call.steps.is_empty() { return "sharpening the blade" }
+            if call.steps.is_empty() { return "Running script" }
             let step = call.steps[call.steps.len() - 1]
             let end = step.detail.find("\n") ?? step.detail.len()
-            return "cutting: ${step.tool} ${step.detail[..end]}"
+            if step.status != .Requested { return "${step.tool} · ${step.status.label()}" }
+            return "Running ${step.tool} · ${step.detail[..end]}"
         }
     }
-    if !t.live_text.is_empty() { "it speaks" } else if !t.live_thought.is_empty() { "something stirs in the dark" } else { "listening for a pulse" }
+    if !t.live_text.is_empty() { "Writing answer" } else if !t.live_thought.is_empty() { "Thinking" } else { "Waiting for reply" }
+}
+
+// A narrow status bar can give up part of the usual 48-cell activity
+// reserve before it gives up the model. Never abbreviate tier evidence.
+pub fn Scene.footer(s: Scene, cells: u64) -> str {
+    let regular = s.status_for(cells)
+    if cells < 40 || cells >= 96 || (!regular.is_empty() && regular != s.speed.trim()) { return regular }
+    let (name, effort) = s.preview_model.clone() ?? (s.state.model.clone(), s.state.effort.clone())
+    if name.is_empty() { return regular }
+    let level = if effort.is_empty() { "default" } else { effort }
+    let room = cells - 18
+    let tier = s.speed.trim()
+    let full = "$name $level $tier".trim()
+    if std.text.str_width(full) <= room { return full }
+    let short = "$name $tier".trim()
+    if std.text.str_width(short) <= room { return short }
+    if std.text.str_width(name) <= room { return name.clone() }
+    regular
+}
+
+pub fn Scene.activity_line(s: Scene, cells: u64) -> str {
+    if cells < 48 { return s.whisper() }
+    if cells < 80 { return "${s.whisper()} · ${s.mode}" }
+    "[${s.mode}] ${s.whisper()}"
 }
 
 /// The full status is also used by the test observer, independent of window width.

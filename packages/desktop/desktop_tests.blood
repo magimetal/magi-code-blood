@@ -869,3 +869,247 @@ test "PR97 desktop keeps Skills actions visible after rejecting a relative path"
         assert clipped == ""
     }
 }
+
+test "M15 desktop details click returns focus to the draft" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        d.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
+        d.stage.scene.state.apply(.Returned { id: "x", ok: true, output: "yes" })
+        d.stage.write("draft")
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        flush_review(mut r, mut d, engine)
+        let key = ui.key("root").child("page").child("book").index(1)
+        let rect = check_rect(mut r, key, false)
+        let x = (rect.x + 12.0).to_i64()
+        let y = (rect.y + 9.0).to_i64()
+        click(host, x, y)
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.opened && d.stage.input.text() == "draft"
+        let _ = check_rect(mut r, ui.key("root"), true)
+        click(host, x, y)
+        type_letter(host, '界')
+        flush_review(mut r, mut d, engine)
+        assert !d.stage.scene.opened && d.stage.input.text() == "draft界"
+    }
+}
+
+test "M15 minimum desktop keeps the uncertain write and recovery copy in view" {
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: 420.0, height: 260.0, blood: gore.Wall.new(7) }
+    d.stage.write("plan")
+    let events: Vec<magi.core.Event> = [
+        .TurnStarted, .Said { role: .User, text: "inspect the route" },
+        .Called { id: "x", name: "code_mode", args: "{}" },
+        .ToolStep { call_id: "x", tool: "edit", detail: "src" },
+        .ToolOutcome { call_id: "x", ordinal: 1, status: .Unknown, elapsed_ms: 12 },
+        .Returned { id: "x", ok: false, output: "Interrupted" }, .TurnEnded { end: .Cancelled },
+    ]
+    d.stage.hear(.Signal { signal: .Switched { events } })
+    for height in [260.0f32, 300.0] {
+        d.height = height
+        arrange(mut d)
+        assert d.from <= 2 && d.to == d.stage.scene.book.rows.len()
+        assert d.stage.scene.book.rows[2].text.contains("outcome unknown")
+    }
+}
+
+priv fn press_details(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, press: bool = true) -> (u64, i64, i64) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    d.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
+    d.stage.scene.state.apply(.Returned { id: "x", ok: false, output: "short failure" })
+    d.stage.scene.state.apply(.Called { id: "y", name: "code_mode", args: "{}" })
+    d.stage.scene.state.apply(.Returned { id: "y", ok: true, output: "later result\n".repeat(36) })
+    d.stage.write("draft")
+    assert open(mut r, mut d, engine)
+    let host = r.window_handle(ui.app.MAIN)
+    flush_review(mut r, mut d, engine)
+    let key = ui.key("root").child("page").child("book").index(1)
+    let rect = check_rect(mut r, key, false)
+    let x = (rect.x + 12.0).to_i64()
+    let y = (rect.y + 9.0).to_i64()
+    if press { click(host, x, y) }
+    (host, x, y)
+}
+
+test "PR99 desktop keeps the clicked failure above a long second result" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let (host, x, y) = press_details(mut r, mut d, engine)
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.opened && d.from == 0 && d.to > 5
+        assert d.stage.scene.book.rows[5].text.contains("short failure")
+        let _ = check_rect(mut r, ui.key("root"), true)
+        click(host, x, y)
+        flush_review(mut r, mut d, engine)
+        assert !d.stage.scene.opened && d.from == 0 && d.stage.input.text() == "draft" && d.stage.input.caret() == 5
+    }
+}
+
+test "PR99 desktop resize cancels a details release but keeps committed text" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let (host, _, _) = press_details(mut r, mut d, engine)
+        type_letter(host, '界')
+        poke(host, ui.engine.EV_RESIZE, 950*16, 710*16)
+        flush_review(mut r, mut d, engine)
+        assert !d.stage.scene.opened
+        assert d.stage.input.text() == "draft界"
+        let _ = check_rect(mut r, ui.key("root"), true)
+    }
+}
+
+priv fn check_ordered_edit(key: i32, expected: str) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+    let (host, _, _) = press_details(mut r, mut d, engine)
+    poke(host, ui.engine.EV_KEY, key.to_i64(), 0)
+    type_letter(host, '界')
+    poke(host, ui.engine.EV_RESIZE, 950*16, 710*16)
+    flush_review(mut r, mut d, engine)
+    assert d.width == 950.0 && d.height == 710.0 && !d.stage.scene.opened
+    assert d.stage.input.text() == expected
+    assert d.stage.input.caret() == "draf界".len()
+    let _ = check_rect(mut r, ui.key("root"), true)
+}
+
+test "PR99 desktop keeps Left before committed text when resize cancels disclosure" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_ordered_edit(ui.engine.HOST_KEY_LEFT, "draf界t") }
+}
+
+test "PR99 desktop keeps Backspace before committed text when resize cancels disclosure" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_ordered_edit(ui.engine.HOST_KEY_BACKSPACE, "draf界") }
+}
+
+// Compare the same poll batch with each of the two triggers removed.
+priv fn check_skills_destination(key: i32, edited: str) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    for (press, resize, prefix) in [(false, true, false), (true, false, false), (true, true, false), (true, true, true)] {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        d.stage.hear(.Signal { signal: .SkillDirs { dirs: ["/extra"], saved: false } })
+        let (host, _, _) = press_details(mut r, mut d, engine, press)
+        if prefix {
+            poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT.to_i64(), 0)
+            type_letter(host, 'X')
+        }
+        assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, ',', 0) == 1
+        if key == ui.engine.HOST_KEY_BACKSPACE { poke(host, ui.engine.EV_KEY, key.to_i64(), 0) }
+        else if key == 'u' { assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, 'u', 0) == 1 }
+        else { type_letter(host, '界') }
+        if resize { poke(host, ui.engine.EV_RESIZE, 950*16, 710*16) }
+        flush_review(mut r, mut d, engine)
+        assert d.stage.input.text() == if prefix { "drafXt" } else { "draft" }
+        assert d.stage.input.caret() == 5
+        assert d.stage.scene.opened == (press && !resize)
+        if resize { assert d.width == 950.0 && d.height == 710.0 }
+        if press && resize {
+            assert d.stage.scene.picking == .Nothing
+            let _ = check_rect(mut r, ui.key("root"), true)
+        } else {
+            assert d.stage.scene.picking == .Settings && d.stage.settings.section == .Skills
+            assert d.stage.settings.input.text() == edited
+        }
+    }
+}
+
+test "PR99 Skills Ctrl-U cannot clear the prompt on resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_skills_destination('u', "") }
+}
+
+test "PR99 Skills Backspace cannot delete prompt text on resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_skills_destination(ui.engine.HOST_KEY_BACKSPACE, "/extr") }
+}
+
+test "PR99 Skills Unicode commit cannot enter the prompt on resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_skills_destination('界', "/extra界") }
+}
+
+@derive(Copy, Eq)
+priv enum BatchCase { SettingsStop, PromptClear, ContextDismiss, Scroll, Page }
+
+// Leave out each trigger in turn. Even in the idle case, keep a handle to
+// the retired source so an accidental Stop cannot go unnoticed.
+priv fn check_routing(action: BatchCase, active: bool) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    for (press, resize) in [(false, true), (true, false), (true, true)] {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let .Some(source) = engine.begin() else { assert false; return }
+        defer std.tasks.CancelSource.close(move source)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        if active { d.stage.hear(.Signal { signal: .Fact { event: .TurnStarted } }) }
+        else { engine.rest() }
+        let (host, _, _) = press_details(mut r, mut d, engine, press)
+        assert !source.is_cancelled() && d.stage.input.text() == "draft"
+        match action {
+            .SettingsStop | .PromptClear | .ContextDismiss => {
+                if action != .PromptClear {
+                    let key: i64 = if action == .SettingsStop { ',' } else { 'k' }
+                    assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, key, 0) == 1
+                }
+                assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, 'c', 0) == 1
+            }
+            .Scroll | .Page => {
+                if action == .Scroll { poke(host, ui.engine.EV_SCROLL, 0, 32*16) }
+                else { poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_PAGE_UP.to_i64(), 0) }
+                type_letter(host, '界')
+            }
+        }
+        if resize { poke(host, ui.engine.EV_RESIZE, 950*16, 710*16) }
+        flush_review(mut r, mut d, engine)
+        if resize { assert d.width == 950.0 && d.height == 710.0 }
+        assert d.stage.scene.opened == (press && !resize)
+        assert source.is_cancelled() == (active && action == .SettingsStop)
+        let expected = match action {
+            .PromptClear => ""
+            .SettingsStop | .ContextDismiss => "draft"
+            .Scroll | .Page => "draft界"
+        }
+        assert d.stage.input.text() == expected && d.stage.input.caret() == expected.len()
+        if press && resize {
+            assert d.stage.scene.picking == .Nothing
+            let _ = check_rect(mut r, ui.key("root"), true)
+        }
+    }
+}
+
+test "PR99 desktop routing keeps Settings Stop independent of cancelled pointer" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for active in [false, true] { check_routing(.SettingsStop, active) }
+    }
+}
+
+test "PR99 desktop routing distinguishes clearing the prompt and dismissing context from Stop" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for active in [false, true] {
+            check_routing(.PromptClear, active)
+            check_routing(.ContextDismiss, active)
+        }
+    }
+}
+
+test "PR99 desktop routing keeps prompt input across scrolling" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for active in [false, true] {
+            check_routing(.Scroll, active)
+            check_routing(.Page, active)
+        }
+    }
+}

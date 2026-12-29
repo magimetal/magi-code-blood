@@ -1,0 +1,252 @@
+namespace magi.app
+
+priv fn mixed(failed: bool) -> Vec<magi.core.Event> {
+    let events: Vec<magi.core.Event> = [
+        .TurnStarted,
+        .Called { id: "x", name: "code_mode", args: "{\"code\":\"return bash('check')\"}" },
+        .ToolStep { call_id: "x", tool: "bash", detail: "check" },
+        .ToolOutcome { call_id: "x", ordinal: 1, elapsed_ms: 91, status: if failed { .Failed } else { .Completed } },
+    ]
+    for i in 2u64..5 {
+        events.push(.ToolStep { call_id: "x", tool: "read", detail: "src/界$i" })
+        events.push(.ToolOutcome { call_id: "x", ordinal: i, elapsed_ms: 4, status: .Completed })
+    }
+    let run = magi.tools.Ran { code: if failed { 1 } else { 0 }, output: "first\n**literal**", timed_out: false, dropped: 8 }
+    events.push(.Returned { id: "x", ok: true, output: "[${std.json.encode(run)}]" })
+    events.push(.TurnEnded { end: .Done })
+    events
+}
+
+test "M15 mixed script and successful control keep separate script and step evidence" {
+    for failed in [true, false] {
+        let events = mixed(failed)
+        let s = Stage.new(1, 0)
+        for event in events { s.hear(.Signal { signal: .Fact { event: event.clone() } }); s.scene.lay_book(80, 70) }
+        let rows = s.scene.book.rows
+        assert rows.len() == 2 && rows[1].text.contains("Ctrl-O")
+        assert rows[0].text == if failed { "╭ 1 command failed · 3 reads completed" } else { "╭ 1 command succeeded · 3 reads completed" }
+        assert rows[0].ink == if failed { Ink.CallError } else { Ink.Call }
+        let replay = Book {}
+        replay.lay_widths(magi.core.State.replay(events), 80, 70, false)
+        assert rows == replay.rows
+        replay.lay(s.scene.state, 120, true)
+        assert replay.rows[3].text.contains("return bash")
+        assert replay.rows[4].text.contains("91ms") && replay.rows[4].text.contains("effects unknown")
+        assert replay.rows[7].text.contains("src/界4") && replay.rows[8].text.contains("Script returned")
+        assert replay.rows[9].text.contains("Returned data · code") && replay.rows[9].text.contains("8 bytes dropped") && replay.rows[11].text == "│   **literal**"
+        assert replay.rows[13].text.contains("first\\n**literal**")
+    }
+}
+
+test "M15 legacy and uncertain edits warn while closed and keep truncated output literal" {
+    for explicit in [false, true] {
+        let state = magi.core.State.new()
+        state.apply(.TurnStarted)
+        state.apply(.Called { id: "w", name: "code_mode", args: "{}" })
+        state.apply(.ToolStep { call_id: "w", tool: "edit", detail: "界" })
+        if explicit { state.apply(.ToolOutcome { call_id: "w", ordinal: 1, status: .Unknown, elapsed_ms: 12 }) }
+        state.apply(.Returned { id: "w", output: "[... 8 bytes cut ...]", ok: false })
+        let b = Book {}
+        b.lay(state, 120, false)
+        assert b.rows[0].text.contains("edit outcome unknown") && b.rows[1].text.contains(".magi-recover-")
+        b.lay(state, 40, true)
+        for row in b.rows { assert std.text.str_width(row.text) <= 40 }
+        assert b.rows[b.rows.len()-1].text.contains("8 bytes cut")
+    }
+}
+
+test "M15 Ctrl-O anchors the same scrolled block and preserves the draft" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    let events = mixed(true)
+    events.push(.Said { role: .Assistant, text: "top\nmiddle\nbottom" })
+    s.hear(.Signal { signal: .Switched { events } })
+    s.write("界draft")
+    let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
+    let caret = s.input.caret()
+    s.scene.lay_book(80, 80)
+    s.scene.scroll(true, 2)
+    let _ = s.press(e, 'o', ui.tokens.MOD_CTRL)
+    let (_, last) = s.scene.window(80, 3)
+    assert s.scene.opened && s.scene.book.rows[last-1].text == "top"
+    let _ = s.press(e, 'o', ui.tokens.MOD_CTRL, true)
+    assert s.scene.opened
+    let _ = s.press(e, 'o', ui.tokens.MOD_CTRL)
+    assert !s.scene.opened && s.scene.window(80, 3).1 == 4
+    assert s.input.text() == "界draft" && s.input.caret() == caret && e.commands.try_recv().is_err()
+}
+
+test "M15 emphasis and literal code agree across partial text, completion and replay" {
+    let s = Scene.new(9, 0)
+    let progress = "**Inspecting the route**"
+    s.hear(.Signal { signal: .Stream { flow: .Thought { delta: progress.clone() } } })
+    compare_rows(mut s, 55, 45)
+    assert s.book.rows[0].text == "~ Inspecting the route" && s.book.rows[0].runs[1].strong
+    s.hear(.Signal { signal: .Fact { event: .Thought { text: progress.clone() } } })
+    let text = ""
+    for part in ["## Route\n- **Inspec", "ting** `src/a_", "b`.\n``", "`js\n  **界**", "\n```\n", "src/**/test.js\n@@ hunk\n+ **literal**"] {
+        text.push(part)
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        for width in [40u64, 12, 55] { compare_rows(mut s, width, width) }
+        if part.ends_with("Inspec") { assert s.book.rows[3].text.contains("**Inspec") }
+    }
+    let answer = magi.core.Event.Said { role: .Assistant, text }
+    s.hear(.Signal { signal: .Fact { event: answer.clone() } })
+    s.lay_book(55, 55)
+    let replay = Book {}
+    replay.lay(magi.core.State.replay([.Thought { text: progress }, answer]), 55, false)
+    assert replay.rows == s.book.rows
+    assert replay.rows[2].ink == .Heading && replay.rows[2].text == "Route"
+    assert replay.rows[3].text == "• Inspecting src/a_b." && replay.rows[3].runs[3].code
+    assert replay.rows[4].text == "    **界**" && replay.rows[5].text == "src/**/test.js"
+    assert replay.rows[7].text.contains("+ **literal**")
+}
+
+test "M15 narrow activity keeps pending model identity and quiet replay" {
+    let s = Scene.new(1, 4)
+    s.hear(.Signal { signal: .Using { model: "gpt-6.3-astra", effort: "high" } })
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast? ", detail: "pending" } })
+    assert s.footer(40) == "gpt-6.3-astra"
+    assert s.footer(55) == "gpt-6.3-astra high Ultrafast?"
+    let events = mixed(true)
+    s.hear(.Signal { signal: .Switched { events: events.clone() } })
+    assert !s.pulse && s.finish.is_empty()
+    for event in move events { s.hear(.Signal { signal: .Fact { event } }) }
+    assert s.pulse && s.whisper() == "Turn complete"
+    s.hear(.Tick)
+    assert !s.pulse
+    s.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+    s.hear(.Signal { signal: .Fact { event: .TurnEnded { end: .Cancelled } } })
+    assert s.whisper() == "Stopped"
+}
+
+test "M15 narrow omitted rows wrap without changing the inclusion ticket" {
+    let s = Stage.new(1, 0)
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, 'i', 0)
+    let line = "Recorded: 界界界界界界界界界界界界界界界界界界"
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: s.scene.state.id.clone(), selection: .None, rows: [line], status: "", ticket: "valid" } })
+    s.scene.lay_context(32)
+    let list = s.scene.panel(5)
+    assert list.rows.len() > 1 && std.text.str_width(list.hint) <= 32
+    for row in list.rows { assert std.text.str_width(row) <= 32 }
+    s.scene.scroll(false, 3)
+    s.choose(e)
+    assert s.scene.ticket == "valid" && e.commands.try_recv().is_err()
+}
+
+test "M15 literal wrap keeps spaces in scripts, code, and raw output" {
+    let text = "  let x = 'a    b   c';   "
+    for kind in [Ink.CallCode, .Code, .Output, .Failure] {
+        let b = Book { width: 10 }
+        b.wrap("", "", text, kind)
+        let joined = ""
+        for row in b.rows { joined.push(row.text) }
+        assert joined == text
+    }
+}
+
+test "PR99 preserve filenames, identifiers and globs beside emphasis on stream and replay" {
+    let s = Scene.new(1, 0)
+    let text = ""
+    for part in ["Open __init__", ".py and __main", "__.py in the root directory.\n",
+                 "pkg/__init__.py snake_case a__b__c __name__ *.py **/*.py *test*.py\n",
+                 "**Inspecting the route** and _checking_ the *files*."] {
+        text.push(part)
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        compare_rows(mut s, 90, 90)
+    }
+    assert s.book.rows[0].text == "Open __init__.py and __main__.py in the root directory."
+    assert s.book.rows[1].text == "pkg/__init__.py snake_case a__b__c __name__ *.py **/*.py *test*.py"
+    assert s.book.rows[2].text == "Inspecting the route and checking the files."
+    assert s.book.rows[2].runs[0].strong
+    let answer = magi.core.Event.Said { role: .Assistant, text }
+    let live = s.book.rows.clone()
+    s.hear(.Signal { signal: .Fact { event: answer.clone() } })
+    s.lay_book(90, 90)
+    let replay = Book {}
+    replay.lay(magi.core.State.replay([answer]), 90, false)
+    assert s.book.rows == live && replay.rows == live
+}
+
+test "PR99 wrapped inline code preserves all spaces and Unicode across stream boundaries" {
+    for command in ["printf \"very important value  testing\"", "echo \"界界   é         🩸    text\""] {
+        let s = Scene.new(2, 0)
+        let text = "Run this: `$command` now."
+        for part in ["Run this: `", command.clone(), "` now."] {
+            s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+            compare_rows(mut s, 40, 40)
+        }
+        let answer = magi.core.Event.Said { role: .Assistant, text }
+        for width in [40u64, 9, 16] {
+            s.lay_book(width, width)
+            for row in s.book.rows { assert std.text.str_width(row.text) <= width }
+            assert command_text(s.book.rows) == command
+            let replay = Book {}
+            replay.lay(magi.core.State.replay([answer.clone()]), width, false)
+            assert replay.rows == s.book.rows
+        }
+        s.hear(.Signal { signal: .Fact { event: answer } })
+        compare_rows(mut s, 40, 40)
+    }
+}
+
+test "PR99 read-only return shaped like shell data is not an exit status" {
+    let fake = magi.tools.Ran { code: 9, timed_out: true, dropped: 0, output: "not a command" }
+    let raw = std.json.encode(fake)
+    let state = magi.core.State.replay([
+        .TurnStarted, .Called { name: "code_mode", id: "a", args: "{}" },
+        .ToolStep { call_id: "a", tool: "read", detail: "fixture.json" },
+        .ToolOutcome { call_id: "a", ordinal: 1, status: .Completed, elapsed_ms: 2 },
+        .Returned { id: "a", ok: true, output: raw.clone() },
+    ])
+    let b = Book {}
+    b.lay(state, 120, true)
+    assert b.rows[0].text.contains("read completed")
+    assert b.rows[b.rows.len()-1].text.contains(raw)
+    for row in b.rows { assert !row.text.contains("Exit 9") && !row.text.contains("timed out") }
+}
+
+test "PR99 legacy calls retain their tool name even without recorded steps" {
+    let b = Book {}
+    b.lay(magi.core.State.replay([
+        .TurnStarted, .Called { name: "old_runner", id: "a", args: "{}" },
+        .Returned { id: "a", ok: true, output: "original" },
+        .Called { name: "old_reader", id: "b", args: "{}" },
+        .ToolStep { call_id: "b", tool: "read", detail: "path" },
+        .Returned { id: "b", ok: false, output: "error" },
+    ]), 80, true)
+    assert b.rows.contains(Row { text: "│ Arguments · old_runner", ink: .CallLabel })
+    assert b.rows.contains(Row { text: "│ Arguments · old_reader", ink: .CallLabel })
+}
+
+test "PR99 unmatched opener leaves later code and emphasis intact on stream, completion and replay" {
+    let s = Scene.new(7, 0)
+    let text = ""
+    for part in ["Run _init.py with `echo \"your full name ", " here\"`", " and **che", "ck**."] {
+        text.push(part)
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        compare_rows(mut s, 40, 40)
+        if text.ends_with("`") { assert command_text(s.book.rows) == "echo \"your full name  here\"" }
+    }
+    let live = s.book.rows.clone()
+    assert live[0].text.starts_with("Run _init.py with echo")
+    assert command_text(live) == "echo \"your full name  here\""
+    assert live[live.len()-1].runs.contains(Run { text: "check", strong: true })
+    let answer = magi.core.Event.Said { role: .Assistant, text }
+    s.hear(.Signal { signal: .Fact { event: answer.clone() } })
+    s.lay_book(40, 40)
+    assert s.book.rows == live
+    s.hear(.Signal { signal: .Switched { events: [answer] } })
+    s.lay_book(40, 40)
+    assert s.book.rows == live
+}
+
+priv fn command_text(rows: [Row]) -> str {
+    let joined = ""
+    for row in rows { for run in row.runs { if run.code { joined.push(run.text) } } }
+    joined
+}

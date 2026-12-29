@@ -134,28 +134,26 @@ test "the book wraps finished blocks once and hides long results" {
     assert book.rows[1] == Row { text: "  three", ink: .User }
     assert book.done_blocks == 1
     book.lay(state, 40, false)
-    let running_title = Row { text: "╭ TOOL #1 code_mode [running]", ink: .CallRunning }
+    let running_title = Row { text: "╭ Script running", ink: .CallRunning }
     assert book.rows.contains(running_title)
-    assert book.rows.contains(Row { text: "│ SCRIPT", ink: .CallLabel })
-    assert book.rows.contains(Row { text: "│   return 1", ink: .CallCode })
-
     state.apply(.ToolStep { call_id: "c", tool: "read", detail: "README.md" })
     book.lay(state, 40, false)
-    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Requested]", ink: .Step }
+    assert book.rows[2].text.contains("1 read pending")
     assert book.done_blocks == 1
     state.apply(.ToolOutcome { call_id: "c", ordinal: 1, status: .Failed, elapsed_ms: 3 })
     book.lay(state, 40, false)
-    assert book.rows[book.rows.len() - 1] == Row { text: "│ STEP read README.md [Failed]", ink: .Step }
+    assert book.rows[2].text.contains("1 read failed")
 
     state.apply(.Returned { id: "c", output: "1\n2\n3\n4\n5\n6\n7", ok: true })
     state.apply(.TurnEnded { end: .Done })
     book.lay(state, 40, false)
     assert book.done_blocks == 2
     assert !book.rows.contains(running_title)
-    assert book.rows.contains(Row { text: "╭ TOOL #1 code_mode [ok]", ink: .Call })
-    assert book.rows.contains(Row { text: "│ RESULT", ink: .CallLabel })
-    assert book.rows[book.rows.len() - 1] == Row { text: "│   … 3 more rows  (Ctrl-O)", ink: .CallHint }
+    assert book.rows.contains(Row { text: "╭ 1 read failed", ink: .CallError })
+    assert book.rows.len() == 4 && book.rows[3].text.contains("Ctrl-O")
     book.lay(state, 40, true)
+    assert book.rows.contains(Row { text: "│   return 1", ink: .CallCode })
+    assert book.rows.contains(Row { text: "│ Script returned", ink: .CallLabel })
     assert book.rows[book.rows.len() - 1] == Row { text: "│   7", ink: .Output }
 }
 
@@ -174,6 +172,8 @@ test "approval termination survives live updates and replay as one labeled step"
         let replay = Book {}
         replay.lay(magi.core.State.replay(events), 96, false)
         assert live.calls[0].steps[0].status == status
+        assert book.rows == replay.rows && replay.rows[0].text.contains(status.label().lower())
+        replay.lay(live, 96, true)
         let count: u64 = 0
         for row in replay.rows {
             if row.ink == .Step { assert row.text.contains(status.label()); count += 1 }
@@ -192,18 +192,10 @@ test "reopened tool cards keep step labels and distinguish errors from unfinishe
     ])
     let book = Book {}
     book.lay(state, 48, false)
-    assert book.rows == [
-        Row { text: "╭ TOOL #1 code_mode [error]", ink: .CallError },
-        Row { text: "│ ARGUMENTS", ink: .CallLabel },
-        Row { text: "│   {}", ink: .CallCode },
-        Row { text: "│ STEP bash printf hello [Unknown]", ink: .Step },
-        Row { text: "│ ERROR", ink: .Failure },
-        Row { text: "│   bad script", ink: .Failure },
-        Row { text: "", ink: .Blank },
-        Row { text: "╭ TOOL #2 code_mode [interrupted]", ink: .CallError },
-        Row { text: "│ ARGUMENTS", ink: .CallLabel },
-        Row { text: "│   {}", ink: .CallCode },
-    ]
+    assert book.rows[0].text.contains("1 command outcome unknown") && book.rows[0].ink == .CallError
+    assert book.rows[3].text.contains("Script interrupted")
+    book.lay(state, 48, true)
+    assert book.rows.contains(Row { text: "│   bad script", ink: .Failure })
     for width in [1u64, 3, 8, 18] {
         book.lay(state, width, false)
         for row in book.rows { assert std.text.str_width(row.text) <= width }
@@ -217,7 +209,7 @@ test "headings and tool titles can wrap more narrowly than body text" {
     state.apply(.Called { id: "c", name: "code_mode", args: "{}" })
     let book = Book {}
     book.lay(state, 40, false)
-    assert book.rows[0].text == "# a long heading"
+    assert book.rows[0].text == "a long heading"
     book.lay_widths(state, 40, 12, false)
     let headings: u64 = 0
     let titles: u64 = 0
@@ -264,7 +256,7 @@ test "the model list opens on the model in use and keeps the mark" {
     assert scene.listing().rows.is_empty()
     scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "a", efforts: ["low"] }, magi.core.Offer { name: "b", efforts: ["high"] }] } })
     assert scene.picked == 1
-    assert scene.listing().rows == ["a  [low]", "b  [high]  (in use)"]
+    assert scene.listing().rows == ["a  [low]", "b  (in use)  [high]"]
     scene.move_pick(false)
     scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "new" }, magi.core.Offer { name: "a", efforts: ["low"] }] } })
     assert scene.picked == 1

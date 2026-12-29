@@ -18,7 +18,8 @@ pub fn Ink.is_header(kind: Ink) -> bool {
 /// A card uses a stronger band for its title and one surface for its body.
 pub fn Ink.background(kind: Ink) -> Option<u32> {
     match kind {
-        .Call | .CallRunning | .CallError => .Some(SCAB)
+        .CallRunning | .CallError => .Some(SCAB)
+        .Call => .Some(CLOT)
         .User | .CallLabel | .CallCode | .CallHint | .Step | .Output | .Failure => .Some(CLOT)
         _ => .None
     }
@@ -26,10 +27,12 @@ pub fn Ink.background(kind: Ink) -> Option<u32> {
 
 /// One row of text that already fits the width.
 @derive(Eq, Show)
-pub struct Row { pub text: str, pub ink: Ink }
+pub struct Row { pub text: str, pub ink: Ink, pub runs: Vec<Run> = [] }
 
-/// Rows shown of a script or a result while details are closed.
-const PEEK_ROWS: u64 = 4
+/// Only mixed prose rows need native inline styling. Text remains the
+/// complete display line for selection, inspection and paint observers.
+@derive(Eq, Show)
+pub struct Run { pub text: str, pub code: bool = false, pub strong: bool = false }
 
 // A newline inside trimmed prose seals the preceding line, including its
 // fence transition. Never commit the last line: even its last grapheme can grow.
@@ -38,6 +41,7 @@ priv struct LiveLines {
     bytes: u64 = 0
     rows: u64 = 0
     fenced: bool = false
+    diff: bool = false
 }
 
 /// The transcript as rows. Finished blocks are wrapped once, so a long session costs nothing to redraw.
@@ -49,6 +53,8 @@ pub struct Book {
     /// Blocks that can no longer change, and the rows that they take.
     priv done_blocks: u64 = 0
     priv done_rows: u64 = 0
+    // Stable block boundaries for reflow while reading above the tail.
+    priv ends: Vec<u64> = []
     /// Count block wraps (not streamed suffixes), including reflows.
     priv wrapped: u64 = 0
     priv live: LiveLines = LiveLines {}
@@ -57,6 +63,7 @@ pub struct Book {
 /// Makes the next layout start from nothing.
 pub fn Book.reset(mut b: Book) {
     b.rows.clear()
+    b.ends.clear()
     b.done_blocks = 0
     b.done_rows = 0
     b.live = LiveLines {}
@@ -90,17 +97,19 @@ fn Book.lay_stream(mut b: Book, state: magi.core.State, width: u64, header_width
     }
     b.live = LiveLines {}
     b.rows.truncate(b.done_rows)
+    b.ends.truncate(b.done_blocks)
     let settled = true
     for i in b.done_blocks..state.blocks.len() {
         b.wrapped += 1
         b.add_block(state, state.blocks[i])
-        if state.blocks[i] is .Call { index } && state.calls[index].result is .None && state.running { settled = false }
+        b.ends.push(b.rows.len())
+        if state.blocks[i] is .Call { index } && state.calls[index].result is .None && state.running && index >= state.turn_start { settled = false }
         if settled {
             b.done_blocks = i + 1
             b.done_rows = b.rows.len()
         }
     }
-    if !state.live_thought.is_empty() { b.add("", "~ ", state.live_thought, .Thought) }
+    if !state.live_thought.is_empty() { b.add_prose(state.live_thought, .Thought) }
     if !state.live_text.is_empty() {
         b.gap()
         b.prose(prose, LiveLines {})
@@ -113,17 +122,25 @@ priv fn Book.gap(mut b: Book) {
 }
 
 /// Wraps `text`. The first row starts with `first` and the others with `rest`.
-fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
+fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink, marks: [Mark] = []) {
     let width = if ink.is_header() { b.header_width } else { b.width }
     let lead = first.clone()
     for line in text.split_views("\n") {
         let at: u64 = 0
+        let index = 0u64
         loop {
             let room = std.num.max<u64>(width.saturating_sub(std.text.str_width(lead)), 1)
             let cut = ui.tokens.wrap_break(line, at, line.len(), room)
-            b.rows.push(Row { text: "$lead${line[at..cut.end]}", ink })
+            let row = Row { text: "$lead${line[at..cut.end]}", ink }
+            if index < marks.len() { row.style_runs(marks, mut index, lead.len(), at, cut.end) }
+            b.rows.push(move row)
             lead = rest.clone()
-            at = cut.next
+            // A prose break consumes the separating space. A literal line
+            // must retain it, even when the next row starts with a space.
+            let literal = ink == .Code || ink == .CallCode || ink == .Output || ink == .Failure || ink == .Step
+            // style_runs leaves index at the first mark not yet finished.
+            let in_code = index < marks.len() && marks[index].code && marks[index].start <= cut.end
+            at = if (literal || in_code) && cut.end > at { cut.end } else { cut.next }
             if at >= line.len() { break }
         }
     }
@@ -136,48 +153,35 @@ priv fn Book.add(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
 
 /// Card padding yields to text in very narrow windows.
 priv fn Book.rail(b: Book) -> str { if b.width >= 4 { "│ " } else { "" } }
-priv fn Book.inset(b: Book) -> str { if b.width >= 8 { "│   " } else { b.rail() } }
-
-/// Like `wrap`, but shows only the start while details are closed.
-priv fn Book.peek(mut b: Book, text: str, ink: Ink) {
-    let from = b.rows.len()
-    let inset = b.inset()
-    b.wrap(inset, inset, text, ink)
-    let count = b.rows.len() - from
-    if b.opened || count <= PEEK_ROWS + 1 { return }
-    b.rows.truncate(from + PEEK_ROWS)
-    let hint = "$inset… ${count - PEEK_ROWS} more rows"
-    let key = "  (Ctrl-O)"
-    let cells = std.text.str_width(hint)
-    let teaser = if cells + key.len() <= b.width { "$hint$key" } else if cells <= b.width { hint.clone() } else { "$inset…" }
-    b.rows.push(Row { text: teaser, ink: .CallHint })
-}
+fn Book.inset(b: Book) -> str { if b.width >= 8 { "│   " } else { b.rail() } }
 
 /// Model text, with headings and fenced code marked.
-priv fn Book.add_prose(mut b: Book, text: str) {
+priv fn Book.add_prose(mut b: Book, text: str, tone: Ink = .Assistant) {
     b.gap()
-    b.prose(text.trim_view(), LiveLines {})
+    b.prose(text.trim_view(), LiveLines {}, tone)
     b.live = LiveLines {}
 }
 
-priv fn Book.prose(mut b: Book, text: str, start: LiveLines) {
+priv fn Book.prose(mut b: Book, text: str, start: LiveLines, tone: Ink = .Assistant) {
     let at = start.bytes
     let fenced = start.fenced
+    let diff = start.diff
     for line in text.split_views("\n") {
         // Checkpoint just before rendering the last (unstable) line.
         if at + line.len() == start.bytes + text.len() {
-            b.live = LiveLines { bytes: at, rows: b.rows.len(), fenced }
+            b.live = LiveLines { bytes: at, rows: b.rows.len(), fenced, diff }
         }
         at += line.len() + 1
-        if line.trim_view().starts_with("```") {
+        if (!fenced && line.trim_view().starts_with("```")) || (fenced && line.trim_view() == "```") {
             fenced = !fenced
+            diff = false
             continue
         }
-        if fenced {
+        if line.is_empty() { diff = false }
+        if line.starts_with("diff --git ") || line.starts_with("@@ ") || line.starts_with("--- ") { diff = true }
+        if fenced || diff || line.starts_with("    ") || line.starts_with("\t") {
             b.wrap("  ", "  ", line, .Code)
-        } else {
-            b.wrap("", "", line, if line.starts_with("#") { .Heading } else { .Assistant })
-        }
+        } else { b.prose_line(line, tone) }
     }
 }
 
@@ -185,41 +189,47 @@ priv fn Book.add_block(mut b: Book, state: magi.core.State, block: magi.core.Blo
     match block {
         .User { text } => b.add("> ", "  ", text, .User)
         .Assistant { text } => b.add_prose(text)
-        .Thought { text } => b.add("", "~ ", text, .Thought)
+        .Thought { text } => b.add_prose(text, .Thought)
         .Notice { text } => b.add("! ", "  ", text, .Notice)
-        .Call { index } => b.add_call(state.calls[index], index + 1, state.running)
+        .Call { index } => b.add_call(state.calls[index], index + 1, state.running && index >= state.turn_start)
     }
 }
 
 priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: bool) {
-    let (status, ink) = match call.result {
-        .Some(done) => if done.ok { ("ok", Ink.Call) } else { ("error", Ink.CallError) }
-        .None if call.ambiguous => ("ambiguous", Ink.CallError)
-        .None => if running { ("running", Ink.CallRunning) } else { ("interrupted", Ink.CallError) }
-    }
+    let (title, ink, recovery) = activity(call, running)
     let rail = b.rail()
-    let title_rail = if b.header_width >= 4 { rail.clone() } else { "" }
-    b.add(if title_rail.is_empty() { "" } else { "╭ " }, title_rail, "TOOL #$number ${call.name} [$status]", ink)
+    let edge = if b.header_width >= 4 { "│ " } else { "" }
+    b.add(if edge.is_empty() { "" } else { "╭ " }, edge, title, ink)
+    if recovery {
+        b.wrap(rail, b.inset(), "Inspect file and any hidden .magi-recover- copy before retrying.", .Failure)
+    }
+    let action = if b.opened { "Hide" } else { "Show" }
+    b.wrap(rail, rail, "#$number · $action details · Ctrl-O", .CallHint)
+    if !b.opened { return }
 
     let script: Option<str> = if call.name == magi.tools.TOOL_NAME {
         try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
     } else { .None }
-    b.wrap(rail, rail, if script is .Some(_) { "SCRIPT" } else { "ARGUMENTS" }, .CallLabel)
-    b.peek(script ?? call.args.clone(), .CallCode)
-    let uncertain_write = false
-    for step in call.steps {
+    let label = if script.is_some() { "Script" } else { "Arguments" }
+    b.wrap(rail, rail, "$label · ${call.name}", .CallLabel)
+    let inset = b.inset()
+    b.wrap(inset, inset, script ?? call.args.clone(), .CallCode)
+    let shell = false
+    for i in 0..call.steps.len() {
+        let step = call.steps[i]
+        if step.tool == "bash" { shell = true }
+        let timing = if step.status == .Requested || (step.status == .Unknown && step.elapsed_ms == 0) { "" } else { " · ${step.elapsed_ms}ms" }
+        let effects = if step.tool == "bash" { " (effects unknown)" } else { "" }
+        let status = if step.status == .Requested && !running { "Unknown" } else { step.status.label() }
         let detail = step.detail.replace("\n", "\\n").replace("\r", "\\r")
-        let timing = if b.opened && step.status != .Requested && step.status != .Unknown { " ${step.elapsed_ms}ms" } else { "" }
-        let effects = if b.opened && step.tool == "bash" { " (effects unknown)" } else { "" }
-        b.wrap(rail, b.inset(), "STEP ${step.tool} $detail [${step.status.label()}$timing]$effects", .Step)
-        if step.status == .Unknown && (step.tool == "write" || step.tool == "edit") { uncertain_write = true }
-    }
-    if uncertain_write {
-        b.wrap(rail, b.inset(), "Inspect the file and any hidden .magi-recover- copy before continuing.", .CallHint)
+        b.wrap(rail, inset, "${i+1}. ${step.tool} $detail [$status$timing]$effects", .Step)
     }
     if call.result is .Some(done) {
         let body = if done.ok { Ink.Output } else { Ink.Failure }
-        b.wrap(rail, rail, if done.ok { "RESULT" } else { "ERROR" }, if done.ok { Ink.CallLabel } else { body })
-        b.peek(if done.output.is_empty() { "(no output)" } else { done.output.clone() }, body)
+        b.wrap(rail, rail, if done.ok { "Script returned" } else { "Script failed" }, if done.ok { Ink.CallLabel } else { body })
+        if shell && call.name == magi.tools.TOOL_NAME && b.shell_output(done.output) {
+            b.wrap(rail, rail, "Raw result", .CallLabel)
+        }
+        b.wrap(inset, inset, if done.output.is_empty() { "(no output)" } else { done.output }, body)
     }
 }

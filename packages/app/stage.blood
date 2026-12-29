@@ -173,6 +173,21 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
             if s.scene.picking == .Settings && s.settings.section == .Skills { s.settings.error = text.clone() }
             else { s.scene.hear(beat) }
         }
+        .Signal { signal: .Context { .. } } => {
+            s.scene.hear(beat)
+            if !s.scene.moves.is_empty() && !s.scene.context.is_empty() && s.scene.omission is .Some(limit) {
+                let n = limit
+                for right in s.scene.moves {
+                    n = if right { std.num.min(limit, n+1) } else { n.saturating_sub(1) }
+                }
+                s.scene.moves.clear()
+                s.scene.rewind = 0
+                if n != limit {
+                    s.scene.omission = .Some(n)
+                    s.invalidate_context()
+                }
+            }
+        }
         _ => s.scene.hear(beat)
     }
 }
@@ -285,19 +300,74 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 
 /// Picker commands can end the engine watch even on a failed save or selection.
 pub fn Stage.choose(mut s: Stage, engine: Engine) {
+    if s.scene.picking == .Context { return }
     s.invalidate_context()
     s.scene.choose(engine)
 }
 
+/// Intent at the prompt, before any modal destination takes over. A native
+/// adapter cancelling a gesture needs the same routing as ordinary input.
+@derive(Copy, Eq)
+priv enum PromptKey {
+    Edit, Scroll, Interrupt, Settings, Sessions, Changes, Context,
+    Details, Continue, ConfirmDirectory, Share, Submit, Escape,
+}
+
+priv fn prompt_key(code: u32, mods: u8) -> PromptKey {
+    if (mods & ui.tokens.MOD_CTRL) != 0 {
+        match code {
+            ',' => return .Settings
+            'b' => return .Sessions
+            'd' => return .Changes
+            'k' => return .Context
+            'c' => return .Interrupt
+            'o' => return .Details
+            'p' => return .Continue
+            's' => return .ConfirmDirectory
+            'y' => return .Share
+            _ => {}
+        }
+    }
+    match code {
+        ui.tokens.KEY_PAGE_UP | ui.tokens.KEY_PAGE_DOWN => .Scroll
+        ui.tokens.KEY_ENTER if (mods & (ui.tokens.MOD_SHIFT | ui.tokens.MOD_ALT)) == 0 => .Submit
+        ui.tokens.KEY_ESCAPE => .Escape
+        _ => .Edit
+    }
+}
+
+/// Logical destination of the input following a cancelled pointer release.
+/// No transition is performed: text must not reach a replacement field.
+@derive(Copy, Eq)
+pub enum CancelledRoute { Prompt, StopOnly, Discard }
+
+/// True only when the ordinary prompt handler can safely receive this key.
+/// Interrupt belongs to its original destination, not the surviving widget.
+pub fn CancelledRoute.route_key(mut route: CancelledRoute, s: Stage, engine: Engine, code: u32, mods: u8) -> bool {
+    let key = prompt_key(code, mods)
+    if route == .StopOnly && key == .Interrupt && s.scene.state.running { engine.send(.Stop) }
+    if route != .Prompt { return false }
+    match key {
+        .Edit | .Scroll | .Details => return true
+        .Interrupt => return !s.input.is_empty() || s.scene.state.running
+        .Settings | .Sessions | .Changes => route = .StopOnly
+        // Ctrl-C dismisses the idle context panel. Never reinterpret it as
+        // Stop or a prompt edit, nor replay a decision or submission.
+        .Context | .Submit | .Continue | .ConfirmDirectory | .Share | .Escape => route = .Discard
+    }
+    false
+}
+
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bool = false) -> Next {
+    let key = prompt_key(code, mods)
     if s.scene.sharing is .Some(choice) && s.review.is_none() && s.scene.picking == .Nothing {
         if code == ui.tokens.KEY_ESCAPE {
             s.scene.sharing = .None
             s.scene.state.receive(.Problem { text: "History stays local. Nothing sent." })
             return .Stay
         }
-        if code == 'y' && (mods & ui.tokens.MOD_CTRL) != 0 && !repeat {
+        if key == .Share && !repeat {
             engine.send(choice)
             s.scene.sharing = .None
             return .Stay
@@ -317,7 +387,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         s.control(engine, action, 0)
         return .Stay
     }
-    if s.review.is_none() && s.scene.picking == .Nothing && code == 'd' && (mods & ui.tokens.MOD_CTRL) != 0 {
+    if s.review.is_none() && s.scene.picking == .Nothing && key == .Changes {
         s.scene.changes.open = true
         return .Stay
     }
@@ -338,6 +408,23 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         }
         if code == 'i' || code == 'I' || (s.scene.omission.is_some() && (code == ui.tokens.KEY_LEFT || code == ui.tokens.KEY_RIGHT)) {
             let n = s.scene.omission ?? 0
+            if code == ui.tokens.KEY_RIGHT && s.scene.at_end { return .Stay }
+            if code == ui.tokens.KEY_LEFT && n == 0 { return .Stay }
+            if code == ui.tokens.KEY_LEFT && s.scene.context.is_empty() {
+                if s.scene.rewind < n {
+                    s.scene.moves.push(false)
+                    s.scene.rewind += 1
+                }
+                return .Stay
+            }
+            if code == ui.tokens.KEY_RIGHT && s.scene.rewind > 0 {
+                s.scene.moves.push(true)
+                s.scene.rewind -= 1
+                // Back at the high point even for the largest possible list:
+                // every shorter list is also back at its end.
+                if s.scene.rewind == 0 { s.scene.moves.clear() }
+                return .Stay
+            }
             s.scene.omission = .Some(if code == ui.tokens.KEY_RIGHT { n.saturating_add(1) } else if code == ui.tokens.KEY_LEFT { n.saturating_sub(1) } else { 0 })
             s.scene.picked = 0
             s.invalidate_context()
@@ -361,7 +448,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         s.invalidate_context()
         return .Stay
     }
-    if code == 'k' && (mods & ui.tokens.MOD_CTRL) != 0 && s.review.is_none() && s.scene.picking == .Nothing {
+    if key == .Context && s.review.is_none() && s.scene.picking == .Nothing {
         s.invalidate_context()
         s.scene.picking = .Context
         s.scene.omission = .None
@@ -398,11 +485,11 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         s.library_key(engine, code, mods, repeat)
         return .Stay
     }
-    if code == 'b' && (mods & ui.tokens.MOD_CTRL) != 0 && s.scene.picking == .Nothing {
+    if key == .Sessions && s.scene.picking == .Nothing {
         let _ = s.scene.submit("/sessions", engine)
         return .Stay
     }
-    if code == ',' && (mods & ui.tokens.MOD_CTRL) != 0 && s.scene.picking != .Settings {
+    if key == .Settings && s.scene.picking != .Settings {
         // Ctrl-Y must belong to one decision, even after a save closes Settings.
         if s.scene.sharing.is_some() {
             s.scene.sharing = .None
@@ -417,8 +504,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         s.press_settings(engine, code, mods)
         return .Stay
     }
-    let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
-    if ctrl && code == 'c' {
+    if key == .Interrupt {
         // The first press clears or stops. With nothing left to stop, it quits.
         if !s.input.is_empty() {
             s.invalidate_context()
@@ -432,8 +518,8 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         }
         return s.scene.quit(engine)
     }
-    if ctrl && code == 'o' {
-        s.scene.opened = !s.scene.opened
+    if key == .Details {
+        if !repeat && s.scene.picking == .Nothing { s.scene.opened = !s.scene.opened }
         return .Stay
     }
     if s.scene.picking != .Nothing {
@@ -446,14 +532,14 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         if code == ui.tokens.KEY_ESCAPE { s.scene.escape(engine) }
         return .Stay
     }
-    if ctrl && code == 'p' && !repeat && !s.scene.state.running && s.scene.waiting == 0 {
+    if key == .Continue && !repeat && !s.scene.state.running && s.scene.waiting == 0 {
         return s.scene.submit("/continue", engine)
     }
-    if ctrl && code == 's' {
+    if key == .ConfirmDirectory {
         s.scene.confirm_directory(engine)
         return .Stay
     }
-    if code == ui.tokens.KEY_PAGE_UP || code == ui.tokens.KEY_PAGE_DOWN {
+    if key == .Scroll {
         s.scene.scroll(code == ui.tokens.KEY_PAGE_UP, 10)
         return .Stay
     }

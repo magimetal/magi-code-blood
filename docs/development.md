@@ -187,9 +187,25 @@ Run `./dev ui trust` on both adapters. The linked cases share disposable state. 
 
 Use `./dev ui --run-only grant` on the same build for pointer revocation, `combined` for budgets and speed, and `./dev native https test_speed_` for opposite save orders, restart and two writers. For local comparisons see the [Settings captures and physical checklist](settings-review.md). The terminal adapter receives clicks on press, so Settings checks the release against the same overlay and preview. Terminal grid changes cancel a press even if the overlay width stays the same. Desktop holds a Settings release and subsequent input in order until the end of that event batch. A resize or focus change invalidates the gesture before the click can save. Retest the grant coordinates and the desktop scene keys when changing layout.
 
+Run `./dev test packages/desktop -k 'PR99 desktop routing'` to check input after a cancelled disclosure. The headless tests post the click, keys or wheel motion, text and resize before the next poll. Compare with no click and no resize. Scrolling keeps the prompt as the destination. A cancelled transition to Settings must not redirect edits to the prompt, but Ctrl-C must still cancel an active turn. Check the engine cancellation source, not just the draft or status line.
+
 For the review regressions run `./dev test packages/app/editor_tests.blood packages/app/destination_tests.blood packages/tui/screen.blood packages/desktop/desktop_tests.blood -k 'PR97 '` on a host with the headless renderer, then `python3 -B tests/test-dev.py`. The Skills writer checks the editor's original directory list against the worker snapshot before the existing full-file comparison under lock.
 
 To reproduce the nested release smoke, build `tui` and `integrity` from the same checkout and run `python3 -B scripts/probe-frontend.py --terminal "$PWD/dist/magi-code-blood" --processes 1 .`. A child failure names the probe and reports its last diagnostic. The PTY fixture names each wait separately, including repeated targets such as Confirm. A failed invocation is not a measurement.
+
+## Transcript and result navigation
+
+For the shared rows, input and panel tests run:
+
+~~~sh
+./dev test packages/app/activity_tests.blood packages/app/app_tests.blood packages/app/frontend_tests.blood packages/app/retention_tests.blood
+./dev test packages/desktop packages/tui -k 'M15 '
+./dev ui selective
+./dev ui --run-only review
+./dev ui --run-only queue
+~~~
+
+The selective fixture checks the second result, the end marker and a single Left after extra Rights on both adapters. Only the preview worker scans for the boundary. Keep the session and revision guards on every reply. Recheck the same request bodies and journal after inclusion, Undo and a fresh send. For the synthetic release sessions, screenshots and physical handoff see [Transcript review](transcript-review.md). Separate paint observations from physical input and repeat the closeout below after rendering changes.
 
 ## M14 closeout replay
 

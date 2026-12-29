@@ -108,7 +108,7 @@ pub struct SkillCatalog { pub enabled_by_default: bool, pub list: Vec<SkillStatu
 @derive(Eq)
 pub enum Signal {
     ViewResult { session: str, serial: u64, text: str },
-    Context { revision: u64, session: str, selection: Option<(str, str)>, status: str, rows: Vec<str>, ticket: str },
+    Context { revision: u64, session: str, selection: Option<(str, str)>, status: str, rows: Vec<str>, ticket: str, omission_end: Option<u64> = .None },
     Fact { event: Event },
     Review { proposal: Proposal },
     LocalChange { call_id: str, ordinal: u64, change: Change },
