@@ -889,7 +889,7 @@ class Integrity(unittest.TestCase):
           try{write(path,'bad')}catch(e){}
         }
         return [read('allowed'),bash('printf %s "$INTEGRITY_FIXTURE"; printf bad > ../state/test'),
-          bash('exec /bin/cat ../state/test'), bash('exit 125')]
+          bash('exec /bin/cat ../state/test'), bash('printf !; printf hidden >&2; exit 125')]
         """
         a, project, file = self.isolated([self.operation(code), (200, FINAL)])
         for path in ('outside', 'state/test'):
@@ -909,6 +909,7 @@ class Integrity(unittest.TestCase):
         self.assertNotIn('sentinel-data', sent)
         self.assertNotIn('isolated', sent)
         self.assertNotIn('StartupFailed', str(events))
+        self.assertEqual(json.loads(sent)[-1], dict(code=125, output='!', timed_out=False, dropped=0))
         statuses = [r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r]
         self.assertEqual(statuses, ['Completed']*2 + ['Restricted']*8 + ['Completed'] + ['Failed']*3)
 

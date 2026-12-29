@@ -144,6 +144,7 @@ These libraries work in other Blood projects without the agent or either front e
 | [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and lets the caller answer named host functions. Blood fetches the vendored PsychoScript engine from the same Git commit. |
 | [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. Requires explicit FFI approval and the OpenSSL setup on Apple silicon macOS. |
 | [`gore`](packages/gore/README.md) | Simulates blood and paints it into RGBA pixels for a renderer. It needs no capabilities or other packages. |
+| [`proctail`](packages/proctail/README.md) | Runs a cancellable command, retains the newest output bytes and counts discarded bytes. |
 | [`skillmd`](packages/skillmd/README.md) | Parses `SKILL.md` metadata and lists skills across ordered roots. Discovery needs only `std.sys.Fs`. |
 
 Before sharing a commit, run `sh scripts/check-package-distribution.sh HEAD`. It installs each library from Git into a separate temporary project and runs its README example without credentials. See [the development guide](docs/development.md#check-packages-before-sharing) for details.
@@ -160,5 +161,5 @@ Copyright (C) 2026 magimetal and contributors.
 | --- | --- |
 | [`codemode`](packages/codemode/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](packages/gore/LICENSE) | `Apache-2.0` |
 | [`vendor/psychoscript`](vendor/psychoscript/LICENSE) | `MIT` |
-| [`skillmd`](packages/skillmd/LICENSE) | `AGPL-3.0-or-later` |
+| [`proctail`](packages/proctail/LICENSE), [`skillmd`](packages/skillmd/LICENSE) | `AGPL-3.0-or-later` |
 | Everything else, including both apps | [`AGPL-3.0-or-later`](LICENSE) |

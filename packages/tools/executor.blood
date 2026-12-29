@@ -76,7 +76,8 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
             cmd.args.push(command.clone())
             let timeout = number_option(values, 1, "timeout_ms")
             let dispatch = std.sys.Clock.now()
-            match (try run_command(cmd, timeout, cancel, m.shell_until(dispatch), { point => Approval.phase(point) })) {
+            match (try run_command(cmd, .Null, .LauncherMarker, timeout, cancel, m.shell_until(dispatch),
+                { point => Approval.phase(point) })) {
                 .Err(_) => { status = .Unknown; reply = codemode.Reply.error("Isolated shell completion unknown") }
                 .Ok(ran) => {
                     status = if ran.result.timed_out || magi.core.due(m.deadline, std.sys.Clock.now()) { .TimedOut }
