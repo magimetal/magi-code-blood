@@ -1313,7 +1313,11 @@ def journey(root, server, trap, mode, case, duration=0):
                   'TurnStarted', call, result, call, dict(Returned=dict(id='repeat', output='two', ok=True))]
         original = ''.join(json.dumps(e)+'\n' for e in events).encode()
         parent.write_bytes(original)
-    with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None) as (wait, buf, proc, slave):
+    # The library advertises shortcuts even before the worker delivers its
+    # rows. Bind Enter to the seeded session, not just the empty hint.
+    target = parent.stem if case == 'selective' else recovered.stem if case == 'recovery' else None
+    with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None,
+                target=target) as (wait, buf, proc, slave):
         if case == 'selective':
             def step(data, marker):
                 wait('selective '+marker.decode(), lambda: marker in buf, data)
@@ -1337,7 +1341,7 @@ def journey(root, server, trap, mode, case, duration=0):
                 step(b'\r\r\x1b', b'pick:none bytes:2')
                 require(b'cursor:0 ' in buf and len(server.seen) == before and source.read_text() == 'old'
                         and parent.read_bytes() == saved, 'context review submitted the draft')
-            step(b'\x02', b'library:I read')
+            wait('selective diagnostic selected', lambda: picker_target(buf) == (0, 0), b'\x02')
             step(b'\r', b'share:local')
             step(b'go\x01\x0bc', b'result:preview')
             step(b'\r\r\r', b'result:reduced')
@@ -1640,7 +1644,7 @@ def journey(root, server, trap, mode, case, duration=0):
                     and b'beta' in server.seen[3][1] and b'streaming' not in server.seen[3][1], 'queue ownership')
         elif case == 'recovery':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
-            wait('picker', lambda: b'pick:session' in buf, b'/sessions \r')
+            wait('recovery session selected', lambda: picker_target(buf) == (0, 0), b'/sessions \r')
             wait('collapsed recovery summary and warning', lambda: b'recovery:collapsed' in buf, b'\r')
             repaired = recovered.read_bytes()
             journal = [json.loads(line) for line in repaired.splitlines()]
@@ -1651,7 +1655,7 @@ def journey(root, server, trap, mode, case, duration=0):
                     'wrong repaired script result')
             wait('expanded recovery outcomes and missing result', lambda: b'recovery:expanded' in buf, b'\x0f')
             wait('collapse recovery again', lambda: b'recovery:collapsed' in buf, b'\x0f')
-            wait('repaired row', lambda: b'library:I read' in buf, b'\x02')
+            wait('repaired row', lambda: picker_target(buf) == (0, 0), b'\x02')
             wait('inspect repaired journal without refresh', lambda: b'library:transcript' in buf, b'i')
             wait('back to repaired row', lambda: b'library:I read' in buf, b'\x1b')
             wait('close repaired picker', lambda: b'pick:none' in buf, b'\x1b')
