@@ -41,10 +41,15 @@ def developer_python():
 def narrow_footer_painted(data, phase):
     # Require the 67-cell prompt's bottom edge after the status line, not
     # just an observer marker or an unchanged fragment of a 120-cell paint.
-    activity = 'Turn complete' if phase == b'idle' else 'Waiting for reply'
-    footer = f'{activity} · Direct! custom gpt-6.3-astra high Ultrafast'.replace(' ', '').encode()
+    # The held stream's first text delta can race SIGWINCH.
+    activities = ('Turn complete',) if phase == b'idle' else ('Waiting for reply', 'Writing answer')
     visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data).replace(b' ', b'')
-    return footer + '╭'.encode() in visible and ('╰' + '─'*65 + '╯').encode() in visible.partition(footer)[2]
+    edge = ('╰' + '─'*65 + '╯').encode()
+    for activity in activities:
+        footer = f'{activity} · Direct! custom gpt-6.3-astra high Ultrafast╭'.replace(' ', '').encode()
+        if edge in visible.partition(footer)[2]:
+            return True
+    return False
 
 
 def require(ok, phase):
