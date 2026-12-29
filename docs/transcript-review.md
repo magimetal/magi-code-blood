@@ -109,6 +109,39 @@ The failure and three reads fit together at both ordinary and narrow widths. Exp
 
 After terminal compaction, desktop reopened the same local checkpoint. Right ×3, Left returned to result 2, event 15 in both apps. The earlier staged image used a different event number. Reopening the mixed session back in the terminal left its journal byte-identical. This tests local replay, not a handoff of authenticated work. Use the [foreground fixture](development.md#foreground-approvals-and-stop) separately for grants, actual decisions and Stop. It does not transfer its session between apps.
 
+## Post-merge verification · 0b0d653
+
+**Generated input only.** The [#103 merge](https://github.com/magimetal/magi-code-blood/commit/0b0d653d795eef8cda3f40a62479c0d078d530fd) was tested in a separate worktree with fresh frozen builds of both releases and the guarded fixture. Blood 0.0.26, magi_tokenizer 0.2.0, macOS 27.0.1 (26A434), Mac17,8, Apple M5 Pro. The built-in display ran at 2056×1329 pt with 2× backing. The terminal ran in a foreground PTY without a human operator. Cua Driver 0.34.0 targeted native windows by PID.
+
+### Signed-out releases
+
+Repeating the [six comparisons above](#integrated-release-replay-on-blood-0026) reproduced the mixed outcome, literal output, minimum-size scrolling, invalid path warning and bounded navigation. After local compaction in the terminal, desktop reopened the checkpoint. Right ×3 then Left returned to result 2, event 15. Reopening the mixed session back in the terminal left its journal unchanged.
+
+In the [Settings walkthrough](settings-review.md#walkthrough), both apps saved Workspace for `ember` only. Shell commands still required approval. After restart, **This session** inherited **Allow** for file edits from the project. The other project still showed **Ask**. Cancelling the reset left the settings bytes unchanged.
+
+Opening the interrupted synthetic journal showed one completed write and one unknown edit. Both releases kept the recovery warning visible before expansion, recorded a failed script return and one interrupted turn end, and left the project files alone.
+
+| Collapsed recovery · terminal 120×40 | Desktop 980×720 |
+| --- | --- |
+| ![Unknown edit and hidden-copy guidance in the terminal](images/transcript/integrated/t-recovery.png) | ![Unknown edit and hidden-copy guidance on desktop](images/transcript/integrated/d-recovery.png) |
+
+### Guarded foreground runs
+
+Both [six-prompt journeys](development.md#foreground-approvals-and-stop) exited successfully. Terminal drag-out and resize left Remember pending. Repeated unarmed Ctrl-Y did not approve the replacement edit. The runner checked seven proposals and grants 0 → 1 → 0.
+
+| Prompt | Tool outcome | Turn end | Observed effect |
+| --- | --- | --- | --- |
+| read | Completed | Done | Read old, remembered the grant, then revoked it |
+| again | Completed | Done | Fresh review, read old once |
+| deny | Denied | Done | src remained old |
+| edit | Completed | Done | src became new |
+| hold | Cancelled | Cancelled | Shell group gone at Stop, no late file |
+| plan | No tool | Done | Fresh Return sent the preserved draft |
+
+The desktop runs verified the printed fixture PID before input. During the eight-second command, after entering `plan`, the sequence was Show details → Ctrl-comma → Ctrl-C → resize from 980×720 to 950×710. The [full sequence](images/transcript/integrated/d-stop-full.png), [no click](images/transcript/integrated/d-stop-noclick.png) and [no resize](images/transcript/integrated/d-stop-noresize.png) all passed. The runner checked the exact draft and caret 4 on every delivered frame from Settings through prompt return. Terminal attributes matched after exit.
+
+Some earlier attempts missed the Stop window or lost the target window. Aborting the outer controller left fixture processes that required separate cleanup. Those attempts do not count as passes. OCR could not reliably distinguish the final character after wheel → 界. The [physical review](#parallel-distribution-work) still needs real IME, held gestures, focus, scrolling, legibility and terminal restoration. The guarded sessions were independent. Authenticated handoff and live-provider behavior remain unverified.
+
 ## Parallel distribution work
 
 The independent physical-input reviewer owns [#52](https://github.com/magimetal/magi-code-blood/issues/52). Use the exact head in the handoff and a separate worktree. Do not sign in. Run these commands from the repository root with the head in HEAD_SHA. Choose one app per launch. Run the sample command again for a clean pair of sessions.
