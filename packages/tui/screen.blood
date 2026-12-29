@@ -164,7 +164,8 @@ fn release_inside(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bo
 
 priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut stage: magi.app.Stage, width: u64, height: u64) {
     let cells = std.num.max((width * 96 / 100).saturating_sub(4), 1u64)
-    stage.lay_settings(cells, height.saturating_sub(3))
+    // The overlay has horizontal padding and one border row at each edge.
+    stage.lay_settings(cells, height.saturating_sub(2))
     let sheet = stage.layout
     let id = stage.button_id()
     v.overlay("settings", tui.Overlay {
@@ -528,4 +529,41 @@ test "PR97 long project path stays identifiable and can be paged in full" {
         assert app.contains("/ember") && app.contains("Ctrl-Y Confirm")
     }
     assert app.contains("/tmp/\\u6771\\u4eac") && app.contains("/with") && app.contains("spaces/long/project/location/ember")
+}
+
+test "PR97 project stays visible with terminal full access confirmation at 40 by 12" {
+    let e = magi.app.Engine.new()
+    defer magi.app.Engine.release(move e)
+    let s = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    s.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    s.write("/permissions full")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    for key in "ls".chars() { let _ = s.press(e, key, ui.tokens.MOD_CTRL) }
+    let app = tui.TestApp.new<magi.app.Beat>(40, 12)
+    for _ in 0..3 {
+        let _ = app.draw { mut v => draw_settings(mut v, mut s, 40, 12) }
+        assert app.contains("This project") && app.contains("Ctrl-Y Confirm") && app.contains("Esc Cancel")
+        assert app.contains("/tmp/ember")
+        let _ = s.press(e, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
+}
+
+test "PR97 project stays visible with terminal unsaved warning at 40 by 12" {
+    let e = magi.app.Engine.new()
+    defer magi.app.Engine.release(move e)
+    let s = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    s.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    s.write("/permissions workspace")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    let _ = s.press(e, ui.tokens.KEY_F1+2, 0)
+    let app = tui.TestApp.new<magi.app.Beat>(40, 12)
+    for _ in 0..3 {
+        let _ = app.draw { mut v => draw_settings(mut v, mut s, 40, 12) }
+        assert app.contains("Unsaved changes") && app.contains("Save project") && app.contains("Save session")
+        assert app.contains("Esc Cancel") && app.contains("Ctrl-K Discard")
+        assert app.contains("/tmp/ember")
+        let _ = s.press(e, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
 }
