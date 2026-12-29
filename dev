@@ -135,6 +135,7 @@ def app_checks():
 def interactive_checks():
     check()
     build('interactive')
+    run('python3', '-B', 'tests/test-foreground.py')
     run('python3', '-B', 'scripts/check-interactive.py')
     run('python3', '-B', 'scripts/check-interactive.py', '--idle', '5')
 

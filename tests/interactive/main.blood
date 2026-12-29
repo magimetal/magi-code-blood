@@ -266,6 +266,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         if text.contains("Reset preview") { row.push(" resetting:true") }
     }
     if s.input.text() == "work" && s.input.caret() == 3 { row.push(" draft:work") }
+    if s.input.text() == "plan" { row.push(" draft:plan") }
     let footer = s.scene.status_for(120)
     if footer == "gpt-6.3-astra high Ultrafast Req 302561 in 99% cached Sess 76551 out" {
         if s.scene.state.running { row.push(" footer:active") }
@@ -331,6 +332,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         row.push(if s.scene.opened { " recovery:expanded" } else { " recovery:collapsed" })
     }
     let whisper = s.scene.whisper()
+    if whisper == "Stopped" { row.push(" stopped:true") }
     if whisper.contains("Refreshing sign-in") { row.push(" login:refreshing") }
     if whisper.contains("Refresh incomplete") && whisper.contains("/login") { row.push(" login:stranded") }
     if s.scene.state.signed_in && !whisper.contains("/login") { row.push(" login:ready") }

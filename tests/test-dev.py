@@ -87,15 +87,32 @@ class Feedback(unittest.TestCase):
         grant = frame(0, 1) + frame(0)
         start = frame(1) + frame(1) + grant + frame(2)
         tail = b''.join(frame(i) for i in range(3, 8))
-        active = b'pick:settings bytes:4 running:true cursor:4 estimate:0\n'
-        idle = b'pick:none bytes:4 running:false cursor:4 estimate:10\n'
-        good = start + tail + active + idle
+        active = b'turn:2 review:0 pick:settings bytes:4 running:true cursor:4 draft:plan\n'
+        stopped = active.replace(b'running:true', b'running:false stopped:true')
+        prompt = stopped.replace(b'pick:settings', b'pick:none')
+        good = start + tail + active + stopped + prompt
         verify(good)
-        for bad in [good.replace(grant, b''), frame(1) + frame(2) + grant + tail + active + idle,
+        for bad in [good.replace(grant, b''), good.replace(grant + frame(2), frame(2) + grant),
                     good.replace(frame(3), b''), good + frame(0, 1), good.replace(active, b''),
-                    good.replace(idle, idle.replace(b'cursor:4', b'cursor:0'))]:
+                    good.replace(prompt, b''), good.replace(b' stopped:true', b'')]:
             with self.assertRaises(RuntimeError):
                 verify(bad)
+        # Keep a correct later frame in every case: it must not hide a repair.
+        for phase in (active, stopped, prompt):
+            for damaged in (phase.replace(b' draft:plan', b''),  # e.g. xxxx
+                            phase.replace(b'cursor:4', b'cursor:3'),
+                            phase.replace(b'bytes:4', b'bytes:0').replace(b'cursor:4 draft:plan', b'cursor:0')):
+                with self.subTest(damaged=damaged), self.assertRaisesRegex(RuntimeError, 'draft or caret'):
+                    verify(good.replace(phase, damaged + phase))
+
+    def test_group_teardown_retries_permission_error_but_requires_absence(self):
+        gone = ui['require_group_gone']
+        with patch('os.killpg', side_effect=[PermissionError, None, ProcessLookupError]) as probe:
+            gone(123)
+            self.assertEqual(probe.call_count, 3)
+            probe.assert_called_with(123, 0)
+        with patch('os.killpg', side_effect=PermissionError), self.assertRaises(RuntimeError):
+            gone(123, timeout=0)
 
     def test_manual_approval_outcomes_and_bytes(self):
         verify = ui['verify_approval_history']

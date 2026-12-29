@@ -253,6 +253,21 @@ def refusal(root, server, trap, fault):
     print('composition', fault, 'refused before engine; connections 0, browser 0', flush=True)
 
 
+def shutdown_fixture(proc, foreground):
+    try:
+        # Give Blood time to restore screen and input modes, even on failure.
+        if foreground and proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(1)
+    finally:
+        # start_new_session isolates this group. Don't leave children behind
+        # even if its leader exited during the grace period.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(3)
+
+
 @contextlib.contextmanager
 def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None):
     port = server.server_address[1]
@@ -335,8 +350,9 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 server.process_cpu_ms = round(1000*(usage.ru_utime+usage.ru_stime), 3)
                 return True
 
-            def wait(phase, test, send=b'', timeout=8):
-                buf.clear()
+            def wait(phase, test, send=b'', timeout=8, *, keep=False):
+                if not keep:
+                    buf.clear()
                 if send:
                     require(os.write(dest, send) == len(send), 'input delivery')
                 end = time.monotonic()+timeout
@@ -421,15 +437,24 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
         finally:
             if resize is not None:
                 signal.signal(signal.SIGWINCH, resize)
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(3)
-            if foreground:
-                termios.tcsetattr(slave, termios.TCSAFLUSH, saved)
-            proc.stderr.close()
-            if not terminal:
-                proc.stdin.close()
-                proc.stdout.close()
+            try:
+                shutdown_fixture(proc, foreground)
+            finally:
+                proc.stderr.close()
+                if not terminal:
+                    proc.stdin.close()
+                    proc.stdout.close()
+                if foreground:
+                    forced = proc.returncode == -signal.SIGKILL
+                    if forced:
+                        # Don't wait for a hung writer's pending frame to drain.
+                        termios.tcflush(slave, termios.TCIOFLUSH)
+                    termios.tcsetattr(slave, termios.TCSANOW if forced else termios.TCSAFLUSH, saved)
+                    if forced:
+                        # SIGKILL skips Blood's exit cleanup. Mirror the terminal
+                        # reset for the pinned runtime on this verified tty only.
+                        os.write(1, b'\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l'
+                                    b'\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l')
     finally:
         os.close(slave)
         if master is not None:
@@ -1180,10 +1205,41 @@ def verify_approval_frames(buf):
             require(grants == ([0] if not reviews else [0, 1, 0]), 'wrong grant at review')
             reviews.append(int(review))
     require(reviews == list(range(1, 8)) and grants == [0, 1, 0], 'missing review, grant or revoke')
-    shell = buf.rpartition(b'review:7 ')[2]
-    active = re.search(rb'pick:settings bytes:4 [^\n]*running:true [^\n]*cursor:4 ', shell)
-    require(active and re.search(rb'pick:none bytes:4 [^\n]*running:false [^\n]*cursor:4 ', shell[active.end():]),
-            'missing draft in Settings or after Stop')
+    # Check the first Settings frame and every delivered change through the
+    # return to the prompt. A later repair must not erase an earlier failure.
+    checking = returned = False
+    for row in buf.rpartition(b'review:7 ')[2].splitlines():
+        if b' pick:' not in row:
+            continue
+        fields = row.split()
+        running = b'running:true' in fields
+        if not checking:
+            if b'pick:settings' not in fields:
+                continue
+            require(running, 'Settings opened after the shell ended')
+            checking = True
+        if returned and (b'waiting:1' in fields or running):
+            break  # deliberate send clears the prompt
+        require(b'draft:plan' in fields and b'bytes:4' in fields and b'cursor:4' in fields,
+                'manual draft or caret changed')
+        if not running:
+            require(b'stopped:true' in fields, 'shell finished without Stop')
+            if b'pick:none' in fields:
+                returned = True
+    require(returned, 'missing Settings, Stop or return to prompt')
+
+
+def require_group_gone(group, timeout=3):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass  # Darwin can report EPERM during teardown, not proof of exit.
+        require(time.monotonic() < deadline, 'manual shell group still live')
+        time.sleep(.01)
 
 
 def verify_approval_history(journal, source):
@@ -1391,17 +1447,16 @@ def journey(root, server, trap, mode, case, duration=0):
                 print('Fixture PID', proc.pid, 'Verify window before typing. Follow docs/development.md.', flush=True)
             wait('manual denial', lambda: len(server.seen) >= 8, timeout=360)
             require(source.read_bytes() == b'old', 'denied edit changed src')
-            first = bytes(buf)
-            wait('manual resume', lambda: len(server.seen) >= 12, timeout=240)
-            verify_approval_frames(first + buf)
-            # Require termination before the operator quits or harness cleanup runs.
-            shell = int((source.parent/'shell-pid').read_text())
-            try:
-                os.kill(shell, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise RuntimeError('manual shell still live')
+            ready = source.parent/'shell-pid'
+            wait('manual shell startup', lambda: ready.exists() and ready.stat().st_size, timeout=240, keep=True)
+            shell = int(ready.read_text())
+            require(shell > 1 and os.getpgid(shell) == shell, 'expected a live shell group leader')
+            # Probe as soon as Stop settles, not after Esc, Return or fixture cleanup.
+            wait('manual Stop', lambda: b' stopped:true' in buf or len(server.seen) >= 12, timeout=12, keep=True)
+            require(b' stopped:true' in buf, 'shell finished without Stop')
+            require_group_gone(shell)
+            wait('manual resume', lambda: len(server.seen) >= 12, timeout=60, keep=True)
+            verify_approval_frames(buf)
             wait('manual close', lambda: proc.poll() is not None, timeout=60)
             # One guard probe, token, catalog, four tool/result pairs, hold and plan.
             require(not server.failed and not server.replies and server.connections == 13

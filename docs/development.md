@@ -200,7 +200,13 @@ Use a dedicated foreground terminal with no redirection. Start at 120×40. Check
 4. Send `edit`. Approve Inspect and the `old` → `new` replacement separately. Check the proposal after each transition. Use fresh gestures or rearm for each decision.
 5. Send `hold`. Review only `echo $$ > shell-pid; sleep 8; touch late` in the disposable project. Allow once. **While the command runs**, type `plan` without Return, open Settings with Ctrl-, then press Ctrl-C. Expect Stopped. Press Esc if needed. Check the draft and caret. Send that draft with a fresh Return. After the final reply, press Ctrl-C at the empty prompt to quit.
 
-Allow six minutes through denial, four more through the follow-up and one to close. If the shell finishes first, the check fails. Start a new run. The harness checks seven reviews, grants 0 → 1 → 0, both read results, bytes after denial and replacement, the draft around Stop, shell exit before shutdown, absence of `late` and the ordered journal. It does not identify physical input or prove that a particular gesture was intentional. Report any early decision even if the harness passes. The two runs do not share a writer or session.
+Allow six minutes through denial and four more to start the shell. Stop before the eight-second sleep finishes. After Stop, allow one minute to submit and another to quit. If the command finishes first, start a fresh run.
+
+The harness checks seven reviews, grants 0 → 1 → 0, both read results, file bytes after denial and replacement, absence of `late` and the ordered journal. It checks the shell's process group as soon as Stopped appears, before waiting for the follow-up. The draft must be exactly `plan` with the caret at 4 in Settings, at Stop and back in the prompt. Correcting a lost draft or caret later does not count. The observer emits a fixed marker for the synthetic draft, never arbitrary typed text.
+
+For the automated failure checks, build with `./dev build interactive` and run `python3 -B tests/test-foreground.py` and `python3 -B tests/test-dev.py`. The PTY checks interrupt a pending review and repeat with a stalled child. The harness allows one second for graceful shutdown before forcing cleanup. Both paths must restore termios and disable the alternate screen, mouse, focus, paste and resize reporting. A separate child test leaves a sleeper behind an exited leader. The group must disappear, not just the leader.
+
+These checks do not identify physical input or prove that a gesture was intentional. Report any early decision even if the harness passes. The two foreground runs do not share a writer or session.
 
 ## Settings verification
 
