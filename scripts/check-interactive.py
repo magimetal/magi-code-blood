@@ -253,7 +253,69 @@ def refusal(root, server, trap, fault):
     print('composition', fault, 'refused before engine; connections 0, browser 0', flush=True)
 
 
-def shutdown_fixture(proc, foreground):
+class TerminalModes:
+    # Track what Blood 0.0.26 actually sends, never infer changes from replies.
+    # A mode reported already set needs no change. Kitty is a stack, not a bit.
+    pairs = {f'\x1b[?{n}h'.encode(): f'\x1b[?{n}l'.encode()
+             for n in (1049, 1004, 2004, 1003, 1006, 2048, 1016, 2031, 2027, 2026)}
+    pairs.update({b'\x1b[?25l': b'\x1b[?25h', b'\x1b[>31u': b'\x1b[<u'})
+    pattern = re.compile(b'|'.join(map(re.escape, (*pairs, *pairs.values()))))
+    overlap = max(map(len, pairs)) - 1
+
+    def __init__(self):
+        self.tail = b''
+        self.undo = []
+
+    def observe(self, chunk):
+        data = self.tail + chunk
+        for match in self.pattern.finditer(data):
+            if match.end() <= len(self.tail):
+                continue
+            code = match.group()
+            if code in self.pairs:
+                reset = self.pairs[code]
+                if reset == b'\x1b[<u' or reset not in self.undo:
+                    self.undo.append(reset)
+            elif code in self.undo:
+                self.undo.remove(code)
+        self.tail = data[-self.overlap:]
+
+    def relay(self, chunk):
+        while chunk:
+            size = os.write(1, chunk)
+            require(size > 0, 'terminal output')
+            self.observe(chunk[:size])
+            chunk = chunk[size:]
+
+    def restore(self):
+        if self.undo:
+            # Undo only outstanding changes; Blood may already have undone some.
+            reset = b''.join(reversed(self.undo))
+            reset = reset.replace(b'\x1b[?1049l', b'\x1b]8;;\x1b\\\x1b[0m\x1b[r\x1b[?1049l')
+            self.relay(reset)
+
+
+def cleanup_session(session):
+    # start_new_session prevents outsiders joining. Even after reparenting,
+    # Bash and its sleeper keep that session but have their own process group.
+    # Ask only for our user's PIDs, never trust a PID from a project file.
+    members = subprocess.check_output(['/bin/ps', '-x', '-o', 'pid='], timeout=2)
+    groups = {session}
+    for pid in map(int, members.split()):
+        try:
+            if os.getsid(pid) != session:
+                continue
+            group = os.getpgid(pid)
+            if group > 1 and group not in groups and os.getsid(pid) == session:
+                os.killpg(group, signal.SIGKILL)
+                groups.add(group)
+        except ProcessLookupError:
+            continue
+    for group in groups:
+        require_group_gone(group)
+
+
+def shutdown_fixture(proc, foreground, approvals):
     try:
         # Give Blood time to restore screen and input modes, even on failure.
         if foreground and proc.poll() is None:
@@ -263,9 +325,13 @@ def shutdown_fixture(proc, foreground):
     finally:
         # start_new_session isolates this group. Don't leave children behind
         # even if its leader exited during the grace period.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(3)
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(3)
+        finally:
+            if approvals:
+                cleanup_session(proc.pid)
 
 
 @contextlib.contextmanager
@@ -285,20 +351,32 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
     if foreground:
         require(os.isatty(0) and os.isatty(1) and os.ttyname(0) == os.ttyname(1)
                 and os.tcgetpgrp(0) == os.getpgrp(), 'run --manual terminal in a foreground terminal')
-    master, slave = (None, os.dup(0)) if foreground else pty.openpty()
+    master, slave = pty.openpty()
     try:
-        saved = termios.tcgetattr(slave)
-        if not foreground:
+        saved = termios.tcgetattr(0 if foreground else slave)
+        if foreground:
+            # Input stays on the operator's tty. Relay output from a tty with
+            # identical dimensions and no extra output transformations.
+            modes = TerminalModes()
+            attrs = termios.tcgetattr(slave)
+            attrs[1] &= ~termios.OPOST
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            def copy_size():
+                size = fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
+            copy_size()
+        else:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
         terminal = mode == 'terminal'
         io = slave if terminal else subprocess.PIPE
-        proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=io, stdout=1 if foreground else io,
+        proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=0 if foreground else io, stdout=io,
                                 stderr=subprocess.PIPE, start_new_session=True)
         resize = None
         try:
             if foreground:
                 # start_new_session keeps the child out of the tty's foreground group.
                 def resized(*_):
+                    copy_size()
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(proc.pid, signal.SIGWINCH)
                 resize = signal.signal(signal.SIGWINCH, resized)
@@ -308,7 +386,7 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
             # Keep guard and observer writes off the PTY. Terminal output may
             # be flushed or interleaved with a frame. Drain both channels in
             # each wait; never join a partial guard marker across channels.
-            sources = [proc.stderr.fileno()] if foreground else [source, proc.stderr.fileno()]
+            sources = [source, proc.stderr.fileno()]
             tails = {fd: b'' for fd in sources}
             attempts = 0
 
@@ -317,6 +395,9 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     sources.remove(fd)
+                    return
+                if foreground and fd == source:
+                    modes.relay(chunk)
                     return
                 data = tails[fd] + chunk
                 require(b'blocked-connect' not in data and b'blocked-browser' not in data, 'forbidden attempt')
@@ -438,7 +519,7 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
             if resize is not None:
                 signal.signal(signal.SIGWINCH, resize)
             try:
-                shutdown_fixture(proc, foreground)
+                shutdown_fixture(proc, foreground, exit_case == 'approvals')
             finally:
                 proc.stderr.close()
                 if not terminal:
@@ -446,15 +527,18 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                     proc.stdout.close()
                 if foreground:
                     forced = proc.returncode == -signal.SIGKILL
-                    if forced:
-                        # Don't wait for a hung writer's pending frame to drain.
-                        termios.tcflush(slave, termios.TCIOFLUSH)
-                    termios.tcsetattr(slave, termios.TCSANOW if forced else termios.TCSAFLUSH, saved)
-                    if forced:
-                        # SIGKILL skips Blood's exit cleanup. Mirror the terminal
-                        # reset for the pinned runtime on this verified tty only.
-                        os.write(1, b'\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l'
-                                    b'\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l')
+                    try:
+                        # A graceful exit can leave its last resets in the PTY.
+                        while not forced and select.select([master], [], [], 0)[0]:
+                            chunk = os.read(master, 65536)
+                            if not chunk:
+                                break
+                            modes.relay(chunk)
+                    finally:
+                        if forced:
+                            termios.tcflush(0, termios.TCIFLUSH)
+                        termios.tcsetattr(0, termios.TCSANOW if forced else termios.TCSAFLUSH, saved)
+                        modes.restore()
     finally:
         os.close(slave)
         if master is not None:
@@ -1450,7 +1534,8 @@ def journey(root, server, trap, mode, case, duration=0):
             ready = source.parent/'shell-pid'
             wait('manual shell startup', lambda: ready.exists() and ready.stat().st_size, timeout=240, keep=True)
             shell = int(ready.read_text())
-            require(shell > 1 and os.getpgid(shell) == shell, 'expected a live shell group leader')
+            require(shell > 1 and os.getsid(shell) == proc.pid and os.getpgid(shell) == shell,
+                    'expected a live fixture shell group leader')
             # Probe as soon as Stop settles, not after Esc, Return or fixture cleanup.
             wait('manual Stop', lambda: b' stopped:true' in buf or len(server.seen) >= 12, timeout=12, keep=True)
             require(b' stopped:true' in buf, 'shell finished without Stop')

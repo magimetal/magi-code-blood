@@ -70,6 +70,32 @@ class Feedback(unittest.TestCase):
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
 
+    def test_terminal_undo_tracks_split_writes_and_partial_cleanup(self):
+        # Replies are not changes; a completed pop must not pop the user's stack.
+        push, pop = b'\x1b[>31u', b'\x1b[<u'
+        enable, disable = b'\x1b[?2031h', b'\x1b[?2031l'
+        stream = b'\x1b[?1016;2$y' + push + enable + pop
+        for split in range(len(stream) + 1):
+            modes = ui['TerminalModes']()
+            modes.observe(stream[:split])
+            modes.observe(stream[split:])
+            self.assertEqual(modes.undo, [disable])
+            modes.observe(disable)
+            self.assertEqual(modes.undo, [])
+
+    def test_session_cleanup_skips_outsiders_and_rechecks_membership(self):
+        # 10 is unrelated; 11 exits during lookup; 12 changes session;
+        # 13 and 14 belong to group 42 even though its leader exited.
+        cleanup = ui['cleanup_session']
+        gone = Mock()
+        with patch.dict(cleanup.__globals__, require_group_gone=gone), \
+                patch('subprocess.check_output', return_value=b'10 11 12 13 14'), \
+                patch('os.getsid', side_effect=[90, ProcessLookupError, 80, 91, 80, 80, 80]), \
+                patch('os.getpgid', side_effect=[41, 42, 42]), patch('os.killpg') as kill:
+            cleanup(80)
+            kill.assert_called_once_with(42, ui['signal'].SIGKILL)
+            self.assertEqual({c.args[0] for c in gone.call_args_list}, {80, 42})
+
     def test_manual_terminal_refuses_redirected_input_before_spawn(self):
         with patch('os.isatty', return_value=False), patch('subprocess.Popen') as spawn:
             server = Mock(server_address=(ui['HOST'], 5555), python='python')

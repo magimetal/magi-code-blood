@@ -204,7 +204,17 @@ Allow six minutes through denial and four more to start the shell. Stop before t
 
 The harness checks seven reviews, grants 0 → 1 → 0, both read results, file bytes after denial and replacement, absence of `late` and the ordered journal. It checks the shell's process group as soon as Stopped appears, before waiting for the follow-up. The draft must be exactly `plan` with the caret at 4 in Settings, at Stop and back in the prompt. Correcting a lost draft or caret later does not count. The observer emits a fixed marker for the synthetic draft, never arbitrary typed text.
 
-For the automated failure checks, build with `./dev build interactive` and run `python3 -B tests/test-foreground.py` and `python3 -B tests/test-dev.py`. The PTY checks interrupt a pending review and repeat with a stalled child. The harness allows one second for graceful shutdown before forcing cleanup. Both paths must restore termios and disable the alternate screen, mouse, focus, paste and resize reporting. A separate child test leaves a sleeper behind an exited leader. The group must disappear, not just the leader.
+For the automated failure checks, run:
+
+~~~sh
+./dev build interactive
+python3 -B tests/test-dev.py
+python3 -B tests/test-foreground.py -v
+~~~
+
+The PTY tests interrupt the guarded runner during the first read review and again while Bash and its sleeper are live. They repeat with a stalled fixture to force termination after the one-second grace period. The fixture owns a private OS session. Bash creates another process group in that session. On teardown the runner checks kernel session membership before signaling any remaining group, even if the shell has been reparented. It never takes a signal target from the project PID file. Both groups must disappear before the command could finish naturally. The normal Stop check runs **before** teardown, so cleanup cannot turn a leak into a pass.
+
+Keyboard input and capability replies still go directly to the fixture. The harness relays output through a PTY that mirrors the operator’s window size. It tracks the mode changes Blood actually sends, including Kitty keyboard pushes and DEC pixel mouse (1016), theme (2031) and grapheme (2027) reporting. On exit it undoes only changes still outstanding. The tests check termios and the control sequences with no replies and with simulated settable, already enabled and mixed modes. An existing mode must not be reset. Each Kitty push must have exactly one pop.
 
 These checks do not identify physical input or prove that a gesture was intentional. Report any early decision even if the harness passes. The two foreground runs do not share a writer or session.
 

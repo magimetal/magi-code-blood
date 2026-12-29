@@ -34,7 +34,19 @@ class Foreground(unittest.TestCase):
     def test_stalled_review_restores_terminal_after_forced_exit(self):
         self.interrupt_review(stalled=True)
 
-    def interrupt_review(self, stalled):
+    def test_interrupted_active_shell(self):
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled):
+                self.interrupt_review(stalled, active=True)
+
+    def test_negotiated_modes(self):
+        for stalled in (False, True):
+            # DECRPM 2: reset/settable; 1 and 3: already or permanently set.
+            for states in ((2, 2, 2), (1, 1, 1), (1, 2, 3)):
+                with self.subTest(stalled=stalled, states=states):
+                    self.interrupt_review(stalled, states)
+
+    def interrupt_review(self, stalled, states=(), active=False):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -46,7 +58,7 @@ class Foreground(unittest.TestCase):
             start = len(output)
             if keys:
                 os.write(master, keys)
-            end = time.monotonic() + 30
+            end = time.monotonic() + (5 if keys else 30)
             while marker not in output[start:]:
                 self.assertLess(time.monotonic(), end, f'waiting for {marker}')
                 if select.select([master], [], [], .1)[0]:
@@ -60,16 +72,55 @@ class Foreground(unittest.TestCase):
                               preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as proc:
             try:
                 expect(b'Whisper a task')
+                if states:
+                    replies = b'\x1b[?7u\x1b[48;40;120;800;1200t' + b''.join(
+                        f'\x1b[?{mode};{state}$y'.encode() for mode, state in zip((1016, 2031, 2027), states))
+                    expect(b'\x1b[>31u', replies)
                 expect(b'fixture', b'/model \r')
                 expect(b'/logout', b'\x1b')
                 expect(b'Awaiting review', b'read\r')
                 self.assertFalse(termios.tcgetattr(slave)[3] & termios.ICANON)
-                if stalled:
-                    # Only the guarded child of this exact runner, never a shipping app.
-                    pid, = subprocess.check_output(['/usr/bin/pgrep', '-P', str(proc.pid), '-x', 'interactive'],
+                # Only children of this exact runner, never a shipping app.
+                def child(parent, name):
+                    pid, = subprocess.check_output(['/usr/bin/pgrep', '-P', str(parent), '-x', name],
                                                    timeout=2).split()
-                    self.assertEqual(os.getpgid(int(pid)), int(pid))
-                    os.kill(int(pid), signal.SIGSTOP)
+                    return int(pid)
+
+                fixture = child(proc.pid, 'interactive')
+                self.assertEqual(os.getsid(fixture), fixture)
+                if active:
+                    allow = b'\x12\x19'
+                    expect(b'Turn complete', b'\x12\x07')
+                    expect(b'Additional skill directories', b'\x1b[44;5u')
+                    expect(b'Read grant', b'\t')
+                    expect(b'Turn complete', b'\x18\x1b')
+                    expect(b'read #2', b'again\r')
+                    expect(b'Turn complete', allow)
+                    for prompt, inspect, edit, answer in [(b'deny', b'inspect #3', b'edit #4', b'\x1b'),
+                                                          (b'edit', b'inspect #5', b'edit #6', allow)]:
+                        expect(inspect, prompt + b'\r')
+                        expect(edit, allow)
+                        expect(b'Turn complete', answer)
+                    expect(b'bash #7', b'hold\r')
+                    expect(b'Armed:', b'\x12')
+                    approved = time.monotonic()
+                    expect(b'allow once', b'\x19')
+                    deadline = time.monotonic() + 4
+                    while True:
+                        try:
+                            shell = child(fixture, 'bash')
+                            sleeper = child(shell, 'sleep')
+                            break
+                        except subprocess.CalledProcessError as err:
+                            if err.returncode != 1 or time.monotonic() >= deadline:
+                                raise
+                        if select.select([master], [], [], .02)[0]:
+                            output.extend(os.read(master, 65536))
+                    self.assertEqual(os.getsid(shell), fixture)
+                    self.assertEqual(os.getpgid(shell), shell)
+                    self.assertEqual(os.getpgid(sleeper), shell)
+                if stalled:
+                    os.kill(fixture, signal.SIGSTOP)
             finally:
                 proc.terminate()
                 end = time.monotonic() + 8
@@ -85,10 +136,26 @@ class Foreground(unittest.TestCase):
                     proc.kill()
                     self.fail('guarded harness hung on termination')
                 self.assertNotEqual(proc.wait(1), 0)
+        if active:
+            # Don't let the eight-second command finish naturally and pass.
+            self.assertLess(time.monotonic() - approved, 6)
+            for group in (fixture, shell):
+                with self.assertRaises(ProcessLookupError, msg=f'group {group} survived interruption'):
+                    os.killpg(group, 0)
         after = termios.tcgetattr(master)
         for attrs in (saved, after):
             attrs[3] &= ~termios.PENDIN
         self.assertEqual(after, saved)
+        self.assertEqual(output.count(b'\x1b[>31u'), int(bool(states)))
+        self.assertEqual(output.count(b'\x1b[<u'), int(bool(states)))
+        if states:
+            self.assertGreater(output.rfind(b'\x1b[<u'), output.rfind(b'\x1b[>31u'))
+        for mode, state in zip((1016, 2031, 2027), states or (0, 0, 0)):
+            prefix = f'\x1b[?{mode}'.encode()
+            self.assertEqual(output.count(prefix + b'h'), int(state == 2), mode)
+            self.assertEqual(output.count(prefix + b'l'), int(state == 2), mode)
+            if state == 2:
+                self.assertGreater(output.rfind(prefix + b'l'), output.rfind(prefix + b'h'))
         for mode in (1049, 1003, 1006, 1004, 2004, 2048):
             prefix = f'\x1b[?{mode}'.encode()
             enabled = output.rfind(prefix + b'h')
