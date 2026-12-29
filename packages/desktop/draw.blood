@@ -257,7 +257,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
         v.col("settings", ui.Box { w: .Fixed(wide), style: surface, pad: ui.Insets.all(space.pad) }) { mut v =>
             for i in 0..sheet.rows.len() {
                 let row = sheet.rows[i]
-                if row.cells[0].tone == .Paths { draw_paths(mut v, d, wide-40.0); continue }
+                if row.cells[0].tone == .Paths { draw_paths(mut v, d, wide-2.0*space.pad); continue }
                 let style = v.style(ui.Style {
                     bg: if row.focus { .Some(ink(magi.app.SCAB)) } else { .None }, radius: 5.0,
                     hover_bg: if row.field.is_some() { .Some(ink(magi.app.CLOT)) } else { .None },

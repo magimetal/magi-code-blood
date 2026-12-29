@@ -63,8 +63,8 @@ priv fn location(scope: magi.core.Scope) -> str {
     match scope { .Session => "This session", .Workspace => "This project", .Global => "Global", .Default => "Default" }
 }
 
-/// Below this height keep the review title and scope instead of the full navigation.
-pub const REVIEW_NAV_ROWS: u64 = 15
+/// Below this height keep the section and scope pinned, but page the editor navigation.
+pub const SETTINGS_NAV_ROWS: u64 = 15
 
 priv fn section_name(section: Section) -> str {
     match section {
@@ -247,8 +247,12 @@ priv fn Sheet.permissions(mut sheet: Sheet, p: SettingsPanel, target: magi.core.
     if !p.confirm {
         sheet.tools([Button { label: if sheet.width < 37 { "Ctrl-E Allow edits · ask shell" } else { "Ctrl-E Allow edits · ask for shell" }, action: .WorkspacePreset }, Button { label: "Ctrl-P Preset", action: .Preset }])
     }
+    let workspace = !p.confirm && p.selection == "workspace"
+    if workspace && sheet.height < SETTINGS_NAV_ROWS {
+        sheet.note("Workspace preset: allow edits, ask for shell.", .Pending)
+    }
     sheet.fields(p, target, ["Project reads", "Create files", "File edits", "Outside reads", "Outside writes", "Shell commands", "App data"])
-    if !p.confirm && p.selection == "workspace" { sheet.note("Workspace preset: allow reads and edits, ask for shell.", .Pending) }
+    if workspace && sheet.height >= SETTINGS_NAV_ROWS { sheet.note("Workspace preset: allow reads and edits, ask for shell.", .Pending) }
     if p.shortcut() {
         for r in p.active.session.permissions {
             sheet.note("Project save: ${access_label(r.key)} stays ${rule_label(r.value)} for this session.", .Pending)
@@ -287,7 +291,7 @@ priv fn Sheet.warning(mut sheet: Sheet, p: SettingsPanel, target: magi.core.Cont
         if masks(source, p.scope) && target.rule(.Shell).0 == .Allow {
             sheet.note("$when: shell runs without asking and can bypass file rules.", .Pending)
         } else if shell == .Allow {
-            if sheet.height < REVIEW_NAV_ROWS && sheet.width < 52 {
+            if sheet.height < SETTINGS_NAV_ROWS && sheet.width < 52 {
                 sheet.note("${policy_name(p.preview)}: shell runs without asking.", .Pending)
                 sheet.note("Commands can bypass file rules.", .Pending)
             } else { sheet.note("Shell can run without asking and bypass file rules.", .Pending) }
@@ -313,10 +317,16 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
     let p = s.settings
     let sheet = Sheet { width: std.num.max(1u64, width), height, epoch: p.epoch }
     let status = if p.saving { if p.section == .Skills { "Global" } else { location(p.scope) } } else if p.confirm { "Confirm changes" } else if p.resetting { "Reset preview" } else if p.pending() { "Unsaved" } else { "" }
-    // A short review needs room for the destination, a field and its
-    // pending value, the pager, the warning and the decision buttons.
-    if p.confirm && height < REVIEW_NAV_ROWS {
-        sheet.note("Review: ${section_name(p.section)} · ${location(p.scope)}", .Title)
+    // In short editors the navigation shares the scrollable area with
+    // the fields. Reserve the top for the current section and destination.
+    let short = height < SETTINGS_NAV_ROWS
+    if short {
+        let scope = if p.section == .Skills { "Global" } else { location(p.scope) }
+        let name = section_name(p.section)
+        let title = if p.confirm { "Review: $name · $scope" }
+            else if p.saving || status.is_empty() { "$name · $scope" }
+            else { "$name · $scope   $status" }
+        sheet.note(title, .Title)
     } else {
         sheet.note("Settings    $status", .Title)
         sheet.navigation(p)
@@ -324,6 +334,7 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
     let top = sheet.rows.len()
     let bottom = top
     if p.section == .Skills {
+        if short { sheet.navigation(p) }
         sheet.note("Additional skill directories   /   Global", .Text)
         sheet.note("Manage discovered skills separately in /skills.")
         sheet.note(p.hint())
@@ -334,7 +345,7 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
         let project = if path < p.active.identity.len() { quoted(p.active.identity[path..]) } else { quoted(s.scene.state.cwd) }
         let compact = sheet.width < 52
         let label = if compact { "Project $project" } else { "Project   $project" }
-        if p.confirm || p.shortcut() {
+        if short || p.confirm || p.shortcut() {
             // Pin one line beside the scope. Keep the entire quoted path
             // reachable in the paged region when it needs more space.
             if label.len() <= sheet.width { sheet.note(label, .Text) }
@@ -347,6 +358,7 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
             top = sheet.rows.len()
             if label.len() > sheet.width { sheet.note(label, .Text) }
         } else { sheet.note(label, .Text) }
+        if short && !p.confirm { sheet.navigation(p) }
         sheet.note(match p.scope {
             .Session if compact => "Expires on switch or restart."
             .Workspace if compact => "Saved here. This session wins."
@@ -385,7 +397,11 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
         extra = sheet.paths+1
     }
     if sheet.rows.len()+extra > height && bottom > top {
-        let room = std.num.max(1u64, height.saturating_sub(top+sheet.rows.len()-bottom+extra+1))
+        // Count the actual wrapped warning and action rows, plus the input
+        // and pager. If necessary page more of the header, never the choices.
+        let reserved = sheet.rows.len()-bottom+extra+1
+        top = std.num.min(top, height.saturating_sub(reserved+1))
+        let room = std.num.max(1u64, height.saturating_sub(top+reserved))
         let offset = p.scroll ?? sheet.cursor.saturating_sub(top+room-1)
         let start = top+std.num.min(offset, (bottom-top).saturating_sub(room))
         sheet.offset = start-top

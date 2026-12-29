@@ -58,6 +58,17 @@ At 420×260, the review heading shows the section and scope in place of the navi
 | --- | --- |
 | ![Full access review at 420×260](images/settings/desktop-minimum.png) | ![Next row with the warning and actions still visible](images/settings/desktop-minimum-next.png) |
 
+## Editor warnings at short heights
+
+Page Up or scroll up to reach the section buttons in a short editor. The scope, project and actions stay in view. In Skills, the path input stays above the warning and actions while the help scrolls.
+
+These automated release captures start with an unsent `plan`. For Permissions, Ctrl-, then F2, Ctrl-E and F3 shows the same navigation warning as `/permissions workspace` followed by F3. For Skills, entering `bad` and pressing Ctrl-S leaves the invalid path available for correction. A generated click on Cancel returned to the draft in all four cases without writing settings.
+
+| Window | Unsaved Workspace preset | Invalid skill directory |
+| --- | --- | --- |
+| 420×260 | ![Save project and Save session at minimum height](images/settings/desktop-unsaved-260.png) | ![Invalid path and all four actions at minimum height](images/settings/desktop-path-error-260.png) |
+| 420×300 | ![Both save choices, Cancel and Discard](images/settings/desktop-unsaved-300.png) | ![Path correction and Clear list](images/settings/desktop-path-error-300.png) |
+
 ## Physical follow-up · #52
 
 Use the PR head identified in the handoff. Build independently, without sharing the capture project's state. From a fresh checkout with the pinned toolchain:
@@ -79,3 +90,5 @@ Do not sign in or give these apps fixture credentials. Use a new sample to start
 Record host, terminal, keyboard, pointing device and scale. Repeat the walkthrough at both sizes. Hold Save, drag outside Confirm, change focus and resize between press and release. No save should occur until deliberate confirmation. Verify the draft by typing at the restored caret. In This session, change File edits to Ask, save, then remove just that rule with Left, save again and check inheritance. Try a long Unicode path with spaces, composition, invalid digits and correction. Keep device results and screenshots separate from generated events. At 55×20 and 40×20, repeat the narrow examples above. Press Global and release over This project without a move event if possible. Hold Confirm while resizing to 950×710 or 550×640, then release. Neither gesture should apply a change. In Skills, compose between the first two characters of a path, cancel, then commit once. With saved history, press Ctrl-P before Ctrl-, save a session budget and hold Ctrl-Y across the acknowledgment. Sharing must require a fresh Ctrl-P. On desktop, click Cancel during a permission review and immediately press Ctrl-Y. Nothing should save. Click Model steps and type 7 immediately. Check that Turn ms is untouched. Hold Model steps while paging down in a 980×450 window. Releasing over its replacement must not select it. In the terminal, hold Confirm at 75×24 and resize to 76×24 before releasing. Check that nothing was saved. Repeat affected steps after input or layout fixes.
 
 At 550×640, enter `/permissions full` and press Ctrl-S. Hold the pointer down on Confirm, resize to 420×260, then release. The review should stay open. Page through all seven rules and click Cancel. Reopen Permissions and check the original rules. Do not confirm Full access.
+
+Repeat both editor warnings at 420×260 and 420×300 with a physical pointer. Check that you can read both save durations, reach the section buttons by paging, cancel without changing permissions and return to the original draft and caret. In Skills, verify that a failed save keeps the path and that Discard and Clear list are both reachable.

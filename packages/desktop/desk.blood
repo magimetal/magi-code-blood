@@ -105,7 +105,7 @@ priv fn slash_rows(d: Desk, room: f32) -> u64 {
     std.num.min<u64>((room / LINE).to_u64(), d.stage.slash.matches.len())
 }
 
-/// Share the review's point budget between pagination and drawing. At the
+/// Share the sheet's point budget between pagination and drawing. At the
 /// window minimum, leave 32 points for the title bar and 8 below the sheet.
 @derive(Copy)
 priv struct SheetSpace {
@@ -118,7 +118,7 @@ priv struct SheetSpace {
 
 fn sheet_space(d: Desk) -> SheetSpace {
     let rows = cells_in(d.height-72.0, 26.0)
-    let compact = d.stage.settings.confirm && rows < magi.app.REVIEW_NAV_ROWS
+    let compact = rows < magi.app.SETTINGS_NAV_ROWS
     if compact {
         // Ten lines fit at 420×260 without reducing the body font.
         return SheetSpace { width: std.num.min(900.0f32, d.width), pad: 8.0, height: d.height-40.0,

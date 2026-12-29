@@ -174,7 +174,7 @@ fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
         // Named presets can be previewed at another scope. Never transfer a
         // reset, a typed value, or a hand-edited rule to a different target.
         if p.edited() || (navigate && p.section != .Skills && p.preview != p.active) || (retarget && p.resetting) {
-            p.error = "Unsaved changes. Save or discard with Ctrl-K first."
+            p.error = "Unsaved changes. Save or discard with Ctrl-K."
             return
         }
         if action is .Visit { section } { p.visit(section, ""); return }
