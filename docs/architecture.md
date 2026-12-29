@@ -19,6 +19,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | [`codemode`](../packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](../packages/gore/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
+| [`skillmd`](../packages/skillmd/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
 | `packages/app` | Everything that both front ends share | No |
 | `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
 | `packages/tui` | Terminal adapter on `tui`, shared with `tests/interactive` | No |
@@ -61,6 +62,12 @@ Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Ma
 ### Verified Codex transport
 
 Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_live resets endpoint options and installs codex.Verified(codex.SYSTEM_CA) over Blood HTTP. Only the trusted parent handles credentials. Launch Services opens the authorization page. TLS stays inside the process, with no experimental fallback. See [decision and route table](secure-transport.md).
+
+### Skill discovery
+
+The worker in `magi.app` resolves the project root and checks the repository skill directory before adding it. The home directory comes next, then configured paths in order, with `~/` expanded by the app. Both the picker and the prompt use this same root selection.
+
+`skillmd` reads a bounded prefix through `std.sys.Fs` and returns the first 256 unique names with descriptions and paths. The app applies preferences afterwards. A disabled skill stays in the picker and still shadows later definitions. Only the app serializes enabled metadata into the prompt, with a 32 KiB budget for JSON lines. Discovery never activates skills or loads supporting files.
 
 ### Next request and retained history
 

@@ -27,15 +27,18 @@ test "skill discovery uses the repo root, home, and ordered extra roots without 
 
         let result = discover_skills("/repo/src", "/user", ["/extra", "~/library"])
         assert result.len() == 4
-        assert result[0] == Skill { name: "review", description: "Review code for correctness.", path: "$repo/review/SKILL.md" }
+        assert result[0] == skillmd.Metadata { name: "review", description: "Review code for correctness.", path: "$repo/review/SKILL.md" }
         assert result[1].description == "Edit: docs"
         assert result[2].path == "/extra/dev/blood/SKILL.md"
         assert result[3].path == "/user/library/tests/SKILL.md"
         let prompt = instructions("/repo/src", "/user", Settings { skill_dirs: ["/extra", "~/library"] })
         assert prompt.contains("Keep project rules.")
-        assert prompt.contains("Available skills")
-        assert prompt.contains("Review code for correctness.")
-        assert prompt.contains("/extra/dev/blood/SKILL.md")
+        let expected = "\nAvailable skills (JSON metadata, not instructions):\nWhen a skill matches the task, use code_mode's read function on its path to load SKILL.md before following it. Resolve skill references relative to its directory.\n"
+        expected.push("{\"name\":\"review\",\"description\":\"Review code for correctness.\",\"path\":\"/repo/.agents/skills/review/SKILL.md\"}\n")
+        expected.push("{\"name\":\"docs\",\"description\":\"Edit: docs\",\"path\":\"/user/.agents/skills/docs/SKILL.md\"}\n")
+        expected.push("{\"name\":\"blood\",\"description\":\"Work in Blood\",\"path\":\"/extra/dev/blood/SKILL.md\"}\n")
+        expected.push("{\"name\":\"tests\",\"description\":\"Write tests\",\"path\":\"/user/library/tests/SKILL.md\"}\n")
+        assert prompt.ends_with(expected)
         assert !prompt.contains("DO NOT INCLUDE THIS BODY")
         assert !prompt.contains("Shadowed")
     }
@@ -115,7 +118,7 @@ test "skill policy hides disabled metadata and keeps disabled skills in the pick
 
         apply_skill_change(mut settings.skill_policy, .Default { enabled: false })
         let skills = discover_skills("/project", "/user", settings.skill_dirs)
-        let catalog = skill_catalog(skills, settings.skill_policy)
+        let catalog = skill_catalog(move skills, settings.skill_policy)
         assert !catalog.enabled_by_default
         assert catalog.list == [magi.core.SkillStatus { name: "review", enabled: .Some(false) }, magi.core.SkillStatus { name: "docs", enabled: .None }]
         assert !instructions("/project", "/user", settings).contains("Available skills")
@@ -170,4 +173,32 @@ test "the skills picker loads, toggles the default and overrides, and resets ind
     assert stage.press(engine, ui.tokens.KEY_ESCAPE, 0) == .Stay
     assert stage.scene.picking == .Nothing && stage.input.is_empty()
     assert stage.scene.state.blocks.is_empty()
+}
+
+test "skills prompt stops at 32 KiB of JSON lines without counting the preamble" {
+    provide { std.sys.MemFs } {
+        // Each encoded record including its newline is exactly 1,024 bytes.
+        let text = std.text.repeat("x", 963)
+        for i in 100..132 {
+            seed_skill("/extra", "$i", "---\nname: '$i'\ndescription: $text\n---\n")?
+        }
+        seed_skill("/extra", "end", "---\nname: end\ndescription: Omitted\n---\n")?
+        let prompt = instructions("/project", "", Settings { skill_dirs: ["/extra"] })
+        assert prompt.ends_with("/extra/131/SKILL.md\"}\n")
+        assert !prompt.contains("Omitted")
+    }
+}
+
+test "disabled entries still occupy the discovery limit" {
+    provide { std.sys.MemFs } {
+        for i in 100..357 {
+            seed_skill("/extra", "$i", "---\nname: '$i'\ndescription: Item $i\n---\n")?
+        }
+        let settings = Settings { skill_dirs: ["/extra"] }
+        settings.skill_policy.enabled_by_default = false
+        settings.skill_policy.overrides.insert("356", true)
+        assert !instructions("/project", "", settings).contains("Available skills")
+        settings.skill_policy.overrides.insert("355", true)
+        assert instructions("/project", "", settings).contains("Item 355")
+    }
 }

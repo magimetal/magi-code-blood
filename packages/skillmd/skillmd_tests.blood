@@ -1,0 +1,144 @@
+namespace skillmd
+
+test "parse a borrowed header, matching its parent directory" {
+    let path = "/skills/review/SKILL.md"
+    let doc = "---\r\nname: review\r\ndescription: >-\r\n  Review code\r\n  for correctness.\r\n---\r\nBODY"
+    assert parse(doc, path) == .Some(Metadata { name: "review", description: "Review code for correctness.", path })
+    assert parse(doc, "wrong/SKILL.md").is_none()
+}
+
+priv fn header(name: str, text: str) -> str {
+    "---\nname: '$name'\ndescription: '$text'\n---\n"
+}
+
+test "validate names even when the declared and directory names agree" {
+    let longest = std.text.repeat("a", 64)
+    for name in ["0", "a-0-b", longest.clone()] {
+        assert parse(header(name, "ok"), "$name/SKILL.md").is_some()
+    }
+    for name in ["", "A", "a_b", "déjà", "a b", "-a", "a-", "a--b", "${longest}a"] {
+        assert parse(header(name, "ok"), "/root/$name/SKILL.md").is_none()
+    }
+    for path in ["SKILL.md", "a/README.md", "a/SKILL.md/", "a/NOTSKILL.md", "bad\0/a/SKILL.md"] {
+        assert parse(header("a", "ok"), path).is_none()
+    }
+}
+
+test "count Unicode characters before trimming the description" {
+    let path = "a/SKILL.md"
+    let full = std.text.repeat("界", 1024)
+    assert parse(header("a", full), path).is_some()
+    assert parse(header("a", " $full"), path).is_none()
+    assert parse(header("a", "  "), path).is_none()
+    assert parse(header("a", "  ok  "), path) == .Some(Metadata { name: "a", description: "ok", path })
+}
+
+test "reject missing, incomplete or malformed front matter" {
+    let path = "a/SKILL.md"
+    for doc in [
+        "", "name: a\ndescription: ok", "\n---\nname: a\ndescription: ok\n---",
+        "---\nname: a\ndescription: ok", "---\nname: a\n---", "---\ndescription: ok\n---",
+        "---\nname: a\ndescription: [oops\n---", "---\nname: a\ndescription: [oops]\n---",
+        "---\nname: a\nname: a\ndescription: ok\n---",
+        "---\nname: a\ndescription: ok\ndescription: more\n---",
+        "---\nname: a\ndescription: ok\nextra: *missing\n---",
+        "---\nname: &x a\ndescription: *x\n---",
+    ] {
+        assert parse(doc, path).is_none()
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("---\nname: a\ndescription: ok\n# ")
+    bytes.push_byte(255)
+    bytes.push_str("\n---\n")
+    assert parse(bytes.view_of(), path).is_none()
+    bytes.clear()
+    bytes.push_str(header("a", "ok"))
+    bytes.push_byte(255)
+    assert parse(bytes.view_of(), path).is_some()
+}
+
+test "YAML limits apply even to ignored fields" {
+    let deep = std.text.repeat("[", 17)
+    let close = std.text.repeat("]", 17)
+    let many = std.text.repeat("x, ", 513)
+    for extra in ["$deep$close", "[$many]"] {
+        assert parse("---\nname: a\ndescription: ok\nextra: $extra\n---", "a/SKILL.md").is_none()
+    }
+}
+
+priv fn write_doc(root: str, name: str, doc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "SKILL.md"), doc)?
+}
+
+test "parse and discover only the first 16 KiB, including both delimiters" {
+    let prefix = "---\nname: a\ndescription: ok\n#"
+    let padding = std.text.repeat("x", 16_384 - prefix.len() - 4)
+    let exact = "$prefix$padding\n---"
+    let over = "$prefix$padding!\n---"
+    let large = std.text.repeat("body", 10_000)
+    let path = "/root/a/SKILL.md"
+    assert parse(exact, path).is_some()
+    assert parse(over, path).is_none()
+    assert parse("$exact\n$large", path).is_some()
+    provide { std.sys.MemFs } {
+        write_doc("/root", "a", over)?
+        assert discover(["/root"]).is_empty()
+        write_doc("/root", "a", "$exact\n$large")?
+        assert discover(["/root"]) == [Metadata { name: "a", description: "ok", path }]
+    }
+}
+
+test "sort visible directories, direct before groups, and keep the first valid definition" {
+    provide { std.sys.MemFs } {
+        write_doc("/first", "z", header("z", "direct"))?
+        write_doc("/first", "b", header("b", "first"))?
+        write_doc("/first", "a", header("wrong", "invalid"))?
+        write_doc("/first/a", "z", header("z", "shadowed"))?
+        write_doc("/first/a", "d", header("d", "grouped"))?
+        write_doc("/first/a", "c", header("c", "child"))?
+        write_doc("/first/b", "skip", header("skip", "under a skill"))?
+        write_doc("/first/.hidden", "skip", header("skip", "hidden"))?
+        write_doc("/first/a/more", "deep", header("deep", "too deep"))?
+        write_doc("/first/group", "e", header("e", "later"))?
+        write_doc("/second", "b", header("b", "duplicate"))?
+        write_doc("/second/b", "skip", header("skip", "under duplicate"))?
+        write_doc("/second", "a", header("a", "fallback"))?
+        assert discover(["/missing", "/first", "/second"]) == [
+            Metadata { name: "b", description: "first", path: "/first/b/SKILL.md" },
+            Metadata { name: "z", description: "direct", path: "/first/z/SKILL.md" },
+            Metadata { name: "c", description: "child", path: "/first/a/c/SKILL.md" },
+            Metadata { name: "d", description: "grouped", path: "/first/a/d/SKILL.md" },
+            Metadata { name: "e", description: "later", path: "/first/group/e/SKILL.md" },
+            Metadata { name: "a", description: "fallback", path: "/second/a/SKILL.md" },
+        ]
+    }
+}
+
+test "stop after 256 unique names, not 256 files" {
+    provide { std.sys.MemFs } {
+        write_doc("/one", "100", header("100", "winner"))?
+        for i in 100..357 { write_doc("/two", "$i", header("$i", "other"))? }
+        let entries = discover(["/one", "/two"])
+        assert entries.len() == 256
+        assert entries[0].description == "winner"
+        assert entries[255].name == "355"
+    }
+}
+
+test "skip symlinks, multiply linked files and directories on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("skillmd")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        write_doc(root, "hard", header("hard", "linked"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/hard/SKILL.md"), std.path.OsPath.from_str("$root/other"))?
+        std.sys.Fs.make_dir_all("$root/soft")?
+        std.sys.write_text("$root/target", header("soft", "linked"))?
+        std.sys.Fs.symlink("$root/target", "$root/soft/SKILL.md")?
+        std.sys.Fs.make_dir_all("$root/dir/SKILL.md")?
+        write_doc(root, "valid", header("valid", "ok"))?
+        assert discover([root.clone()]) == [Metadata { name: "valid", description: "ok", path: "$root/valid/SKILL.md" }]
+    }
+}

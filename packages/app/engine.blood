@@ -822,7 +822,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
 
 priv fn tell_skills(setup: Setup, cwd: str, settings: Settings, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let skills = discover_skills(cwd, setup.user_home, settings.skill_dirs)
-    tell(out, .Skills { catalog: skill_catalog(skills, settings.skill_policy) })
+    tell(out, .Skills { catalog: skill_catalog(move skills, settings.skill_policy) })
 }
 
 fn Desk.ensure_origin(mut d: Desk, setup: Setup, mut lease: Option<std.os.Fd>, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } fails { LocalError } {
