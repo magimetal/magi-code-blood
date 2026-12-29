@@ -22,6 +22,21 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
     })
 }
 
+// Only keep edits that belong to the unchanged prompt. Never replay
+// activation, picker or decision keys on a replacement focus target.
+priv fn prompt_edit(input: Msg) -> bool {
+    match input {
+        .Text { .. } | .Compose { .. } => true
+        .Key { code, mods, .. } => match code {
+            ui.tokens.KEY_LEFT | ui.tokens.KEY_RIGHT | ui.tokens.KEY_UP | ui.tokens.KEY_DOWN |
+            ui.tokens.KEY_HOME | ui.tokens.KEY_END | ui.tokens.KEY_BACKSPACE | ui.tokens.KEY_DELETE => true
+            'a' | 'e' | 'j' | 'u' | 'w' | 'z' => (mods & ui.tokens.MOD_CTRL) != 0
+            _ => false
+        }
+        _ => false
+    }
+}
+
 /// One turn of the window: draw, wait for input, handle it. False when the window is gone.
 priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) -> bool needs { magi.app.Observer, ui.WindowHost, WakeSys } {
     if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && (info.w != d.width || info.h != d.height) {
@@ -71,7 +86,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
                 let prompt = !deferred.is_empty() && s.stage.scene.picking == .Nothing && !s.stage.reviewing()
                 if prompt { cmds.focus(ui.key("root")) }
                 deferred.retain({ input =>
-                    if prompt && (input is .Text { .. } || input is .Compose { .. }) { return true }
+                    if prompt && prompt_edit(input) { return true }
                     s.stage.scene.state.running && input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0
                 })
                 act(mut s, engine, move msg, mut cmds)

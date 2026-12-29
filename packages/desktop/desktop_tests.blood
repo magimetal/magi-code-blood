@@ -968,3 +968,28 @@ test "PR99 desktop resize cancels a details release but keeps committed text" {
         let _ = check_rect(mut r, ui.key("root"), true)
     }
 }
+
+priv fn check_ordered_edit(key: i32, expected: str) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+    let (host, _, _) = press_details(mut r, mut d, engine)
+    poke(host, ui.engine.EV_KEY, key.to_i64(), 0)
+    type_letter(host, '界')
+    poke(host, ui.engine.EV_RESIZE, 950*16, 710*16)
+    flush_review(mut r, mut d, engine)
+    assert d.width == 950.0 && d.height == 710.0 && !d.stage.scene.opened
+    assert d.stage.input.text() == expected
+    assert d.stage.input.caret() == "draf界".len()
+    let _ = check_rect(mut r, ui.key("root"), true)
+}
+
+test "PR99 desktop keeps Left before committed text when resize cancels disclosure" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_ordered_edit(ui.engine.HOST_KEY_LEFT, "draf界t") }
+}
+
+test "PR99 desktop keeps Backspace before committed text when resize cancels disclosure" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_ordered_edit(ui.engine.HOST_KEY_BACKSPACE, "draf界") }
+}
