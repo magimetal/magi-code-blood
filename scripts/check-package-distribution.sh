@@ -29,7 +29,6 @@ diff -u "$scratch/advertised" "$scratch/readmes"
 
 # Substitute a local Git source to exercise the same resolver without publishing.
 git clone --quiet --local --no-checkout "$root" "$scratch/source"
-source_url=$(printf '%s\n' "file://$scratch/source" | sed 's/[\\&|]/\\&/g')
 export BLOOD_PKG_ALLOW_LOCAL=1
 
 read_blood_block() {
@@ -48,6 +47,32 @@ read_blood_block() {
     ' "$2"
 }
 
+# Check the README demo's single direct dependency as one block. A matching
+# string elsewhere (including a comment or another Dep) is not a pin.
+local_manifest() {
+    awk -v pkg="$package" -v url="file://$scratch/source" -v rev="$rev" '
+        function expect(line) {
+            if ((getline) != 1 || $0 != line) exit 1
+        }
+        # A multiline string could contain a whole example dependency.
+        /"""/ { exit 1 }
+        /^[[:space:]]*deps[[:space:]]*:/ {
+            if (seen++ || $0 != "    deps: [Dep { name: \"" pkg "\", source: .Git {") exit 1
+            print
+            expect("        url: \"https://github.com/magimetal/magi-code-blood.git\"")
+            expect("        rev: \"FULL_COMMIT_SHA\"")
+            expect("        path: \"packages/" pkg "\"")
+            path = $0
+            if ((getline) != 1 || $1 != "},") exit 1
+            print "        url: \"" url "\""
+            print "        rev: \"" rev "\""
+            print path
+        }
+        { print }
+        END { if (!seen) exit 1 }
+    ' "$1" || { echo "Expected pinned Git source for packages/$package" >&2; exit 1; }
+}
+
 while read -r package; do
     echo "Checking $package from a separate project"
     git -C "$root" show "$rev:packages/$package/README.md" > "$scratch/README.md"
@@ -55,11 +80,8 @@ while read -r package; do
     mkdir "$scratch/demo-$package"
     (
         cd "$scratch/demo-$package"
-        read_blood_block Install "$scratch/README.md" > package.blood
-        sed -e "s|https://github.com/magimetal/magi-code-blood.git|$source_url|g" \
-            -e "s|FULL_COMMIT_SHA|$rev|g" package.blood > manifest.tmp
-        mv manifest.tmp package.blood
-        grep -Fq "file://$scratch/source" package.blood || { echo 'Missing repository URL' >&2; exit 1; }
+        read_blood_block Install "$scratch/README.md" > manifest.tmp
+        local_manifest manifest.tmp > package.blood
         read_blood_block Example "$scratch/README.md" > main.blood
         test -s package.blood && test -s main.blood || exit 1
         blood pkg lock
