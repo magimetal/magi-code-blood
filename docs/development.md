@@ -191,6 +191,20 @@ For the review regressions run `./dev test packages/app/editor_tests.blood packa
 
 To reproduce the nested release smoke, build `tui` and `integrity` from the same checkout and run `python3 -B scripts/probe-frontend.py --terminal "$PWD/dist/magi-code-blood" --processes 1 .`. A child failure names the probe and reports its last diagnostic. The PTY fixture names each wait separately, including repeated targets such as Confirm. A failed invocation is not a measurement.
 
+## Transcript and result navigation
+
+For the shared rows, input and panel tests run:
+
+~~~sh
+./dev test packages/app/activity_tests.blood packages/app/app_tests.blood packages/app/frontend_tests.blood packages/app/retention_tests.blood
+./dev test packages/desktop packages/tui -k 'M15 '
+./dev ui selective
+./dev ui --run-only review
+./dev ui --run-only queue
+~~~
+
+The selective fixture checks the second result, the end marker and a single Left after extra Rights on both adapters. Only the preview worker scans for the boundary. Keep the session and revision guards on every reply. Recheck the same request bodies and journal after inclusion, Undo and a fresh send. For the synthetic release sessions, screenshots and physical handoff see [Transcript review](transcript-review.md). Separate paint observations from physical input and repeat the closeout below after rendering changes.
+
 ## M14 closeout replay
 
 For M15, start with `./dev ui stream`. Use the existing guarded prerequisites above. The [report](frontend-measurements.md#m14-closeout-after-pr-93) separates the daily task from its provider and approval waits. A failure or a missing sample invalidates the comparison. Do not set a CI speed threshold.
