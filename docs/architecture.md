@@ -25,6 +25,8 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/desktop` | Window adapter on `ui` and `ui.app`, shared with `tests/interactive` | No |
 | [`ps`](../vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
 
+The [standalone libraries](../README.md#reusable-blood-packages) expose no `magi.*` types. The client owns transport and login, not conversation policy. The script runner owns the child protocol, not host permissions or output shortening. The painters own the pixel buffers, not a display or timer. Keep those boundaries in [independent consumer checks](development.md#check-packages-before-sharing).
+
 ## Flow
 
 1. A front end gives each key to `Stage.press`. `Stage` holds the prompt, the transcript layout and the lists of sessions and models.

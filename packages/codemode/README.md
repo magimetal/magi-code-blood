@@ -4,13 +4,14 @@ Run a JavaScript function body in a child process and answer calls to named Bloo
 
 ## Install
 
-Use Blood 0.0.26. For a standalone demo, save this as `package.blood`. Replace `FULL_COMMIT_SHA` with the full SHA of a commit that contains this README, then run `blood pkg lock`. For an existing project, copy the dependency and grant into its configuration. In a workspace, put the grant in `workspace.blood`.
+This package supports Blood 0.0.26. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency and grant into its configuration. In a workspace, put the grant in `workspace.blood`.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
     toolchain: "0.0.26"
+    caps: [.Clock, .Env, .Process, .Scheduler, .Stdio]
     deps: [Dep { name: "codemode", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"
         rev: "FULL_COMMIT_SHA"
@@ -20,7 +21,7 @@ Package {
 }
 ```
 
-Blood fetches the vendored PsychoScript engine (`ps`) from the same Git revision. It needs a clock, but no file, network or process access. `codemode` needs process, scheduler, clock and stdio capabilities; the demo also reads its own argument list through `std.sys.Env`.
+Blood fetches the vendored PsychoScript engine (`ps`) from the same Git revision. The engine needs a clock. Its first-party `regex` dependency needs no capabilities. `codemode` uses processes and stdio for the child, and the scheduler and clock for cancellation and time limits. Only the demo needs `.Env` to read its arguments. No FFI opt-in is required.
 
 ## Example
 
@@ -50,7 +51,11 @@ pub fn main() -> u8 {
 
 The callback receives the function name and its arguments as a JSON array. Use `Reply.value` for valid JSON, `Reply.text` for a string, or `Reply.error` to throw an error in the script. An empty `Options.program` runs the current executable as the child. If you supply a different executable, it must handle the same child argument.
 
-## Limits
+## Results and limits
+
+Match `End.Done` or `End.Failed` for ordered console logs and the JSON value or error message. An empty value means the script returned nothing. `End.Cancelled` carries neither logs nor a result. To observe process startup, call `run_observed` with a phase callback before the host callback. `.Spawned` means the process started, not that JavaScript is ready.
+
+`Options` defaults to 10 seconds of child time, a 256 MiB engine heap limit and 16 MiB per child message, including the newline. Set `compute_ms`, `max_heap_bytes` and `max_message_bytes` to suit your workload. The JSON conversion writes `null` beyond `MAX_DEPTH` and uses `MAX_SAFE` for exact whole numbers.
 
 The child starts with an empty environment. JavaScript can call only the host functions you expose. Those functions run with the parent's privileges, so validate arguments, grant only the access your app needs, and set your own limits and cancellation checks for each callback. The script's time limit does not cover time spent in a host callback. This is not an OS sandbox.
 

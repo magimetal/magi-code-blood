@@ -71,7 +71,12 @@ Each `package.blood` lists what its code may reach, such as files or the network
 
 ## Check packages before sharing
 
-[`codex`](../packages/codex/README.md), [`codemode`](../packages/codemode/README.md), and [`gore`](../packages/gore/README.md) can be fetched from Git without either app. Their READMEs contain the dependency grants and examples that consumers need.
+The [reusable package table](../README.md#reusable-blood-packages) and `packages/*/README.md` must list the same libraries. Each package gets an independent consumer. To add one:
+
+1. Check `blood guide packages` and existing first-party libraries. Keep app policy and `magi.*` dependencies out. Declare capabilities, dependencies and any native symbols in `package.blood`.
+2. Mark exports and their fields `pub`. Use `priv` for new implementation details. Compare `blood map --sig 'gore.*'`, `blood show --sig gore.Wall` and `blood show --callers gore.Wall.paint` with the previous revision. Bare names are public on 0.0.26. Check external consumers too. Document migration separately before removing access.
+3. Follow [gore](../packages/gore/README.md). Under `## Install` and `## Example`, put the manifest and offline main in fenced `blood` blocks. Use the repository Git URL, `FULL_COMMIT_SHA` and the package path. Explain versions, grants, opt-ins and limits. Return nonzero if the example fails.
+4. Include the package license and attribution. Add the README link to the root package table, update the [license table](../README.md#license) and mark the package reusable in [architecture](architecture.md#packages). Commit before testing.
 
 Run the distribution check against the commit you plan to share:
 
@@ -79,7 +84,17 @@ Run the distribution check against the commit you plan to share:
 sh scripts/check-package-distribution.sh HEAD
 ```
 
-The check installs each package from a local Git clone into a separate temporary project, then builds and runs its README example. It tests the specified commit, not uncommitted edits. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
+The check reads both lists and the examples from the requested revision. It rejects an empty list or a mismatch. It installs each package from a local Git clone into a separate temporary project, verifies the locked path and commit, then checks and runs its example. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
+
+When changing the checker, test these failures in a disposable clone. Start each case from a passing commit and commit the fault. Restore the good files without committing, then run the check against the faulty commit. It must fail even with a clean example in the working tree. Check the good revision with the fault in the working tree too.
+
+| Fault | Expected failure |
+| --- | --- |
+| Remove one package row or add one without a README | Inventory mismatch |
+| Remove every package row | Empty inventory |
+| Pin the manifest to a different commit | Lock mismatch |
+| Remove the Example block or call a nonexistent function | Extraction or Blood check fails |
+| Make the example return 9 | The checker exits 9 |
 
 ## Execution integrity
 
