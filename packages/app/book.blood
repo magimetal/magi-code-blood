@@ -27,7 +27,12 @@ pub fn Ink.background(kind: Ink) -> Option<u32> {
 
 /// One row of text that already fits the width.
 @derive(Eq, Show)
-pub struct Row { pub text: str, pub ink: Ink }
+pub struct Row { pub text: str, pub ink: Ink, pub runs: Vec<Run> = [] }
+
+/// Only mixed prose rows need native inline styling. Text remains the
+/// complete display line for selection, inspection and paint observers.
+@derive(Eq, Show)
+pub struct Run { pub text: str, pub code: bool = false, pub strong: bool = false }
 
 // A newline inside trimmed prose seals the preceding line, including its
 // fence transition. Never commit the last line: even its last grapheme can grow.
@@ -36,6 +41,7 @@ priv struct LiveLines {
     bytes: u64 = 0
     rows: u64 = 0
     fenced: bool = false
+    diff: bool = false
 }
 
 /// The transcript as rows. Finished blocks are wrapped once, so a long session costs nothing to redraw.
@@ -103,7 +109,7 @@ fn Book.lay_stream(mut b: Book, state: magi.core.State, width: u64, header_width
             b.done_rows = b.rows.len()
         }
     }
-    if !state.live_thought.is_empty() { b.add("", "~ ", state.live_thought, .Thought) }
+    if !state.live_thought.is_empty() { b.add_prose(state.live_thought, .Thought) }
     if !state.live_text.is_empty() {
         b.gap()
         b.prose(prose, LiveLines {})
@@ -116,15 +122,18 @@ priv fn Book.gap(mut b: Book) {
 }
 
 /// Wraps `text`. The first row starts with `first` and the others with `rest`.
-fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
+fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink, marks: [Mark] = []) {
     let width = if ink.is_header() { b.header_width } else { b.width }
     let lead = first.clone()
     for line in text.split_views("\n") {
         let at: u64 = 0
+        let index = 0u64
         loop {
             let room = std.num.max<u64>(width.saturating_sub(std.text.str_width(lead)), 1)
             let cut = ui.tokens.wrap_break(line, at, line.len(), room)
-            b.rows.push(Row { text: "$lead${line[at..cut.end]}", ink })
+            let row = Row { text: "$lead${line[at..cut.end]}", ink }
+            if index < marks.len() { row.style_runs(marks, mut index, lead.len(), at, cut.end) }
+            b.rows.push(move row)
             lead = rest.clone()
             at = cut.next
             if at >= line.len() { break }
@@ -142,30 +151,32 @@ priv fn Book.rail(b: Book) -> str { if b.width >= 4 { "│ " } else { "" } }
 fn Book.inset(b: Book) -> str { if b.width >= 8 { "│   " } else { b.rail() } }
 
 /// Model text, with headings and fenced code marked.
-priv fn Book.add_prose(mut b: Book, text: str) {
+priv fn Book.add_prose(mut b: Book, text: str, tone: Ink = .Assistant) {
     b.gap()
-    b.prose(text.trim_view(), LiveLines {})
+    b.prose(text.trim_view(), LiveLines {}, tone)
     b.live = LiveLines {}
 }
 
-priv fn Book.prose(mut b: Book, text: str, start: LiveLines) {
+priv fn Book.prose(mut b: Book, text: str, start: LiveLines, tone: Ink = .Assistant) {
     let at = start.bytes
     let fenced = start.fenced
+    let diff = start.diff
     for line in text.split_views("\n") {
         // Checkpoint just before rendering the last (unstable) line.
         if at + line.len() == start.bytes + text.len() {
-            b.live = LiveLines { bytes: at, rows: b.rows.len(), fenced }
+            b.live = LiveLines { bytes: at, rows: b.rows.len(), fenced, diff }
         }
         at += line.len() + 1
-        if line.trim_view().starts_with("```") {
+        if (!fenced && line.trim_view().starts_with("```")) || (fenced && line.trim_view() == "```") {
             fenced = !fenced
+            diff = false
             continue
         }
-        if fenced {
+        if line.is_empty() { diff = false }
+        if line.starts_with("diff --git ") || line.starts_with("@@ ") || line.starts_with("--- ") { diff = true }
+        if fenced || diff || line.starts_with("    ") || line.starts_with("\t") {
             b.wrap("  ", "  ", line, .Code)
-        } else {
-            b.wrap("", "", line, if line.starts_with("#") { .Heading } else { .Assistant })
-        }
+        } else { b.prose_line(line, tone) }
     }
 }
 
@@ -173,7 +184,7 @@ priv fn Book.add_block(mut b: Book, state: magi.core.State, block: magi.core.Blo
     match block {
         .User { text } => b.add("> ", "  ", text, .User)
         .Assistant { text } => b.add_prose(text)
-        .Thought { text } => b.add("", "~ ", text, .Thought)
+        .Thought { text } => b.add_prose(text, .Thought)
         .Notice { text } => b.add("! ", "  ", text, .Notice)
         .Call { index } => b.add_call(state.calls[index], index + 1, state.running)
     }

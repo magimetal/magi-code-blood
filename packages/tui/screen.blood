@@ -256,7 +256,18 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
             if to == 0 { draw_welcome(mut v, s.scene, width) }
             for i in from..to {
                 let row = s.scene.book.rows[i]
-                v.text_untrusted(if row.text.is_empty() { " " } else { row.text }, row_style(row.ink))
+                if row.runs.is_empty() {
+                    v.text_untrusted(if row.text.is_empty() { " " } else { row.text }, row_style(row.ink))
+                } else {
+                    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                        for run in row.runs {
+                            let style = row_style(if run.code { .Code } else { row.ink })
+                            style.width = .Fixed { cells: std.text.str_width(run.text).to_u16() }
+                            if run.strong { style.bold = true; style.foreground = ink(magi.app.BONE) }
+                            v.text_untrusted(run.text, style)
+                        }
+                    }
+                }
                 if row.ink == .CallHint && s.scene.picking == .Nothing && !s.reviewing() {
                     v.on_click(.Click { action: .Details { row: i, line: blood_rows+i-from }, id: 0 })
                 }

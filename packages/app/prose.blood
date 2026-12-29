@@ -1,0 +1,81 @@
+namespace magi.app
+
+struct Mark { start: u64, end: u64, code: bool }
+
+// Resolve inline styles against the same breaks that both renderers use.
+fn Row.style_runs(mut row: Row, marks: [Mark], mut index: u64, lead: u64, at: u64, end: u64) {
+    let cursor = 0u64
+    while index < marks.len() && marks[index].start < end {
+        let m = marks[index]
+        if m.end > at {
+            let first = lead + m.start.saturating_sub(at)
+            let last = lead + std.num.min(end, m.end) - at
+            if first > cursor { row.runs.push(Run { text: row.text[cursor..first].clone() }) }
+            row.runs.push(Run { text: row.text[first..last].clone(), code: m.code, strong: !m.code })
+            cursor = last
+        }
+        if m.end > end { break }
+        index += 1
+    }
+    if cursor > 0 && cursor < row.text.len() { row.runs.push(Run { text: row.text[cursor..].clone() }) }
+}
+
+// Only balanced, line-local delimiters. Never consume the rest of a stream
+// looking for a match. Require word boundaries to leave paths/globs alone.
+priv fn inline_marks(line: str, mut marks: Vec<Mark>) -> str {
+    let out = ""
+    let plain = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        if c != '*' && c != '_' && c != '`' { i += 1; continue }
+        if i > 0 {
+            let prev = line.byte(i-1)
+            if prev != ' ' && prev != '(' && prev != '[' { i += 1; continue }
+        }
+        let code = c == '`'
+        let n = if !code && i+1 < line.len() && line.byte(i+1) == c { 2u64 } else { 1u64 }
+        let start = i+n
+        if start == line.len() || line.byte(start) == ' ' { i += n; continue }
+        let .Ok(distance) = try line[start..].find(line[i..start]) else { break }
+        let end = start + distance
+        let after = end+n
+        if distance == 0 || line.byte(end-1) == ' ' || (after < line.len() && !boundary(line.byte(after))) {
+            i = start
+            continue
+        }
+        out.push(line[plain..i])
+        let from = out.len()
+        out.push(line[start..end])
+        marks.push(Mark { start: from, end: out.len(), code })
+        i = after
+        plain = after
+    }
+    out.push(line[plain..])
+    out
+}
+
+priv fn boundary(c: u8) -> bool {
+    c == ' ' || c == '.' || c == ',' || c == ':' || c == ';' || c == '!' || c == '?' || c == ')' || c == ']'
+}
+
+fn Book.prose_line(mut b: Book, line: str, tone: Ink) {
+    let prefix = if tone == .Thought { "~ " } else { "" }
+    let rest = prefix.clone()
+    let ink = tone
+    let at = 0u64
+    if line.starts_with("#") {
+        while at < line.len() && line.byte(at) == '#' { at += 1 }
+        if at <= 6 && at < line.len() && line.byte(at) == ' ' { ink = .Heading; at += 1 }
+        else { at = 0 }
+    } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        prefix.push("• ")
+        rest.push("  ")
+        at = 2
+    }
+    let body = line[at..]
+    if !body.contains("*") && !body.contains("`") && !body.contains("_") { b.wrap(prefix, rest, body, ink); return }
+    let marks: Vec<Mark> = []
+    let text = inline_marks(body, mut marks)
+    b.wrap(prefix, rest, text, ink, marks)
+}

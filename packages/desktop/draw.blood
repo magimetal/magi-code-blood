@@ -322,7 +322,18 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                         let band = if toggle { v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), hover_bg: .Some(ink(magi.app.SCAB)), radius: 4.0 }) } else { ui.StyleId.none() }
                         v.row_ix(i, ui.Box { h: .Fixed(height), style: band }) { mut v =>
                             if toggle { v.on_click(.Control { action: .Details { row: i, line: i-d.from }, id: 0 }) }
-                            v.text_box("t", if row.text.is_empty() { " " } else { row.text }, .Fixed(wide), .Fixed(height), style)
+                            if row.runs.is_empty() {
+                                v.text_box("t", if row.text.is_empty() { " " } else { row.text }, .Fixed(wide), .Fixed(height), style)
+                            } else {
+                                let cell = if row.ink.is_header() { d.header_cell } else { d.cell }
+                                for j in 0..row.runs.len() {
+                                    let run = row.runs[j]
+                                    let color = if run.code { magi.app.GOLD } else if run.strong { magi.app.BONE } else { hex }
+                                    let face = if row.ink.is_header() { ui.Font.sized(HEADER_PT, d.faces.bold) } else { mono(d.faces, bold || run.strong) }
+                                    let inline_style = v.style(ui.Style { color: .Some(ink(color)), font: face, skip_text_measure: true })
+                                    v.text_box("run$j", run.text, .Fixed(cell * std.text.str_width(run.text).to_f32()), .Fixed(height), inline_style)
+                                }
+                            }
                         }
                         if toggle { v.on_input({ move e => on_input(move e) }) }
                     }

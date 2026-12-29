@@ -209,7 +209,7 @@ test "headings and tool titles can wrap more narrowly than body text" {
     state.apply(.Called { id: "c", name: "code_mode", args: "{}" })
     let book = Book {}
     book.lay(state, 40, false)
-    assert book.rows[0].text == "# a long heading"
+    assert book.rows[0].text == "a long heading"
     book.lay_widths(state, 40, 12, false)
     let headings: u64 = 0
     let titles: u64 = 0

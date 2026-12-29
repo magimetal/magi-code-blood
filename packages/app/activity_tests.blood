@@ -76,3 +76,29 @@ test "M15 details anchor the same block and preserve the draft across key and cl
     assert !s.scene.opened && s.scene.window(80, 3).1 == 4
     assert s.input.text() == "界draft" && s.input.caret() == caret && e.commands.try_recv().is_err()
 }
+
+test "M15 emphasis and literal code agree across partial text, completion and replay" {
+    let s = Scene.new(9, 0)
+    let progress = "**Inspecting the route**"
+    s.hear(.Signal { signal: .Stream { flow: .Thought { delta: progress.clone() } } })
+    compare_rows(mut s, 55, 45)
+    assert s.book.rows[0].text == "~ Inspecting the route" && s.book.rows[0].runs[1].strong
+    s.hear(.Signal { signal: .Fact { event: .Thought { text: progress.clone() } } })
+    let text = ""
+    for part in ["## Route\n- **Inspec", "ting** `src/a_", "b`.\n``", "`js\n  **界**", "\n```\n", "src/**/test.js\n@@ hunk\n+ **literal**"] {
+        text.push(part)
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        for width in [40u64, 12, 55] { compare_rows(mut s, width, width) }
+        if part.ends_with("Inspec") { assert s.book.rows[3].text.contains("**Inspec") }
+    }
+    let answer = magi.core.Event.Said { role: .Assistant, text }
+    s.hear(.Signal { signal: .Fact { event: answer.clone() } })
+    s.lay_book(55, 55)
+    let replay = Book {}
+    replay.lay(magi.core.State.replay([.Thought { text: progress }, answer]), 55, false)
+    assert replay.rows == s.book.rows
+    assert replay.rows[2].ink == .Heading && replay.rows[2].text == "Route"
+    assert replay.rows[3].text == "• Inspecting src/a_b." && replay.rows[3].runs[3].code
+    assert replay.rows[4].text == "    **界**" && replay.rows[5].text == "src/**/test.js"
+    assert replay.rows[7].text.contains("+ **literal**")
+}
