@@ -152,6 +152,52 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phas
     }
 }
 
+// Require all evidence in one layout. A stale collapsed frame cannot
+// acknowledge Ctrl-O just because Stage already received the key.
+priv fn recovery_card(rows: [magi.app.Row], opened: bool) -> bool {
+    let summary = false
+    let guidance = false
+    let disclosure = false
+    let write = false
+    let edit = false
+    let missing = false
+    for line in rows {
+        match line.ink {
+            .CallError => summary = line.text.contains("1 edit outcome unknown · Script failed · 1 write completed")
+            .CallHint => disclosure = line.text.contains(if opened { "Hide details · Ctrl-O" } else { "Show details · Ctrl-O" })
+            .Failure => {
+                if line.text.contains("Inspect file and any hidden .magi-recover- copy before retrying.") { guidance = true }
+                if line.text.contains("Script result missing.") { missing = true }
+            }
+            .Step => {
+                if !opened { return false }
+                if line.text.contains("1. write first [Completed · 2ms]") { write = true }
+                if write && line.text.contains("2. edit second [Unknown]") { edit = true }
+            }
+            .CallCode | .CallLabel | .Output => if !opened { return false }
+            _ => {}
+        }
+    }
+    summary && guidance && disclosure && missing == opened && edit == opened
+}
+
+test "PR99 recovery requires summary, local guidance and the requested detail state" {
+    let state = magi.core.State.replay([
+        .TurnStarted, .Called { id: "prior", name: "code_mode", args: "{}" },
+        .ToolStep { call_id: "prior", tool: "write", detail: "first" },
+        .ToolOutcome { call_id: "prior", ordinal: 1, status: .Completed, elapsed_ms: 2 },
+        .ToolStep { call_id: "prior", tool: "edit", detail: "second" },
+        .Returned { id: "prior", ok: false, output: "Script result missing." },
+    ])
+    let b = magi.app.Scene.new(1, 0).book
+    for opened in [false, true] {
+        b.lay(state, 100, opened)
+        assert recovery_card(b.rows, opened) && !recovery_card(b.rows, !opened)
+        for line in mut b.rows { if line.text.contains(".magi-recover-") { line.text = "" } }
+        assert !recovery_card(b.rows, opened)
+    }
+}
+
 // The test pipe carries only enum names, scalar counts and booleans.
 // Nothing from prompts, stored sessions or provider responses is printed.
 priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, release: std.sync.Channel<bool>) needs { std.sys.Stdio } {
@@ -280,13 +326,9 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         row.push(" budget-default:${text.contains("Turn ms · No limit · Default")} wait:${text.contains("Approval ms · No limit · Default")}")
         row.push(" budget-workspace:${text.contains("900000 · This project")} budget-session:${text.contains("900000 · This session")}")
     }
-    if s.scene.state.id.starts_with("zz-recovery") {
-        for line in s.scene.book.rows {
-            if line.ink == .Step && line.text.contains("[Completed]") { row.push(" known:true") }
-            if line.ink == .Step && line.text.contains("[Unknown]") { row.push(" unknown:true") }
-            if line.ink == .Failure && line.text.contains("Script result missing") { row.push(" missing:true") }
-            if line.ink == .CallHint && line.text.contains(".magi-recover-") { row.push(" hint:true") }
-        }
+    if s.scene.state.id == "zz-recovery" && s.scene.picking == .Nothing && !s.reviewing() &&
+        recovery_card(s.scene.book.rows, s.scene.opened) {
+        row.push(if s.scene.opened { " recovery:expanded" } else { " recovery:collapsed" })
     }
     let whisper = s.scene.whisper()
     if whisper.contains("Refreshing sign-in") { row.push(" login:refreshing") }
