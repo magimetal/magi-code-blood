@@ -1,0 +1,92 @@
+namespace magi.app
+
+// The vocabulary is bounded even for unrecognized tools in old journals.
+priv struct Group { noun: str, status: magi.core.Status, count: u64 = 1 }
+
+priv fn operation(tool: str) -> str {
+    match tool {
+        "bash" => "command"
+        "edit" => "edit"
+        "write" => "write"
+        "read" => "read"
+        "inspect" | "review" => "review request"
+        _ => "operation"
+    }
+}
+
+priv fn Group.label(g: Group) -> str {
+    let noun = if g.count == 1 { g.noun.clone() } else { "${g.noun}s" }
+    let outcome = match g.status {
+        .Requested => "pending"
+        .Completed => if g.noun == "command" { "succeeded" } else { "completed" }
+        .Unknown => "outcome unknown"
+        _ => g.status.label().lower()
+    }
+    "${g.count} $noun $outcome"
+}
+
+// A successful script can have handled any number of failures. Never read
+// status from output, nor infer a completed operation from a return.
+fn activity(call: magi.core.Call, running: bool) -> (str, Ink, bool) {
+    let groups: Vec<Group> = []
+    let recovery = false
+    for step in call.steps {
+        let noun = operation(step.tool)
+        let status = if step.status == .Requested && !running { magi.core.Status.Unknown } else { step.status }
+        if status == .Unknown && (noun == "edit" || noun == "write") { recovery = true }
+        let found = false
+        for group in mut groups {
+            if group.noun == noun && group.status == status { group.count += 1; found = true; break }
+        }
+        if !found { groups.push(Group { noun, status }) }
+    }
+    let parts: Vec<str> = []
+    for g in groups {
+        if g.status != .Completed && g.status != .Requested { parts.push(g.label()) }
+    }
+    let active = running && call.result.is_none() && !call.ambiguous
+    match call.result {
+        .Some(done) if !done.ok => parts.push("Script failed")
+        .None if call.ambiguous => parts.push("Ambiguous call")
+        .None if !active => parts.push("Script interrupted")
+        _ => {}
+    }
+    let problem = !parts.is_empty()
+    if active { parts.push("Script running") }
+    for g in groups { if g.status == .Requested { parts.push(g.label()) } }
+    for g in groups { if g.status == .Completed { parts.push(g.label()) } }
+    if parts.is_empty() { parts.push("Script returned · no steps recorded") }
+    (std.text.join(parts, " · "), if problem { .CallError } else if active { .CallRunning } else { .Call }, recovery)
+}
+
+// Decode only complete shell envelopes. A truncated or arbitrary return
+// stays literal. Even a matching object is script data, not evidence.
+fn Book.shell_output(mut b: Book, text: str) -> bool {
+    if !text.contains("\"timed_out\"") { return false }
+    let .Ok(value) = try std.json.Value.parse(text) else { return false }
+    b.envelopes(value, 0)
+}
+
+priv fn Book.envelopes(mut b: Book, value: std.json.Value, depth: u64) -> bool {
+    if depth > 4 { return false }
+    let shown = false
+    match value {
+        .Object { keys, values } => {
+            if keys.len() == 4 &&
+                (try std.json.decode<magi.tools.Ran>(value.encode())) is .Ok(run) {
+                let inset = b.inset()
+                let timeout = if run.timed_out { " · timed out" } else { "" }
+                let cut = if run.dropped > 0 { " · ${run.dropped} bytes dropped" } else { "" }
+                b.wrap(inset, inset, "Exit ${run.code}$timeout$cut", .CallLabel)
+                b.wrap(inset, inset, run.output, .Output)
+                return true
+            }
+            for i in 0..values.len() { if b.envelopes(values[i], depth+1) { shown = true } }
+        }
+        .List { .. } => for i in 0..value.len() {
+            if value.at_view(i) is .Some(child) && b.envelopes(child, depth+1) { shown = true }
+        }
+        _ => {}
+    }
+    shown
+}

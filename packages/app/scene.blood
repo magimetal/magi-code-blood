@@ -185,11 +185,20 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
 pub fn Scene.lay_book(mut s: Scene, width: u64, header_width: u64) {
     let before = s.book.rows.len()
     let same = s.book.width == width && s.book.header_width == header_width && s.book.opened == s.opened
+    let block = 0u64
+    let end = before.saturating_sub(s.back)
+    if !same && s.back > 0 {
+        while block < s.book.ends.len() && s.book.ends[block] < end { block += 1 }
+    }
+    let offset = if block == 0 { end } else { end - s.book.ends[block-1] }
     s.book.lay_stream(s.state, width, header_width, s.opened)
     let count = s.book.rows.len()
-    // Preserve the exclusive end while the suffix grows or restarts. Reflow
-    // changes row identity; retain distance from bottom instead.
-    if same && s.back > 0 && before > 0 { s.back = count.saturating_sub(before.saturating_sub(s.back)) }
+    if s.back == 0 || before == 0 { return }
+    if same { s.back = count.saturating_sub(end) }
+    else if block < s.book.ends.len() {
+        let start = if block == 0 { 0u64 } else { s.book.ends[block-1] }
+        s.back = count - std.num.min(s.book.ends[block], start + offset)
+    }
 }
 
 /// Lays out the transcript and returns the rows from first to last that fit a screen of `width` by `height` cells.

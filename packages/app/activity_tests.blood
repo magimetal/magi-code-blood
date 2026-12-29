@@ -1,0 +1,78 @@
+namespace magi.app
+
+priv fn mixed(failed: bool) -> Vec<magi.core.Event> {
+    let events: Vec<magi.core.Event> = [
+        .TurnStarted,
+        .Called { id: "x", name: "code_mode", args: "{\"code\":\"return bash('check')\"}" },
+        .ToolStep { call_id: "x", tool: "bash", detail: "check" },
+        .ToolOutcome { call_id: "x", ordinal: 1, elapsed_ms: 91, status: if failed { .Failed } else { .Completed } },
+    ]
+    for i in 2u64..5 {
+        events.push(.ToolStep { call_id: "x", tool: "read", detail: "src/界$i" })
+        events.push(.ToolOutcome { call_id: "x", ordinal: i, elapsed_ms: 4, status: .Completed })
+    }
+    let run = magi.tools.Ran { code: if failed { 1 } else { 0 }, output: "first\n**literal**", timed_out: false, dropped: 8 }
+    events.push(.Returned { id: "x", ok: true, output: "[${std.json.encode(run)}]" })
+    events.push(.TurnEnded { end: .Done })
+    events
+}
+
+test "M15 mixed script and successful control keep separate script and step evidence" {
+    for failed in [true, false] {
+        let events = mixed(failed)
+        let s = Stage.new(1, 0)
+        for event in events { s.hear(.Signal { signal: .Fact { event: event.clone() } }); s.scene.lay_book(80, 70) }
+        let rows = s.scene.book.rows
+        assert rows.len() == 2 && rows[1].text.contains("Ctrl-O")
+        assert rows[0].text == if failed { "╭ 1 command failed · 3 reads completed" } else { "╭ 1 command succeeded · 3 reads completed" }
+        assert rows[0].ink == if failed { Ink.CallError } else { Ink.Call }
+        let replay = Book {}
+        replay.lay_widths(magi.core.State.replay(events), 80, 70, false)
+        assert rows == replay.rows
+        replay.lay(s.scene.state, 120, true)
+        assert replay.rows[3].text.contains("return bash")
+        assert replay.rows[4].text.contains("91ms") && replay.rows[4].text.contains("effects unknown")
+        assert replay.rows[7].text.contains("src/界4") && replay.rows[8].text.contains("Script returned")
+        assert replay.rows[9].text.contains("8 bytes dropped") && replay.rows[11].text == "│   **literal**"
+        assert replay.rows[13].text.contains("first\\n**literal**")
+    }
+}
+
+test "M15 legacy and uncertain edits warn while closed and keep truncated output literal" {
+    for explicit in [false, true] {
+        let state = magi.core.State.new()
+        state.apply(.TurnStarted)
+        state.apply(.Called { id: "w", name: "code_mode", args: "{}" })
+        state.apply(.ToolStep { call_id: "w", tool: "edit", detail: "界" })
+        if explicit { state.apply(.ToolOutcome { call_id: "w", ordinal: 1, status: .Unknown, elapsed_ms: 12 }) }
+        state.apply(.Returned { id: "w", output: "[... 8 bytes cut ...]", ok: false })
+        let b = Book {}
+        b.lay(state, 120, false)
+        assert b.rows[0].text.contains("edit outcome unknown") && b.rows[1].text.contains(".magi-recover-")
+        b.lay(state, 40, true)
+        for row in b.rows { assert std.text.str_width(row.text) <= 40 }
+        assert b.rows[b.rows.len()-1].text.contains("8 bytes cut")
+    }
+}
+
+test "M15 details anchor the same block and preserve the draft across key and click" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    let events = mixed(true)
+    events.push(.Said { role: .Assistant, text: "top\nmiddle\nbottom" })
+    s.hear(.Signal { signal: .Switched { events } })
+    s.write("界draft")
+    let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
+    let caret = s.input.caret()
+    s.scene.lay_book(80, 80)
+    s.scene.scroll(true, 2)
+    s.click(e, .Details { row: 1, line: 1 }, 0)
+    let (_, last) = s.scene.window(80, 3)
+    assert s.scene.opened && s.scene.book.rows[last-1].text == "top"
+    let _ = s.press(e, 'o', ui.tokens.MOD_CTRL, true)
+    assert s.scene.opened
+    let _ = s.press(e, 'o', ui.tokens.MOD_CTRL)
+    assert !s.scene.opened && s.scene.window(80, 3).1 == 4
+    assert s.input.text() == "界draft" && s.input.caret() == caret && e.commands.try_recv().is_err()
+}

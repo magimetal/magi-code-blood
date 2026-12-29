@@ -138,6 +138,7 @@ priv fn gap(sheet: magi.app.Sheet, height: u64, i: u64) -> bool {
 /// tui.on_click fires on press. Require release inside that same control in
 /// the centered overlay. A drag, intervening input or changed epoch cancels.
 fn release_inside(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
+    if action is .Details { line, .. } { return row == line && col < s.columns }
     let sheet = s.stage.layout
     let width = s.columns*96/100
     let lines = sheet.rows.len()+2
@@ -256,6 +257,9 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
             for i in from..to {
                 let row = s.scene.book.rows[i]
                 v.text_untrusted(if row.text.is_empty() { " " } else { row.text }, row_style(row.ink))
+                if row.ink == .CallHint && s.scene.picking == .Nothing && !s.reviewing() {
+                    v.on_click(.Click { action: .Details { row: i, line: blood_rows+i-from }, id: 0 })
+                }
             }
         }
         if !link.is_empty() {

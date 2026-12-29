@@ -452,7 +452,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         return s.scene.quit(engine)
     }
     if ctrl && code == 'o' {
-        s.scene.opened = !s.scene.opened
+        if !repeat && s.scene.picking == .Nothing { s.scene.opened = !s.scene.opened }
         return .Stay
     }
     if s.scene.picking != .Nothing {

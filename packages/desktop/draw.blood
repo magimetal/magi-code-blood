@@ -318,9 +318,13 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                             v.style(ui.Style { color: .Some(ink(hex)), font: ui.Font.sized(HEADER_PT, d.faces.bold), skip_text_measure: true })
                         } else { text_style(mut v, d.faces, hex, bold) }
                         let height = transcript_line(row.ink)
-                        v.row_ix(i - d.from, ui.Box { h: .Fixed(height) }) { mut v =>
+                        let toggle = row.ink == .CallHint && scene.picking == .Nothing && !d.stage.reviewing()
+                        let band = if toggle { v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), hover_bg: .Some(ink(magi.app.SCAB)), radius: 4.0 }) } else { ui.StyleId.none() }
+                        v.row_ix(i, ui.Box { h: .Fixed(height), style: band }) { mut v =>
+                            if toggle { v.on_click(.Control { action: .Details { row: i, line: i-d.from }, id: 0 }) }
                             v.text_box("t", if row.text.is_empty() { " " } else { row.text }, .Fixed(wide), .Fixed(height), style)
                         }
+                        if toggle { v.on_input({ move e => on_input(move e) }) }
                     }
                 }
             }

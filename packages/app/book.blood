@@ -18,7 +18,8 @@ pub fn Ink.is_header(kind: Ink) -> bool {
 /// A card uses a stronger band for its title and one surface for its body.
 pub fn Ink.background(kind: Ink) -> Option<u32> {
     match kind {
-        .Call | .CallRunning | .CallError => .Some(SCAB)
+        .CallRunning | .CallError => .Some(SCAB)
+        .Call => .Some(CLOT)
         .User | .CallLabel | .CallCode | .CallHint | .Step | .Output | .Failure => .Some(CLOT)
         _ => .None
     }
@@ -27,9 +28,6 @@ pub fn Ink.background(kind: Ink) -> Option<u32> {
 /// One row of text that already fits the width.
 @derive(Eq, Show)
 pub struct Row { pub text: str, pub ink: Ink }
-
-/// Rows shown of a script or a result while details are closed.
-const PEEK_ROWS: u64 = 4
 
 // A newline inside trimmed prose seals the preceding line, including its
 // fence transition. Never commit the last line: even its last grapheme can grow.
@@ -49,6 +47,8 @@ pub struct Book {
     /// Blocks that can no longer change, and the rows that they take.
     priv done_blocks: u64 = 0
     priv done_rows: u64 = 0
+    // Stable block boundaries for reflow while reading above the tail.
+    priv ends: Vec<u64> = []
     /// Count block wraps (not streamed suffixes), including reflows.
     priv wrapped: u64 = 0
     priv live: LiveLines = LiveLines {}
@@ -57,6 +57,7 @@ pub struct Book {
 /// Makes the next layout start from nothing.
 pub fn Book.reset(mut b: Book) {
     b.rows.clear()
+    b.ends.clear()
     b.done_blocks = 0
     b.done_rows = 0
     b.live = LiveLines {}
@@ -90,10 +91,12 @@ fn Book.lay_stream(mut b: Book, state: magi.core.State, width: u64, header_width
     }
     b.live = LiveLines {}
     b.rows.truncate(b.done_rows)
+    b.ends.truncate(b.done_blocks)
     let settled = true
     for i in b.done_blocks..state.blocks.len() {
         b.wrapped += 1
         b.add_block(state, state.blocks[i])
+        b.ends.push(b.rows.len())
         if state.blocks[i] is .Call { index } && state.calls[index].result is .None && state.running { settled = false }
         if settled {
             b.done_blocks = i + 1
@@ -136,22 +139,7 @@ priv fn Book.add(mut b: Book, first: str, rest: str, text: str, ink: Ink) {
 
 /// Card padding yields to text in very narrow windows.
 priv fn Book.rail(b: Book) -> str { if b.width >= 4 { "│ " } else { "" } }
-priv fn Book.inset(b: Book) -> str { if b.width >= 8 { "│   " } else { b.rail() } }
-
-/// Like `wrap`, but shows only the start while details are closed.
-priv fn Book.peek(mut b: Book, text: str, ink: Ink) {
-    let from = b.rows.len()
-    let inset = b.inset()
-    b.wrap(inset, inset, text, ink)
-    let count = b.rows.len() - from
-    if b.opened || count <= PEEK_ROWS + 1 { return }
-    b.rows.truncate(from + PEEK_ROWS)
-    let hint = "$inset… ${count - PEEK_ROWS} more rows"
-    let key = "  (Ctrl-O)"
-    let cells = std.text.str_width(hint)
-    let teaser = if cells + key.len() <= b.width { "$hint$key" } else if cells <= b.width { hint.clone() } else { "$inset…" }
-    b.rows.push(Row { text: teaser, ink: .CallHint })
-}
+fn Book.inset(b: Book) -> str { if b.width >= 8 { "│   " } else { b.rail() } }
 
 /// Model text, with headings and fenced code marked.
 priv fn Book.add_prose(mut b: Book, text: str) {
@@ -192,34 +180,37 @@ priv fn Book.add_block(mut b: Book, state: magi.core.State, block: magi.core.Blo
 }
 
 priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: bool) {
-    let (status, ink) = match call.result {
-        .Some(done) => if done.ok { ("ok", Ink.Call) } else { ("error", Ink.CallError) }
-        .None if call.ambiguous => ("ambiguous", Ink.CallError)
-        .None => if running { ("running", Ink.CallRunning) } else { ("interrupted", Ink.CallError) }
-    }
+    let (title, ink, recovery) = activity(call, running)
     let rail = b.rail()
-    let title_rail = if b.header_width >= 4 { rail.clone() } else { "" }
-    b.add(if title_rail.is_empty() { "" } else { "╭ " }, title_rail, "TOOL #$number ${call.name} [$status]", ink)
+    let edge = if b.header_width >= 4 { "│ " } else { "" }
+    b.add(if edge.is_empty() { "" } else { "╭ " }, edge, title, ink)
+    if recovery {
+        b.wrap(rail, b.inset(), "Inspect the file and any hidden .magi-recover- copy before continuing. Do not retry automatically.", .Failure)
+    }
+    let action = if b.opened { "Hide" } else { "Show" }
+    b.wrap(rail, rail, "#$number · $action details · Ctrl-O", .CallHint)
+    if !b.opened { return }
 
     let script: Option<str> = if call.name == magi.tools.TOOL_NAME {
         try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
     } else { .None }
-    b.wrap(rail, rail, if script is .Some(_) { "SCRIPT" } else { "ARGUMENTS" }, .CallLabel)
-    b.peek(script ?? call.args.clone(), .CallCode)
-    let uncertain_write = false
-    for step in call.steps {
+    b.wrap(rail, rail, if script.is_some() { "Script" } else { "Arguments" }, .CallLabel)
+    let inset = b.inset()
+    b.wrap(inset, inset, script ?? call.args.clone(), .CallCode)
+    for i in 0..call.steps.len() {
+        let step = call.steps[i]
+        let timing = if step.status == .Requested || (step.status == .Unknown && step.elapsed_ms == 0) { "" } else { " · ${step.elapsed_ms}ms" }
+        let effects = if step.tool == "bash" { " (effects unknown)" } else { "" }
+        let status = if step.status == .Requested && !running { "Unknown" } else { step.status.label() }
         let detail = step.detail.replace("\n", "\\n").replace("\r", "\\r")
-        let timing = if b.opened && step.status != .Requested && step.status != .Unknown { " ${step.elapsed_ms}ms" } else { "" }
-        let effects = if b.opened && step.tool == "bash" { " (effects unknown)" } else { "" }
-        b.wrap(rail, b.inset(), "STEP ${step.tool} $detail [${step.status.label()}$timing]$effects", .Step)
-        if step.status == .Unknown && (step.tool == "write" || step.tool == "edit") { uncertain_write = true }
-    }
-    if uncertain_write {
-        b.wrap(rail, b.inset(), "Inspect the file and any hidden .magi-recover- copy before continuing.", .CallHint)
+        b.wrap(rail, inset, "${i+1}. ${step.tool} $detail [$status$timing]$effects", .Step)
     }
     if call.result is .Some(done) {
         let body = if done.ok { Ink.Output } else { Ink.Failure }
-        b.wrap(rail, rail, if done.ok { "RESULT" } else { "ERROR" }, if done.ok { Ink.CallLabel } else { body })
-        b.peek(if done.output.is_empty() { "(no output)" } else { done.output.clone() }, body)
+        b.wrap(rail, rail, if done.ok { "Script returned" } else { "Script failed" }, if done.ok { Ink.CallLabel } else { body })
+        if call.name == magi.tools.TOOL_NAME && b.shell_output(done.output) {
+            b.wrap(rail, rail, "Raw result", .CallLabel)
+        }
+        b.wrap(inset, inset, if done.output.is_empty() { "(no output)" } else { done.output }, body)
     }
 }

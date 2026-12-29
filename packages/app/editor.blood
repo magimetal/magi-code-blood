@@ -8,7 +8,7 @@ fn sections_list() -> Vec<Section> { [.Skills, .Permissions, .Budgets, .Executio
 /// Buttons and keys share this vocabulary. Approval buttons also carry the request id.
 @derive(Copy, Eq, Show)
 pub enum Control {
-    Visit { section: Section }, Target { scope: magi.core.Scope }, Field { row: u64 },
+    Details { row: u64, line: u64 }, Visit { section: Section }, Target { scope: magi.core.Scope }, Field { row: u64 },
     WorkspacePreset, Tab, Scope, Preset, Previous, Next, Change, Inherit, Reset,
     Grant, Revoke, Apply, Close, Deny, Once, Remember, Stop, Project, Session, Discard, Confirm
 }
@@ -291,6 +291,12 @@ pub fn Stage.button_id(s: Stage) -> u64 {
 }
 
 pub fn Stage.click(mut s: Stage, engine: Engine, action: Control, id: u64) {
+    if action is .Details { row, .. } {
+        if !s.reviewing() && s.scene.picking == .Nothing && row < s.scene.book.rows.len() && s.scene.book.rows[row].ink == .CallHint {
+            let _ = s.press(engine, 'o', ui.tokens.MOD_CTRL)
+        }
+        return
+    }
     if s.button_id() == id { s.control(engine, action, s.review_id()) }
 }
 

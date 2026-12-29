@@ -73,7 +73,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
                     deferred.retain({ input => input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0 })
                 } else { deferred.clear() }
                 act(mut s, engine, move msg, mut cmds)
-            } else if !deferred.is_empty() || (msg is .Control { .. } && s.stage.scene.picking == .Settings && !s.stage.reviewing()) {
+            } else if !deferred.is_empty() || (msg is .Control { action, .. } && (action is .Details { .. } || s.stage.scene.picking == .Settings) && !s.stage.reviewing()) {
                 deferred.push(move msg)
             } else { act(mut s, engine, move msg, mut cmds) }
         },
