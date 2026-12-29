@@ -2,6 +2,7 @@
 import fcntl
 import os
 import pty
+import re
 import runpy
 import select
 import signal
@@ -39,6 +40,9 @@ class Foreground(unittest.TestCase):
             with self.subTest(stalled=stalled):
                 self.interrupt_review(stalled, active=True)
 
+    def test_negotiated_modes_with_slow_reader(self):
+        self.interrupt_review(False, (1, 1, 1), slow_reader=True)
+
     def test_negotiated_modes(self):
         for stalled in (False, True):
             # DECRPM 2: reset/settable; 1 and 3: already or permanently set.
@@ -46,29 +50,45 @@ class Foreground(unittest.TestCase):
                 with self.subTest(stalled=stalled, states=states):
                     self.interrupt_review(stalled, states)
 
-    def interrupt_review(self, stalled, states=(), active=False):
+    def interrupt_review(self, stalled, states=(), active=False, slow_reader=False):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
         saved = termios.tcgetattr(slave)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
         output = bytearray()
+        events = bytearray()
 
-        def expect(marker, keys=b''):
+        def expect(marker, keys=b'', phase=None):
             start = len(output)
             if keys:
-                os.write(master, keys)
+                self.assertEqual(os.write(master, keys), len(keys))
+
+            def fail(reason):
+                # No raw frames, request bodies or tracebacks in test diagnostics.
+                stages = re.findall(rb'^foreground: (\w+)$', events, re.M)
+                errors = re.findall(rb'^(\w+Error):', events, re.M)
+                self.fail(f'{reason} waiting for {marker!r}, phase={phase!r}, '
+                          f'painted={output.find(marker, start) >= 0}, rx={len(output)-start}, '
+                          f'checkpoints={stages}, errors={errors}, exit={proc.poll()}')
+
             end = time.monotonic() + (5 if keys else 30)
-            while marker not in output[start:]:
-                self.assertLess(time.monotonic(), end, f'waiting for {marker}')
-                if select.select([master], [], [], .1)[0]:
-                    output.extend(os.read(master, 65536))
-                else:
-                    self.assertIsNone(proc.poll(), f'runner exited before {marker}')
+            streams = {proc.stderr.fileno(): events, master: output}
+            while output.find(marker, start) < 0 or (phase and b'foreground: ' + phase + b'\n' not in events):
+                left = end - time.monotonic()
+                ready = select.select(list(streams), [], [], left)[0] if left > 0 else []
+                if not ready:
+                    fail('timeout')
+                for fd in ready:
+                    chunk = os.read(fd, 13 if slow_reader else 65536)
+                    if not chunk:
+                        fail('PTY EOF' if fd == master else 'runner EOF')
+                    streams[fd].extend(chunk)
 
         # The harness, not the fixture, owns this controlling terminal.
-        with subprocess.Popen([sys.executable, '-B', 'scripts/check-interactive.py', '--manual', 'terminal'],
-                              stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+        with subprocess.Popen([sys.executable, '-B', 'scripts/check-interactive.py', '--manual', 'terminal',
+                               '--foreground-events'], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                              start_new_session=True,
                               preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as proc:
             try:
                 expect(b'Whisper a task')
@@ -76,9 +96,18 @@ class Foreground(unittest.TestCase):
                     replies = b'\x1b[?7u\x1b[48;40;120;800;1200t' + b''.join(
                         f'\x1b[?{mode};{state}$y'.encode() for mode, state in zip((1016, 2031, 2027), states))
                     expect(b'\x1b[>31u', replies)
-                expect(b'fixture', b'/model \r')
-                expect(b'/logout', b'\x1b')
-                expect(b'Awaiting review', b'read\r')
+                expect(b'fixture', b'/model \r', b'catalog')
+                expect(b'/logout', b'\x1b', b'prompt')
+                # Hold open the transient nonblocking window on this disposable
+                # tty. stdin and stdout share its flags in the runner.
+                if slow_reader:
+                    os.set_blocking(slave, False)
+                try:
+                    expect(b'Awaiting review', b'read\r', b'review')
+                finally:
+                    if slow_reader:
+                        os.set_blocking(slave, True)
+                self.assertTrue(b'foreground: submitted\n' in events)
                 self.assertFalse(termios.tcgetattr(slave)[3] & termios.ICANON)
                 # Only children of this exact runner, never a shipping app.
                 def child(parent, name):
@@ -135,7 +164,7 @@ class Foreground(unittest.TestCase):
                 if proc.poll() is None and time.monotonic() >= end:
                     proc.kill()
                     self.fail('guarded harness hung on termination')
-                self.assertNotEqual(proc.wait(1), 0)
+            self.assertNotEqual(proc.wait(1), 0)
         if active:
             # Don't let the eight-second command finish naturally and pass.
             self.assertLess(time.monotonic() - approved, 6)

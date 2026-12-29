@@ -42,6 +42,7 @@ class Feedback(unittest.TestCase):
         bad = [('native', 'https', ''), ('native', 'integrity', 'route', 'missing'),
                ('ui', ''), ('ui', 'liibrary'), ('ui', 'restart'), ('ui', 'quit', '--frontend', 'both'),
                ('ui', 'library', '--window'), ('ui', '--manual', 'both'),
+               ('ui', '--foreground-events', '--manual', 'desktop'),
                ('ui', 'grant', '--manual', 'desktop'), ('ui', '--manual', 'terminal', '--window'),
                ('ui', '--manual', 'terminal', '--frontend', 'terminal'), ('ui', '--idle', '5', '--isolated', 'refusal')]
         with patch.dict(dev.__globals__, run=run), redirect_stderr(io.StringIO()):
@@ -70,6 +71,21 @@ class Feedback(unittest.TestCase):
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
 
+    def test_terminal_relay_waits_for_writable_tty_without_replaying_prefix(self):
+        modes = ui['TerminalModes']()
+        push = b'\x1b[>31u'
+        with patch('os.write', side_effect=[2, BlockingIOError, len(push) - 2]) as write, \
+                patch('select.select', return_value=([], [1], [])) as ready:
+            modes.relay(push)
+            self.assertEqual([call.args for call in write.call_args_list],
+                             [(1, push), (1, push[2:]), (1, push[2:])])
+            ready.assert_called_once()
+            self.assertEqual(modes.undo, [b'\x1b[<u'])
+        with patch('os.write', side_effect=BlockingIOError), patch('select.select', return_value=([], [], [])):
+            with self.assertRaisesRegex(RuntimeError, 'terminal output'):
+                modes.restore()
+        self.assertEqual(modes.undo, [b'\x1b[<u'])
+
     def test_terminal_undo_tracks_split_writes_and_partial_cleanup(self):
         # Replies are not changes; a completed pop must not pop the user's stack.
         push, pop = b'\x1b[>31u', b'\x1b[<u'
@@ -95,6 +111,43 @@ class Feedback(unittest.TestCase):
             cleanup(80)
             kill.assert_called_once_with(42, ui['signal'].SIGKILL)
             self.assertEqual({c.args[0] for c in gone.call_args_list}, {80, 42})
+
+    def test_foreground_requires_ordered_picker_prompt_and_captured_read(self):
+        prompt = b'turn:1 review:0 pick:none bytes:0 open:false waiting:0 running:false cursor:0 \n'
+        model = b'turn:2 review:0 pick:model bytes:0 catalog:fixture\n'
+        review = b'turn:5 review:1 pick:none bytes:0 open:false waiting:0 running:true \n'
+        for text in ('read', 'wrong'):
+            server = Mock(seen=[(ui['TOKEN'], b''), (ui['MODELS'], b'')])
+            buf = bytearray(prompt + model[:-3])
+            events = io.StringIO()
+
+            def wait(name, ready, *, keep):
+                self.assertTrue(keep)
+                if name == 'catalog':
+                    self.assertFalse(ready())
+                    buf.extend(model[-3:])
+                elif name == 'prompt':
+                    # The old empty prompt predates discovery. A partial or
+                    # nonempty prompt after discovery isn't ready either.
+                    buf.extend(prompt.replace(b'bytes:0', b'bytes:1') + prompt[:25])
+                    self.assertFalse(ready())
+                    buf.extend(prompt[25:])
+                elif name == 'read submission':
+                    self.assertFalse(ready())
+                    item = dict(type='message', role='user', content=[dict(type='input_text', text=text)])
+                    server.seen.append((ui['REPLY'], json.dumps(dict(input=[item])).encode()))
+                    buf.extend(review)  # coalesced with the request
+                self.assertTrue(ready())
+
+            with redirect_stderr(events):
+                if text == 'read':
+                    ui['foreground_read'](wait, buf, server)
+                    self.assertEqual(events.getvalue().splitlines(), ['foreground: catalog', 'foreground: prompt',
+                                                                     'foreground: submitted', 'foreground: review'])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'unexpected first prompt'):
+                        ui['foreground_read'](wait, buf, server)
+                    self.assertNotIn('submitted', events.getvalue())
 
     def test_manual_terminal_refuses_redirected_input_before_spawn(self):
         with patch('os.isatty', return_value=False), patch('subprocess.Popen') as spawn:

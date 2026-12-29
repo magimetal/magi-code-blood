@@ -214,6 +214,9 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     }
     let row = "review:$id pick:$picked bytes:${s.input.text().len()} open:${s.scene.opened} waiting:${s.scene.waiting} running:${s.scene.state.running}"
     row.push(" counted:${s.scene.prompt_status().contains("~")} selected:${s.scene.picked}")
+    if s.scene.picking == .Model && s.scene.state.models.len() == 1 && s.scene.state.models[0].name == "fixture" {
+        row.push(" catalog:fixture")
+    }
     if s.input.text() == "first-unsent" { row.push(" restore:first") }
     if s.input.text() == "second-unsent" { row.push(" restore:second") }
     if s.scene.picking == .Session {

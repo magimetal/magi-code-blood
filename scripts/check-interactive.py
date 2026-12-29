@@ -18,6 +18,7 @@ import ssl
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -281,8 +282,16 @@ class TerminalModes:
         self.tail = data[-self.overlap:]
 
     def relay(self, chunk):
+        # Blood temporarily sets O_NONBLOCK while reading. The foreground
+        # tty can share that file description with our output (dup2).
+        deadline = time.monotonic() + 1
         while chunk:
-            size = os.write(1, chunk)
+            try:
+                size = os.write(1, chunk)
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                require(left > 0 and select.select([], [1], [], left)[1], 'terminal output stalled')
+                continue
             require(size > 0, 'terminal output')
             self.observe(chunk[:size])
             chunk = chunk[size:]
@@ -1277,6 +1286,26 @@ def daily(mode, wait, buf, proc, source, server, previous, replay):
                           fence_ms=delays, decision_ms=decisions, samples=samples)))
 
 
+def foreground_read(wait, buf, server):
+    # A welcome-screen fragment (/logout) isn't a picker dismissal. Report
+    # only fixed checkpoints to the PTY test, never the frame or request body.
+    def checkpoint(name, ready):
+        wait(name, ready, keep=True)
+        print('foreground:', name, file=sys.stderr, flush=True)
+
+    checkpoint('catalog', lambda: b' catalog:fixture' in buf and
+               [route for route, _ in server.seen] == [TOKEN, MODELS])
+    catalog = buf.index(b' catalog:fixture')
+    checkpoint('prompt', lambda: re.search(rb'review:0 pick:none bytes:0 [^\n]*waiting:0 running:false ',
+                                          buf[catalog:]))
+    wait('read submission', lambda: len(server.seen) >= 3, keep=True)
+    route, body = server.seen[2]
+    prompt = dict(type='message', role='user', content=[dict(type='input_text', text='read')])
+    require(route == REPLY and json.loads(body)['input'][-1] == prompt, 'unexpected first prompt')
+    print('foreground: submitted', file=sys.stderr, flush=True)
+    checkpoint('review', lambda: b'review:1 pick:none ' in buf)
+
+
 def verify_approval_frames(buf):
     # Coalesce repaints, not decisions. Check every replacement, including
     # both Inspect steps, and require revocation *before* the second read.
@@ -1529,7 +1558,9 @@ def journey(root, server, trap, mode, case, duration=0):
         if case == 'approvals':
             if mode == 'window':
                 print('Fixture PID', proc.pid, 'Verify window before typing. Follow docs/development.md.', flush=True)
-            wait('manual denial', lambda: len(server.seen) >= 8, timeout=360)
+            if server.foreground_events:
+                foreground_read(wait, buf, server)
+            wait('manual denial', lambda: len(server.seen) >= 8, timeout=360, keep=True)
             require(source.read_bytes() == b'old', 'denied edit changed src')
             ready = source.parent/'shell-pid'
             wait('manual shell startup', lambda: ready.exists() and ready.stat().st_size, timeout=240, keep=True)
@@ -2370,6 +2401,7 @@ def parse_args(argv=None):
     parser.add_argument('--slow', action='store_true', help='stream: hold pump until active edit')
     parser.add_argument('--turns', type=int, choices=(2, 200))
     parser.add_argument('--events', type=int, choices=(16, 1024, 4096))
+    parser.add_argument('--foreground-events', action='store_true', help='report first-read checkpoints to the PTY test')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--list', action='store_true', help='list groups in execution order')
     mode.add_argument('--idle', type=int, help='only run settled wake probe, in seconds')
@@ -2377,6 +2409,8 @@ def parse_args(argv=None):
     mode.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
     mode.add_argument('--isolated', choices=('positive', 'refusal'), help='require one specific outcome on both adapters')
     args = parser.parse_args(argv)
+    if args.foreground_events and args.manual != 'terminal':
+        parser.error('--foreground-events requires --manual terminal')
     if (args.repeat or args.slow or args.events or args.turns) and args.group != 'stream':
         parser.error('--repeat, --slow, --events and --turns require stream')
     if args.slow and args.events == 16:
@@ -2405,6 +2439,7 @@ def dispatch(root, server, trap, options):
     for fault in ('factory', 'missing', 'port', 'browser'):
         refusal(root, server, trap, fault)
     if options.manual:
+        server.foreground_events = options.foreground_events
         print('Follow docs/development.md: read, again, deny, edit, hold, plan. Do not sign in.', flush=True)
         mode = 'window' if options.manual == 'desktop' else 'terminal'
         journey(root, server, trap, mode, 'approvals')
