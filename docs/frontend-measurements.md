@@ -1,5 +1,53 @@
 # Frontend measurements and limits
 
+## M15.5 shared frontend cleanup
+
+**The pump no longer copies large payloads twice.** Small inline deltas and Restart didn't allocate payload buffers on either build. The guarded stream didn't show a general CPU, latency or memory improvement.
+
+A = e25c15f (main after #112), B = 770627f. Apple M5 Pro, macOS 27.0.1 arm64, Blood 0.0.26, magi_tokenizer 0.2.0. Separate clean checkouts, warm caches, frozen releases. No live provider or account.
+
+### Ownership probe
+
+In a disposable build, call the real pump with the shipping quiet observer, a test clock and no native wake. On A, use the adapters' original forwarding callback. Preload 15 identical signals in a 16-slot channel, close it, then pump synchronously into an empty 16-slot inbox. The initial tick and the signals fill all 16 slots. Drain and compare each payload with the seed. For the closed case, close the inbox before pumping and require it to stay empty.
+
+Per-thread `std.perf` counters cover pump entry through return, including channel work but excluding fixture construction and drain. Six alternating release pairs after a short Restart warmup in each process. Counts were identical across runs of each build. Times are median totals in ms, not per message. The last column includes drain, comparison and drops of received beats.
+
+| Signal | Count | Allocations A → B | Cumulative bytes A → B | Pump A → B | Pump + drain A → B |
+|---|---:|---:|---:|---:|---:|
+| 16-byte text | 15,000 | 3,000 → 3,000 | 9,752,000 → 9,752,000 | 2.397 → 2.299 | 2.882 → 2.780 |
+| Restart | 15,000 | 3,000 → 3,000 | 9,752,000 → 9,752,000 | 2.413 → 2.329 | 2.882 → 2.793 |
+| 64 KiB text | 960 | 2,112 → 192 | 126,468,608 → 624,128 | 2.735 → .151 | 3.992 → 1.424 |
+| 64 KiB thought | 960 | 2,112 → 192 | 126,468,608 → 624,128 | 2.760 → .151 | 4.038 → 1.416 |
+| Review, 64 KiB summary | 960 | 2,112 → 192 | 126,468,608 → 624,128 | 2.688 → .153 | 3.937 → 1.437 |
+| Context, 64 × 1 KiB rows | 960 | 124,992 → 192 | 130,400,768 → 624,128 | 5.066 → .153 | 7.384 → 2.299 |
+| Destination, 64 × 1 KiB messages | 960 | 124,992 → 192 | 141,214,208 → 624,128 | 5.386 → .152 | 7.824 → 2.466 |
+| 64 KiB text, closed inbox | 960 | 2,112 → 192 | 126,468,608 → 624,128 | 2.398 → .230 | 2.402 → .234 |
+
+Blood's buffer-copy counter fell from 1,920 to zero for each vector case. It reported zero even for the old string clones. In a separate `blood profile` run with `--release --alloc --heap-live`, the pump and callback each accounted for 2,880 direct string clones (180 MiB each). Neither site remained on B. Across the entire harness, including setup, cumulative allocations fell from 1,182.3 to 444.4 MiB, peak live heap from 1.3 to 1.2 MiB. Both ended with zero live bytes. The remaining channel allocations include moving queued items out of the closed input. These numbers don't measure Stage, native rendering or contention.
+
+### Guarded streaming and pressure
+
+Use the [M14 replay](development.md#m14-closeout-replay) with the revisions and pins above. Build interactive in both checkouts first. From B run `python3 -B scripts/probe-frontend.py --stream 4096 --processes 6 "$BASE" .`. T = terminal PTY, D = headless desktop draw. Each fresh process opens 200 turns and receives 61,200 answer bytes. Each edge drained all 4,097 updates including the thought. Observer byte counts measure traffic, not heap use.
+
+Six alternating pairs per adapter. Medians in ms unless noted. Δ pairs B minus A by trial, not by output order. To check the higher desktop CPU and terminal RSS, run three same-build pairs (B/B), then six more with the checkout arguments reversed. The last column still reports B minus A. All 60 processes completed.
+
+| Measure | T A → B | D A → B | Paired Δ T / D | Reversed Δ T / D |
+|---|---:|---:|---:|---:|
+| Submit interval CPU | 95 → 100 | 210 → 240 | +5 / +25 | −15 / +5 |
+| Whole-process CPU | 189.67 → 191.47 | 345.27 → 389.42 | −4.43 / +25.10 | −25.37 / +11.29 |
+| First answer | .241 → .226 | .230 → .258 | −.009 / +.014 | +.036 / +.034 |
+| Active edit | .348 → .371 | 2.694 → 2.728 | +.035 / +.190 | +.016 / +.071 |
+| Enter to final fragment | 1118.85 → 1116.54 | 1107.62 → 1102.87 | +6.31 / −3.55 | −8.77 / −5.23 |
+| Longest inbox send | .497 → .493 | 4.825 → 6.262 | +.021 / +.811 | −.098 / +1.001 |
+| End RSS, KiB | 46,360 → 46,568 | 78,112 → 78,656 | +136 / +392 | +64 / +32 |
+| Peak RSS, KiB | 46,400 → 46,616 | 78,224 → 78,688 | +184 / +304 | +80 / +56 |
+
+First text, median ms: Decode to Forward was .007 → .007 T and .0115 → .0095 D. Forward to Receive was .0125 → .010 T and .026 → .0275 D. In the separate slow run on B, holding Forward until the Unicode edit pushed the longest worker send to 78.715 ms T and 55.001 ms D. Both edits appeared before the stream ended.
+
+Desktop's longest inbox send increased in 10 of 12 pairs. Active edits were slower in 9 of 12 desktop pairs. First-series edit maxima rose .403 → .452 T and 2.825 → 3.038 D. The three B/B desktop differences ranged from −1.743 to +1.649 ms for longest send, −.037 to +.218 ms for active edit and −50 to +70 ms for submit CPU. Terminal end RSS rose in all six initial pairs, but B/B ranged from −384 to +512 KiB. The cause is unresolved. Neither adapter measures physical presentation.
+
+One pressure run per build: Stop through pump release, loopback disconnect and editable draft took .45 → 1.22 ms T and 33.41 → 35.24 ms D. Both journals showed Cancelled then Done. With the pump held at exit, terminal loss (status 1) took 26.947 → 1.706 ms and desktop Quit (0) took 32.152 → 35.496 ms. Both reopened and continued. Single samples don't establish a speed change. The full-inbox test separately checks direct cancellation and draining after close. On both builds, settled empty, watched draft and panel intervals had zero ticks, wakes and draws. On B the review pause also had zero of each while authority checks continued.
+
 ## M14 closeout after PR 93
 
 **Keep the layout change. Leave scheduling, cancellation and buffering alone.** Local planning took tenths of a millisecond in the small daily task. The script child took about 10 ms to make its first host call. Review dominated the elapsed time. The largest delay, about two seconds per desktop decision, came from waiting for a headless turn to return after drawing. It did not measure the time to draw the proposal.
@@ -279,7 +327,7 @@ Apple M5 Pro, macOS 27.0.1 (26A434), SDK 27.0, Blood 0.0.22. Frozen release bina
 | First PTY count (ms) | 10 | 68.800 / 90.28 | 67.705 / 76.72 |
 | Peak PTY child RSS (bytes) | 10 | 44556288 / 44728320 | 44630016 / 44711936 |
 
-The old outer policy allowed both 127.0.0.1 and ::1 on the fixture port. A local two-listener probe returned success on both. The new tcp4 rule returned success and EPERM respectively. Baseline stopped before interactive setup and resumed with the hardened driver. Do not infer historical IPv4-only enforcement from earlier successes. The application route remains numeric IPv4. See [verification](development.md#sandbox-checks).
+The old outer policy allowed both 127.0.0.1 and ::1 on the fixture port. A local two-listener probe returned success on both. The new tcp4 rule returned success and EPERM respectively. Baseline stopped before interactive setup and resumed with the hardened driver. Do not infer historical IPv4-only enforcement from earlier successes. The application route remains numeric IPv4. See [verification](development.md#guard-checks).
 
 ### Local decision and verification map
 
