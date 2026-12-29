@@ -102,3 +102,38 @@ test "M15 emphasis and literal code agree across partial text, completion and re
     assert replay.rows[4].text == "    **界**" && replay.rows[5].text == "src/**/test.js"
     assert replay.rows[7].text.contains("+ **literal**")
 }
+
+test "M15 narrow activity keeps pending model identity and quiet replay" {
+    let s = Scene.new(1, 4)
+    s.hear(.Signal { signal: .Using { model: "gpt-6.3-astra", effort: "high" } })
+    s.hear(.Signal { signal: .Speed { label: "Ultrafast? ", detail: "pending" } })
+    assert s.footer(40) == "gpt-6.3-astra"
+    assert s.footer(55) == "gpt-6.3-astra high Ultrafast?"
+    let events = mixed(true)
+    s.hear(.Signal { signal: .Switched { events: events.clone() } })
+    assert !s.pulse && s.finish.is_empty()
+    for event in move events { s.hear(.Signal { signal: .Fact { event } }) }
+    assert s.pulse && s.whisper() == "Turn complete"
+    s.hear(.Tick)
+    assert !s.pulse
+    s.hear(.Signal { signal: .Fact { event: .TurnStarted } })
+    s.hear(.Signal { signal: .Fact { event: .TurnEnded { end: .Cancelled } } })
+    assert s.whisper() == "Stopped"
+}
+
+test "M15 narrow omitted rows wrap without changing the inclusion ticket" {
+    let s = Stage.new(1, 0)
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, 'i', 0)
+    let line = "Recorded: 界界界界界界界界界界界界界界界界界界"
+    s.hear(.Signal { signal: .Context { revision: s.scene.revision, session: s.scene.state.id.clone(), selection: .None, rows: [line], status: "", ticket: "valid" } })
+    s.scene.lay_context(32)
+    let list = s.scene.panel(5)
+    assert list.rows.len() > 1 && std.text.str_width(list.hint) <= 32
+    for row in list.rows { assert std.text.str_width(row) <= 32 }
+    s.scene.scroll(false, 3)
+    s.choose(e)
+    assert s.scene.ticket == "valid" && e.commands.try_recv().is_err()
+}

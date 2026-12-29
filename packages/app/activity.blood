@@ -34,10 +34,9 @@ fn activity(call: magi.core.Call, running: bool) -> (str, Ink, bool) {
         let noun = operation(step.tool)
         let status = if step.status == .Requested && !running { magi.core.Status.Unknown } else { step.status }
         if status == .Unknown && (noun == "edit" || noun == "write") { recovery = true }
-        let found = false
-        for group in mut groups {
-            if group.noun == noun && group.status == status { group.count += 1; found = true; break }
-        }
+        let found = for group in mut groups {
+            if group.noun == noun && group.status == status { group.count += 1; break true }
+        } else { false }
         if !found { groups.push(Group { noun, status }) }
     }
     let parts: Vec<str> = []

@@ -869,3 +869,31 @@ test "PR97 desktop keeps Skills actions visible after rejecting a relative path"
         assert clipped == ""
     }
 }
+
+test "M15 desktop details click returns focus to the draft" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        d.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
+        d.stage.scene.state.apply(.Returned { id: "x", ok: true, output: "yes" })
+        d.stage.write("draft")
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        flush_review(mut r, mut d, engine)
+        let key = ui.key("root").child("page").child("book").index(1)
+        let rect = check_rect(mut r, key, false)
+        let x = (rect.x + 12.0).to_i64()
+        let y = (rect.y + 9.0).to_i64()
+        click(host, x, y)
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.opened && d.stage.input.text() == "draft"
+        let _ = check_rect(mut r, ui.key("root"), true)
+        click(host, x, y)
+        type_letter(host, '界')
+        flush_review(mut r, mut d, engine)
+        assert !d.stage.scene.opened && d.stage.input.text() == "draft界"
+    }
+}

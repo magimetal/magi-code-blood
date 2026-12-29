@@ -46,6 +46,8 @@ fn Stage.invalidate_context(mut s: Stage) {
     s.scene.preview_model = .None
     s.scene.at_end = false
     s.scene.rewind = 0
+    s.scene.context_width = 0
+    s.scene.context_lines.clear()
     s.scene.context.clear()
     s.scene.ticket = ""
 }

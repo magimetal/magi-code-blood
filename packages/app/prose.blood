@@ -1,5 +1,6 @@
 namespace magi.app
 
+@derive(Copy)
 struct Mark { start: u64, end: u64, code: bool }
 
 // Resolve inline styles against the same breaks that both renderers use.

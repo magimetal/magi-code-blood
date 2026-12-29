@@ -93,10 +93,10 @@ priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width
     let heart = tui.Color.tint(ink(magi.app.BLOOD), ink(magi.app.ARTERY), (scene.pool.breath() * 255.0).to_u8())
     v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, padding: .x(1), gap: 1 }) { mut v =>
         v.text("\u{2665}", .{ foreground: heart, bold: true })
-        v.text_untrusted("[${scene.mode}] ${scene.whisper()}", .{ foreground: ink(magi.app.BONE), width: .Fill })
+        v.text_untrusted(scene.activity_line(width), .{ foreground: ink(magi.app.BONE), width: .Fill })
         if scene.waiting > 0 && t.running { v.text("${scene.waiting} waiting", .{ foreground: ink(magi.app.GOLD) }) }
         // A narrow terminal keeps the words and drops the numbers.
-        let status = scene.status_for(width)
+        let status = scene.footer(width)
         if !status.is_empty() {
             v.text_untrusted(status, .{ foreground: ink(magi.app.ASH) })
         }
@@ -105,14 +105,14 @@ priv fn draw_status(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, width
 
 priv fn draw_list(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height: u64) {
     let fit = std.num.max<u64>(height.saturating_sub(6), 1)
-    let list = scene.listing(fit)
+    let list = scene.panel(fit)
     v.overlay("list", tui.Overlay {
         background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
-        padding: .x(1), width: .Percent { percent: 80 }, backdrop_alpha: 120,
+        padding: .x(1), width: .Percent { percent: if scene.picking == .Session { 80 } else { 96 } }, backdrop_alpha: 160,
     }) { mut v =>
-        if scene.picking == .Skills {
-            v.text(list.title, .{ foreground: ink(magi.app.ARTERY), bold: true })
-            v.text(list.hint, .{ foreground: ink(magi.app.ASH) })
+        if scene.picking != .Session {
+            v.text(list.title, .{ foreground: ink(magi.app.BONE), bold: true })
+            v.text(list.hint, .{ foreground: ink(magi.app.ASH), wrap: true, width: .Fill })
         } else {
             v.text("${list.title}  ${list.hint}", .{ foreground: ink(magi.app.ARTERY), bold: true })
         }
@@ -237,6 +237,7 @@ priv fn draw_slash(mut v: tui.View<magi.app.Beat>, picker: magi.app.SlashPicker,
 priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) needs { magi.app.Observer } {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
+    s.scene.lay_context(std.num.max(1u64, (width * 96 / 100).saturating_sub(6)))
     s.scene.lay_library((width * 80 / 100).saturating_sub(7))
     let blood_rows: u64 = if height >= 24 { 4 } else if height >= 14 { 2 } else { 0 }
     let input_rows = std.num.clamp<u64>(s.input.line_count(), 1, MAX_INPUT_ROWS)
@@ -290,11 +291,14 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                 background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
                 padding: .x(1), width: .Percent { percent: 96 }, backdrop_alpha: 160,
             }) { mut v =>
-                for text in s.lines(std.num.max(1u64, (width * 96 / 100).saturating_sub(6))) {
-                    v.text_untrusted(text, .{ foreground: ink(if text.starts_with(">") { magi.app.ARTERY } else { magi.app.BONE }), width: .Fill, wrap: true })
+                let lines = s.lines(std.num.max(1u64, (width * 96 / 100).saturating_sub(4)), height < 15)
+                for i in 0..lines.len() {
+                    let text = lines[i]
+                    let color = if text.starts_with(">") || text.starts_with("Armed:") { magi.app.GOLD } else if text.starts_with("Page ") { magi.app.ASH } else { magi.app.BONE }
+                    v.text_untrusted(text, .{ foreground: ink(color), bold: i == 0, width: .Fill, wrap: true })
                 }
                 let buttons = s.buttons()
-                let per = std.num.clamp(width / 22, 1u64, 5u64)
+                let per = std.num.clamp(width / 17, 1u64, 5u64)
                 for row in 0..((buttons.len() + per - 1) / per) {
                     v.row(tui.Box { gap: 1, width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
                         for i in row * per..std.num.min(row * per + per, buttons.len()) {
@@ -580,5 +584,25 @@ test "PR97 project stays visible with terminal unsaved warning at 40 by 12" {
         assert app.contains("Esc Cancel") && app.contains("Ctrl-K Discard")
         assert app.contains("/tmp/ember")
         let _ = s.press(e, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
+}
+
+test "M15 terminal details require the displayed line on release" {
+    provide { magi.app.Quiet } {
+        for width in [40u64, 55, 120] {
+            let s = Screen { stage: magi.app.Stage.new(1, 0), columns: width, rows: 12, blood: gore.Canvas.new() }
+            s.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
+            s.stage.scene.state.apply(.Returned { id: "x", ok: true, output: "yes" })
+            let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+            let rt = tui.Runtime.new<magi.app.Beat>(s.columns.to_u16(), s.rows.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+            let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+            let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 1, mods: 0 }
+            let .Some(idx) = rt.route_event(event) else { assert false; return }
+            let .Some(.Click { action, id }) = rt.msg_at(idx) else { assert false; return }
+            assert action is .Details { .. } && release_inside(s, action, 5, 1) && !release_inside(s, action, 5, 2)
+            s.pressed = .Some((action, id))
+            resize_screen(mut s, width+1, 12)
+            assert s.pressed.is_none()
+        }
     }
 }

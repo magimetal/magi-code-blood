@@ -294,6 +294,7 @@ priv fn Stage.refresh_slash(mut s: Stage) {
 
 /// Picker commands can end the engine watch even on a failed save or selection.
 pub fn Stage.choose(mut s: Stage, engine: Engine) {
+    if s.scene.picking == .Context { return }
     s.invalidate_context()
     s.scene.choose(engine)
 }

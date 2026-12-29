@@ -256,7 +256,7 @@ test "the model list opens on the model in use and keeps the mark" {
     assert scene.listing().rows.is_empty()
     scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "a", efforts: ["low"] }, magi.core.Offer { name: "b", efforts: ["high"] }] } })
     assert scene.picked == 1
-    assert scene.listing().rows == ["a  [low]", "b  [high]  (in use)"]
+    assert scene.listing().rows == ["a  [low]", "b  (in use)  [high]"]
     scene.move_pick(false)
     scene.hear(.Signal { signal: .Models { list: [magi.core.Offer { name: "new" }, magi.core.Offer { name: "a", efforts: ["low"] }] } })
     assert scene.picked == 1

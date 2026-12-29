@@ -58,6 +58,8 @@ priv struct Desk {
     priv blood_image: ui.ImageId = ui.ImageId.none()
 }
 
+fn list_width(d: Desk) -> f32 { if d.stage.scene.picking == .Session { d.width * 0.8 } else { std.num.min(d.width * 0.96, 900.0f32) } }
+
 priv fn book_width(d: Desk) -> f32 { d.width - 2.0 * EDGE }
 priv fn prompt_width(d: Desk) -> f32 { book_width(d) - 2.0 * PROMPT_PAD - 3.0 }
 priv fn cells_in(width: f32, cell: f32) -> u64 { std.num.max<f32>(width / cell, 1.0).to_u64() }
@@ -140,6 +142,7 @@ priv fn arrange(mut d: Desk) {
     d.link = if url.is_empty() { [] } else { lay_prompt(url, 0, wide).rows }
     let available = space_above_status(d)
     let room = available - slash_rows(d, available).to_f32() * LINE
+    d.stage.scene.lay_context(cells_in(list_width(d) - 64.0, d.cell))
     d.stage.scene.lay_library(cells_in(d.width * 0.8 - 48.0, d.cell))
     d.stage.scene.lay_book(wide, cells_in(book_width(d), d.header_cell))
     let (from, to) = transcript_window(d.stage.scene.book.rows, d.stage.scene.back, room)

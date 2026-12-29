@@ -73,13 +73,13 @@ priv fn draw_status(mut v: ui.View<Msg>, d: Desk) {
         let said = v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font: mono(d.faces, false) })
         let quiet = v.style(ui.Style { color: .Some(ink(magi.app.ASH)), font: mono(d.faces, false) })
         v.text("heart", "\u{2665}", heart)
-        v.text_box("whisper", "[${scene.mode}] ${scene.whisper()}", .Fill, .Fixed(LINE), said)
+        v.text_box("whisper", scene.activity_line(cells_in(book_width(d), d.cell)), .Fill, .Fixed(LINE), said)
         if scene.waiting > 0 && t.running {
             let gold = v.style(ui.Style { color: .Some(ink(magi.app.GOLD)), font: mono(d.faces, false) })
             v.text("waiting", "${scene.waiting} waiting", gold)
         }
         // A narrow window keeps the words and drops the numbers.
-        let status = scene.status_for(cells_in(book_width(d), d.cell))
+        let status = scene.footer(cells_in(book_width(d), d.cell))
         if !status.is_empty() {
             v.text("prompt-status", status, quiet)
         }
@@ -135,15 +135,15 @@ priv fn draw_prompt(mut v: ui.View<Msg>, d: Desk) {
 
 priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
     let scene = d.stage.scene
-    let fit = std.num.max<f32>((d.height * 0.7) / (LINE + 8.0), 1.0).to_u64()
-    let list = scene.listing(fit)
+    let fit = std.num.max<f32>(std.num.min(d.height * 0.7, d.height - 122.0) / (LINE + 8.0), 1.0).to_u64()
+    let list = scene.panel(fit)
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.72)) })
     v.col("shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
-        let wide = d.width * 0.8
+        let wide = list_width(d)
         v.col("list", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(16.0), gap: 2.0 }) { mut v =>
             let inner = wide - 32.0
-            let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
+            let head = text_style(mut v, d.faces, magi.app.BONE, true)
             line(mut v, "head", list.title, inner, head)
             let hint = text_style(mut v, d.faces, magi.app.ASH, false)
             line(mut v, "hint", list.hint, inner, hint)
@@ -159,7 +159,7 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
                 let back = v.style(ui.Style { bg: if marked { .Some(ink(magi.app.SCAB)) } else { .None }, hover_bg: .Some(ink(magi.app.SCAB)), radius: 5.0 })
                 v.row_ix(i, ui.Box { h: .Fixed(LINE + 6.0), align: .Center, style: back, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
                     v.on_click(.Raise { index: i + list.first })
-                    let whole = list.rows[i]
+                    let whole = if marked && scene.picking != .Session { "> ${list.rows[i]}" } else { list.rows[i].clone() }
                     let style = text_style(mut v, d.faces, if marked { magi.app.BONE } else { magi.app.ASH }, marked)
                     line(mut v, "t", whole[..ui.tokens.wrap_break(whole, 0, whole.len(), cells).end], inner - 12.0, style)
                 }
@@ -170,18 +170,21 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
 
 priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.78)) })
-    let wide = d.width * 0.86
+    let wide = if d.width < 550.0 { d.width - 12.0 } else { d.width * 0.86 }
     let inner = wide - 16.0
     v.col("settings-shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
         v.col("settings", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(8.0), gap: 2.0 }) { mut v =>
-            let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
+            let head = text_style(mut v, d.faces, magi.app.BONE, true)
             let label = text_style(mut v, d.faces, magi.app.BONE, true)
             let cells = cells_in(inner, d.cell)
-            let lines = d.stage.lines(cells)
+            let lines = d.stage.lines(cells, d.height < 300.0)
+            let body = text_style(mut v, d.faces, magi.app.BONE, false)
+            let accent = text_style(mut v, d.faces, magi.app.GOLD, true)
+            let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
             for i in 0..lines.len() {
                 v.row_ix(i, ui.Box {}) { mut v =>
-                    line(mut v, "label", lines[i], inner, if i == 0 || lines[i].starts_with(">") { head } else { label })
+                    line(mut v, "label", lines[i], inner, if i == 0 { head } else if lines[i].starts_with("Armed:") || lines[i].starts_with(">") { accent } else if lines[i].starts_with("Page ") { quiet } else { body })
                 }
             }
             let buttons = d.stage.buttons()
