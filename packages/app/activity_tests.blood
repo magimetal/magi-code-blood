@@ -183,12 +183,8 @@ test "PR99 wrapped inline code preserves all spaces and Unicode across stream bo
         let answer = magi.core.Event.Said { role: .Assistant, text }
         for width in [40u64, 9, 16] {
             s.lay_book(width, width)
-            let joined = ""
-            for row in s.book.rows {
-                assert std.text.str_width(row.text) <= width
-                for run in row.runs { if run.code { joined.push(run.text) } }
-            }
-            assert joined == command
+            for row in s.book.rows { assert std.text.str_width(row.text) <= width }
+            assert command_text(s.book.rows) == command
             let replay = Book {}
             replay.lay(magi.core.State.replay([answer.clone()]), width, false)
             assert replay.rows == s.book.rows
@@ -225,4 +221,32 @@ test "PR99 legacy calls retain their tool name even without recorded steps" {
     ]), 80, true)
     assert b.rows.contains(Row { text: "│ Arguments · old_runner", ink: .CallLabel })
     assert b.rows.contains(Row { text: "│ Arguments · old_reader", ink: .CallLabel })
+}
+
+test "PR99 unmatched opener leaves later code and emphasis intact on stream, completion and replay" {
+    let s = Scene.new(7, 0)
+    let text = ""
+    for part in ["Run _init.py with `echo \"your full name ", " here\"`", " and **che", "ck**."] {
+        text.push(part)
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        compare_rows(mut s, 40, 40)
+        if text.ends_with("`") { assert command_text(s.book.rows) == "echo \"your full name  here\"" }
+    }
+    let live = s.book.rows.clone()
+    assert live[0].text.starts_with("Run _init.py with echo")
+    assert command_text(live) == "echo \"your full name  here\""
+    assert live[live.len()-1].runs.contains(Run { text: "check", strong: true })
+    let answer = magi.core.Event.Said { role: .Assistant, text }
+    s.hear(.Signal { signal: .Fact { event: answer.clone() } })
+    s.lay_book(40, 40)
+    assert s.book.rows == live
+    s.hear(.Signal { signal: .Switched { events: [answer] } })
+    s.lay_book(40, 40)
+    assert s.book.rows == live
+}
+
+priv fn command_text(rows: [Row]) -> str {
+    let joined = ""
+    for row in rows { for run in row.runs { if run.code { joined.push(run.text) } } }
+    joined
 }

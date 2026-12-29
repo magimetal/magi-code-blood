@@ -39,7 +39,10 @@ priv fn inline_marks(line: str, mut marks: Vec<Mark>) -> str {
         let start = i+n
         if start == line.len() || line.byte(start) == ' ' { i += n; continue }
         if !code && (line.byte(start) == '.' || line.byte(start) == '/') { i = start; continue }
-        let .Ok(distance) = try line[start..].find(line[i..start]) else { break }
+        // Keep an unmatched opener literal, but let other delimiters on
+        // this line match. A failed search rules out that delimiter in
+        // the entire suffix, so it can fail only once per delimiter kind.
+        let .Ok(distance) = try line[start..].find(line[i..start]) else { i = start; continue }
         let end = start + distance
         let after = end+n
         if distance == 0 || line.byte(end-1) == ' ' || (after < line.len() && !boundary(line.byte(after))) {
