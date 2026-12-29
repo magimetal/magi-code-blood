@@ -1350,6 +1350,12 @@ def journey(root, server, trap, mode, case, duration=0):
             step(right + b'\r' + left, b'result:rejected')
             step(right * 5, b'result:end')
             step(left, b'result:rejected')
+            step(b'i', b'result:historic')
+            # Both boundary hits matter: extra Left at the first occurrence
+            # must not absorb the final Right when previews are coalesced.
+            wait('mixed directions return to event 15',
+                 lambda: b'result:second' in buf and b'result:rejected' in buf,
+                 right * 3 + left * 3 + right)
             step(b'\ri', b'result:historic')
             include()
             step(b'\x0bi', b'result:selected')

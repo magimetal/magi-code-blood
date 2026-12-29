@@ -31,7 +31,10 @@ pub struct Scene {
     priv view_review: ViewReview = .Idle
     priv omission: Option<u64> = .None
     priv at_end: bool = false
+    // While a Right is in flight, its ordinal is only an upper bound.
+    // Keep reversals in order until the worker confirms or clamps it.
     priv rewind: u64 = 0
+    priv moves: Vec<bool> = []
     priv ticket: str = ""
     priv status: str = ""
     priv speed: str = ""

@@ -237,6 +237,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
             if line.contains("I inspect") { row.push(" result:inspect") }
             if line.starts_with("Recorded:") && line.contains("historic-74193") { row.push(" result:historic") }
             if line.starts_with("With result: ~") { row.push(" result:cost") }
+            if line.starts_with("Result 2 • event 15 •") { row.push(" result:second") }
             if line == "End of omissions." { row.push(" result:end") }
             if line.starts_with("Too large.") { row.push(" result:rejected") }
             if line.contains("• selected") { row.push(" result:selected") }

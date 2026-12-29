@@ -247,3 +247,51 @@ test "rapid omission browsing bounds empty and overshot scans without dispatch" 
         assert e.commands.try_recv().is_err() && s.input.text() == "draft界" && s.input.caret() == caret
     }
 }
+
+priv fn reply_at(s: Stage, history: [magi.core.Event], view: View) -> magi.core.Signal {
+    let n = s.scene.omission ?? 99
+    let (hit, end) = locate_omission(history, view, n)
+    .Context { revision: s.scene.revision, session: "test", selection: .None, status: "",
+        rows: ["result $n"], ticket: if hit.is_some() { "ticket $n" } else { "" },
+        omission_end: if hit.is_none() { .Some(end) } else { .None } }
+}
+
+test "PR99 mixed direction omissions preserve order across preview schedules" {
+    let history = long_turns(5)
+    let view = View { cut: eligible(history) }
+    for path in ["RRRLLLR", "RRRLLLRRLLR", "RLLRRRLLLR", "RRRRLLLLRRRLRLLLR"] {
+        // Every subset of reply boundaries for the reported trace, plus
+        // eager, delayed and coalesced deliveries for longer paths.
+        let trials = if path.len() == 7 { 128u64 } else { 4u64 }
+        for trial in 0..trials {
+            let e = Engine.new()
+            defer Engine.release(move e)
+            let s = Stage.new(1, 0)
+            s.scene.state.id = "test"
+            s.write("draft")
+            let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+            let _ = s.press(e, 'i', 0)
+            let first = reply_at(s, history, view)
+            s.hear(.Signal { signal: first.clone() })
+            let expected = 0u64
+            for i in 0..path.len() {
+                let right = path.byte(i) == 'R'
+                expected = if right { std.num.min(2u64, expected+1) } else { expected.saturating_sub(1) }
+                let _ = s.press(e, if right { ui.tokens.KEY_RIGHT } else { ui.tokens.KEY_LEFT }, 0)
+                if (trial & (1u64 << (i % 7))) != 0 || trial == trials-1 {
+                    let reply = reply_at(s, history, view)
+                    s.hear(.Signal { signal: reply })
+                }
+                s.hear(.Signal { signal: first.clone() })
+            }
+            for _ in 0..2 {
+                let reply = reply_at(s, history, view)
+                s.hear(.Signal { signal: reply })
+            }
+            assert expected == 1 && s.scene.omission == .Some(expected)
+            assert s.scene.ticket == "ticket 1" && e.commands.try_recv().is_err()
+            let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+            assert e.commands.try_recv() is .Ok(.Compact { action: .Include { ordinal: 1 }, ticket: "ticket 1", .. })
+        }
+    }
+}

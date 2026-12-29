@@ -175,11 +175,17 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
         .Signal { signal: .Context { .. } } => {
             s.scene.hear(beat)
-            // A Left before the scan finishes is relative to the bounded
-            // result, not to an optimistic ordinal past the end.
-            if s.scene.rewind > 0 && !s.scene.context.is_empty() && s.scene.omission is .Some(n) {
-                s.scene.omission = .Some(n.saturating_sub(s.scene.rewind))
-                s.invalidate_context()
+            if !s.scene.moves.is_empty() && !s.scene.context.is_empty() && s.scene.omission is .Some(limit) {
+                let n = limit
+                for right in s.scene.moves {
+                    n = if right { std.num.min(limit, n+1) } else { n.saturating_sub(1) }
+                }
+                s.scene.moves.clear()
+                s.scene.rewind = 0
+                if n != limit {
+                    s.scene.omission = .Some(n)
+                    s.invalidate_context()
+                }
             }
         }
         _ => s.scene.hear(beat)
@@ -351,11 +357,18 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
             if code == ui.tokens.KEY_RIGHT && s.scene.at_end { return .Stay }
             if code == ui.tokens.KEY_LEFT && n == 0 { return .Stay }
             if code == ui.tokens.KEY_LEFT && s.scene.context.is_empty() {
-                s.scene.rewind = std.num.min(n, s.scene.rewind + 1)
+                if s.scene.rewind < n {
+                    s.scene.moves.push(false)
+                    s.scene.rewind += 1
+                }
                 return .Stay
             }
             if code == ui.tokens.KEY_RIGHT && s.scene.rewind > 0 {
+                s.scene.moves.push(true)
                 s.scene.rewind -= 1
+                // Back at the high point even for the largest possible list:
+                // every shorter list is also back at its end.
+                if s.scene.rewind == 0 { s.scene.moves.clear() }
                 return .Stay
             }
             s.scene.omission = .Some(if code == ui.tokens.KEY_RIGHT { n.saturating_add(1) } else if code == ui.tokens.KEY_LEFT { n.saturating_sub(1) } else { 0 })
