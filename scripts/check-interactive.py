@@ -1332,7 +1332,15 @@ def journey(root, server, trap, mode, case, duration=0):
             step(b'\x0b', b'result:inspect')
             step(b'i', b'result:historic')
             require(b'result:cost' in buf, 'missing cost')
-            step(b'\x1b[C' if mode == 'terminal' else bytes([31]), b'result:rejected')
+            right = b'\x1b[C' if mode == 'terminal' else bytes([31])
+            left = b'\x1b[D' if mode == 'terminal' else bytes([127])
+            step(right, b'result:rejected')
+            step(right, b'result:end')
+            # End has no ticket. Extra Right and Enter must leave one Left
+            # sufficient to return to the second (over-budget) occurrence.
+            step(right + b'\r' + left, b'result:rejected')
+            step(right * 5, b'result:end')
+            step(left, b'result:rejected')
             step(b'\ri', b'result:historic')
             include()
             step(b'\x0bi', b'result:selected')
