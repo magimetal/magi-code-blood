@@ -6,6 +6,17 @@ On 4e341bd the script returned normally but its command failed. A twelve-row car
 
 [Settings](settings-review.md) puts the value first. Here the value is the recorded outcome. The second line gives the call number and action. The script’s return is evidence about the script alone. The same distinction matters for the selected model versus the highlighted row. Bone carries the text, lighter Ash keeps secondary information readable, and crimson marks focus and trouble. The terminal keeps its half-block drips. Desktop keeps the wall, larger headings and hover states. At short heights it gives some bottom padding and heading size back to the transcript.
 
+## Approval gestures on Blood 0.0.26
+
+Two automated checks reproduced unintended approvals on bf1553c. Neither changed the look of a button. Check the **decision and grant**, not just the highlighted row.
+
+| Sequence | Before | Expected after cancellation |
+| --- | --- | --- |
+| Terminal, 120×40. In the guarded read review, press Remember at column 27, row 23. Drag to 1,1 and release. | The press granted a session read. | No grant. Ctrl-R still arms this request. Ctrl-G grants the read, and revocation removes it. |
+| Desktop, 980×720. Press Allow once. Deliver resize and release together over the button. | The review reported a sent decision. | Still awaiting review. A fresh click works. Repeat with Remember, blur, and a resize that settles before release. Ctrl-C must still stop. |
+
+Run `./dev test packages/tui packages/desktop -k 'M15 '` and `./dev ui grant`. The terminal test compares the release area with the renderer's actual button hits down to 40×12. The desktop test controls event batching. Neither replaces the [independent device pass](#parallel-distribution-work). For that pass, use only supported [guarded reviews](development.md#interactive-frontend-verification) for decisions. Record any sequence the fixture doesn't offer as blocked.
+
 ## PR #99 review fixes
 
 The first version lost a click’s target when a later result grew to 36 rows. The shared viewport now uses the clicked block if normal reflow would hide it. The desktop test also clicks Show details, commits 界 and resizes to 950×710 in one event batch. The stale click is cancelled and the draft reads `draft界`. These captures use the same temporary setup as the gallery, with candidate application sources e9c4d33. The anchor pair sends a synthetic details action to Stage. The adapter tests separately exercise routed clicks.

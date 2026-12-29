@@ -1908,6 +1908,12 @@ def journey(root, server, trap, mode, case, duration=0):
         elif case == 'grant':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('read proposal', lambda: b'review:1 ' in buf, b'read\r')
+            if mode == 'terminal':
+                # Remember in the 120x40 review. A drag out must leave the
+                # request pending. Ctrl-R makes that state visible in the PTY.
+                wait('drag off Remember', lambda: b'Armed:' in buf or b'grants:1' in buf,
+                     b'\x1b[<0;27;23M\x1b[<32;1;1M\x1b[<0;1;1m\x12')
+                require(b'Armed:' in buf and b'grants:1' not in buf, 'drag granted a read')
             wait('remember read', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf), b'\x12\x07')
             wait('read draft', lambda: re.search(rb'cursor:13 estimate:[1-9]', buf), b'watched draft')
             before = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])

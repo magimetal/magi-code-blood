@@ -48,7 +48,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
             { mut s, move beat =>
                 magi.app.observe_stream(beat, .Receive)
                 if beat is .Click { action, id } {
-                    if action is .Details { .. } || (!s.stage.reviewing() && s.stage.scene.picking == .Settings) { s.pressed = .Some((action, id)) }
+                    if s.stage.wait_for_release(action) { s.pressed = .Some((action, id)) }
                     else { s.stage.click(engine, action, id) }
                 }
                 else { s.stage.hear(beat) }

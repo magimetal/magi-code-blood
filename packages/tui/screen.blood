@@ -15,7 +15,7 @@ priv struct Screen {
 fn resize_screen(mut s: Screen, columns: u64, rows: u64) {
     if s.columns == columns && s.rows == rows { return }
     s.pressed = .None
-    s.stage.cancel_settings_press()
+    s.stage.cancel_press()
     s.columns = columns
     s.rows = rows
 }
@@ -135,10 +135,39 @@ priv fn gap(sheet: magi.app.Sheet, height: u64, i: u64) -> bool {
     i == 1 || i == 3 || row.field == .Some(0) || row.cells[0].action == .Some(.Change) || i+1 == sheet.rows.len()
 }
 
+priv fn review_columns(width: u64) -> u64 { std.num.clamp(width / 17, 1u64, 5u64) }
+
+// The review overlay has a one-cell border, horizontal padding and a
+// one-cell gap between buttons. Never authorize a clipped control.
+priv fn release_approval(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
+    let width = s.columns*96/100
+    let cells = width.saturating_sub(4)
+    if cells < 34 || s.stage.review_id() == 0 { return false }
+    let buttons = s.stage.buttons()
+    let per = review_columns(s.columns)
+    let lines = s.stage.lines(cells, s.rows < 15).len()
+    let height = lines+2+(buttons.len()+per-1)/per
+    if height > s.rows { return false }
+    let top = (s.rows-height)/2+1+lines
+    let left = (s.columns-width)/2+2
+    let x = left
+    for i in 0..buttons.len() {
+        if i%per == 0 { x = left }
+        // All labels through Remember are ASCII.
+        let end = x + buttons[i].label.len()
+        if buttons[i].action == action {
+            return end <= left+cells && row == top+i/per && col >= x && col < end
+        }
+        x = end+1
+    }
+    false
+}
+
 /// tui.on_click fires on press. Require release inside that same control in
 /// the centered overlay. A drag, intervening input or changed epoch cancels.
 fn release_inside(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
     if action is .Details { line, .. } { return row == line && col < s.columns }
+    if action == .Once || action == .Remember { return release_approval(s, action, col, row) }
     let sheet = s.stage.layout
     let width = s.columns*96/100
     let lines = sheet.rows.len()+2
@@ -298,7 +327,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                     v.text_untrusted(text, .{ foreground: ink(color), bold: i == 0, width: .Fill, wrap: true })
                 }
                 let buttons = s.buttons()
-                let per = std.num.clamp(width / 17, 1u64, 5u64)
+                let per = review_columns(width)
                 for row in 0..((buttons.len() + per - 1) / per) {
                     v.row(tui.Box { gap: 1, width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
                         for i in row * per..std.num.min(row * per + per, buttons.len()) {
@@ -584,6 +613,32 @@ test "PR97 project stays visible with terminal unsaved warning at 40 by 12" {
         assert app.contains("Esc Cancel") && app.contains("Ctrl-K Discard")
         assert app.contains("/tmp/ember")
         let _ = s.press(e, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
+}
+
+test "M15 terminal approval releases match the rendered buttons" {
+    provide { magi.app.Quiet } {
+        let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+        for (width, height) in [(40u64, 12u64), (40, 20), (55, 20), (75, 24), (120, 40)] {
+            let s = Screen { stage: magi.app.Stage.new(1, 0), columns: width, rows: height, blood: gore.Canvas.new() }
+            let proposal = magi.core.Proposal { id: 7, cwd: "/", target: "file", operation: "read", summary: "fixture", remember: true }
+            s.stage.hear(.Signal { signal: .Review { proposal } })
+            let rt = tui.Runtime.new<magi.app.Beat>(width.to_u16(), height.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+            let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+            let hits = 0u64
+            for row in 0..height {
+                for col in 0..width {
+                    let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }
+                    let .Some(idx) = rt.route_event(event) else { continue }
+                    let .Some(.Click { action, .. }) = rt.msg_at(idx) else { continue }
+                    for approval in [magi.app.Control.Once, .Remember] {
+                        assert release_inside(s, approval, col, row) == (approval == action)
+                        if action == approval { hits += 1; assert s.stage.wait_for_release(action) }
+                    }
+                }
+            }
+            assert hits == "Allow once".len()+"Remember".len()
+        }
     }
 }
 

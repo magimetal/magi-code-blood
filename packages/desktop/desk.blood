@@ -160,10 +160,10 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
     match move msg {
         .Focus => cmds.focus(ui.key("root"))
         .WindowChanged => {
-            d.stage.cancel_settings_press()
+            d.stage.cancel_press()
             // Invalidation retires the pressed node. Route paging and Esc
             // back to the sheet rather than leaving focus on that old key.
-            if d.stage.scene.picking == .Settings && !d.stage.reviewing() { cmds.focus(ui.key("root")) }
+            if d.stage.scene.picking == .Settings || d.stage.reviewing() { cmds.focus(ui.key("root")) }
         }
         .Key { code, mods, repeat } => {
             if d.displayed != d.stage.review_id() && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return }

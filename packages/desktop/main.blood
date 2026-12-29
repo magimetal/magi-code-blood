@@ -88,7 +88,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
                     cancelled = .Some(if prompt { .Prompt } else { .StopOnly })
                 }
                 act(mut s, engine, move msg, mut cmds)
-            } else if !deferred.is_empty() || (msg is .Control { action, .. } && (action is .Details { .. } || s.stage.scene.picking == .Settings) && !s.stage.reviewing()) {
+            } else if !deferred.is_empty() || (msg is .Control { action, .. } && s.stage.wait_for_release(action)) {
                 deferred.push(move msg)
             } else { act(mut s, engine, move msg, mut cmds) }
         },
@@ -96,7 +96,9 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     if alive && !deferred.is_empty() {
         let route = cancelled ?? magi.app.CancelledRoute.Discard
         for msg in move deferred {
-            if cancelled.is_some() && !replay_input(mut route, msg, d.stage, engine) { continue }
+            // A retired review button fails Stage.click's generation check.
+            // Keep subsequent review keys (especially Stop) in order.
+            if cancelled.is_some() && !d.stage.reviewing() && !replay_input(mut route, msg, d.stage, engine) { continue }
             let _ = r.send(mut d, ui.app.MAIN, move msg, { mut s, move input, mut cmds => act(mut s, engine, move input, mut cmds) })
         }
         r.invalidate(ui.app.MAIN)
