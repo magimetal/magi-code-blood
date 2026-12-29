@@ -18,17 +18,15 @@ pub fn shorten(text: str, max: u64) -> str {
     "${text[0..head]}\n[... ${tail - head} bytes cut ...]\n${text[tail..text.len()]}"
 }
 
-
-priv fn report(logs: Vec<str>, last: str) -> str {
-    let parts = logs.clone()
-    if !last.is_empty() { parts.push(last.clone()) }
-    if parts.is_empty() { return "(no output)" }
-    shorten(std.text.join(parts, "\n"), MAX_RESULT_BYTES)
+priv fn report(move logs: Vec<str>, move last: str) -> str {
+    if !last.is_empty() { logs.push(move last) }
+    if logs.is_empty() { return "(no output)" }
+    shorten(std.text.join(logs, "\n"), MAX_RESULT_BYTES)
 }
 
 /// A returned string is shown as text. Everything else is shown as JSON.
-priv fn readable(json: str) -> str {
-    if (try std.json.decode<str>(json)) is .Ok(text) { text } else { json.clone() }
+priv fn readable(move json: str) -> str {
+    std.json.decode<str>(json) ?? move json
 }
 
 /// Runs scripts with `cwd` as the working directory. `program` is as in `codemode.Options`.
@@ -67,9 +65,9 @@ pub layer CodeMode(cwd: str, program: str, home: str): magi.core.Tools needs { s
         if uncertain {
             return magi.core.Outcome { output: meter.reason.clone(), ok: false }
         }
-        match end {
-            .Done { value, logs } => magi.core.Outcome { output: report(logs, readable(value)), ok: true }
-            .Failed { message, logs } => magi.core.Outcome { output: report(logs, message), ok: false }
+        match move end {
+            .Done { value, logs } => magi.core.Outcome { output: report(move logs, readable(move value)), ok: true }
+            .Failed { message, logs } => magi.core.Outcome { output: report(move logs, move message), ok: false }
             .Cancelled => magi.core.Outcome { output: "Stopped.", ok: false }
         }
     }

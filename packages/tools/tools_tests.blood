@@ -29,6 +29,15 @@ test "a limited read borrows from a million short lines" {
     check_range_allocations("a\n".repeat(1_048_576))
 }
 
+test "Code Mode shortens after joining logs and rendering the last value" {
+    assert report([], readable("")) == "(no output)"
+    assert report([""], "") == ""
+    assert report(["a", "b"], readable("[1,2]")) == "a\nb\n[1,2]"
+    let first = "a".repeat(32_767)
+    let last = "b".repeat(32_767)
+    assert report(["$first🩸"], "界$last") == "$first\n[... 5 bytes cut ...]\n界$last"
+}
+
 test "a long result keeps both ends and whole characters" {
     let text = "\u{e9}".repeat(100)
     let short = shorten(text, 21)
