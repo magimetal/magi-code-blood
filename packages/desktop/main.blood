@@ -81,12 +81,17 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { mut s, move msg, mut cmds =>
             if msg is .WindowChanged {
-                // A disclosure cannot change the text destination. A Settings
-                // click can, so never retarget its queued edits or decisions.
+                // A cancelled disclosure leaves the prompt focused. Keep its
+                // edits in order only up to the first possible destination
+                // change. Dropping Ctrl-, but keeping the next Backspace,
+                // for example, would edit the prompt instead of Skills.
                 let prompt = !deferred.is_empty() && s.stage.scene.picking == .Nothing && !s.stage.reviewing()
                 if prompt { cmds.focus(ui.key("root")) }
                 deferred.retain({ input =>
+                    if input is .Control { action: .Details { .. }, .. } { return false }
                     if prompt && prompt_edit(input) { return true }
+                    prompt = false
+                    // Stop does not depend on which field was targeted.
                     s.stage.scene.state.running && input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0
                 })
                 act(mut s, engine, move msg, mut cmds)

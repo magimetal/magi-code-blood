@@ -917,7 +917,7 @@ test "M15 minimum desktop keeps the uncertain write and recovery copy in view" {
     }
 }
 
-priv fn press_details(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine) -> (u64, i64, i64) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+priv fn press_details(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, press: bool = true) -> (u64, i64, i64) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
     d.stage.scene.state.apply(.Called { id: "x", name: "code_mode", args: "{}" })
     d.stage.scene.state.apply(.Returned { id: "x", ok: false, output: "short failure" })
     d.stage.scene.state.apply(.Called { id: "y", name: "code_mode", args: "{}" })
@@ -930,7 +930,7 @@ priv fn press_details(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engin
     let rect = check_rect(mut r, key, false)
     let x = (rect.x + 12.0).to_i64()
     let y = (rect.y + 9.0).to_i64()
-    click(host, x, y)
+    if press { click(host, x, y) }
     (host, x, y)
 }
 
@@ -992,4 +992,50 @@ test "PR99 desktop keeps Left before committed text when resize cancels disclosu
 
 test "PR99 desktop keeps Backspace before committed text when resize cancels disclosure" {
     provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_ordered_edit(ui.engine.HOST_KEY_BACKSPACE, "draf界") }
+}
+
+// Compare the same poll batch with each of the two triggers removed.
+priv fn check_skills_destination(key: i32, edited: str) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    for (press, resize, prefix) in [(false, true, false), (true, false, false), (true, true, false), (true, true, true)] {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        d.stage.hear(.Signal { signal: .SkillDirs { dirs: ["/extra"], saved: false } })
+        let (host, _, _) = press_details(mut r, mut d, engine, press)
+        if prefix {
+            poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT.to_i64(), 0)
+            type_letter(host, 'X')
+        }
+        assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, ',', 0) == 1
+        if key == ui.engine.HOST_KEY_BACKSPACE { poke(host, ui.engine.EV_KEY, key.to_i64(), 0) }
+        else if key == 'u' { assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, 'u', 0) == 1 }
+        else { type_letter(host, '界') }
+        if resize { poke(host, ui.engine.EV_RESIZE, 950*16, 710*16) }
+        flush_review(mut r, mut d, engine)
+        assert d.stage.input.text() == if prefix { "drafXt" } else { "draft" }
+        assert d.stage.input.caret() == 5
+        assert d.stage.scene.opened == (press && !resize)
+        if resize { assert d.width == 950.0 && d.height == 710.0 }
+        if press && resize {
+            assert d.stage.scene.picking == .Nothing
+            let _ = check_rect(mut r, ui.key("root"), true)
+        } else {
+            assert d.stage.scene.picking == .Settings && d.stage.settings.section == .Skills
+            assert d.stage.settings.input.text() == edited
+        }
+    }
+}
+
+test "PR99 Skills Ctrl-U cannot clear the prompt on resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_skills_destination('u', "") }
+}
+
+test "PR99 Skills Backspace cannot delete prompt text on resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_skills_destination(ui.engine.HOST_KEY_BACKSPACE, "/extr") }
+}
+
+test "PR99 Skills Unicode commit cannot enter the prompt on resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_skills_destination('界', "/extra界") }
 }
