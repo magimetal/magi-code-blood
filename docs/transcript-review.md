@@ -15,7 +15,13 @@ Two automated checks reproduced unintended approvals on bf1553c. Neither changed
 | Terminal, 120×40. In the guarded read review, press Remember at column 27, row 23. Drag to 1,1 and release. | The press granted a session read. | No grant. Ctrl-R still arms this request. Ctrl-G grants the read, and revocation removes it. |
 | Desktop, 980×720. Press Allow once. Deliver resize and release together over the button. | The review reported a sent decision. | Still awaiting review. A fresh click works. Repeat with Remember, blur, and a resize that settles before release. Ctrl-C must still stop. |
 
-Run `./dev test packages/tui packages/desktop -k 'M15 '` and `./dev ui grant`. The terminal test compares the release area with the renderer's actual button hits down to 40×12. The desktop test controls event batching. Neither replaces the [independent device pass](#parallel-distribution-work). For that pass, use only supported [guarded reviews](development.md#interactive-frontend-verification) for decisions. Record any sequence the fixture doesn't offer as blocked.
+Re-review at 71e079b found three more cases:
+
+- Queue a click or just a press before a second desktop proposal replaces the first at the same coordinates. Neither Allow once nor Remember should reach the second request. A fresh click after presentation should reach it exactly once. The headless tests check the engine's answer, including when the queue spans polls.
+- At 40×12, replace 1,500 lines with a 54,000-byte file. The page indicator wraps. Allow once accepts column 13, row 9, not the empty cell above it (one-based). Compare every cell with the rendered hit map, including clipped rows.
+- At Remember in the terminal, press the primary button, release the secondary button there, then release the primary. The review must stay open. Only a fresh primary click grants the read. Revoke and repeat the read: this time approve with Ctrl-R then Ctrl-G. Check both results and the journal.
+
+Run `./dev test packages/tui packages/desktop -k 'M15 '`, `./dev test packages/tui packages/desktop -k PR102` and `./dev ui grant`. These checks do not replace the [independent device pass](#parallel-distribution-work). For that pass, use only supported [guarded reviews](development.md#interactive-frontend-verification) for decisions. Record any sequence the fixture doesn't offer as blocked.
 
 ## PR #99 review fixes
 

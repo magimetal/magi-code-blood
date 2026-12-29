@@ -379,6 +379,90 @@ test "desktop canceled review clicks never activate on Enter or Space" {
     }
 }
 
+@derive(Copy, Eq)
+priv enum ReviewGesture { QueuedClick, Backlog, QueuedPress, Held }
+
+priv fn replacement_click(gesture: ReviewGesture, button: u64) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let engine = magi.app.pending_review_engine(11)
+    defer magi.app.Engine.release(move engine)
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+    assert open(mut r, mut d, engine)
+    let host = r.window_handle(ui.app.MAIN)
+    let proposal = magi.core.Proposal { id: 10, cwd: "/", target: "first", operation: "read", summary: "fixture", remember: true }
+    d.stage.hear(.Signal { signal: .Review { proposal: proposal.clone() } })
+    flush_review(mut r, mut d, engine)
+    let bounds = review_rect(mut r, d.stage.button_id(), button, false)
+    let x = (bounds.x+bounds.w/2.0).to_i64()
+    let y = (bounds.y+bounds.h/2.0).to_i64()
+    // More than Runner's 64 events per poll. The click must still be stale.
+    if gesture == .Backlog { for _ in 0..80 { assert WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) == 1 } }
+    poke(host, ui.engine.EV_MOVE, x*16, y*16)
+    poke(host, ui.engine.EV_DOWN, x*16, y*16)
+    if gesture == .QueuedClick || gesture == .Backlog { poke(host, ui.engine.EV_UP, x*16, y*16) }
+    if gesture == .Held { flush_review(mut r, mut d, engine) }
+    d.stage.hear(.Signal { signal: .Dismiss { id: 10 } })
+    proposal.id = 11
+    proposal.target = "other"
+    d.stage.hear(.Signal { signal: .Review { proposal } })
+    flush_review(mut r, mut d, engine)
+    if gesture == .QueuedPress || gesture == .Held {
+        poke(host, ui.engine.EV_UP, x*16, y*16)
+        flush_review(mut r, mut d, engine)
+    }
+    assert engine.review_answer().is_none()
+    assert d.stage.lines(40)[1].starts_with("Keys:")
+    click(host, x, y)
+    flush_review(mut r, mut d, engine)
+    let expected: magi.core.Decision = if button == 1 { .Once } else { .Remember }
+    assert engine.review_answer() == .Some(expected)
+}
+
+test "PR102 queued clicks cannot approve replacement requests" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for button in [1u64, 2] {
+            replacement_click(.QueuedClick, button)
+            replacement_click(.Backlog, button)
+        }
+    }
+}
+
+test "PR102 queued or processed presses cannot approve replacement requests" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for button in [1u64, 2] {
+            replacement_click(.Held, button)
+            replacement_click(.QueuedPress, button)
+        }
+    }
+}
+
+test "PR102 Stop is immediate and keyboard approval still works after presentation" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for stop in [true, false] {
+            let engine = magi.app.pending_review_engine(8)
+            defer magi.app.Engine.release(move engine)
+            let .Some(source) = engine.begin() else { assert false; return }
+            defer std.tasks.CancelSource.close(move source)
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+            defer r.close()
+            let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+            assert open(mut r, mut d, engine)
+            let host = r.window_handle(ui.app.MAIN)
+            let proposal = magi.core.Proposal { id: 8, cwd: "/", target: "file", operation: "edit", summary: "fixture", remember: false }
+            d.stage.hear(.Signal { signal: .Review { proposal } })
+            if stop { assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, 'c', 0) == 1 }
+            assert turn(mut r, mut d, engine)
+            assert source.is_cancelled() == stop && engine.review_answer().is_none()
+            if !stop {
+                review_key(mut r, mut d, engine, 'r', false)
+                review_key(mut r, mut d, engine, 'y', false)
+                assert engine.review_answer() == .Some(.Once)
+            }
+        }
+    }
+}
+
 test "M15 resize and blur cancel a held approval until a fresh click" {
     provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()

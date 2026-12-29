@@ -20,7 +20,7 @@ const BOLD_FACE: u8 = ui.FACE_USER + 1
 priv struct Faces { priv plain: u8 = ui.FACE_MONO, priv bold: u8 = ui.FACE_MONO }
 
 pub enum Msg {
-    Focus, WindowChanged,
+    Focus, WindowChanged, ReviewReady,
     Key { code: u32, mods: u8, repeat: bool },
     Text { text: str },
     /// Text that an input method has not finished.
@@ -35,10 +35,15 @@ pub enum Msg {
 @derive(Copy, Eq, Show)
 priv enum Clip { Idle, Paste, Copy }
 
+@derive(Copy, Eq)
+priv enum ReviewPointer { Presenting, Waiting, Ready }
+
 /// The whole window: the shared stage and its size in cells.
 priv struct Desk {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv review_fence: u32 = 0
+    priv pointer: ReviewPointer = .Ready
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -158,6 +163,7 @@ priv fn arrange(mut d: Desk) {
 
 priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { magi.app.Observer } {
     match move msg {
+        .ReviewReady => d.pointer = .Ready
         .Focus => cmds.focus(ui.key("root"))
         .WindowChanged => {
             d.stage.cancel_press()

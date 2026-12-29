@@ -3,6 +3,7 @@ namespace magi.tui.adapter
 priv struct Screen {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv approvals: Vec<(magi.app.Control, ui.tokens.Area)> = []
     priv pressed: Option<(magi.app.Control, u64)> = .None
     priv columns: u64 = 0
     priv rows: u64 = 0
@@ -135,39 +136,34 @@ priv fn gap(sheet: magi.app.Sheet, height: u64, i: u64) -> bool {
     i == 1 || i == 3 || row.field == .Some(0) || row.cells[0].action == .Some(.Change) || i+1 == sheet.rows.len()
 }
 
-priv fn review_columns(width: u64) -> u64 { std.num.clamp(width / 17, 1u64, 5u64) }
-
-// The review overlay has a one-cell border, horizontal padding and a
-// one-cell gap between buttons. Never authorize a clipped control.
-priv fn release_approval(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
-    let width = s.columns*96/100
-    let cells = width.saturating_sub(4)
-    if cells < 34 || s.stage.review_id() == 0 { return false }
-    let buttons = s.stage.buttons()
-    let per = review_columns(s.columns)
-    let lines = s.stage.lines(cells, s.rows < 15).len()
-    let height = lines+2+(buttons.len()+per-1)/per
-    if height > s.rows { return false }
-    let top = (s.rows-height)/2+1+lines
-    let left = (s.columns-width)/2+2
-    let x = left
-    for i in 0..buttons.len() {
-        if i%per == 0 { x = left }
-        // All labels through Remember are ASCII.
-        let end = x + buttons[i].label.len()
-        if buttons[i].action == action {
-            return end <= left+cells && row == top+i/per && col >= x && col < end
+// tui.run lends us the declaration, not the runtime's post-layout hit map.
+// Only for a live proposal, lay out this same frame with the terminal's
+// width method and retain just the visible approval rectangles.
+fn draw_screen(mut s: Screen, mut v: tui.View<magi.app.Beat>) needs { magi.app.Observer } {
+    resize_screen(mut s, v.width().to_u64(), v.height().to_u64())
+    draw(mut s.stage, mut s.blood, mut v)
+    s.approvals.clear()
+    if s.stage.review_id() == 0 { return }
+    let layout = tui.engine.Laid.new(v.decl.kind.len())
+    layout.width_method = v.width_method
+    tui.engine.layout(v.decl, v.cols, v.rows, mut layout)
+    for i in 0..v.decl.msg_idx.len() {
+        let index = v.decl.msg_idx[i]
+        if index < 0 { continue }
+        if v.msgs[index.to_u64()] is .Click { action, .. } && (action == .Once || action == .Remember) {
+            s.approvals.push((action, tui.node_visible_rect(v.decl, layout, i)))
         }
-        x = end+1
     }
-    false
 }
 
 /// tui.on_click fires on press. Require release inside that same control in
 /// the centered overlay. A drag, intervening input or changed epoch cancels.
 fn release_inside(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
     if action is .Details { line, .. } { return row == line && col < s.columns }
-    if action == .Once || action == .Remember { return release_approval(s, action, col, row) }
+    if action == .Once || action == .Remember {
+        for (button, area) in s.approvals { if action == button { return area.contains(col, row) } }
+        return false
+    }
     let sheet = s.stage.layout
     let width = s.columns*96/100
     let lines = sheet.rows.len()+2
@@ -327,7 +323,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                     v.text_untrusted(text, .{ foreground: ink(color), bold: i == 0, width: .Fill, wrap: true })
                 }
                 let buttons = s.buttons()
-                let per = review_columns(width)
+                let per = std.num.clamp(width / 17, 1u64, 5u64)
                 for row in 0..((buttons.len() + per - 1) / per) {
                     v.row(tui.Box { gap: 1, width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
                         for i in row * per..std.num.min(row * per + per, buttons.len()) {
@@ -616,6 +612,22 @@ test "PR97 project stays visible with terminal unsaved warning at 40 by 12" {
     }
 }
 
+priv fn check_approval_cells(s: Screen, mut rt: tui.Runtime<magi.app.Beat>, remember: bool) {
+    let hits = 0u64
+    for row in 0..s.rows {
+        for col in 0..s.columns {
+            let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }
+            let hit: Option<magi.app.Control> = .None
+            if rt.route_event(event) is .Some(idx) && rt.msg_at(idx) is .Some(.Click { action, .. }) { hit = .Some(action) }
+            for approval in [magi.app.Control.Once, .Remember] {
+                assert release_inside(s, approval, col, row) == (hit == .Some(approval))
+                if hit == .Some(approval) { hits += 1; assert s.stage.wait_for_release(approval) }
+            }
+        }
+    }
+    if s.rows >= 12 { assert hits == "Allow once".len() + if remember { "Remember".len() } else { 0 } }
+}
+
 test "M15 terminal approval releases match the rendered buttons" {
     provide { magi.app.Quiet } {
         let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
@@ -624,20 +636,41 @@ test "M15 terminal approval releases match the rendered buttons" {
             let proposal = magi.core.Proposal { id: 7, cwd: "/", target: "file", operation: "read", summary: "fixture", remember: true }
             s.stage.hear(.Signal { signal: .Review { proposal } })
             let rt = tui.Runtime.new<magi.app.Beat>(width.to_u16(), height.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
-            let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
-            let hits = 0u64
-            for row in 0..height {
-                for col in 0..width {
-                    let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }
-                    let .Some(idx) = rt.route_event(event) else { continue }
-                    let .Some(.Click { action, .. }) = rt.msg_at(idx) else { continue }
-                    for approval in [magi.app.Control.Once, .Remember] {
-                        assert release_inside(s, approval, col, row) == (approval == action)
-                        if action == approval { hits += 1; assert s.stage.wait_for_release(action) }
+            let _ = rt.render(0) { mut v => draw_screen(mut s, mut v) }
+            check_approval_cells(s, mut rt, true)
+        }
+    }
+}
+
+test "PR102 terminal approval hits follow wrapped page numbers" {
+    provide { magi.app.Quiet } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+        // A 54,000-byte replacement with 1,500 lines on each side of the diff.
+        let patch = "@@ -1,1500 +1,1500 @@\n"
+        for line in ["-".repeat(36), "+".repeat(36)] { patch.push("$line\n".repeat(1500)) }
+        let change = magi.core.Change { path: "file", kind: .Modify, coverage: .Complete, adds: 1500, deletes: 1500, patch }
+        for (width, height) in [(40u64, 12u64), (40, 10), (40, 20), (55, 20)] {
+            for operation in ["write", "edit"] {
+                let s = Screen { stage: magi.app.Stage.new(1, 0), columns: width, rows: height, blood: gore.Canvas.new() }
+                let proposal = magi.core.Proposal { id: 7, cwd: "/", target: "file", operation: operation.clone(), summary: "fixture", remember: false, change: .Some(change.clone()) }
+                s.stage.hear(.Signal { signal: .Review { proposal } })
+                let rt = tui.Runtime.new<magi.app.Beat>(width.to_u16(), height.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+                for advance in [0u64, 9, 90, 900] {
+                    for _ in 0..advance { s.stage.control(engine, .Next, 7) }
+                    let _ = rt.render(0) { mut v => draw_screen(mut s, mut v) }
+                    if width == 40 && height == 12 && advance == 0 {
+                        assert release_inside(s, .Once, 12, 8) && !release_inside(s, .Once, 12, 7)
+                    }
+                    check_approval_cells(s, mut rt, false)
+                    if advance == 0 {
+                        let _ = s.stage.press(engine, 'r', ui.tokens.MOD_CTRL)
+                        let _ = rt.render(0) { mut v => draw_screen(mut s, mut v) }
+                        check_approval_cells(s, mut rt, false)
                     }
                 }
             }
-            assert hits == "Allow once".len()+"Remember".len()
         }
     }
 }

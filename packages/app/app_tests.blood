@@ -1,5 +1,16 @@
 namespace magi.app
 
+/// Exercise the real Decide gate without a provider or a waiting worker.
+fn pending_review_engine(id: u64) -> Engine {
+    let engine = Engine.new()
+    engine.gate.with_mutex { mut g => g.awaiting = id }
+    engine
+}
+
+fn Engine.review_answer(engine: Engine) -> Option<magi.core.Decision> {
+    engine.gate.with_mutex { mut g => g.answer }
+}
+
 test "text goes to the model and known words are commands" {
     assert read_entry(" hello ") == Entry.Run { command: .Send { text: "hello" } }
     assert read_entry("/etc/hosts is odd") == Entry.Run { command: .Send { text: "/etc/hosts is odd" } }
