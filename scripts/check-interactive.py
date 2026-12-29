@@ -38,6 +38,15 @@ def developer_python():
     return path
 
 
+def narrow_footer_painted(data, phase):
+    # Require the 67-cell prompt's bottom edge after the status line, not
+    # just an observer marker or an unchanged fragment of a 120-cell paint.
+    activity = 'Turn complete' if phase == b'idle' else 'Waiting for reply'
+    footer = f'{activity} · Direct! custom gpt-6.3-astra high Ultrafast'.replace(' ', '').encode()
+    visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data).replace(b' ', b'')
+    return footer + '╭'.encode() in visible and ('╰' + '─'*65 + '╯').encode() in visible.partition(footer)[2]
+
+
 def require(ok, phase):
     if not ok:
         raise RuntimeError(phase)
@@ -1457,7 +1466,7 @@ def journey(root, server, trap, mode, case, duration=0):
                             visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', buf).replace(b' ', b'')
                             return b'gpt-6.3-astrahighUltrafastReq302561in99%cachedSess76551out' in visible
                         resize(67)
-                        wait('narrow paint', lambda: b'[Direct' in buf)
+                        wait('narrow paint '+prompt, lambda: narrow_footer_painted(buf, phase))
                         resize(120)
                         wait('footer paint '+prompt, painted)
                 footer('sample', b'idle')

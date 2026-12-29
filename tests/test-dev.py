@@ -14,6 +14,17 @@ ui = runpy.run_path('scripts/check-interactive.py')
 
 
 class Feedback(unittest.TestCase):
+    def test_narrow_paint_needs_correct_activity_route_and_complete_prompt(self):
+        painted = ui['narrow_footer_painted']
+        for phase, activity in [(b'idle', 'Turn complete'), (b'active', 'Waiting for reply')]:
+            frame = (activity + ' · Direct! custom  \x1b[38;5;248mgpt-6.3-astra high Ultrafast '
+                     '\x1b[38H╭…Whisper a task...╰' + '─'*65 + '╯').encode()
+            self.assertTrue(painted(frame, phase))
+            self.assertFalse(painted(frame[:-1], phase))
+            self.assertFalse(painted(frame.replace(b'Ultrafast', b'Ultrafast Req'), phase))
+            self.assertFalse(painted(frame.replace(b'high', b'low'), phase))
+            self.assertFalse(painted(frame, b'active' if phase == b'idle' else b'idle'))
+
     def test_selectors(self):
         run = Mock()
         with patch.dict(dev.__globals__, run=run):
