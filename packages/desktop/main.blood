@@ -50,11 +50,11 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     let _ = r.with_window(ui.app.MAIN, { mut w => upload_blood(mut d, mut w) })
     let host = r.window_handle(ui.app.MAIN)
     if d.displayed != d.stage.review_id() && r.is_open(ui.app.MAIN) {
-        if d.stage.review_id() != 0 {
-            d.pointer = .Presenting
+        d.review_ready = d.stage.review_id() == 0
+        if !d.review_ready {
             d.review_fence += 1
             r.wake_now()
-        } else { d.pointer = .Ready }
+        }
         r.send(mut d, ui.app.MAIN, .Focus, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
         r.invalidate(ui.app.MAIN)
     }
@@ -108,12 +108,11 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         }
         r.invalidate(ui.app.MAIN)
     }
-    // A bounded poll can leave old input queued. After presenting the new
-    // proposal, append a FIFO marker using a window-local binding (no OS
-    // hotkey registration). A full queue leaves approvals disabled until we
-    // can post it. Stop and keyboard decisions don't depend on this marker.
-    if alive && d.pointer == .Presenting && WakeSys.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0, d.review_fence.to_i64(), 0) == 1 {
-        d.pointer = .Waiting
+    // EV_HOTKEY can be rejected or evicted from a full inbox. Repost the
+    // same window-local marker at most once per turn, without a timer.
+    if alive && !d.review_ready && d.marker_posts > 0 {
+        d.marker_posts -= 1
+        let _ = WakeSys.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0, d.review_fence.to_i64(), 0)
     }
     d.displayed = d.stage.review_id()
     alive

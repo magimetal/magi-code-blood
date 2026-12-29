@@ -169,7 +169,7 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
 }
 
 priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
-    if d.pointer != .Ready { v.key(.Hotkey { id: d.review_fence }, ui.Mods {}, .ReviewReady) }
+    if !d.review_ready { v.key(.Hotkey { id: d.review_fence }, ui.Mods {}, .ReviewReady) }
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.78)) })
     let wide = if d.width < 550.0 { d.width - 12.0 } else { d.width * 0.86 }
     let inner = wide - 16.0
@@ -194,15 +194,14 @@ priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
                 v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
                     for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
                         // Pointer down belongs to one proposal, never a replacement at the same location.
-                        let blocked = d.pointer != .Ready && d.stage.wait_for_release(buttons[i].action)
-                        let key = if blocked { i } else { d.stage.button_id()*8+i }
-                        v.row_ix(key, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-                            if !blocked { v.on_click(.Control { action: buttons[i].action, id: d.stage.button_id() }) }
+                        let blocked = !d.review_ready && d.stage.wait_for_release(buttons[i].action)
+                        v.row_ix(d.stage.button_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                            v.on_click(.Control { action: buttons[i].action, id: d.stage.button_id() })
                             v.text("t", buttons[i].label, label)
                         }
                         // A canceled click leaves this child focused. Intercept
                         // its keys before toolkit Enter/Space activation.
-                        listen(mut v)
+                        listen(mut v, blocked)
                     }
                 }
             }

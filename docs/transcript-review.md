@@ -23,6 +23,20 @@ Re-review at 71e079b found three more cases:
 
 Run `./dev test packages/tui packages/desktop -k 'M15 '`, `./dev test packages/tui packages/desktop -k PR102` and `./dev ui grant`. These checks do not replace the [independent device pass](#parallel-distribution-work). For that pass, use only supported [guarded reviews](development.md#interactive-frontend-verification) for decisions. Record any sequence the fixture doesn't offer as blocked.
 
+### Desktop input queued across proposals
+
+On f4d2a44, the desktop could arm a replacement request before its input marker arrived. It could also lose that marker or ignore a fresh click in the same poll. These headless tests use two read proposals at the same coordinates and check the second request's engine answer for both **Allow once** and **Remember**.
+
+| Generated sequence | Before | Retest |
+| --- | --- | --- |
+| Queue 80 scroll events and Ctrl-R, with or without Ctrl-Y or Ctrl-G. Replace the proposal before polling. | The second proposal received the decision or stayed armed for a later key. | No answer, even after a fresh decision key alone. A fresh Ctrl-R and decision work. Ctrl-C still stops immediately. |
+| After presentation, append 254 text events and a release. Drain nine turns. | The release evicted the marker. The review ignored subsequent clicks. | The review stays closed to approval until a replacement marker arrives. The next click works. |
+| Queue a click immediately behind the marker. Also try a press before the marker and release after it. | A fresh click needed a second attempt. | The first complete fresh click works. A press spanning the boundary does not. |
+
+The marker belongs to one presentation. The desktop posts it after drawing and can retry once on the next poll. New input while waiting renews that bounded allowance. No timer, elapsed time or poll count enables approval. Button handlers stay registered so the press can be checked in event order.
+
+Run `./dev test packages/desktop -k 'PR102 fence'` and `./dev test packages/desktop packages/tui -k PR102 --release --guard`. The five new tests and four earlier PR102 tests passed. The guarded `./dev ui review` journey recorded zero ticks, wakes and draws during paused review on both adapters. Physical input remains open under #52.
+
 ## PR #99 review fixes
 
 The first version lost a click’s target when a later result grew to 36 rows. The shared viewport now uses the clicked block if normal reflow would hide it. The desktop test also clicks Show details, commits 界 and resizes to 950×710 in one event batch. The stale click is cancelled and the draft reads `draft界`. These captures use the same temporary setup as the gallery, with candidate application sources e9c4d33. The anchor pair sends a synthetic details action to Stage. The adapter tests separately exercise routed clicks.

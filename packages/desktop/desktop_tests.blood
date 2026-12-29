@@ -437,6 +437,110 @@ test "PR102 queued or processed presses cannot approve replacement requests" {
     }
 }
 
+@derive(Copy, Eq)
+priv enum FenceCase { Keys, Arm, Eviction, FreshClick, SplitPress, Stop }
+
+priv fn check_review_fence(which: FenceCase, remember: bool) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let engine = magi.app.pending_review_engine(11)
+    defer magi.app.Engine.release(move engine)
+    let .Some(source) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move source)
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+    assert open(mut r, mut d, engine)
+    let host = r.window_handle(ui.app.MAIN)
+    let proposal = magi.core.Proposal { id: 10, cwd: "/", target: "first", operation: "read", summary: "fixture", remember: true }
+    d.stage.hear(.Signal { signal: .Review { proposal: proposal.clone() } })
+    flush_review(mut r, mut d, engine)
+    let bounds = review_rect(mut r, d.stage.button_id(), if remember { 2 } else { 1 }, false)
+    let x = (bounds.x+bounds.w/2.0).to_i64()
+    let y = (bounds.y+bounds.h/2.0).to_i64()
+    let key: u32 = if remember { 'g' } else { 'y' }
+    if which != .FreshClick && which != .Eviction {
+        for _ in 0..80 { poke(host, ui.engine.EV_SCROLL, 0, 16) }
+    }
+    if which == .SplitPress {
+        poke(host, ui.engine.EV_MOVE, x*16, y*16)
+        poke(host, ui.engine.EV_DOWN, x*16, y*16)
+    } else if which == .Keys || which == .Arm || which == .Stop {
+        assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, 'r', 0) == 1
+        if which == .Keys { assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, key.to_i64(), 0) == 1 }
+        if which == .Stop { assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 8, 'c', 0) == 1 }
+    }
+    d.stage.hear(.Signal { signal: .Dismiss { id: 10 } })
+    proposal.id = 11
+    proposal.target = "other"
+    d.stage.hear(.Signal { signal: .Review { proposal } })
+    assert turn(mut r, mut d, engine)
+    if which == .Eviction {
+        // Fill the 255 usable slots. Protected Up evicts the oldest ordinary event.
+        for _ in 0..254 { type_letter(host, 'x') }
+        poke(host, ui.engine.EV_UP, 16, 16)
+        for poll in 0..9 {
+            r.wake_now()
+            assert turn(mut r, mut d, engine)
+            // The replacement marker is behind all 255 surviving events.
+            if poll < 3 { assert !d.review_ready }
+        }
+    } else if which == .SplitPress {
+        // Stale Down, marker, fresh Up in one poll. No complete gesture.
+        poke(host, ui.engine.EV_UP, x*16, y*16)
+        assert turn(mut r, mut d, engine)
+    }
+    if which == .FreshClick || which == .Eviction || which == .SplitPress {
+        assert engine.review_answer().is_none()
+        click(host, x, y)
+        assert turn(mut r, mut d, engine)
+    } else {
+        flush_review(mut r, mut d, engine)
+        if which == .Stop {
+            assert source.is_cancelled() && engine.review_answer().is_none()
+            return
+        }
+        if which == .Arm { review_key(mut r, mut d, engine, key, false) }
+        assert engine.review_answer().is_none()
+        assert d.stage.lines(40)[1].starts_with("Keys:")
+        review_key(mut r, mut d, engine, 'r', false)
+        review_key(mut r, mut d, engine, key, false)
+    }
+    let expected: magi.core.Decision = if remember { .Remember } else { .Once }
+    assert engine.review_answer() == .Some(expected)
+}
+
+test "PR102 fence rejects stale keyboard decisions after a full poll" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for remember in [false, true] { check_review_fence(.Keys, remember) }
+    }
+}
+
+test "PR102 fence rejects stale arming before a fresh decision" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for remember in [false, true] { check_review_fence(.Arm, remember) }
+    }
+}
+
+test "PR102 fence recovers after eviction of the review marker" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for remember in [false, true] { check_review_fence(.Eviction, remember) }
+    }
+}
+
+test "PR102 fence accepts the first click behind the review marker" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for remember in [false, true] {
+            check_review_fence(.FreshClick, remember)
+            check_review_fence(.SplitPress, remember)
+        }
+    }
+}
+
+test "PR102 fence keeps Stop live during a review backlog" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        check_review_fence(.Stop, false)
+    }
+}
+
 test "PR102 Stop is immediate and keyboard approval still works after presentation" {
     provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         for stop in [true, false] {
