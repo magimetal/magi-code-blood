@@ -31,7 +31,7 @@ priv fn identity_of(t: Tokens) -> Identity {
 }
 
 /// Refresh this long before the token expires.
-const LEEWAY_MS: u64 = 60_000
+pub const LEEWAY_MS: u64 = 60_000
 
 /// The ChatGPT account that a token belongs to.
 priv fn account_of(jwt: str) -> Option<str> {

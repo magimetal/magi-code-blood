@@ -111,6 +111,7 @@ def blood_checks():
     run('blood', 'lint', 'tests/interactive')
     run('git', 'diff', '--exit-code', 'HEAD', '--', 'package.lock')
     run('blood', 'test', 'packages', '--release', '--guard', BLOOD_NO_VERDICT_CACHE='1')
+    run('python3', '-B', 'tests/test-package-distribution.py')
     run('sh', 'scripts/check-package-distribution.sh', 'HEAD')
 
 

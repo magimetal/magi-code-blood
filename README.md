@@ -137,12 +137,12 @@ The script process has no file, network or process access of its own. It asks ma
 
 ## Reusable Blood packages
 
-These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.26 and pin the library to a Git commit from this repository. Each package README has a manifest you can copy, the required capability grants, and an example you can run.
+These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.26. Open a package README, copy its `package.blood` and `main.blood` examples into a separate directory, and replace `FULL_COMMIT_SHA` with the commit ID you reviewed. Follow the package setup instructions, then run `blood pkg lock` and `blood run`.
 
 | Package | What it does |
 | --- | --- |
 | [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and lets the caller answer named host functions. Blood fetches the vendored PsychoScript engine from the same Git commit. |
-| [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. The caller provides the HTTP services. Use codex.Verified with system roots. |
+| [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. Requires explicit FFI approval and the OpenSSL setup on Apple silicon macOS. |
 | [`gore`](packages/gore/README.md) | Simulates blood and paints it into RGBA pixels for a renderer. It needs no capabilities or other packages. |
 
 Before sharing a commit, run `sh scripts/check-package-distribution.sh HEAD`. It installs each library from Git into a separate temporary project and runs its README example without credentials. See [the development guide](docs/development.md#check-packages-before-sharing) for details.

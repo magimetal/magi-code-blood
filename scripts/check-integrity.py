@@ -2155,6 +2155,24 @@ class Integrity(unittest.TestCase):
         finally:
             locked.chmod(0o700)
 
+    def test_protocol_utf8(self):
+        # Reject invalid bytes even in a field the decoder can ignore.
+        child = r"""read job; printf '{"Failed":{"message":"oops","logs":[],"extra":"\377"}}\n'"""
+        self.assertIn('invalid message', self.run_fixture('protocol', child=child))
+
+    def test_protocol_order(self):
+        self.run_fixture(code="console.log('界'); console.log('two'); return '🩸'")
+        result, = [e['Returned'] for e in self.events() if 'Returned' in e]
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['output'], '界\ntwo\n🩸')
+
+    def test_protocol_failure(self):
+        child = """read job; echo '{"Failed":{"message":"oops","logs":["one","","three"]}}'"""
+        self.run_fixture(child=child)
+        result, = [e['Returned'] for e in self.events() if 'Returned' in e]
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['output'], 'one\n\nthree\noops')
+
     def test_protocol(self):
         for child, reason in [('exit 1', 'crashed'), ('read job; echo bad', 'invalid'),
                               ('read job; printf bad', 'crashed'), ('exec sleep 4', 'longer')]:
