@@ -210,11 +210,14 @@ priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: b
     let script: Option<str> = if call.name == magi.tools.TOOL_NAME {
         try { std.json.Cursor.new(call.args).field("code")?.as_str()? }
     } else { .None }
-    b.wrap(rail, rail, if script.is_some() { "Script" } else { "Arguments" }, .CallLabel)
+    let label = if script.is_some() { "Script" } else { "Arguments" }
+    b.wrap(rail, rail, "$label · ${call.name}", .CallLabel)
     let inset = b.inset()
     b.wrap(inset, inset, script ?? call.args.clone(), .CallCode)
+    let shell = false
     for i in 0..call.steps.len() {
         let step = call.steps[i]
+        if step.tool == "bash" { shell = true }
         let timing = if step.status == .Requested || (step.status == .Unknown && step.elapsed_ms == 0) { "" } else { " · ${step.elapsed_ms}ms" }
         let effects = if step.tool == "bash" { " (effects unknown)" } else { "" }
         let status = if step.status == .Requested && !running { "Unknown" } else { step.status.label() }
@@ -224,7 +227,7 @@ priv fn Book.add_call(mut b: Book, call: magi.core.Call, number: u64, running: b
     if call.result is .Some(done) {
         let body = if done.ok { Ink.Output } else { Ink.Failure }
         b.wrap(rail, rail, if done.ok { "Script returned" } else { "Script failed" }, if done.ok { Ink.CallLabel } else { body })
-        if call.name == magi.tools.TOOL_NAME && b.shell_output(done.output) {
+        if shell && call.name == magi.tools.TOOL_NAME && b.shell_output(done.output) {
             b.wrap(rail, rail, "Raw result", .CallLabel)
         }
         b.wrap(inset, inset, if done.output.is_empty() { "(no output)" } else { done.output }, body)

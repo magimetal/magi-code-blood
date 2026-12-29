@@ -76,7 +76,7 @@ priv fn Book.envelopes(mut b: Book, value: std.json.Value, depth: u64) -> bool {
                 let inset = b.inset()
                 let timeout = if run.timed_out { " · timed out" } else { "" }
                 let cut = if run.dropped > 0 { " · ${run.dropped} bytes dropped" } else { "" }
-                b.wrap(inset, inset, "Exit ${run.code}$timeout$cut", .CallLabel)
+                b.wrap(inset, inset, "Returned data · code ${run.code}$timeout$cut", .CallLabel)
                 b.wrap(inset, inset, run.output, .Output)
                 return true
             }

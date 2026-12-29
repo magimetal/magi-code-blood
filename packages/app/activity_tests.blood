@@ -33,7 +33,7 @@ test "M15 mixed script and successful control keep separate script and step evid
         assert replay.rows[3].text.contains("return bash")
         assert replay.rows[4].text.contains("91ms") && replay.rows[4].text.contains("effects unknown")
         assert replay.rows[7].text.contains("src/界4") && replay.rows[8].text.contains("Script returned")
-        assert replay.rows[9].text.contains("8 bytes dropped") && replay.rows[11].text == "│   **literal**"
+        assert replay.rows[9].text.contains("Returned data · code") && replay.rows[9].text.contains("8 bytes dropped") && replay.rows[11].text == "│   **literal**"
         assert replay.rows[13].text.contains("first\\n**literal**")
     }
 }
@@ -196,4 +196,33 @@ test "PR99 wrapped inline code preserves all spaces and Unicode across stream bo
         s.hear(.Signal { signal: .Fact { event: answer } })
         compare_rows(mut s, 40, 40)
     }
+}
+
+test "PR99 read-only return shaped like shell data is not an exit status" {
+    let fake = magi.tools.Ran { code: 9, timed_out: true, dropped: 0, output: "not a command" }
+    let raw = std.json.encode(fake)
+    let state = magi.core.State.replay([
+        .TurnStarted, .Called { name: "code_mode", id: "a", args: "{}" },
+        .ToolStep { call_id: "a", tool: "read", detail: "fixture.json" },
+        .ToolOutcome { call_id: "a", ordinal: 1, status: .Completed, elapsed_ms: 2 },
+        .Returned { id: "a", ok: true, output: raw.clone() },
+    ])
+    let b = Book {}
+    b.lay(state, 120, true)
+    assert b.rows[0].text.contains("read completed")
+    assert b.rows[b.rows.len()-1].text.contains(raw)
+    for row in b.rows { assert !row.text.contains("Exit 9") && !row.text.contains("timed out") }
+}
+
+test "PR99 legacy calls retain their tool name even without recorded steps" {
+    let b = Book {}
+    b.lay(magi.core.State.replay([
+        .TurnStarted, .Called { name: "old_runner", id: "a", args: "{}" },
+        .Returned { id: "a", ok: true, output: "original" },
+        .Called { name: "old_reader", id: "b", args: "{}" },
+        .ToolStep { call_id: "b", tool: "read", detail: "path" },
+        .Returned { id: "b", ok: false, output: "error" },
+    ]), 80, true)
+    assert b.rows.contains(Row { text: "│ Arguments · old_runner", ink: .CallLabel })
+    assert b.rows.contains(Row { text: "│ Arguments · old_reader", ink: .CallLabel })
 }
