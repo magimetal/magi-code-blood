@@ -75,6 +75,8 @@ test "budget draft validates, previews scope reset and waits for acknowledgement
     s.write("90")
     s.control(e, .Apply, 0)
     s.control(e, .Apply, 0)
+    assert !s.settings.saving && s.settings.confirm
+    s.control(e, .Confirm, 0)
     assert s.settings.saving && s.settings.active.limit(.Duration).0 != .Some(90)
     s.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls {}, ack: true, error: "conflict" } })
     assert s.settings.error == "conflict" && !s.settings.saving
@@ -115,7 +117,7 @@ test "context shortcut opens scoped edits without applying pasted settings" {
     s.write("30000")
     s.control(e, .Apply, 0)
     assert s.settings.confirm && e.commands.try_recv().is_err()
-    s.control(e, .Apply, 0)
+    s.control(e, .Confirm, 0)
     assert s.settings.saving && e.commands.try_recv() is .Ok(.Configure { scope: .Session, .. })
 }
 
@@ -301,6 +303,9 @@ test "refresh never replays an abandoned Workspace shortcut after changing secti
     s.write("/permissions workspace")
     let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
     let _ = s.press(e, ui.tokens.KEY_TAB, 0)
+    assert s.settings.section == .Permissions && s.settings.pending()
+    s.control(e, .Discard, 0)
+    let _ = s.press(e, ui.tokens.KEY_TAB, 0)
     assert s.settings.section == .Budgets
     let b = magi.core.Controls { identity: "1:0:2:/B", revision: 2 }
     s.hear(.Signal { signal: .ControlsChanged { controls: b, ack: false, error: "" } })
@@ -325,4 +330,284 @@ test "same project refresh preserves scoped preset preview without confirming" {
     s.control(e, .Apply, 0)
     s.control(e, .Confirm, 0)
     assert e.commands.try_recv() is .Ok(.Configure { scope: .Workspace, revision: 4, .. })
+}
+
+test "settings direct navigation keeps skill paths, scope and the original caret separate" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    s.write("plan 🩸")
+    let _ = s.press(e, ui.tokens.KEY_LEFT, 0)
+    let caret = s.input.caret()
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.write("~/tools and skills/東京")
+    let stale = s.button_id()
+    let _ = s.press(e, ui.tokens.KEY_F1+3, 0)
+    assert s.settings.section == .Skills && !s.settings.error.is_empty()
+    assert s.settings.input.text() == "~/tools and skills/東京"
+    s.click(e, .Apply, stale)
+    assert e.commands.try_recv().is_err()
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    for i in [4u32, 2u32, 3u32, 0u32, 1u32] {
+        let _ = s.press(e, ui.tokens.KEY_F1+i, 0)
+        assert s.settings.section == sections_list()[i.to_u64()]
+    }
+    s.click(e, .Target { scope: .Workspace }, s.button_id())
+    s.click(e, .Visit { section: .Budgets }, s.button_id())
+    assert s.settings.scope == .Workspace
+    s.write("007")
+    s.control(e, .Apply, 0)
+    assert !s.settings.confirm && s.settings.error.contains("leading zeros")
+    s.control(e, .Target { scope: .Global }, 0)
+    assert s.settings.scope == .Workspace && s.settings.number == .Some("007")
+    s.control(e, .Close, 0)
+    assert s.input.text() == "plan 🩸" && s.input.caret() == caret && e.commands.try_recv().is_err()
+}
+
+test "settings resolution shows masked values, unlimited defaults and reset consequences" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.picking = .Settings
+    s.settings.active.workspace.set_limit(.Duration, 3000)
+    s.settings.active.session.set_limit(.Duration, 1000)
+    s.settings.active.workspace.set_rule(.Shell, .Ask)
+    s.settings.active.global.set_rule(.Shell, .Allow)
+    s.settings.open(.Budgets, "")
+    s.control(e, .Scope, 0)
+    let labels = std.text.join(s.lines(100), " ")
+    assert labels.contains("Turn ms · 1000 · This session") && labels.contains("3000 (masked)")
+    assert labels.contains("Input tokens · No limit · Default") && !labels.contains("Pending")
+    s.control(e, .Visit { section: .Permissions }, 0)
+    s.control(e, .Reset, 0)
+    s.control(e, .Apply, 0)
+    let reset = std.text.join(s.lines(100), " ")
+    assert reset.contains("Shell commands · Ask · This project · ↳ Allow · Global")
+    assert reset.contains("without asking") && s.settings.active.rule(.Shell).0 == .Ask
+    s.control(e, .Discard, 0)
+    assert !s.settings.confirm && s.settings.active == s.settings.preview && e.commands.try_recv().is_err()
+}
+
+test "settings reflow invalidates pressed buttons and ordinary repeats cannot save" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.picking = .Settings
+    s.settings.open(.Execution, "direct")
+    s.lay_settings(110, 36)
+    let _ = s.press(e, 's', ui.tokens.MOD_SUPER)
+    s.lay_settings(110, 36)
+    let id = s.button_id()
+    s.lay_settings(110, 36)
+    assert id == s.button_id()
+    s.lay_settings(52, 17)
+    assert s.layout.rows.len() <= 17 && id != s.button_id()
+    s.click(e, .Confirm, id)
+    for repeat in [false, true, false] { let _ = s.press(e, 's', ui.tokens.MOD_CTRL, repeat) }
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL, true)
+    assert !s.settings.saving && e.commands.try_recv().is_err()
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, ui.tokens.KEY_ESCAPE, 0)
+    let _ = s.press(e, ui.tokens.KEY_F1+2, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    assert s.settings.saving && s.settings.section == .Execution && s.scene.picking == .Settings
+    assert e.commands.try_recv() is .Ok(.Configure { section: .Execution, .. })
+    s.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls {}, ack: true, error: "interrupted" } })
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    assert !s.settings.saving && s.settings.error == "interrupted" && e.commands.try_recv().is_err()
+}
+
+test "PR97 project permission reset warns about unprompted shell after restart" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        for dir in ["/data", "/repo"] { std.sys.Fs.make_dir_all(dir)? }
+        let c = magi.core.Controls { identity: workspace_id("/repo"), revision: 1 }
+        c.global.set_rule(.Shell, .Allow)
+        c.workspace.set_rule(.Shell, .Deny)
+        c.session.set_rule(.Shell, .Ask)
+        let settings = Settings { global: c.global.clone(), workspaces: [WorkspaceSettings { identity: c.identity.clone(), overrides: c.workspace.clone() }] }
+        save_settings(setup, checked_settings(setup)?, mut settings)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.scene.picking = .Settings
+        s.settings.active = c.clone()
+        s.settings.open(.Permissions, "")
+        s.control(e, .Scope, 0)
+        s.control(e, .Reset, 0)
+        s.control(e, .Apply, 0)
+        let review = std.text.join(s.lines(120), " ")
+        s.control(e, .Confirm, 0)
+        let .Ok(save) = e.commands.try_recv() else { assert false; return }
+        assert configure(setup, "/repo", mut settings, mut c, save).is_empty()
+        let persisted = checked_settings(setup)?
+        let reopened = magi.core.Controls { global: persisted.global.clone() }
+        for w in persisted.workspaces { if w.identity == c.identity { reopened.workspace = w.overrides.clone() } }
+        assert c.rule(.Shell).0 == .Ask && reopened.rule(.Shell).0 == .Allow
+        // Match the existing warning for an unmasked reset.
+        assert review.contains("without asking")
+    }
+}
+
+test "PR97 execution reset distinguishes inherited Direct from Isolated behind a session rule" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let reviews: Vec<str> = []
+    for direct in [false, true] {
+        let s = Stage.new(1, 0)
+        s.scene.picking = .Settings
+        s.settings.active.global.execution = if direct { .Some(.Direct) } else { .Some(.Isolated) }
+        s.settings.active.workspace.execution = .Some(.Isolated)
+        s.settings.active.session.execution = .Some(.Isolated)
+        s.settings.open(.Execution, "")
+        s.control(e, .Scope, 0)
+        s.control(e, .Reset, 0)
+        s.control(e, .Apply, 0)
+        assert s.settings.confirm && s.settings.preview.execution().0 == .Isolated
+        let restarted = s.settings.preview.clone()
+        restarted.session = magi.core.Overrides {}
+        assert (restarted.execution().0 == .Direct) == direct
+        reviews.push(std.text.join(s.lines(120), " "))
+    }
+    assert reviews[0] != reviews[1]
+}
+
+test "PR97 Skills refresh cannot silently overwrite a concurrent addition" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: ["/old"], saved: false } })
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    s.write("\n/mine")
+    s.hear(.Signal { signal: .SkillDirs { dirs: ["/old", "/theirs"], saved: false } })
+    assert s.settings.input.text().contains("/mine")
+    let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+    if e.commands.try_recv() is .Ok(cmd) {
+        let .SaveSkillDirs { dirs, .. } = cmd else { assert false; return }
+        assert dirs.contains("/theirs") && dirs.contains("/mine")
+    } else {
+        assert s.scene.picking == .Settings && !s.settings.error.is_empty()
+    }
+}
+
+test "PR97 a controls refresh during Skills cannot block navigation after discard" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    let current = magi.core.Controls { identity: "1:0:2:/repo", revision: 1 }
+    s.hear(.Signal { signal: .ControlsChanged { controls: current.clone(), ack: false, error: "" } })
+    assert !s.settings.pending()
+    let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, ui.tokens.KEY_F1+1, 0)
+    assert s.settings.section == .Permissions && s.settings.preview == current
+}
+
+test "PR97 queued Skills save compares the editor baseline before publishing" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        let settings = Settings { skill_dirs: ["/old"] }
+        save_settings(setup, checked_settings(setup)?, mut settings)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.hear(.Signal { signal: .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false } })
+        let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+        s.write("\n/mine")
+        let previous = settings.clone()
+        settings.skill_dirs.push("/theirs")
+        save_settings(setup, previous, mut settings)?
+        let before = std.sys.Fs.read(setup.settings())?
+        let refresh = magi.core.Signal.SkillDirs { dirs: settings.skill_dirs.clone(), saved: false }
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        let .Ok(.SaveSkillDirs { expected, dirs }) = e.commands.try_recv() else { assert false; return }
+        let text = save_skill_dirs(setup, mut settings, expected, dirs)
+        assert !text.is_empty() && std.sys.Fs.read(setup.settings())? == before
+        s.hear(.Signal { signal: refresh })
+        s.hear(.Signal { signal: .SkillDirsFailed { text } })
+        assert s.settings.input.text() == "/old\n/mine" && !s.settings.saving
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        assert e.commands.try_recv().is_err()
+        let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+        assert s.settings.input.text() == "/old\n/theirs" && !s.settings.pending()
+        s.write("\n/mine")
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        let .Ok(.SaveSkillDirs { expected: base, dirs: revised }) = e.commands.try_recv() else { assert false; return }
+        assert save_skill_dirs(setup, mut settings, base, revised).is_empty()
+        assert checked_settings(setup)?.skill_dirs == ["/old", "/theirs", "/mine"]
+    }
+}
+
+test "PR97 removing masked overrides previews the destination fallback, not the winner" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.picking = .Settings
+    s.settings.active.global.set_limit(.Duration, 3000)
+    s.settings.active.workspace.set_limit(.Duration, 2000)
+    s.settings.active.session.set_limit(.Duration, 1000)
+    s.settings.active.global.set_rule(.Shell, .Allow)
+    s.settings.active.workspace.set_rule(.Shell, .Deny)
+    s.settings.active.session.set_rule(.Shell, .Ask)
+    for clear in [Control.Inherit, .Reset] {
+        s.settings.open(.Budgets, "")
+        s.control(e, .Scope, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        let project = std.text.join(s.lines(120), " ")
+        assert project.contains("Turn ms · 1000 · This session") && project.contains("3000 · Global (masked)")
+        s.control(e, .Discard, 0)
+        s.control(e, .Scope, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        let global = std.text.join(s.lines(120), " ")
+        assert global.contains("Turn ms · 1000 · This session") && global.contains("No limit · Default (masked)")
+        s.settings.open(.Permissions, "")
+        s.control(e, .Scope, 0)
+        s.control(e, .Field { row: 5 }, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        let access = std.text.join(s.lines(120), " ")
+        assert access.contains("Shell commands · Ask · This session") && access.contains("Allow · Global (masked)")
+        assert access.contains("After restart: shell runs without asking")
+        s.control(e, .Discard, 0)
+        s.control(e, .Scope, 0)
+        s.control(e, clear, 0)
+        s.control(e, .Apply, 0)
+        assert std.text.join(s.lines(120), " ").contains("Ask · Default (masked)")
+    }
+    assert e.commands.try_recv().is_err()
+}
+
+test "PR97 Ctrl-K uses the cached directories until a worker refresh arrives" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        let worker = Settings { skill_dirs: ["/old"] }
+        save_settings(setup, checked_settings(setup)?, mut worker)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.hear(.Signal { signal: .SkillDirs { dirs: worker.skill_dirs.clone(), saved: false } })
+        let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+        s.write("\n/mine")
+        // Another window saves while this editor stays open. No turn or destination switch.
+        let other = checked_settings(setup)?
+        assert save_skill_dirs(setup, mut other, ["/old"], ["/old", "/theirs"]).is_empty()
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        let .Ok(.SaveSkillDirs { expected, dirs }) = e.commands.try_recv() else { assert false; return }
+        let text = save_skill_dirs(setup, mut worker, expected, dirs)
+        assert !text.is_empty() && checked_settings(setup)?.skill_dirs == ["/old", "/theirs"]
+        s.hear(.Signal { signal: .SkillDirsFailed { text } })
+        assert s.settings.input.text() == "/old\n/mine" && !s.settings.saving
+        let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+        assert s.settings.input.text() == "/old"
+        assert checked_settings(setup)?.skill_dirs == ["/old", "/theirs"]
+        worker = checked_settings(setup)?
+        s.hear(.Signal { signal: .SkillDirs { dirs: worker.skill_dirs.clone(), saved: false } })
+        assert s.settings.input.text() == "/old\n/theirs"
+    }
 }

@@ -298,6 +298,24 @@ test "desktop repeated approvals cannot cross a displayed decision" {
 
 priv fn review_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, id: u64, button: u64, focused: bool) -> ui.Rect {
     let key = ui.key("root").child("settings-shade").child("settings").index(100+button/3).index(id*8+button)
+    return check_rect(mut r, key, focused)
+}
+
+priv fn settings_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, stage: magi.app.Stage, action: magi.app.Control, focused: bool) -> ui.Rect {
+    for i in 0..stage.layout.rows.len() {
+        let row = stage.layout.rows[i]
+        for j in 0..row.cells.len() {
+            if row.cells[j].action == .Some(action) {
+                let key = ui.key("root").child("settings-shade").child("settings").index(i).index(stage.button_id()*32+j)
+                return check_rect(mut r, key, focused)
+            }
+        }
+    }
+    assert false
+    ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn check_rect(mut r: ui.app.Runner<ui.app.Main, Msg>, key: ui.Id, focused: bool) -> ui.Rect {
     let .Some(slot) = r.take_slot(0) else { assert false; return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     if focused { assert slot.session.scene.focused() == key }
     let rect = slot.session.scene.rect_of(key)
@@ -414,17 +432,17 @@ test "desktop canceled permission clicks never activate on Enter or Space" {
                 let button = for i in 0..buttons.len() { if buttons[i].action == action { break i } } else { buttons.len() }
                 assert button < buttons.len()
                 let id = d.stage.button_id()
-                let bounds = review_rect(mut r, id, button, false)
+                let bounds = settings_rect(mut r, d.stage, action, false)
                 let x = (bounds.x+bounds.w/2.0).to_i64()
                 let y = (bounds.y+bounds.h/2.0).to_i64()
                 poke(host, ui.engine.EV_MOVE, x*16, y*16)
                 poke(host, ui.engine.EV_DOWN, x*16, y*16)
                 flush_review(mut r, mut d, engine)
-                let _ = review_rect(mut r, id, button, true)
+                let _ = settings_rect(mut r, d.stage, action, true)
                 poke(host, ui.engine.EV_MOVE, 16, 16)
                 poke(host, ui.engine.EV_UP, 16, 16)
                 flush_review(mut r, mut d, engine)
-                let _ = review_rect(mut r, id, button, true)
+                let _ = settings_rect(mut r, d.stage, action, true)
                 for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] {
                     for mods in [0u64, ui.engine.MOD_REPEAT.to_u64()] {
                         assert WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), mods, key.to_i64(), 0) == 1
@@ -443,9 +461,411 @@ test "desktop canceled permission clicks never activate on Enter or Space" {
                     flush_review(mut r, mut d, engine)
                     let lines = d.stage.lines(80)
                     assert lines.contains("Saving settings…")
-                    assert lines[0].contains(if action == .Project { "Workspace" } else { "Session" })
+                    assert lines[0].contains(if action == .Project { "This project" } else { "This session" })
                 }
             }
         }
+    }
+}
+
+test "PR97 desktop stale field press after scrolling" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        poke(host, ui.engine.EV_RESIZE, 980*16, 450*16)
+        flush_review(mut r, mut d, engine)
+        d.stage.write("/budgets ")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        flush_review(mut r, mut d, engine)
+        let rows = d.stage.layout.rows
+        let i = for j in 0..rows.len() { if rows[j].field == .Some(1) { break j } } else { rows.len() }
+        assert i < rows.len() && rows[i].cells[0].text.contains("Model steps")
+        let key = ui.key("root").child("settings-shade").child("settings").index(settings_row_key(d.stage.button_id(), rows[i], i))
+        let bounds = check_rect(mut r, key, false)
+        let x = (bounds.x+bounds.w/2.0).to_i64()
+        let y = (bounds.y+bounds.h/2.0).to_i64()
+        poke(host, ui.engine.EV_MOVE, x*16, y*16)
+        poke(host, ui.engine.EV_DOWN, x*16, y*16)
+        flush_review(mut r, mut d, engine)
+        let old = d.stage.button_id()
+        let _ = d.stage.press(engine, ui.tokens.KEY_PAGE_DOWN, 0)
+        flush_review(mut r, mut d, engine)
+        assert old != d.stage.button_id() && d.stage.layout.rows[i].field == .Some(2)
+        poke(host, ui.engine.EV_UP, x*16, y*16)
+        flush_review(mut r, mut d, engine)
+        let selected = for row in d.stage.layout.rows { if row.focus { break row.cells[0].text.clone() } } else { "" }
+        assert selected == "> Turn ms"
+    }
+}
+
+priv fn check_cancelled_press(width: i64, height: i64, settle: bool, blur: bool = false) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+    assert open(mut r, mut d, engine)
+    let host = r.window_handle(ui.app.MAIN)
+    let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+    d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+    d.stage.write("/permissions workspace")
+    let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+    let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    flush_review(mut r, mut d, engine)
+    let bounds = settings_rect(mut r, d.stage, .Confirm, false)
+    let x = (bounds.x+bounds.w/2.0).to_i64()
+    let y = (bounds.y+bounds.h/2.0).to_i64()
+    poke(host, ui.engine.EV_MOVE, x*16, y*16)
+    poke(host, ui.engine.EV_DOWN, x*16, y*16)
+    flush_review(mut r, mut d, engine)
+    let _ = settings_rect(mut r, d.stage, .Confirm, true)
+    if blur { poke(host, ui.engine.EV_BLUR, 0, 0) }
+    else { poke(host, ui.engine.EV_RESIZE, width*16, height*16) }
+    if settle { flush_review(mut r, mut d, engine) }
+    poke(host, ui.engine.EV_UP, x*16, y*16)
+    flush_review(mut r, mut d, engine)
+    assert d.width == width.to_f32() && d.height == height.to_f32()
+    assert !d.stage.lines(80).contains("Saving settings…")
+}
+
+test "PR97 desktop cancels Confirm on resize even with the same row and column counts" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_cancelled_press(950, 710, true) }
+}
+
+test "PR97 desktop cancels Confirm when resize and release arrive in one batch" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_cancelled_press(550, 640, false) }
+}
+
+test "PR97 desktop cancels Confirm when the window loses focus" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } { check_cancelled_press(980, 720, false, true) }
+}
+
+test "PR97 Skills preedit renders inside the path and cancellation leaves both drafts intact" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let e = magi.app.Engine.new()
+        defer magi.app.Engine.release(move e)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, e)
+        let host = r.window_handle(ui.app.MAIN)
+        d.stage.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+        d.stage.write("plan")
+        let _ = d.stage.press(e, ',', ui.tokens.MOD_CTRL)
+        d.stage.write("abc")
+        for _ in 0..2 { let _ = d.stage.press(e, ui.tokens.KEY_LEFT, 0) }
+        for text in ["x", "", "x"] {
+            let event = ui.InputEvent { kind: .Composing { text: text.clone(), caret: text.len() }, x: 0.0, y: 0.0,
+                rect: ui.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, mods: ui.Mods {}, time_ns: 73 }
+            let .Send(msg) = on_input(move event) else { assert false; return }
+            assert r.send(mut d, ui.app.MAIN, move msg, { mut s, move m, mut cmds => act(mut s, e, move m, mut cmds) })
+            flush_review(mut r, mut d, e)
+            let shown = path_prompt(d, sheet_width(d)-60.0)
+            assert shown == if text.is_empty() { Prompt { rows: ["abc"], column: 1 } } else { Prompt { rows: ["axbc"], column: 2 } }
+            assert d.stage.settings.input.text() == "abc" && d.stage.settings.input.caret() == 1
+        }
+        type_letter(host, 'x')
+        flush_review(mut r, mut d, e)
+        assert d.composing.is_empty() && d.stage.settings.input.text() == "axbc" && d.stage.settings.input.caret() == 2
+        assert d.stage.input.text() == "plan" && d.stage.input.caret() == 4
+    }
+}
+
+priv fn press_settings_button(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, bounds: ui.Rect) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let host = r.window_handle(ui.app.MAIN)
+    let x = (bounds.x+bounds.w/2.0).to_i64()
+    let y = (bounds.y+bounds.h/2.0).to_i64()
+    poke(host, ui.engine.EV_MOVE, x*16, y*16)
+    poke(host, ui.engine.EV_DOWN, x*16, y*16)
+    flush_review(mut r, mut d, engine)
+    poke(host, ui.engine.EV_UP, x*16, y*16)
+}
+
+test "PR97 desktop processes Cancel before Ctrl-Y in one or two batches" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for separate in [false, true] {
+            let engine = magi.app.Engine.new()
+            defer magi.app.Engine.release(move engine)
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+            defer r.close()
+            let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+            assert open(mut r, mut d, engine)
+            let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+            d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+            d.stage.write("/permissions full")
+            let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            flush_review(mut r, mut d, engine)
+            assert d.stage.settings.confirm
+            let bounds = settings_rect(mut r, d.stage, .Close, false)
+            press_settings_button(mut r, mut d, engine, bounds)
+            if separate { flush_review(mut r, mut d, engine) }
+            review_key(mut r, mut d, engine, 'y', false)
+            assert !d.stage.lines(80).contains("Saving settings…")
+            assert d.stage.scene.picking == .Nothing
+        }
+    }
+}
+
+test "PR97 desktop edits the clicked field with the digit in the same or next batch" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for separate in [false, true] {
+            let engine = magi.app.Engine.new()
+            defer magi.app.Engine.release(move engine)
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+            defer r.close()
+            let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+            assert open(mut r, mut d, engine)
+            d.stage.write("/budgets ")
+            let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            flush_review(mut r, mut d, engine)
+            let rows = d.stage.layout.rows
+            let i = for j in 0..rows.len() { if rows[j].field == .Some(1) { break j } } else { rows.len() }
+            assert i < rows.len() && rows[i].cells[0].text.contains("Model steps")
+            let key = ui.key("root").child("settings-shade").child("settings").index(settings_row_key(d.stage.button_id(), rows[i], i))
+            let bounds = check_rect(mut r, key, false)
+            press_settings_button(mut r, mut d, engine, bounds)
+            if separate { flush_review(mut r, mut d, engine) }
+            type_letter(r.window_handle(ui.app.MAIN), '7')
+            flush_review(mut r, mut d, engine)
+            let edited = for row in d.stage.layout.rows {
+                if row.cells.len() == 4 && row.cells[3].text == "7|" { break row.cells[0].text.clone() }
+            } else { "" }
+            assert edited == "> Model steps"
+        }
+    }
+}
+
+priv fn check_permission_page(mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, mut seen: Vec<u64>) {
+    let labels: Vec<str> = []
+    for row in d.stage.layout.rows {
+        if row.field is .Some(i) && !seen.contains(i) { seen.push(i) }
+        for cell in row.cells { labels.push(cell.text.clone()) }
+    }
+    let visible = std.text.join(labels, " ")
+    assert visible.contains("Permissions") && visible.contains("This session") && visible.contains("/repo")
+    assert visible.contains("without asking") && visible.contains("bypass file rules")
+    for action in [magi.app.Control.Confirm, magi.app.Control.Close] {
+        let bounds = settings_rect(mut r, d.stage, action, false)
+        assert bounds.y+bounds.h/2.0 < d.height
+        assert bounds.h >= LINE && bounds.y >= 0.0 && bounds.y+bounds.h <= d.height
+        assert bounds.x >= 0.0 && bounds.x+bounds.w <= d.width
+    }
+}
+
+test "PR97 desktop keeps permission review actions reachable after a minimum-size resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+        d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+        let host = r.window_handle(ui.app.MAIN)
+        let active = d.stage.scene.mode.clone()
+        d.stage.write("/permissions full")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+        flush_review(mut r, mut d, engine)
+        assert d.stage.settings.confirm
+        for size in [(980i64, 720i64), (550i64, 640i64), (420i64, 260i64)] {
+            let old = settings_rect(mut r, d.stage, .Confirm, false)
+            let x = (old.x+old.w/2.0).to_i64()
+            let y = (old.y+old.h/2.0).to_i64()
+            if size.0 == 420 {
+                poke(host, ui.engine.EV_MOVE, x*16, y*16)
+                poke(host, ui.engine.EV_DOWN, x*16, y*16)
+                flush_review(mut r, mut d, engine)
+                let _ = settings_rect(mut r, d.stage, .Confirm, true)
+            }
+            poke(host, ui.engine.EV_RESIZE, size.0*16, size.1*16)
+            if size.0 == 420 { poke(host, ui.engine.EV_UP, x*16, y*16) }
+            flush_review(mut r, mut d, engine)
+            assert d.stage.settings.confirm && !d.stage.lines(80).contains("Saving settings…")
+            assert d.width == size.0.to_f32() && d.height == size.1.to_f32()
+            let seen: Vec<u64> = []
+            check_permission_page(mut r, d, mut seen)
+            if size.0 == 420 {
+                for _ in 0..20 {
+                    poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_PAGE_DOWN.to_i64(), 0)
+                    flush_review(mut r, mut d, engine)
+                    check_permission_page(mut r, d, mut seen)
+                }
+                poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_PAGE_UP.to_i64(), 0)
+                flush_review(mut r, mut d, engine)
+                check_permission_page(mut r, d, mut seen)
+            }
+            assert seen == [0, 1, 2, 3, 4, 5, 6]
+        }
+        let cancel = settings_rect(mut r, d.stage, .Close, false)
+        click(host, (cancel.x+cancel.w/2.0).to_i64(), (cancel.y+cancel.h/2.0).to_i64())
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.picking == .Nothing && d.stage.scene.mode == active
+        assert !d.stage.lines(80).contains("Saving settings…")
+        d.stage.write("/permissions ")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert std.text.join(d.stage.lines(100), " ").contains("Shell commands · Ask · Default")
+    }
+}
+
+priv fn visible_settings(d: Desk) -> str {
+    let labels: Vec<str> = []
+    for row in d.stage.layout.rows {
+        for cell in row.cells { labels.push(cell.text.clone()) }
+    }
+    std.text.join(labels, " ")
+}
+
+priv fn click_setting(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, e: magi.app.Engine, action: magi.app.Control) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let b = settings_rect(mut r, d.stage, action, false)
+    click(r.window_handle(ui.app.MAIN), (b.x+b.w/2.0).to_i64(), (b.y+b.h/2.0).to_i64())
+    flush_review(mut r, mut d, e)
+}
+
+test "PR97 desktop keeps both Workspace choices and Cancel visible with an unsaved warning" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+        d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+        let active = d.stage.scene.mode.clone()
+        let host = r.window_handle(ui.app.MAIN)
+        d.stage.write("/permissions workspace")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        let _ = d.stage.press(engine, ui.tokens.KEY_F1+2, 0)
+        assert d.stage.settings.error.contains("Unsaved changes")
+        let clipped = ""
+        for size in [(980i64, 720i64), (550i64, 640i64), (420i64, 300i64), (420i64, 260i64)] {
+            let (width, height) = size
+            poke(host, ui.engine.EV_RESIZE, width*16, height*16)
+            flush_review(mut r, mut d, engine)
+            assert d.width == width.to_f32() && d.height == height.to_f32()
+            let text = visible_settings(d)
+            assert text.contains("Unsaved changes") && text.contains("/repo") && text.contains("This session")
+            assert text.contains("Save project") && text.contains("Save session")
+            for action in [magi.app.Control.Project, .Session, .Close, .Discard] {
+                let b = settings_rect(mut r, d.stage, action, false)
+                assert b.y >= 0.0 && b.h >= LINE && b.x >= 0.0 && b.x+b.w <= d.width
+                if b.y+b.h > d.height { clipped.push("$action at $height: ${b.y} to ${b.y+b.h}. ") }
+            }
+            if width != 420 { continue }
+            // At short heights the section and scope selectors page with
+            // the fields. The destination, warning and actions stay put.
+            for _ in 0..10 {
+                poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_PAGE_UP.to_i64(), 0)
+                flush_review(mut r, mut d, engine)
+            }
+            let first = visible_settings(d)
+            assert first.contains("F3 Budgets") && first.contains("This project")
+            assert first.contains("/repo") && first.contains("Unsaved changes")
+            click_setting(mut r, mut d, engine, .Close)
+            assert d.stage.scene.picking == .Nothing && d.stage.scene.mode == active
+            assert !d.stage.lines(80).contains("Saving settings…")
+            if d.stage.input.is_empty() {
+                d.stage.write("plan")
+                let _ = d.stage.press(engine, ui.tokens.KEY_LEFT, 0)
+            }
+            assert d.stage.input.text() == "plan" && d.stage.input.caret() == 3
+            let _ = d.stage.press(engine, ',', ui.tokens.MOD_CTRL)
+            let _ = d.stage.press(engine, ui.tokens.KEY_F1+1, 0)
+            assert std.text.join(d.stage.lines(100), " ").contains("File edits · Ask · Default")
+            let _ = d.stage.press(engine, 'e', ui.tokens.MOD_CTRL)
+            let _ = d.stage.press(engine, ui.tokens.KEY_F1+2, 0)
+            flush_review(mut r, mut d, engine)
+            click_setting(mut r, mut d, engine, .Discard)
+            assert d.stage.settings.error.is_empty() && d.stage.settings.section == .Permissions
+            assert d.stage.input.text() == "plan" && d.stage.input.caret() == 3
+            let _ = d.stage.press(engine, 'e', ui.tokens.MOD_CTRL)
+            let _ = d.stage.press(engine, ui.tokens.KEY_F1+2, 0)
+        }
+        assert clipped == ""
+    }
+}
+
+test "PR97 desktop warning clicks submit only the chosen Workspace duration" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for height in [260i64, 300i64] {
+            for action in [magi.app.Control.Project, .Session] {
+                let e = magi.app.Engine.new()
+                defer magi.app.Engine.release(move e)
+                let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+                defer r.close()
+                let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+                assert open(mut r, mut d, e)
+                let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+                d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+                poke(r.window_handle(ui.app.MAIN), ui.engine.EV_RESIZE, 420*16, height*16)
+                d.stage.write("/permissions workspace")
+                let _ = d.stage.press(e, ui.tokens.KEY_ENTER, 0)
+                let _ = d.stage.press(e, ui.tokens.KEY_F1+2, 0)
+                flush_review(mut r, mut d, e)
+                assert visible_settings(d).contains("Unsaved changes")
+                click_setting(mut r, mut d, e, action)
+                let lines = d.stage.lines(80)
+                assert lines.contains("Saving settings…")
+                assert lines[0].contains(if action == .Project { "This project" } else { "This session" })
+            }
+        }
+    }
+}
+
+test "PR97 desktop keeps Skills actions visible after rejecting a relative path" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        d.stage.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+        d.stage.write("plan")
+        let _ = d.stage.press(engine, ui.tokens.KEY_LEFT, 0)
+        let _ = d.stage.press(engine, ',', ui.tokens.MOD_CTRL)
+        d.stage.write("relative-path")
+        let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+        assert d.stage.settings.error.contains("Line 1")
+        let clipped = ""
+        for size in [(980i64, 720i64), (550i64, 640i64), (420i64, 300i64), (420i64, 260i64)] {
+            let (width, height) = size
+            poke(host, ui.engine.EV_RESIZE, width*16, height*16)
+            flush_review(mut r, mut d, engine)
+            assert d.width == width.to_f32() && d.height == height.to_f32()
+            assert visible_settings(d).contains("Line 1") && d.stage.layout.paths > 0
+            assert d.stage.settings.input.text() == "relative-path"
+            let editor = check_rect(mut r, ui.key("root").child("settings-shade").child("settings").child("editor"), false)
+            assert editor.y >= 0.0 && editor.h >= LINE && editor.y+editor.h <= d.height
+            for action in [magi.app.Control.Apply, .Close, .Discard, .Reset] {
+                let b = settings_rect(mut r, d.stage, action, false)
+                assert b.y >= 0.0 && b.h >= LINE && b.x >= 0.0 && b.x+b.w <= d.width
+                if b.y+b.h > d.height { clipped.push("$action at $height: ${b.y} to ${b.y+b.h}. ") }
+            }
+            if width != 420 { continue }
+            for action in [magi.app.Control.Discard, .Reset] {
+                click_setting(mut r, mut d, engine, action)
+                assert d.stage.settings.input.is_empty() && d.stage.settings.error.is_empty()
+                d.stage.write("relative-path")
+                flush_review(mut r, mut d, engine)
+                click_setting(mut r, mut d, engine, .Apply)
+                assert visible_settings(d).contains("Line 1") && d.stage.settings.input.text() == "relative-path"
+            }
+            click_setting(mut r, mut d, engine, .Close)
+            assert d.stage.scene.picking == .Nothing && d.stage.input.text() == "plan" && d.stage.input.caret() == 3
+            let _ = d.stage.press(engine, ',', ui.tokens.MOD_CTRL)
+            d.stage.write("relative-path")
+            let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+        }
+        assert clipped == ""
     }
 }

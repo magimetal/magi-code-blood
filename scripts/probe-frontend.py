@@ -22,11 +22,27 @@ def summarize(values):
     return dict(n=len(values), median=round(statistics.median(values), 4), maximum=round(max(values), 4))
 
 
+def run_probe(stage, command, cwd, env, timeout):
+    try:
+        return subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
+                              capture_output=True, text=True, check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        reason = (f'timed out after {timeout}s' if isinstance(exc, subprocess.TimeoutExpired)
+                  else f'exit {exc.returncode}')
+        # Preserve the synthetic child's final diagnostic, not the PTY stream.
+        error = exc.stderr or ''
+        if isinstance(error, bytes):
+            error = error.decode(errors='replace')
+        detail = error.strip().splitlines()[-1][:512] if error.strip() else 'no stderr'
+        raise RuntimeError(f'{stage}: {reason}: {detail}') from exc
+    except OSError as exc:
+        raise RuntimeError(f'{stage}: could not start: {exc}') from exc
+
+
 def sample(path, series, terminal):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(HOME=tmp, MAGI_CODE_BLOOD_HOME=tmp+'/state', INTEGRITY_FIXTURE='isolated', PATH='/usr/bin:/bin')
-        p = subprocess.run([path/'dist/integrity', 'context-probe'], cwd=tmp, env=env,
-                           timeout=45, capture_output=True, text=True, check=True)
+        p = run_probe('context-probe', [path/'dist/integrity', 'context-probe'], tmp, env, 45)
         rows = [list(map(int, line.split())) for line in p.stderr.splitlines()]
         require([(x[0], x[1]) for x in rows] == [(n, i) for n in (2, 40, 200) for i in range(7)], 'context series')
         for row in rows:
@@ -35,9 +51,9 @@ def sample(path, series, terminal):
             for i, name in enumerate(('init', 'project', 'reference', 'components', 'tail', 'plan', 'changed'), 2):
                 if i != 2 or not row[1]:
                     series.setdefault(f'{row[0]}.{phase}.{name}_ms', []).append(row[i]/1e6)
-        p = subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('check-context-ui.py').resolve()),
-                            terminal or path/'dist/magi-code-blood'], cwd=tmp, env=env, timeout=30, capture_output=True,
-                           text=True, check=True)
+        script = Path(__file__).with_name('check-context-ui.py').resolve()
+        p = run_probe('check-context-ui.py', [sys.executable, '-B', script, terminal or path/'dist/magi-code-blood'],
+                      tmp, env, 30)
         for key in ('render_ms', 'count_ms', 'peak_child_rss'):
             match = re.findall(key+r' ([0-9.]+)', p.stdout)
             require(len(match) == 1, 'PTY '+key)

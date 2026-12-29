@@ -168,90 +168,128 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
     }
 }
 
-priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
-    let panel = d.stage.settings
+priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.78)) })
     let wide = d.width * 0.86
-    let pad = if d.stage.reviewing() { 8.0f32 } else { 16.0f32 }
-    let inner = wide - pad*2.0
-    let text_w = inner - 20.0
-    let text = panel.input.text()
-    let caret = panel.input.caret()
-    if !d.composing.is_empty() {
-        text = "${text[..caret]}${d.composing}${text[caret..]}"
-        caret += d.composing.len()
-    }
-    let prompt = lay_prompt(text, caret, cells_in(text_w, d.cell))
-    let max_rows = std.num.clamp(cells_in(d.height - 176.0, LINE), 1u64, 10u64)
-    let rows = std.num.clamp(prompt.rows.len(), 1u64, max_rows)
-    let first = (prompt.row + 1).saturating_sub(rows)
+    let inner = wide - 16.0
     v.col("settings-shade", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let sheet = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.BLOOD)), border_w: 2.0, radius: 12.0 })
-        v.col("settings", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(pad), gap: if d.stage.reviewing() { 2.0 } else { 4.0 } }) { mut v =>
+        v.col("settings", ui.Box { w: .Fixed(wide), style: sheet, pad: ui.Insets.all(8.0), gap: 2.0 }) { mut v =>
             let head = text_style(mut v, d.faces, magi.app.ARTERY, true)
             let label = text_style(mut v, d.faces, magi.app.BONE, true)
-            let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
-            if d.stage.reviewing() || panel.section != .Skills {
-                let cells = cells_in(inner, d.cell)
-                let lines = d.stage.lines(cells)
-                for i in 0..lines.len() {
-                    v.row_ix(i, ui.Box {}) { mut v =>
-                        line(mut v, "label", lines[i], inner, if i == 0 || lines[i].starts_with(">") { head } else { label })
-                    }
-                }
-                let buttons = d.stage.buttons()
-                let button = v.style(ui.Style { bg: .Some(ink(magi.app.SCAB)), hover_bg: .Some(ink(magi.app.BLOOD)), radius: 5.0 })
-                for row in 0..((buttons.len() + 2) / 3) {
-                    v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
-                        for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
-                            // Pointer down belongs to one proposal, never a replacement at the same location.
-                            v.row_ix(d.stage.button_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-                                v.on_click(.Control { action: buttons[i].action, id: d.stage.button_id() })
-                                v.text("t", buttons[i].label, label)
-                            }
-                            // A canceled click leaves this child focused. Intercept
-                            // its keys before toolkit Enter/Space activation.
-                            v.on_input({ move e => on_input(move e) })
-                        }
-                    }
-                }
-                return
-            }
-            line(mut v, "title", "SETTINGS", inner, head)
-            line(mut v, "label", "Additional skill directories", inner, label)
-            let hint = if panel.error.is_empty() { panel.hint() } else { panel.error.clone() }
-            let end = ui.tokens.wrap_break(hint, 0, hint.len(), cells_in(inner, d.cell)).end
-            line(mut v, "hint", hint[..end], inner, if panel.error.is_empty() { quiet } else { head })
-            let editor = v.style(ui.Style { bg: .Some(ink(magi.app.NIGHT)), border: .Some(ink(magi.app.SCAB)), border_w: 1.0, radius: 6.0 })
-            v.stack("editor", ui.Box { h: .Fixed(rows.to_f32() * LINE + 16.0), style: editor, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
-                v.col("rows", ui.Box {}) { mut v =>
-                    let style = text_style(mut v, d.faces, magi.app.BONE, false)
-                    for i in first..std.num.min(first + rows, prompt.rows.len()) {
-                        v.row_ix(i, ui.Box {}) { mut v =>
-                            line(mut v, "t", if text.is_empty() { "No extra directories" } else { prompt.rows[i] }, text_w, if text.is_empty() { quiet } else { style })
-                        }
-                    }
-                }
-                let place = ui.Insets { left: prompt.column.to_f32() * d.cell, top: (prompt.row - first).to_f32() * LINE + 1.0, right: 0.0, bottom: 0.0 }
-                v.col("caret-place", ui.Box { pad: place }) { mut v =>
-                    let style = v.style(ui.Style { bg: .Some(ink(magi.app.ARTERY)) })
-                    v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE - 3.0), style })
+            let cells = cells_in(inner, d.cell)
+            let lines = d.stage.lines(cells)
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box {}) { mut v =>
+                    line(mut v, "label", lines[i], inner, if i == 0 || lines[i].starts_with(">") { head } else { label })
                 }
             }
+            let buttons = d.stage.buttons()
             let button = v.style(ui.Style { bg: .Some(ink(magi.app.SCAB)), hover_bg: .Some(ink(magi.app.BLOOD)), radius: 5.0 })
-            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                v.row("controls", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
-                    v.on_click(.Control { action: .Tab, id: 0 })
-                    v.text("text", "Tab: Permissions / Budgets", label)
+            for row in 0..((buttons.len() + 2) / 3) {
+                v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
+                    for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
+                        // Pointer down belongs to one proposal, never a replacement at the same location.
+                        v.row_ix(d.stage.button_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                            v.on_click(.Control { action: buttons[i].action, id: d.stage.button_id() })
+                            v.text("t", buttons[i].label, label)
+                        }
+                        // A canceled click leaves this child focused. Intercept
+                        // its keys before toolkit Enter/Space activation.
+                        v.on_input({ move e => on_input(move e) })
+                    }
                 }
-                v.row("save", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
-                    v.on_click(.SettingsAction { save: true })
-                    v.text("text", "Save", label)
+            }
+        }
+    }
+}
+
+fn sheet_width(d: Desk) -> f32 { std.num.min(900.0f32, d.width-32.0) }
+
+fn path_prompt(d: Desk, text_w: f32) -> Prompt {
+    let input = d.stage.settings.input
+    composed_prompt(input.text(), input.caret(), d.composing, cells_in(text_w, d.cell))
+}
+
+priv fn draw_paths(mut v: ui.View<Msg>, d: Desk, inner: f32) {
+    let quiet = text_style(mut v, d.faces, magi.app.ASH, false)
+    let text_w = inner - 20.0
+    let empty = d.stage.settings.input.is_empty() && d.composing.is_empty()
+    let prompt = path_prompt(d, text_w)
+    let rows = d.stage.layout.paths
+    let first = (prompt.row + 1).saturating_sub(rows)
+    let editor = v.style(ui.Style { bg: .Some(ink(magi.app.CLOT)), border: .Some(ink(magi.app.SCAB)), border_w: 1.0, radius: 6.0 })
+    v.stack("editor", ui.Box { h: .Fixed(rows.to_f32() * LINE + 16.0), style: editor, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.col("rows", ui.Box {}) { mut v =>
+            let style = text_style(mut v, d.faces, magi.app.BONE, false)
+            for i in first..std.num.min(first + rows, prompt.rows.len()) {
+                v.row_ix(i, ui.Box {}) { mut v =>
+                    line(mut v, "t", if empty { "No extra directories" } else { prompt.rows[i] }, text_w, if empty { quiet } else { style })
                 }
-                v.row("close", ui.Box { style: button, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
-                    v.on_click(.SettingsAction { save: false })
-                    v.text("text", "Close", label)
+            }
+        }
+        let place = ui.Insets { left: prompt.column.to_f32() * d.cell, top: (prompt.row - first).to_f32() * LINE + 1.0, right: 0.0, bottom: 0.0 }
+        v.col("caret-place", ui.Box { pad: place }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(ink(magi.app.ARTERY)) })
+            v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE - 3.0), style })
+        }
+    }
+}
+
+/// Screen slots can be reused during a press. A field belongs to one
+/// settings preview, even if another field moves into exactly its bounds.
+fn settings_row_key(id: u64, row: magi.app.Strip, position: u64) -> u64 {
+    if row.field is .Some(index) { id*32+index } else { position }
+}
+
+priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.90)) })
+    let space = sheet_space(d)
+    let wide = space.width
+    let sheet = d.stage.layout
+    let id = d.stage.button_id()
+    let rows = (sheet.rows.len()+sheet.paths).to_f32()
+    let step = std.num.clamp(space.height/rows, if space.compact { LINE } else { 25.0f32 }, 32.0f32)
+    let button_height = std.num.max(LINE, step-3.0)
+    let inset = if space.compact { ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } } else { ui.Insets.all(0.0) }
+    v.col("settings-shade", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade, pad: inset }) { mut v =>
+        let surface = v.style(ui.Style { bg: .Some(ink(0x18090c)), radius: 14.0, border: .Some(ink(magi.app.SCAB)), border_w: 1.0 })
+        v.col("settings", ui.Box { w: .Fixed(wide), style: surface, pad: ui.Insets.all(space.pad) }) { mut v =>
+            for i in 0..sheet.rows.len() {
+                let row = sheet.rows[i]
+                if row.cells[0].tone == .Paths { draw_paths(mut v, d, wide-2.0*space.pad); continue }
+                let style = v.style(ui.Style {
+                    bg: if row.focus { .Some(ink(magi.app.SCAB)) } else { .None }, radius: 5.0,
+                    hover_bg: if row.field.is_some() { .Some(ink(magi.app.CLOT)) } else { .None },
+                })
+                v.row_ix(settings_row_key(id, row, i), ui.Box { style, h: .Fixed(step), align: .Center }) { mut v =>
+                    if row.field is .Some(index) { v.on_click(.Control { action: .Field { row: index }, id }) }
+                    for j in 0..row.cells.len() {
+                        let cell = row.cells[j]
+                        let width = cell.span.to_f32()*d.cell
+                        if cell.action is .Some(action) {
+                            let bg = match cell.tone { .Primary => magi.app.BLOOD, .Selected => magi.app.SCAB, _ => 0x301519u32 }
+                            let button = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x78212a)), pressed_bg: .Some(ink(magi.app.BLOOD)), radius: 6.0 })
+                            v.row_ix(id*32+j, ui.Box { w: .Fixed(width-6.0), h: .Fixed(button_height), justify: .Center, align: .Center, style: button }) { mut v =>
+                                v.on_click(.Control { action, id })
+                                let font = ui.Font.sized(13.0, if cell.tone == .Key { d.faces.plain } else { d.faces.bold })
+                                let style = v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font })
+                                v.text("label", cell.text, style)
+                            }
+                            v.on_input({ move e => on_input(move e) })
+                            v.rect("gap$j", ui.Box { w: .Fixed(6.0) })
+                        } else {
+                            let style = match cell.tone {
+                                .Title => v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font: ui.Font.sized(if space.compact { 16.0 } else { 19.0 }, d.faces.bold) })
+                                .Pending => text_style(mut v, d.faces, magi.app.GOLD, true)
+                                .Quiet => text_style(mut v, d.faces, if row.focus { magi.app.BONE } else { 0xbda199u32 }, false)
+                                _ => text_style(mut v, d.faces, magi.app.BONE, row.focus || (j == 1 && row.field.is_some()))
+                            }
+                            v.text_box("cell$j", cell.text, .Fixed(width), .Fixed(if cell.tone == .Title && !space.compact { 25.0 } else { LINE }), style)
+                        }
+                    }
                 }
+                if row.field.is_some() { v.on_input({ move e => on_input(move e) }) }
             }
         }
     }
@@ -299,7 +337,8 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
             if rows > 0 { draw_slash(mut v, d, rows) }
             draw_prompt(mut v, d)
         }
-        if scene.picking == .Settings || d.stage.reviewing() { draw_settings(mut v, d) }
+        if d.stage.reviewing() { draw_review(mut v, d) }
+        else if scene.picking == .Settings { draw_settings(mut v, d) }
         else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
     v.on_input({ move e => on_input(move e) })

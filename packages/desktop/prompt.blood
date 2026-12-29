@@ -8,6 +8,11 @@ priv struct Prompt {
     priv column: u64 = 0
 }
 
+fn composed_prompt(text: str, caret: u64, preedit: str, width: u64) -> Prompt {
+    if preedit.is_empty() { return lay_prompt(text, caret, width) }
+    lay_prompt("${text[..caret]}$preedit${text[caret..]}", caret + preedit.len(), width)
+}
+
 /// Breaks `text` into rows of at most `width` cells. `caret` is a byte offset in `text`.
 priv fn lay_prompt(text: str, caret: u64, width: u64) -> Prompt {
     let p = Prompt {}

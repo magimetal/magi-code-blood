@@ -3,8 +3,21 @@ namespace magi.tui
 priv struct Screen {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv pressed: Option<(magi.app.Control, u64)> = .None
+    priv columns: u64 = 0
+    priv rows: u64 = 0
     // Keep the painter across redraws so it can reuse its pixel buffers.
     priv blood: gore.Canvas
+}
+
+/// SIGWINCH can go straight to draw. Compare the raw grid, not just the
+/// rounded overlay size: its origin can move even when its width does not.
+fn resize_screen(mut s: Screen, columns: u64, rows: u64) {
+    if s.columns == columns && s.rows == rows { return }
+    s.pressed = .None
+    s.stage.cancel_settings_press()
+    s.columns = columns
+    s.rows = rows
 }
 
 const LOGO: [str; 5] = [
@@ -116,24 +129,92 @@ priv fn draw_list(mut v: tui.View<magi.app.Beat>, scene: magi.app.Scene, height:
     }
 }
 
-priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut panel: magi.app.SettingsPanel, width: u64, height: u64) {
-    let rows = std.num.clamp(height.saturating_sub(10), 1u64, 10u64)
-    let cells = std.num.max((width * 85 / 100).saturating_sub(6), 1u64)
-    panel.input.sync_scroll(cells.to_u16(), rows.to_u16())
+priv fn gap(sheet: magi.app.Sheet, height: u64, i: u64) -> bool {
+    if sheet.rows.len()+sheet.paths+11 > height { return false }
+    let row = sheet.rows[i]
+    i == 1 || i == 3 || row.field == .Some(0) || row.cells[0].action == .Some(.Change) || i+1 == sheet.rows.len()
+}
+
+/// tui.on_click fires on press. Require release inside that same control in
+/// the centered overlay. A drag, intervening input or changed epoch cancels.
+fn release_inside(s: Screen, action: magi.app.Control, col: u64, row: u64) -> bool {
+    let sheet = s.stage.layout
+    let width = s.columns*96/100
+    let lines = sheet.rows.len()+2
+    for i in 0..sheet.rows.len() {
+        if gap(sheet, s.rows, i) { lines += 1 }
+        if sheet.rows[i].cells[0].tone == .Paths { lines += sheet.paths+1 }
+    }
+    let y = s.rows.saturating_sub(lines)/2+1
+    for i in 0..sheet.rows.len() {
+        if gap(sheet, s.rows, i) { y += 1 }
+        let strip = sheet.rows[i]
+        if y == row {
+            let x = (s.columns-width)/2+2
+            if strip.field is .Some(index) { return action == .Field { row: index } && col >= x && col+4 < x+width }
+            for cell in strip.cells {
+                if cell.action == .Some(action) { return col >= x && col+1 < x+cell.span }
+                x += cell.span
+            }
+        }
+        y += if strip.cells[0].tone == .Paths { sheet.paths+2 } else { 1u64 }
+    }
+    false
+}
+
+priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut stage: magi.app.Stage, width: u64, height: u64) {
+    let cells = std.num.max((width * 96 / 100).saturating_sub(4), 1u64)
+    // The overlay has horizontal padding and one border row at each edge.
+    stage.lay_settings(cells, height.saturating_sub(2))
+    let sheet = stage.layout
+    let id = stage.button_id()
     v.overlay("settings", tui.Overlay {
-        background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
-        padding: .x(1), width: .Percent { percent: 85 }, backdrop_alpha: 160,
+        background: ink(magi.app.NIGHT), border_color: ink(magi.app.SCAB), border: .Rounded,
+        padding: .x(1), width: .Fixed { cells: (width*96/100).to_u16() }, backdrop_alpha: 218,
     }) { mut v =>
-        v.text("SETTINGS", .{ foreground: ink(magi.app.ARTERY), bold: true })
-        v.text("Skill directories • Tab: Permissions / Budgets", .{ foreground: ink(magi.app.BONE), bold: true })
-        v.on_click(.Click { action: .Tab, id: 0 })
-        v.text(panel.hint(), .{ foreground: ink(magi.app.ASH), wrap: true, width: .Fill })
-        if !panel.error.is_empty() { v.text_untrusted(panel.error, .{ foreground: ink(magi.app.ARTERY), wrap: true, width: .Fill }) }
-        tui.text_input(mut v, "skill-dirs", mut panel.input, "No extra directories", tui.TextInputOptions {
-            foreground: ink(magi.app.BONE), background: ink(magi.app.NIGHT), placeholder_color: ink(magi.app.ASH),
-            border: .Rounded, border_color: ink(magi.app.SCAB), padding: .x(1),
-            height: .Fixed { cells: (rows + 2).to_u16() },
-        })
+        for i in 0..sheet.rows.len() {
+            let row = sheet.rows[i]
+            let first = row.cells[0]
+            if first.tone == .Paths {
+                stage.settings.input.sync_scroll(cells.saturating_sub(4).to_u16(), sheet.paths.to_u16())
+                tui.text_input(mut v, "skill-dirs", mut stage.settings.input, "No extra directories", tui.TextInputOptions {
+                    foreground: ink(magi.app.BONE), background: ink(magi.app.CLOT), placeholder_color: ink(magi.app.ASH),
+                    border: .Rounded, border_color: ink(magi.app.SCAB), padding: .x(1),
+                    height: .Fixed { cells: (sheet.paths + 2).to_u16() },
+                })
+                continue
+            }
+            if gap(sheet, height, i) {
+                v.text(" ", .{})
+            }
+            let bg = if row.focus { magi.app.SCAB } else { magi.app.NIGHT }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: ink(bg) }) { mut v =>
+                for cell in row.cells {
+                    let color = match cell.tone {
+                        .Pending => magi.app.GOLD
+                        .Quiet if !row.focus => 0xba9e94u32
+                        _ => magi.app.BONE
+                    }
+                    let fill = match cell.tone {
+                        .Primary => magi.app.BLOOD
+                        .Selected => magi.app.SCAB
+                        .Key => magi.app.CLOT
+                        _ => bg
+                    }
+                    let button = cell.action.is_some()
+                    v.text_untrusted(if button { " ${cell.text}" } else { cell.text.clone() }, .{
+                        foreground: ink(color), background: ink(fill),
+                        bold: row.focus || cell.tone == .Title || cell.tone == .Selected || cell.tone == .Primary,
+                        width: .Fixed { cells: (cell.span - if button { 1u64 } else { 0u64 }).to_u16() },
+                    })
+                    if cell.action is .Some(action) {
+                        v.on_click(.Click { action, id })
+                        v.text(" ", .{})
+                    }
+                }
+            }
+            if row.field is .Some(index) { v.on_click(.Click { action: .Field { row: index }, id }) }
+        }
     }
 }
 
@@ -189,7 +270,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
             border: .Rounded, border_color: tui.Color.tint(ink(magi.app.SCAB), ink(magi.app.BLOOD), glow),
             padding: .x(1), height: .Fixed { cells: (input_rows + 2).to_u16() },
         })
-        if s.reviewing() || (s.scene.picking == .Settings && s.settings.section != .Skills) {
+        if s.reviewing() {
             v.overlay("controls", tui.Overlay {
                 background: ink(magi.app.CLOT), border_color: ink(magi.app.BLOOD), border: .Double,
                 padding: .x(1), width: .Percent { percent: 96 }, backdrop_alpha: 160,
@@ -208,7 +289,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
                     }
                 }
             }
-        } else if s.scene.picking == .Settings { draw_settings(mut v, mut s.settings, width, height) }
+        } else if s.scene.picking == .Settings { draw_settings(mut v, mut s, width, height) }
         else if s.scene.picking != .Nothing { draw_list(mut v, s.scene, height) }
     }
 }
@@ -226,6 +307,7 @@ priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal
         }
         .Mouse { kind, .. } => if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
             if s.reviewing() { s.control(engine, if kind == terminal.MOUSE_SCROLL_UP { .Previous } else { .Next }, s.review_id()) }
+            else if s.scene.picking == .Settings { let _ = s.press(engine, if kind == terminal.MOUSE_SCROLL_UP { ui.tokens.KEY_PAGE_UP } else { ui.tokens.KEY_PAGE_DOWN }, 0) }
             else { s.scene.scroll(kind == terminal.MOUSE_SCROLL_UP, 3) }
             .Redraw
         } else {
@@ -285,5 +367,203 @@ test "terminal repeated approvals cannot cross a displayed decision" {
             assert stage.lines(40)[1] == if reading { "Sent: session read" } else { "Sent: allow once" }
         }
         stage.hear(.Signal { signal: .Dismiss { id } })
+    }
+}
+
+test "PR97 narrow budgets keep the number being typed visible" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    stage.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls { identity: "1:0:2:/tmp/ember" }, error: "", ack: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_F1+2, 0)
+    let _ = stage.press(engine, ui.tokens.KEY_UP, 0)
+    for digit in "12345678".chars() { let _ = stage.press(engine, digit, 0) }
+    let app = tui.TestApp.new<magi.app.Beat>(55, 20)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 55, 20) }
+    assert app.contains("12345678|") && app.contains("Approval ms")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 55, 20) }
+    assert stage.settings.confirm && app.contains("12345678") && app.contains("Approval ms")
+}
+
+test "PR97 narrow scope releases match the rendered press targets" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let s = Screen { stage: magi.app.Stage.new(1, 0), columns: 40, rows: 20, blood: gore.Canvas.new() }
+    let _ = s.stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = s.stage.press(engine, ui.tokens.KEY_F1+1, 0)
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let rt = tui.Runtime.new<magi.app.Beat>(s.columns.to_u16(), s.rows.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let _ = rt.render(0) { mut v => draw_settings(mut v, mut s.stage, s.columns, s.rows) }
+    let targets: Vec<magi.core.Scope> = []
+    for row in 0..s.rows {
+        for col in 0..s.columns {
+            let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }
+            let .Some(idx) = rt.route_event(event) else { continue }
+            let .Some(.Click { action: .Target { scope }, .. }) = rt.msg_at(idx) else { continue }
+            if !targets.contains(scope) { targets.push(scope) }
+            // Press and release use the same cells even with no intervening move.
+            for pressed in [magi.core.Scope.Session, .Workspace, .Global] {
+                assert release_inside(s, .Target { scope: pressed }, col, row) == (pressed == scope)
+            }
+        }
+    }
+    assert targets == [magi.core.Scope.Session, .Workspace, .Global]
+}
+
+test "PR97 Skills input stays visible at 40 by 20 even after validation errors" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    stage.hear(.Signal { signal: .SkillDirs { dirs: [], saved: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let app = tui.TestApp.new<magi.app.Beat>(40, 20)
+    stage.write("~/skills and tools/東京\nmissing")
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+    assert app.contains("missing")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+    assert app.contains("missing") && app.contains("Line 2") && app.contains("Ctrl-S Save")
+}
+
+test "PR97 masked shell warning stays with Confirm while paging" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    c.global.set_rule(.Shell, .Allow)
+    c.workspace.set_rule(.Shell, .Deny)
+    c.session.set_rule(.Shell, .Ask)
+    stage.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_F1+1, 0)
+    for code in "lrs".chars() { let _ = stage.press(engine, code, ui.tokens.MOD_CTRL) }
+    let app = tui.TestApp.new<magi.app.Beat>(40, 20)
+    for _ in 0..12 {
+        let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+        assert app.contains("After restart") && app.contains("Ctrl-Y Confirm")
+        let _ = stage.press(engine, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
+}
+
+test "PR97 an unchanged sheet width cannot carry a terminal confirmation across a resize" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let s = Screen { stage: magi.app.Stage.new(1, 0), columns: 75, rows: 24, blood: gore.Canvas.new() }
+    let _ = s.stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = s.stage.press(engine, ui.tokens.KEY_F1+3, 0)
+    let _ = s.stage.press(engine, ui.tokens.KEY_RIGHT, 0)
+    let _ = s.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    assert s.stage.settings.confirm
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let rt = tui.Runtime.new<magi.app.Beat>(75, 24, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let _ = rt.render(0) { mut v => draw_settings(mut v, mut s.stage, s.columns, s.rows) }
+    for row in 0..s.rows {
+        let col = 10u64
+        let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }
+        let .Some(idx) = rt.route_event(event) else { continue }
+        let .Some(.Click { action: .Confirm, id }) = rt.msg_at(idx) else { continue }
+        // A host resize (SIGWINCH) may trigger redraw without an in-band input event.
+        // 75 and 76 columns both produce a 72-cell overlay with a different origin.
+        s.pressed = .Some((magi.app.Control.Confirm, id))
+        rt.resize(76, 24)
+        resize_screen(mut s, 76, 24)
+        assert s.pressed.is_none()
+        let _ = rt.render(1) { mut v => draw_settings(mut v, mut s.stage, s.columns, s.rows) }
+        if release_inside(s, .Confirm, col, row) { s.stage.click(engine, .Confirm, id) }
+        assert s.stage.settings.confirm
+        return
+    }
+    assert false
+}
+
+test "PR97 narrow budget confirmation labels the pending value" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_F1+2, 0)
+    stage.write("9000")
+    let _ = stage.press(engine, 's', ui.tokens.MOD_CTRL)
+    let app = tui.TestApp.new<magi.app.Beat>(59, 24)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 59, 24) }
+    assert stage.settings.confirm && app.contains("9000") && app.contains("Source")
+    assert app.contains("Pending: 9000")
+}
+
+test "PR97 confirm a masked project reset with the target project in view" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let s = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    c.global.set_rule(.Shell, .Allow)
+    c.workspace.set_rule(.Shell, .Deny)
+    c.session.set_rule(.Shell, .Ask)
+    s.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    let _ = s.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = s.press(engine, ui.tokens.KEY_F1+1, 0)
+    for code in "lrs".chars() { let _ = s.press(engine, code, ui.tokens.MOD_CTRL) }
+    let app = tui.TestApp.new<magi.app.Beat>(40, 20)
+    let _ = app.draw { mut v => draw_settings(mut v, mut s, 40, 20) }
+    assert app.contains("After restart") && app.contains("Ctrl-Y Confirm")
+    assert app.contains("/tmp/ember") && app.contains("This project")
+    assert app.contains("Shell commands") && app.contains("Pending: Deny → Allow")
+}
+
+test "PR97 long project path stays identifiable and can be paged in full" {
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let stage = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/東京/with spaces/long/project/location/ember" }
+    stage.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    let _ = stage.press(engine, ',', ui.tokens.MOD_CTRL)
+    let _ = stage.press(engine, ui.tokens.KEY_F1+1, 0)
+    for code in "les".chars() { let _ = stage.press(engine, code, ui.tokens.MOD_CTRL) }
+    let app = tui.TestApp.new<magi.app.Beat>(40, 20)
+    let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+    assert app.contains("/ember") && app.contains("Ctrl-Y Confirm")
+    for _ in 0..16 {
+        let _ = stage.press(engine, ui.tokens.KEY_PAGE_UP, 0)
+        let _ = app.draw { mut v => draw_settings(mut v, mut stage, 40, 20) }
+        assert app.contains("/ember") && app.contains("Ctrl-Y Confirm")
+    }
+    assert app.contains("/tmp/\\u6771\\u4eac") && app.contains("/with") && app.contains("spaces/long/project/location/ember")
+}
+
+test "PR97 project stays visible with terminal full access confirmation at 40 by 12" {
+    let e = magi.app.Engine.new()
+    defer magi.app.Engine.release(move e)
+    let s = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    s.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    s.write("/permissions full")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    for key in "ls".chars() { let _ = s.press(e, key, ui.tokens.MOD_CTRL) }
+    let app = tui.TestApp.new<magi.app.Beat>(40, 12)
+    for _ in 0..3 {
+        let _ = app.draw { mut v => draw_settings(mut v, mut s, 40, 12) }
+        assert app.contains("This project") && app.contains("Ctrl-Y Confirm") && app.contains("Esc Cancel")
+        assert app.contains("/tmp/ember")
+        let _ = s.press(e, ui.tokens.KEY_PAGE_DOWN, 0)
+    }
+}
+
+test "PR97 project stays visible with terminal unsaved warning at 40 by 12" {
+    let e = magi.app.Engine.new()
+    defer magi.app.Engine.release(move e)
+    let s = magi.app.Stage.new(1, 0)
+    let c = magi.core.Controls { identity: "1:0:2:/tmp/ember" }
+    s.hear(.Signal { signal: .ControlsChanged { controls: c, error: "", ack: false } })
+    s.write("/permissions workspace")
+    let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
+    let _ = s.press(e, ui.tokens.KEY_F1+2, 0)
+    let app = tui.TestApp.new<magi.app.Beat>(40, 12)
+    for _ in 0..3 {
+        let _ = app.draw { mut v => draw_settings(mut v, mut s, 40, 12) }
+        assert app.contains("Unsaved changes") && app.contains("Save project") && app.contains("Save session")
+        assert app.contains("Esc Cancel") && app.contains("Ctrl-K Discard")
+        assert app.contains("/tmp/ember")
+        let _ = s.press(e, ui.tokens.KEY_PAGE_DOWN, 0)
     }
 }

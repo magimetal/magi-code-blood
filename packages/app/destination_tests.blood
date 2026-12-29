@@ -204,3 +204,28 @@ test "a delayed account signal cannot rebind a draft or history choice" {
     let _ = stage.press(engine, 'y', ui.tokens.MOD_CTRL)
     assert engine.commands.try_recv() is .Ok(.Continue { generation: 2, .. })
 }
+
+test "PR97 settings confirmation cannot authorize prior history on an unflagged repeat" {
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let s = Stage.new(1, 0)
+    s.scene.state.id = "saved"
+    s.hear(.Signal { signal: .Account { signed_in: true, url: "", generation: 2 } })
+    let _ = s.press(e, 'p', ui.tokens.MOD_CTRL)
+    assert s.scene.sharing.is_some()
+    let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, ui.tokens.KEY_F1+2, 0)
+    let _ = s.press(e, '9', 0)
+    let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+    assert s.settings.confirm
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    assert e.commands.try_recv() is .Ok(.Configure { section: .Budgets, .. })
+    s.hear(.Signal { signal: .ControlsChanged { controls: s.settings.preview.clone(), ack: true, error: "" } })
+    assert s.scene.picking == .Nothing
+    // Some terminals send held keys as a series of ordinary presses.
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL, false)
+    assert e.commands.try_recv().is_err()
+    let _ = s.press(e, 'p', ui.tokens.MOD_CTRL)
+    let _ = s.press(e, 'y', ui.tokens.MOD_CTRL)
+    assert e.commands.try_recv() is .Ok(.Continue { generation: 2, .. })
+}

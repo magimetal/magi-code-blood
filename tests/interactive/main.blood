@@ -212,7 +212,14 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         estimate = estimate*10 + (c-'0').to_u64()
     }
     row.push(" offset:${s.review_offset()} cursor:${s.input.caret()} estimate:$estimate unavailable:${status.contains("context ?")}")
-    row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()}")
+    row.push(" permissions:${s.settings.section == .Permissions} error:${!s.settings.error.is_empty()} confirm:${s.settings.confirm}")
+    if s.scene.picking == .Settings && s.settings.section == .Permissions {
+        let text = std.text.join(s.lines(120), " ")
+        if text.contains("File edits · Allow · This project") && text.contains("Shell commands · Ask · This project") { row.push(" edits:project") }
+        if text.contains("File edits · Ask · This session") { row.push(" edits:session") }
+        if text.contains("Reset preview") { row.push(" resetting:true") }
+    }
+    if s.input.text() == "work" && s.input.caret() == 3 { row.push(" draft:work") }
     let footer = s.scene.status_for(120)
     if footer == "gpt-6.3-astra high Ultrafast Req 302561 in 99% cached Sess 76551 out" {
         if s.scene.state.running { row.push(" footer:active") }
@@ -266,10 +273,10 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     }
     if s.scene.picking == .Settings && s.settings.section == .Budgets {
         let text = std.text.join(s.lines(120), " ")
-        if text.contains("Input tokens: Inherit → 2000000 · Workspace") { row.push(" input:workspace") }
-        if text.contains("Input tokens: Inherit → No limit · Default") { row.push(" input:default") }
-        row.push(" budget-default:${text.contains("Turn ms: Inherit → No limit · Default")} wait:${text.contains("Wait for decision")}")
-        row.push(" budget-workspace:${text.contains("900000 · Workspace")} budget-session:${text.contains("900000 · Session")}")
+        if text.contains("Input tokens · 2000000 · This project") { row.push(" input:workspace") }
+        if text.contains("Input tokens · No limit · Default") { row.push(" input:default") }
+        row.push(" budget-default:${text.contains("Turn ms · No limit · Default")} wait:${text.contains("Approval ms · No limit · Default")}")
+        row.push(" budget-workspace:${text.contains("900000 · This project")} budget-session:${text.contains("900000 · This session")}")
     }
     if s.scene.state.id.starts_with("zz-recovery") {
         for line in s.scene.book.rows {
@@ -429,10 +436,15 @@ priv fn pump_input(host: u64, handles: std.sync.Channel<u64>) -> bool needs { st
                     let _ = magi.desktop.WakeSys.post_event(host, ui.engine.EV_QUIT.to_u64(), 0, 0, 0)
                     return true
                 }
+                if b == 0 || b == 127 {
+                    let key = if b == 0 { ui.engine.HOST_KEY_F2 } else { ui.engine.HOST_KEY_LEFT }
+                    if magi.desktop.WakeSys.post_event(host, ui.engine.EV_KEY.to_u64(), 0, key.to_i64(), 0) != 1 { return false }
+                    continue
+                }
                 if b == 30 {
                     // Revoke at the fixed headless size, with one read grant.
                     for event in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
-                        if magi.desktop.WakeSys.post_event(host, event.to_u64(), 0, 490*16, 528*16) != 1 { return false }
+                        if magi.desktop.WakeSys.post_event(host, event.to_u64(), 0, 286*16, 565*16) != 1 { return false }
                     }
                     continue
                 }

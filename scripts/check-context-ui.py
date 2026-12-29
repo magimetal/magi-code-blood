@@ -28,7 +28,7 @@ def run(binary, baseline):
         proc = subprocess.Popen([binary], cwd=root/'project', env=env,
                                 stdin=slave, stdout=slave, stderr=slave)
 
-        def wait(target, key=b''):
+        def wait(stage, target, key=b''):
             if key:
                 os.write(master, key)
             data = b''
@@ -38,36 +38,38 @@ def run(binary, baseline):
                     data += os.read(master, 65536)
                 if target in re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data).replace(b' ', b''):
                     return round((time.monotonic() - start) * 1000, 2)
-            raise RuntimeError('timeout waiting for ' + target.decode())
+            status = proc.poll()
+            reason = 'timeout' if status is None else f'terminal exit {status}'
+            raise RuntimeError(f'{stage}: {reason} waiting for {target.decode()!r} ({len(data)} bytes read)')
 
         try:
-            render = wait(b'/login')
-            first = None if baseline else wait(b'context?')
+            render = wait('welcome', b'/login')
+            first = None if baseline else wait('initial count', b'context?')
             if not baseline:
-                wait(b'TURNCHANGES', b'/diff \r')
-                wait(b'/login', b'\x1b')
+                wait('open diff', b'TURNCHANGES', b'/diff \r')
+                wait('close diff', b'/login', b'\x1b')
                 time.sleep(.15)  # Let the terminal settle after the standalone Escape.
-                wait(b'Localinputtokens', b'/context settings\r')
-                wait(b'Autouseslocallimit', b'\x1b[C\x1b[C')
-                wait(b'30000', b'\x1b[B30000')
-                wait(b'Saveagaintoapply', b'\x13')
-                wait(b'local~', b'\x13')
-                wait(b'30000', b'/context settings\r')
-                wait(b'Verifiedonly', b'\x12')
-                wait(b'Saveagaintoapply', b'\x13')
-                wait(b'context?', b'\x13')
-            wait(b'localdraft', b'localdraft')
+                wait('open context settings', b'Localinputtokens', b'/context settings\r')
+                wait('choose Local', b'Autouseslocallimit', b'\x1b[C\x1b[C')
+                wait('enter ceiling', b'30000', b'\x1b[B30000')
+                wait('review Local', b'Ctrl-YConfirm', b'\x13')
+                wait('apply Local', b'local~', b'\x19')
+                wait('reopen context settings', b'30000', b'/context settings\r')
+                wait('reset policy', b'Verifiedonly', b'\x12')
+                wait('review reset', b'Ctrl-YConfirm', b'\x13')
+                wait('apply reset', b'context?', b'\x19')
+            wait('type draft', b'localdraft', b'localdraft')
             if not baseline:
-                wait(b'ordinary', b'\x0b')
-                wait(b'/login', b'\x1b')
-                wait('🩸'.encode(), '\x1b[200~🩸 pasted\x1b[201~'.encode())
-                wait(b'ordinary', b'\x7f\x0b')
+                wait('inspect draft', b'ordinary', b'\x0b')
+                wait('dismiss inspector', b'/login', b'\x1b')
+                wait('paste Unicode', '🩸'.encode(), '\x1b[200~🩸 pasted\x1b[201~'.encode())
+                wait('inspect after delete', b'ordinary', b'\x7f\x0b')
                 (root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
-                wait(b'/login', b'\x1b')
+                wait('dismiss after external change', b'/login', b'\x1b')
                 # Only a new conversation inherits the external default.
-                wait(b'gpt-5.5', b'\x03/new \r')
-                wait(b'usable', b'\x0b')
-                wait(b'/login', b'\x1b')
+                wait('start new session', b'gpt-5.5', b'\x03/new \r')
+                wait('inspect new session', b'usable', b'\x0b')
+                wait('close new inspector', b'/login', b'\x1b')
             print('render_ms', render, 'count_ms', first)
         finally:
             if proc.poll() is None:

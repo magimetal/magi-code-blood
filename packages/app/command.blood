@@ -32,7 +32,7 @@ pub enum Command {
     /// Changes only the effort of the engine's current model.
     SetEffort { effort: str },
     Speed { speed: codex.Speed, toggle: bool },
-    SaveSkillDirs { dirs: Vec<str> },
+    SaveSkillDirs { dirs: Vec<str>, expected: Vec<str> },
     ListSkills,
     ConfigureSkills { change: SkillChange },
 }

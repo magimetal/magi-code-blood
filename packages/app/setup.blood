@@ -140,6 +140,19 @@ priv fn resolve(setup: Setup, settings: Settings, cwd: str, revision: u64) -> ma
     magi.core.Controls { backend: magi.tools.backend(cwd, setup.home), global: settings.global.clone(), workspace, identity, revision }
 }
 
+priv const DIRS_CHANGED: str = "Directories changed. Ctrl-K discards your draft and loads the new list."
+
+/// A refresh ahead of this command may have advanced the worker snapshot
+/// before the editor saw it. Then check the whole snapshot under the file lock.
+fn save_skill_dirs(setup: Setup, mut settings: Settings, expected: Vec<str>, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    if settings.skill_dirs != expected { return DIRS_CHANGED.clone() }
+    let next = settings.clone()
+    next.skill_dirs = dirs.clone()
+    if (try save_settings(setup, settings, mut next)) is .Err(_) { return CONFLICT.clone() }
+    settings = move next
+    ""
+}
+
 priv const CONFLICT: str = "Settings changed, unavailable or invalid. Check settings.json and reopen before retrying."
 
 priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.core.Controls, command: Command, model: str = DEFAULT_MODEL) -> str needs { std.sys.Fs } {

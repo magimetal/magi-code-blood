@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -155,13 +156,23 @@ class Feedback(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check(sample, 16, 16, True)
 
+    def test_frontend_failure_names_stage_and_forwards_child_diagnostic(self):
+        probe = runpy.run_path('scripts/probe-frontend.py')['run_probe']
+        failure = subprocess.CalledProcessError(1, ['python'], stderr='Traceback:\nRuntimeError: review reset: timeout\n')
+        with patch('subprocess.run', side_effect=failure):
+            with self.assertRaisesRegex(RuntimeError, 'check-context-ui.py: exit 1: RuntimeError: review reset: timeout'):
+                probe('check-context-ui.py', ['python'], '.', {}, 30)
+        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired(['probe'], 45)):
+            with self.assertRaisesRegex(RuntimeError, 'context-probe: timed out after 45s'):
+                probe('context-probe', ['probe'], '.', {}, 45)
+
     def test_default_order(self):
         expected = []
         for mode in ('terminal', 'desktop'):
             cases = 'wrong-ca library restore grant '
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '
-            cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other '
+            cases += ('combined combined-restart speed speed-restart defaults session expired trust restart other return-project '
                       'isolated queue selection selective switch recovery review stale authority stream pressure pressure-exit daily phases stop-review run redirect logout relaunch')
             expected.extend(('journey', mode, case) for case in cases.split())
             expected.extend([('login', mode, 'Standard', False), ('login', mode, 'Fast', False),
@@ -170,7 +181,7 @@ class Feedback(unittest.TestCase):
 
     def test_focused_and_special_modes(self):
         self.assertEqual(self.dispatch('trust', '--frontend', 'terminal'),
-                         [('journey', 'terminal', case) for case in ('trust', 'restart', 'other')])
+                         [('journey', 'terminal', case) for case in ('trust', 'restart', 'other', 'return-project')])
         self.assertEqual(self.dispatch('--idle', '5'),
                          [('journey', 'terminal', 'idle', 5), ('journey', 'desktop', 'idle', 5)])
         self.assertEqual(self.dispatch('--window'), [('journey', 'window', 'manual')])
