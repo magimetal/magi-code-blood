@@ -640,3 +640,77 @@ test "PR97 desktop edits the clicked field with the digit in the same or next ba
         }
     }
 }
+
+priv fn check_permission_page(mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, mut seen: Vec<u64>) {
+    let labels: Vec<str> = []
+    for row in d.stage.layout.rows {
+        if row.field is .Some(i) && !seen.contains(i) { seen.push(i) }
+        for cell in row.cells { labels.push(cell.text.clone()) }
+    }
+    let visible = std.text.join(labels, " ")
+    assert visible.contains("Permissions") && visible.contains("This session") && visible.contains("/repo")
+    assert visible.contains("without asking") && visible.contains("bypass file rules")
+    for action in [magi.app.Control.Confirm, magi.app.Control.Close] {
+        let bounds = settings_rect(mut r, d.stage, action, false)
+        assert bounds.y+bounds.h/2.0 < d.height
+        assert bounds.h >= LINE && bounds.y >= 0.0 && bounds.y+bounds.h <= d.height
+        assert bounds.x >= 0.0 && bounds.x+bounds.w <= d.width
+    }
+}
+
+test "PR97 desktop keeps permission review actions reachable after a minimum-size resize" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+        d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+        let host = r.window_handle(ui.app.MAIN)
+        let active = d.stage.scene.mode.clone()
+        d.stage.write("/permissions full")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+        flush_review(mut r, mut d, engine)
+        assert d.stage.settings.confirm
+        for size in [(980i64, 720i64), (550i64, 640i64), (420i64, 260i64)] {
+            let old = settings_rect(mut r, d.stage, .Confirm, false)
+            let x = (old.x+old.w/2.0).to_i64()
+            let y = (old.y+old.h/2.0).to_i64()
+            if size.0 == 420 {
+                poke(host, ui.engine.EV_MOVE, x*16, y*16)
+                poke(host, ui.engine.EV_DOWN, x*16, y*16)
+                flush_review(mut r, mut d, engine)
+                let _ = settings_rect(mut r, d.stage, .Confirm, true)
+            }
+            poke(host, ui.engine.EV_RESIZE, size.0*16, size.1*16)
+            if size.0 == 420 { poke(host, ui.engine.EV_UP, x*16, y*16) }
+            flush_review(mut r, mut d, engine)
+            assert d.stage.settings.confirm && !d.stage.lines(80).contains("Saving settings…")
+            assert d.width == size.0.to_f32() && d.height == size.1.to_f32()
+            let seen: Vec<u64> = []
+            check_permission_page(mut r, d, mut seen)
+            if size.0 == 420 {
+                for _ in 0..20 {
+                    poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_PAGE_DOWN.to_i64(), 0)
+                    flush_review(mut r, mut d, engine)
+                    check_permission_page(mut r, d, mut seen)
+                }
+                poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_PAGE_UP.to_i64(), 0)
+                flush_review(mut r, mut d, engine)
+                check_permission_page(mut r, d, mut seen)
+            }
+            assert seen == [0, 1, 2, 3, 4, 5, 6]
+        }
+        let cancel = settings_rect(mut r, d.stage, .Close, false)
+        click(host, (cancel.x+cancel.w/2.0).to_i64(), (cancel.y+cancel.h/2.0).to_i64())
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.picking == .Nothing && d.stage.scene.mode == active
+        assert !d.stage.lines(80).contains("Saving settings…")
+        d.stage.write("/permissions ")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert std.text.join(d.stage.lines(100), " ").contains("Shell commands · Ask · Default")
+    }
+}

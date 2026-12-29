@@ -63,13 +63,25 @@ priv fn location(scope: magi.core.Scope) -> str {
     match scope { .Session => "This session", .Workspace => "This project", .Global => "Global", .Default => "Default" }
 }
 
+/// Below this height keep the review title and scope instead of the full navigation.
+pub const REVIEW_NAV_ROWS: u64 = 15
+
+priv fn section_name(section: Section) -> str {
+    match section {
+        .Skills => "Skills"
+        .Permissions => "Permissions"
+        .Budgets => "Budgets"
+        .Execution => "Execution"
+        .Context => "Context"
+    }
+}
+
 priv fn Sheet.navigation(mut sheet: Sheet, p: SettingsPanel) {
     let row = Strip {}
     let sections = sections_list()
-    let names = ["Skills", "Permissions", "Budgets", "Execution", "Context"]
     for i in 0..sections.len() {
         let section = sections[i]
-        let name = names[i]
+        let name = section_name(section)
         let chosen = section == p.section
         let label = "${if chosen { ">" } else { "" }}F${i+1} $name"
         let n = name.len() + 7
@@ -275,7 +287,10 @@ priv fn Sheet.warning(mut sheet: Sheet, p: SettingsPanel, target: magi.core.Cont
         if masks(source, p.scope) && target.rule(.Shell).0 == .Allow {
             sheet.note("$when: shell runs without asking and can bypass file rules.", .Pending)
         } else if shell == .Allow {
-            sheet.note("Shell can run without asking and bypass file rules.", .Pending)
+            if sheet.height < REVIEW_NAV_ROWS && sheet.width < 52 {
+                sheet.note("${policy_name(p.preview)}: shell runs without asking.", .Pending)
+                sheet.note("Commands can bypass file rules.", .Pending)
+            } else { sheet.note("Shell can run without asking and bypass file rules.", .Pending) }
         }
         let compact = sheet.width < 52 && (shell == .Allow || target.rule(.Shell).0 == .Allow)
         sheet.note(if compact { "Pending approvals expire." } else { "Allow skips approval. Pending approvals expire." }, .Pending)
@@ -298,8 +313,14 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
     let p = s.settings
     let sheet = Sheet { width: std.num.max(1u64, width), height, epoch: p.epoch }
     let status = if p.saving { if p.section == .Skills { "Global" } else { location(p.scope) } } else if p.confirm { "Confirm changes" } else if p.resetting { "Reset preview" } else if p.pending() { "Unsaved" } else { "" }
-    sheet.note("Settings    $status", .Title)
-    sheet.navigation(p)
+    // A short review needs room for the destination, a field and its
+    // pending value, the pager, the warning and the decision buttons.
+    if p.confirm && height < REVIEW_NAV_ROWS {
+        sheet.note("Review: ${section_name(p.section)} · ${location(p.scope)}", .Title)
+    } else {
+        sheet.note("Settings    $status", .Title)
+        sheet.navigation(p)
+    }
     let top = sheet.rows.len()
     let bottom = top
     if p.section == .Skills {

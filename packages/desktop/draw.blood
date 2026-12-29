@@ -244,13 +244,17 @@ fn settings_row_key(id: u64, row: magi.app.Strip, position: u64) -> u64 {
 
 priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.90)) })
-    let wide = sheet_width(d)
+    let space = sheet_space(d)
+    let wide = space.width
     let sheet = d.stage.layout
     let id = d.stage.button_id()
-    let step = std.num.clamp((d.height-76.0)/(sheet.rows.len()+sheet.paths).to_f32(), 25.0f32, 32.0f32)
-    v.col("settings-shade", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+    let rows = (sheet.rows.len()+sheet.paths).to_f32()
+    let step = std.num.clamp(space.height/rows, if space.compact { LINE } else { 25.0f32 }, 32.0f32)
+    let button_height = std.num.max(LINE, step-3.0)
+    let inset = if space.compact { ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } } else { ui.Insets.all(0.0) }
+    v.col("settings-shade", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade, pad: inset }) { mut v =>
         let surface = v.style(ui.Style { bg: .Some(ink(0x18090c)), radius: 14.0, border: .Some(ink(magi.app.SCAB)), border_w: 1.0 })
-        v.col("settings", ui.Box { w: .Fixed(wide), style: surface, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("settings", ui.Box { w: .Fixed(wide), style: surface, pad: ui.Insets.all(space.pad) }) { mut v =>
             for i in 0..sheet.rows.len() {
                 let row = sheet.rows[i]
                 if row.cells[0].tone == .Paths { draw_paths(mut v, d, wide-40.0); continue }
@@ -266,7 +270,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                         if cell.action is .Some(action) {
                             let bg = match cell.tone { .Primary => magi.app.BLOOD, .Selected => magi.app.SCAB, _ => 0x301519u32 }
                             let button = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x78212a)), pressed_bg: .Some(ink(magi.app.BLOOD)), radius: 6.0 })
-                            v.row_ix(id*32+j, ui.Box { w: .Fixed(width-6.0), h: .Fixed(step-3.0), justify: .Center, align: .Center, style: button }) { mut v =>
+                            v.row_ix(id*32+j, ui.Box { w: .Fixed(width-6.0), h: .Fixed(button_height), justify: .Center, align: .Center, style: button }) { mut v =>
                                 v.on_click(.Control { action, id })
                                 let font = ui.Font.sized(13.0, if cell.tone == .Key { d.faces.plain } else { d.faces.bold })
                                 let style = v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font })
@@ -276,12 +280,12 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                             v.rect("gap$j", ui.Box { w: .Fixed(6.0) })
                         } else {
                             let style = match cell.tone {
-                                .Title => v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font: ui.Font.sized(19.0, d.faces.bold) })
+                                .Title => v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font: ui.Font.sized(if space.compact { 16.0 } else { 19.0 }, d.faces.bold) })
                                 .Pending => text_style(mut v, d.faces, magi.app.GOLD, true)
                                 .Quiet => text_style(mut v, d.faces, if row.focus { magi.app.BONE } else { 0xbda199u32 }, false)
                                 _ => text_style(mut v, d.faces, magi.app.BONE, row.focus || (j == 1 && row.field.is_some()))
                             }
-                            v.text_box("cell$j", cell.text, .Fixed(width), .Fixed(if cell.tone == .Title { 25.0 } else { LINE }), style)
+                            v.text_box("cell$j", cell.text, .Fixed(width), .Fixed(if cell.tone == .Title && !space.compact { 25.0 } else { LINE }), style)
                         }
                     }
                 }
