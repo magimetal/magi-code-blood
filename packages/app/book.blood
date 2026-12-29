@@ -135,7 +135,10 @@ fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink, marks: [Ma
             if index < marks.len() { row.style_runs(marks, mut index, lead.len(), at, cut.end) }
             b.rows.push(move row)
             lead = rest.clone()
-            at = cut.next
+            // A prose break consumes the separating space. A literal line
+            // must retain it, even when the next row starts with a space.
+            let literal = ink == .Code || ink == .CallCode || ink == .Output || ink == .Failure || ink == .Step
+            at = if literal && cut.end > at { cut.end } else { cut.next }
             if at >= line.len() { break }
         }
     }

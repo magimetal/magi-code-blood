@@ -73,6 +73,14 @@ fn Book.prose_line(mut b: Book, line: str, tone: Ink) {
         prefix.push("• ")
         rest.push("  ")
         at = 2
+    } else if !line.is_empty() && line.byte(0) >= '0' && line.byte(0) <= '9' {
+        let n = 1u64
+        while n < line.len() && line.byte(n) >= '0' && line.byte(n) <= '9' { n += 1 }
+        if n < 10 && n+2 < line.len() && line.byte(n) == '.' && line.byte(n+1) == ' ' {
+            at = n+2
+            prefix.push(line[..at])
+            rest.push(" ".repeat(at))
+        }
     }
     let body = line[at..]
     if !body.contains("*") && !body.contains("`") && !body.contains("_") { b.wrap(prefix, rest, body, ink); return }

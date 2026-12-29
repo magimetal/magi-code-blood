@@ -137,3 +137,14 @@ test "M15 narrow omitted rows wrap without changing the inclusion ticket" {
     s.choose(e)
     assert s.scene.ticket == "valid" && e.commands.try_recv().is_err()
 }
+
+test "M15 literal wrap keeps spaces in scripts, code, and raw output" {
+    let text = "  let x = 'a    b   c';   "
+    for kind in [Ink.CallCode, .Code, .Output, .Failure] {
+        let b = Book { width: 10 }
+        b.wrap("", "", text, kind)
+        let joined = ""
+        for row in b.rows { joined.push(row.text) }
+        assert joined == text
+    }
+}
