@@ -1,0 +1,6 @@
+/// Run a command and keep a bounded tail of its output.
+Package {
+    name: "proctail"
+    version: "0.1.0"
+    caps: [.Clock, .Process, .Scheduler]
+}

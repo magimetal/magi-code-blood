@@ -1,0 +1,170 @@
+namespace proctail
+
+priv const PROBE_NS: u64 = 50_000_000
+priv const DRAIN_BYTES: u64 = 1_048_576
+
+@derive(Copy)
+pub enum Stderr { MergeStdout, Null }
+
+@derive(Copy)
+pub struct Options {
+    pub stderr: Stderr
+    /// Maximum number of raw bytes to return, including zero.
+    pub limit: u64
+    /// Absolute monotonic time (std.sys.Clock.now), not a duration.
+    pub deadline_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum End { Exited { status: std.sys.Exit }, Cancelled, TimedOut, Rejected }
+
+pub struct Output {
+    pub end: End
+    pub bytes: std.bytes.Bytes
+    pub dropped: u64
+}
+
+@derive(Copy)
+pub enum Phase { Spawn, Spawned }
+
+/// Run with null stdin, captured stdout and a new owned process group.
+pub fn run(cmd: std.sys.Command, options: Options, cancel: std.tasks.CancelToken) -> Output
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    run_observed(cmd, options, cancel, { _ => () }, { _ => .Some(0) })?
+}
+
+/// Observe spawn and inspect the first nonempty read once. Return the prefix
+/// length to exclude from capture, or None to reject and abort the group.
+pub fn run_observed(
+    cmd: std.sys.Command,
+    options: Options,
+    cancel: std.tasks.CancelToken,
+    mark: |Phase| -> () from { mark },
+    first: |[u8]| -> Option<u64> from { first },
+) -> Output needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    // A second timeout inside IoChild can fail a wait instead of returning partial output.
+    if cmd.timeout_ns != 0 { fail std.sys.io(.Invalid, cmd.program) }
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stdin = .Null
+    pipes.stderr = match options.stderr { .MergeStdout => .MergeStdout, .Null => .Null }
+    let deadline = options.deadline_ns
+    let start = std.sys.Clock.now()
+    if start < deadline && !cancel.is_cancelled() { mark(.Spawn) }
+    // The observer can cancel or use up the remaining time.
+    let expired = std.sys.Clock.now() >= deadline
+    if expired || cancel.is_cancelled() {
+        return Output { end: if expired { .TimedOut } else { .Cancelled }, bytes: std.bytes.Bytes.new(), dropped: 0 }
+    }
+    let child = std.sys.spawn_io(cmd, pipes)?
+    defer std.sys.IoChild.abort(move child)
+    mark(.Spawned)
+    capture(mut child, cmd.program, options, start, cancel, { bytes => first(bytes) })?
+}
+
+priv fn capture(
+    mut child: std.sys.IoChild,
+    program: str,
+    options: Options,
+    start: u64,
+    cancel: std.tasks.CancelToken,
+    first: |[u8]| -> Option<u64> from { first },
+) -> Output needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let deadline = options.deadline_ns
+    let out = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let probe = next_probe(start, deadline)
+    let drained: u64 = 0
+    let dropped: u64 = 0
+    let limit = options.limit
+    let threshold = limit.saturating_add(limit)
+    let initial = true
+    // A cached leader exit starts the drain. Only a completed drain can
+    // report that exit. Decide here, not by sampling cancellation after EOF.
+    let end: End = loop {
+        if cancel.is_cancelled() { break .Cancelled }
+        // A descendant can keep stdout continuously readable. Probe on elapsed
+        // time too, then drain queued trailing bytes, not an unbounded producer.
+        let now = std.sys.Clock.now()
+        if exit.is_none() && now >= probe {
+            let result = probe_leader(now, deadline, { () -> Option<std.sys.Exit> => child.try_wait()? })?
+            exit = result.0
+            if result.1 { break .TimedOut }
+            probe = next_probe(now, deadline)
+        }
+        let slice = if exit.is_some() { 0 } else { probe.saturating_sub(now) }
+        match (try child.read_stdout_within(mut out, slice)) {
+            .Ok(0) => {
+                if exit.is_none() {
+                    let wait = deadline.saturating_sub(std.sys.Clock.now())
+                    exit = child.wait_within(std.num.min(wait, PROBE_NS))?
+                }
+                if exit is .Some(status) { break .Exited { status } }
+            }
+            .Ok(n) => {
+                if initial {
+                    initial = false
+                    let .Some(skip) = first(out.view_of()) else {
+                        return Output { end: .Rejected, bytes: std.bytes.Bytes.new(), dropped: 0 }
+                    }
+                    if skip > n { fail std.sys.io(.Invalid, program) }
+                    out.consume(skip)
+                }
+                if out.len() > threshold {
+                    let removed = out.len() - limit
+                    out.consume(removed)
+                    dropped += removed
+                }
+                if exit is .Some(status) {
+                    drained += n
+                    if drained >= DRAIN_BYTES { break .Exited { status } }
+                }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    if exit is .Some(status) { break .Exited { status } }
+                } else {
+                    if cancel.is_cancelled() { break .Cancelled }
+                    fail e.clone()
+                }
+            }
+        }
+    }
+    // consume reuses capacity. Do not hand the caller a large scratch allocation.
+    if out.cap() > limit {
+        let removed = out.len().saturating_sub(limit)
+        let tail = std.bytes.Bytes.with_capacity(out.len() - removed)
+        tail.push_bytes(out.view_of()[removed..])
+        out = move tail
+        dropped += removed
+    }
+    Output { end, bytes: move out, dropped }
+}
+
+// Never schedule the next leader check beyond the last permitted read.
+priv fn next_probe(now: u64, deadline: u64) -> u64 {
+    std.num.min(now.saturating_add(PROBE_NS), deadline)
+}
+
+test "command probe includes the final short slice" {
+    assert next_probe(0, 40_000_000) == 40_000_000
+    assert next_probe(0, 90_000_000) == 50_000_000
+    assert next_probe(50_000_000, 90_000_000) == 90_000_000
+    assert next_probe(90_000_001, 90_000_000) == 90_000_000
+}
+
+// Probe even on the deadline tick: a silent descendant may still hold stdout.
+priv fn probe_leader(now: u64, deadline: u64, poll: () -> Option<std.sys.Exit> fails E)
+    -> (Option<std.sys.Exit>, bool) fails E {
+    let exit = poll()?
+    (exit, exit.is_none() && now >= deadline)
+}
+
+test "final leader probe precedes the timeout decision" {
+    let deadline = 498_000_000u64
+    let tick = next_probe(455_000_000, deadline)
+    let probes = 0u64
+    let exited = probe_leader(tick, deadline, { () -> Option<std.sys.Exit> => probes += 1; .Some(.Code { code: 7 }) })
+    assert exited.0 == .Some(.Code { code: 7 }) && !exited.1
+    let running = probe_leader(tick, deadline, { () -> Option<std.sys.Exit> => probes += 1; .None })
+    assert running.0.is_none() && running.1 && probes == 2
+}

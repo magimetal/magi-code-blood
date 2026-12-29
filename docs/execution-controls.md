@@ -128,8 +128,11 @@ Revocation, departure and reload discard local detail. While idle after work, th
 
 Stop, a destination change and orderly shutdown cancel the active turn in both
 execution modes. Direct runs Bash in its own process group. The worker checks
-for leader exit at roughly 50 ms intervals even with a busy pipe, drains at most
-1 MiB of immediately available output after detecting exit and aborts the group.
+for leader exit at roughly 50 ms intervals even with a busy pipe. After detecting
+exit, it drains immediately available output and aborts the group. It checks the
+1 MiB drain threshold after each complete read. On Blood 0.0.26 the last read
+can exceed that threshold by up to 4,095 bytes. The retained tail still contains
+at most the newest 1 MiB of raw output.
 The output count covers bytes read, not bytes a stopped process might have written.
 A command timeout alone returns `timed_out: true` to the script. A turn timeout
 also blocks later operations.
