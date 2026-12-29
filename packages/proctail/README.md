@@ -79,7 +79,9 @@ Both functions need `std.sys.Process`, `std.sys.Clock` and `std.tasks.Tasks`. Th
 
 An expired deadline or cancelled token prevents launch. After launch the caller's task owns the process group. On every structured exit, including errors and normal leader exit, deferred `IoChild.abort` closes pipes, reaps the leader and signals remaining group members. Blood returns no cleanup verdict. Processes that leave the group can survive, as can children after abrupt parent death. This is not a sandbox.
 
-Reads and waits use slices of at most 50 ms. Even under continuous output, the runner probes the leader on elapsed time and once at the deadline. Once it observes exit, it polls without waiting until the pipe stops yielding data or the drain reaches 1 MiB. This bounds work even if a descendant keeps writing. Launch, callbacks and cleanup are synchronous, so the deadline is not a hard bound on return time.
+Reads and waits use slices of at most 50 ms. Even under continuous output, the runner probes the leader on elapsed time and once at the deadline. After observing exit, it polls without waiting until the pipe stops yielding data or the drain reaches 1 MiB. It checks that threshold after each complete read, so the last read can take the drain up to 4,095 bytes past it on Blood 0.0.26. The returned tail never exceeds `limit`.
+
+If cancellation interrupts capture, including the drain after leader exit, the result is `.Cancelled` with the partial tail and its dropped-byte count. Once the drain finishes, later cancellation does not replace `.Exited`. Launch, callbacks and cleanup are synchronous, so the deadline is not a hard bound on return time.
 
 The byte limit applies to the result, not peak memory. Capture trims back to the limit after a read crosses twice that limit. Buffer growth can reserve more space. The final trim compacts oversized storage before return. This is a log tail, not a streaming protocol or a guarantee of complete output. Tested on macOS arm64.
 

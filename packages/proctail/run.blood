@@ -58,7 +58,18 @@ pub fn run_observed(
     let child = std.sys.spawn_io(cmd, pipes)?
     defer std.sys.IoChild.abort(move child)
     mark(.Spawned)
+    capture(mut child, cmd.program, options, start, cancel, { bytes => first(bytes) })?
+}
 
+priv fn capture(
+    mut child: std.sys.IoChild,
+    program: str,
+    options: Options,
+    start: u64,
+    cancel: std.tasks.CancelToken,
+    first: |[u8]| -> Option<u64> from { first },
+) -> Output needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let deadline = options.deadline_ns
     let out = std.bytes.Bytes.new()
     let exit: Option<std.sys.Exit> = .None
     let probe = next_probe(start, deadline)
@@ -67,25 +78,27 @@ pub fn run_observed(
     let limit = options.limit
     let threshold = limit.saturating_add(limit)
     let initial = true
-    let timed_out = false
-    loop {
-        if cancel.is_cancelled() { break }
+    // A cached leader exit starts the drain. Only a completed drain can
+    // report that exit. Decide here, not by sampling cancellation after EOF.
+    let end: End = loop {
+        if cancel.is_cancelled() { break .Cancelled }
         // A descendant can keep stdout continuously readable. Probe on elapsed
         // time too, then drain queued trailing bytes, not an unbounded producer.
         let now = std.sys.Clock.now()
         if exit.is_none() && now >= probe {
             let result = probe_leader(now, deadline, { () -> Option<std.sys.Exit> => child.try_wait()? })?
             exit = result.0
-            if result.1 { timed_out = true; break }
+            if result.1 { break .TimedOut }
             probe = next_probe(now, deadline)
         }
         let slice = if exit.is_some() { 0 } else { probe.saturating_sub(now) }
         match (try child.read_stdout_within(mut out, slice)) {
             .Ok(0) => {
-                if exit.is_some() { break }
-                let wait = deadline.saturating_sub(std.sys.Clock.now())
-                exit = child.wait_within(std.num.min(wait, PROBE_NS))?
-                if exit.is_some() { break }
+                if exit.is_none() {
+                    let wait = deadline.saturating_sub(std.sys.Clock.now())
+                    exit = child.wait_within(std.num.min(wait, PROBE_NS))?
+                }
+                if exit is .Some(status) { break .Exited { status } }
             }
             .Ok(n) => {
                 if initial {
@@ -93,7 +106,7 @@ pub fn run_observed(
                     let .Some(skip) = first(out.view_of()) else {
                         return Output { end: .Rejected, bytes: std.bytes.Bytes.new(), dropped: 0 }
                     }
-                    if skip > n { fail std.sys.io(.Invalid, cmd.program) }
+                    if skip > n { fail std.sys.io(.Invalid, program) }
                     out.consume(skip)
                 }
                 if out.len() > threshold {
@@ -101,20 +114,21 @@ pub fn run_observed(
                     out.consume(removed)
                     dropped += removed
                 }
-                if exit.is_some() {
+                if exit is .Some(status) {
                     drained += n
-                    if drained >= DRAIN_BYTES { break }
+                    if drained >= DRAIN_BYTES { break .Exited { status } }
                 }
             }
             .Err(e) => {
-                if cancel.is_cancelled() { break }
-                if !(e.kind is .TimedOut) { fail e.clone() }
-                if exit.is_some() { break }
+                if e.kind is .TimedOut {
+                    if exit is .Some(status) { break .Exited { status } }
+                } else {
+                    if cancel.is_cancelled() { break .Cancelled }
+                    fail e.clone()
+                }
             }
         }
     }
-    let end: End = if exit is .Some(status) { .Exited { status } }
-        else if timed_out { .TimedOut } else { .Cancelled }
     // consume reuses capacity. Do not hand the caller a large scratch allocation.
     if out.cap() > limit {
         let removed = out.len().saturating_sub(limit)

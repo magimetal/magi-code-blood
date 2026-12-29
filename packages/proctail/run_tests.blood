@@ -51,6 +51,7 @@ test "cancellation and expired deadlines do not spawn" {
         defer std.tasks.CancelSource.close(move stop)
         let missing = std.sys.command("")
         let due = Options { limit: 1, stderr: .Null, deadline_ns: 0 }
+        assert (try run(missing, options(1), stop.token())).is_err()
         assert run(missing, due, stop.token())?.end == .TimedOut
         let stopped = run_observed(missing, options(1), stop.token(), { phase =>
             if phase is .Spawn { stop.cancel() }
@@ -67,12 +68,49 @@ test "cancel on the first read or time out after EOF, retaining partial output" 
         let due = Options { limit: 2, stderr: .Null, deadline_ns: std.sys.Clock.now() + 500_000_000 }
         let slow = run(shell("printf abc; exec 1>&-; exec /bin/sleep 10"), due, stop.token())?
         assert slow.end == .TimedOut && slow.bytes.to_str()? == "bc" && slow.dropped == 1
+        let control = run_observed(shell("printf abc"), options(1), stop.token(), { _ => () }, { _ => .Some(1) })?
+        assert control.end == (.Exited { status: .Code { code: 0 } })
+        assert control.bytes.to_str()? == "c" && control.dropped == 1
         let cmd = shell("printf abc; exec /bin/sleep 10")
         let stopped = run_observed(cmd, options(1), stop.token(), { _ => () }, { _ =>
             stop.cancel()
             .Some(1)
         })?
         assert stopped.end == .Cancelled && stopped.bytes.to_str()? == "c" && stopped.dropped == 1
+    }
+}
+
+test "cancellation interrupts the drain even when the final probe finds an exited leader" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cmd = shell("/usr/bin/head -c 8186 /dev/zero; printf 'built!'")
+        let pipes = std.sys.SpawnOptions.piped()
+        pipes.stdin = .Null
+        pipes.stderr = .MergeStdout
+        for limit in [6u64, 16_000] {
+            for interrupt in [false, true] {
+                let stop = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move stop)
+                let watchdog = std.sys.Clock.now() + 5_000_000_000
+                let child = std.sys.spawn_io(cmd, pipes)?
+                defer std.sys.IoChild.abort(move child)
+                // try_wait leaves both reads queued in the pipe. wait_within can
+                // buffer them internally and turn this into a single read.
+                while child.try_wait()?.is_none() { assert std.sys.Clock.now() < watchdog }
+                // Enter at the deadline to force the final probe before any read.
+                let deadline = std.sys.Clock.now()
+                let opts = Options { limit, stderr: .MergeStdout, deadline_ns: deadline }
+                let log = capture(mut child, cmd.program, opts, deadline, stop.token(), { _ =>
+                    if interrupt { stop.cancel() }
+                    .Some(0)
+                })?
+                let total = if interrupt { 4096u64 } else { 8192u64 }
+                assert log.bytes.len() == std.num.min(limit, total)
+                assert log.dropped == total - log.bytes.len()
+                assert log.bytes.to_str()?.ends_with("built!") == !interrupt
+                if interrupt { assert log.end == .Cancelled }
+                else { assert log.end == (.Exited { status: .Code { code: 0 } }) }
+            }
+        }
     }
 }
 
