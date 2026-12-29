@@ -13,21 +13,6 @@ priv fn line(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.Sty
     v.text_box(key, if text.is_empty() { " " } else { text }, .Fixed(width), .Fixed(LINE), style)
 }
 
-priv fn row_look(kind: magi.app.Ink) -> (u32, bool) {
-    match kind {
-        .Blank | .Assistant => (magi.app.BONE, false)
-        .User => (magi.app.BONE, true)
-        .Heading => (magi.app.ARTERY, true)
-        .Code | .CallCode => (magi.app.GOLD, false)
-        .Thought | .CallHint => (magi.app.ASH, false)
-        .Output | .Step => (magi.app.BONE, false)
-        .Call => (magi.app.BONE, true)
-        .CallRunning | .CallLabel => (magi.app.GOLD, true)
-        .CallError => (magi.app.ARTERY, true)
-        .Failure | .Notice => (magi.app.ARTERY, false)
-    }
-}
-
 /// Pixels of the picture along one side of a cell. The renderer smooths them.
 const BLOOD_DETAIL: u64 = 3
 /// Light of the blood behind the text, from 0 to 1.
@@ -317,7 +302,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                 v.col("book", ui.Box { h: .Fixed(room), pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
                     for i in d.from..d.to {
                         let row = scene.book.rows[i]
-                        let (hex, bold) = row_look(row.ink)
+                        let (hex, bold) = row.ink.look()
                         // Leave the blood visible through the transcript, including tool cards.
                         let style = if large_titles(d) && row.ink.is_header() {
                             v.style(ui.Style { color: .Some(ink(hex)), font: ui.Font.sized(HEADER_PT, d.faces.bold), skip_text_measure: true })

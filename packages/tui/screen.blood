@@ -36,39 +36,9 @@ const LOGO_COLUMNS: u64 = 54
 const MAX_INPUT_ROWS: u64 = 8
 
 priv fn row_style(kind: magi.app.Ink) -> tui.TextOptions {
-    let o = tui.TextOptions { width: .Fill }
+    let (hex, bold) = kind.look()
+    let o = tui.TextOptions { width: .Fill, foreground: ink(hex), bold, italic: kind == .Thought }
     if kind.background() is .Some(bg) { o.background = ink(bg) }
-    match kind {
-        .Blank | .Assistant => o.foreground = ink(magi.app.BONE)
-        .User => {
-            o.foreground = ink(magi.app.BONE)
-            o.bold = true
-        }
-        .Heading => {
-            o.foreground = ink(magi.app.ARTERY)
-            o.bold = true
-        }
-        .Code | .CallCode => o.foreground = ink(magi.app.GOLD)
-        .Thought => {
-            o.foreground = ink(magi.app.ASH)
-            o.italic = true
-        }
-        .Call => {
-            o.foreground = ink(magi.app.BONE)
-            o.bold = true
-        }
-        .CallRunning | .CallLabel => {
-            o.foreground = ink(magi.app.GOLD)
-            o.bold = true
-        }
-        .CallError => {
-            o.foreground = ink(magi.app.ARTERY)
-            o.bold = true
-        }
-        .CallHint => o.foreground = ink(magi.app.ASH)
-        .Step | .Output => o.foreground = ink(magi.app.BONE)
-        .Failure | .Notice => o.foreground = ink(magi.app.ARTERY)
-    }
     o
 }
 
