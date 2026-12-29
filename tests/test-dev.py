@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -154,6 +155,16 @@ class Feedback(unittest.TestCase):
                 check(sample.replace(old, new), 16, 16, False)
         with self.assertRaises(RuntimeError):
             check(sample, 16, 16, True)
+
+    def test_frontend_failure_names_stage_and_forwards_child_diagnostic(self):
+        probe = runpy.run_path('scripts/probe-frontend.py')['run_probe']
+        failure = subprocess.CalledProcessError(1, ['python'], stderr='Traceback:\nRuntimeError: review reset: timeout\n')
+        with patch('subprocess.run', side_effect=failure):
+            with self.assertRaisesRegex(RuntimeError, 'check-context-ui.py: exit 1: RuntimeError: review reset: timeout'):
+                probe('check-context-ui.py', ['python'], '.', {}, 30)
+        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired(['probe'], 45)):
+            with self.assertRaisesRegex(RuntimeError, 'context-probe: timed out after 45s'):
+                probe('context-probe', ['probe'], '.', {}, 45)
 
     def test_default_order(self):
         expected = []

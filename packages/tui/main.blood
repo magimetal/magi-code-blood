@@ -39,8 +39,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
             mut rt, mut screen, config, wake, inbox,
             { mut s, mut v =>
                 magi.app.Observer.mark(.BeginDraw, 0)
-                s.columns = v.width().to_u64()
-                s.rows = v.height().to_u64()
+                resize_screen(mut s, v.width().to_u64(), v.height().to_u64())
                 draw(mut s.stage, mut s.blood, mut v)
                 magi.app.Observer.mark(.Draw, s.stage.wraps())
                 s.displayed = s.stage.review_id()

@@ -39,7 +39,6 @@ priv enum Clip { Idle, Paste, Copy }
 priv struct Desk {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
-    priv settings_click: Option<(magi.app.Control, u64)> = .None
     priv width: f32
     priv height: f32
     /// Width of one character.
@@ -160,11 +159,7 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
             d.slack = if total < 0.0 { total + rows.to_f32() } else { total - rows.to_f32() }
         }
         .Control { action, id } => {
-            // Shell changes (resize, blur) arrive after input routing. Wait
-            // until the batch ends before accepting a settings release.
-            if d.stage.scene.picking == .Settings && !d.stage.reviewing() {
-                d.settings_click = .Some((action, id))
-            } else { d.stage.click(engine, action, id) }
+            d.stage.click(engine, action, id)
             cmds.focus(ui.key("root"))
         }
         .Raise { index } => {

@@ -149,7 +149,8 @@ priv fn Sheet.fields(mut sheet: Sheet, p: SettingsPanel, target: magi.core.Contr
     head.add("  Setting", .Quiet, a)
     head.add("Active", .Quiet, b)
     if !stacked { head.add("Source", .Quiet, c) }
-    if sheet.width >= a+b+c+7 && p.pending() { head.add("Pending", .Quiet, 7) }
+    let pending_column = sheet.width >= a+b+c+7 && p.pending()
+    if pending_column { head.add("Pending", .Quiet, 7) }
     sheet.rows.push(move head)
     let detail = ""
     let first_change: Option<u64> = .None
@@ -178,7 +179,7 @@ priv fn Sheet.fields(mut sheet: Sheet, p: SettingsPanel, target: magi.core.Contr
         row.add("${if selected { ">" } else { " " }} ${labels[i]}", .Text, a)
         row.add(now.value, .Text, b)
         if !stacked { row.add(location(now.source), .Quiet, c) }
-        if !pending.is_empty() && a+b+c+ui.tokens.wrap_break(pending, 0, pending.len(), 128).cols <= sheet.width {
+        if pending_column && !pending.is_empty() && a+b+c+ui.tokens.wrap_break(pending, 0, pending.len(), 128).cols <= sheet.width {
             row.add(pending, .Pending, sheet.width-a-b-c)
             pending = ""
         }
@@ -276,7 +277,8 @@ priv fn Sheet.warning(mut sheet: Sheet, p: SettingsPanel, target: magi.core.Cont
         } else if shell == .Allow {
             sheet.note("Shell can run without asking and bypass file rules.", .Pending)
         }
-        sheet.note("Allow skips approval. Pending approvals expire.", .Pending)
+        let compact = sheet.width < 52 && (shell == .Allow || target.rule(.Shell).0 == .Allow)
+        sheet.note(if compact { "Pending approvals expire." } else { "Allow skips approval. Pending approvals expire." }, .Pending)
     }
     if p.section == .Execution {
         let (active, source) = p.preview.execution()
@@ -310,7 +312,20 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
         let path = p.active.identity.find("/") ?? p.active.identity.len()
         let project = if path < p.active.identity.len() { quoted(p.active.identity[path..]) } else { quoted(s.scene.state.cwd) }
         let compact = sheet.width < 52
-        sheet.note(if compact { "Project $project" } else { "Project   $project" }, .Text)
+        let label = if compact { "Project $project" } else { "Project   $project" }
+        if p.confirm || p.shortcut() {
+            // Pin one line beside the scope. Keep the entire quoted path
+            // reachable in the paged region when it needs more space.
+            if label.len() <= sheet.width { sheet.note(label, .Text) }
+            else {
+                // quoted() uses only printable ASCII, including Unicode escapes.
+                let start = project.len().saturating_sub(sheet.width.saturating_sub(10))
+                let slash = project.find_from("/", start) ?? start
+                sheet.note("Project \"…${project[slash..]}", .Text)
+            }
+            top = sheet.rows.len()
+            if label.len() > sheet.width { sheet.note(label, .Text) }
+        } else { sheet.note(label, .Text) }
         sheet.note(match p.scope {
             .Session if compact => "Expires on switch or restart."
             .Workspace if compact => "Saved here. This session wins."

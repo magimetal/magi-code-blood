@@ -468,6 +468,41 @@ test "desktop canceled permission clicks never activate on Enter or Space" {
     }
 }
 
+test "PR97 desktop stale field press after scrolling" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        assert open(mut r, mut d, engine)
+        let host = r.window_handle(ui.app.MAIN)
+        poke(host, ui.engine.EV_RESIZE, 980*16, 450*16)
+        flush_review(mut r, mut d, engine)
+        d.stage.write("/budgets ")
+        let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        flush_review(mut r, mut d, engine)
+        let rows = d.stage.layout.rows
+        let i = for j in 0..rows.len() { if rows[j].field == .Some(1) { break j } } else { rows.len() }
+        assert i < rows.len() && rows[i].cells[0].text.contains("Model steps")
+        let key = ui.key("root").child("settings-shade").child("settings").index(settings_row_key(d.stage.button_id(), rows[i], i))
+        let bounds = check_rect(mut r, key, false)
+        let x = (bounds.x+bounds.w/2.0).to_i64()
+        let y = (bounds.y+bounds.h/2.0).to_i64()
+        poke(host, ui.engine.EV_MOVE, x*16, y*16)
+        poke(host, ui.engine.EV_DOWN, x*16, y*16)
+        flush_review(mut r, mut d, engine)
+        let old = d.stage.button_id()
+        let _ = d.stage.press(engine, ui.tokens.KEY_PAGE_DOWN, 0)
+        flush_review(mut r, mut d, engine)
+        assert old != d.stage.button_id() && d.stage.layout.rows[i].field == .Some(2)
+        poke(host, ui.engine.EV_UP, x*16, y*16)
+        flush_review(mut r, mut d, engine)
+        let selected = for row in d.stage.layout.rows { if row.focus { break row.cells[0].text.clone() } } else { "" }
+        assert selected == "> Turn ms"
+    }
+}
+
 priv fn check_cancelled_press(width: i64, height: i64, settle: bool, blur: bool = false) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
     let engine = magi.app.Engine.new()
     defer magi.app.Engine.release(move engine)
@@ -538,5 +573,70 @@ test "PR97 Skills preedit renders inside the path and cancellation leaves both d
         flush_review(mut r, mut d, e)
         assert d.composing.is_empty() && d.stage.settings.input.text() == "axbc" && d.stage.settings.input.caret() == 2
         assert d.stage.input.text() == "plan" && d.stage.input.caret() == 4
+    }
+}
+
+priv fn press_settings_button(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.app.Engine, bounds: ui.Rect) needs { magi.app.Observer, ui.WindowHost, WakeSys } {
+    let host = r.window_handle(ui.app.MAIN)
+    let x = (bounds.x+bounds.w/2.0).to_i64()
+    let y = (bounds.y+bounds.h/2.0).to_i64()
+    poke(host, ui.engine.EV_MOVE, x*16, y*16)
+    poke(host, ui.engine.EV_DOWN, x*16, y*16)
+    flush_review(mut r, mut d, engine)
+    poke(host, ui.engine.EV_UP, x*16, y*16)
+}
+
+test "PR97 desktop processes Cancel before Ctrl-Y in one or two batches" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for separate in [false, true] {
+            let engine = magi.app.Engine.new()
+            defer magi.app.Engine.release(move engine)
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+            defer r.close()
+            let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+            assert open(mut r, mut d, engine)
+            let controls = magi.core.Controls { identity: "1:0:2:/repo", revision: 7 }
+            d.stage.hear(.Signal { signal: .ControlsChanged { controls, ack: false, error: "" } })
+            d.stage.write("/permissions full")
+            let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            let _ = d.stage.press(engine, 's', ui.tokens.MOD_CTRL)
+            flush_review(mut r, mut d, engine)
+            assert d.stage.settings.confirm
+            let bounds = settings_rect(mut r, d.stage, .Close, false)
+            press_settings_button(mut r, mut d, engine, bounds)
+            if separate { flush_review(mut r, mut d, engine) }
+            review_key(mut r, mut d, engine, 'y', false)
+            assert !d.stage.lines(80).contains("Saving settings…")
+            assert d.stage.scene.picking == .Nothing
+        }
+    }
+}
+
+test "PR97 desktop edits the clicked field with the digit in the same or next batch" {
+    provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
+        for separate in [false, true] {
+            let engine = magi.app.Engine.new()
+            defer magi.app.Engine.release(move engine)
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+            defer r.close()
+            let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+            assert open(mut r, mut d, engine)
+            d.stage.write("/budgets ")
+            let _ = d.stage.press(engine, ui.tokens.KEY_ENTER, 0)
+            flush_review(mut r, mut d, engine)
+            let rows = d.stage.layout.rows
+            let i = for j in 0..rows.len() { if rows[j].field == .Some(1) { break j } } else { rows.len() }
+            assert i < rows.len() && rows[i].cells[0].text.contains("Model steps")
+            let key = ui.key("root").child("settings-shade").child("settings").index(settings_row_key(d.stage.button_id(), rows[i], i))
+            let bounds = check_rect(mut r, key, false)
+            press_settings_button(mut r, mut d, engine, bounds)
+            if separate { flush_review(mut r, mut d, engine) }
+            type_letter(r.window_handle(ui.app.MAIN), '7')
+            flush_review(mut r, mut d, engine)
+            let edited = for row in d.stage.layout.rows {
+                if row.cells.len() == 4 && row.cells[3].text == "7|" { break row.cells[0].text.clone() }
+            } else { "" }
+            assert edited == "> Model steps"
+        }
     }
 }

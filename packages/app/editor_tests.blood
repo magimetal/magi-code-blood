@@ -581,3 +581,33 @@ test "PR97 removing masked overrides previews the destination fallback, not the 
     }
     assert e.commands.try_recv().is_err()
 }
+
+test "PR97 Ctrl-K uses the cached directories until a worker refresh arrives" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        let worker = Settings { skill_dirs: ["/old"] }
+        save_settings(setup, checked_settings(setup)?, mut worker)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let s = Stage.new(1, 0)
+        s.hear(.Signal { signal: .SkillDirs { dirs: worker.skill_dirs.clone(), saved: false } })
+        let _ = s.press(e, ',', ui.tokens.MOD_CTRL)
+        s.write("\n/mine")
+        // Another window saves while this editor stays open. No turn or destination switch.
+        let other = checked_settings(setup)?
+        assert save_skill_dirs(setup, mut other, ["/old"], ["/old", "/theirs"]).is_empty()
+        let _ = s.press(e, 's', ui.tokens.MOD_CTRL)
+        let .Ok(.SaveSkillDirs { expected, dirs }) = e.commands.try_recv() else { assert false; return }
+        let text = save_skill_dirs(setup, mut worker, expected, dirs)
+        assert !text.is_empty() && checked_settings(setup)?.skill_dirs == ["/old", "/theirs"]
+        s.hear(.Signal { signal: .SkillDirsFailed { text } })
+        assert s.settings.input.text() == "/old\n/mine" && !s.settings.saving
+        let _ = s.press(e, 'k', ui.tokens.MOD_CTRL)
+        assert s.settings.input.text() == "/old"
+        assert checked_settings(setup)?.skill_dirs == ["/old", "/theirs"]
+        worker = checked_settings(setup)?
+        s.hear(.Signal { signal: .SkillDirs { dirs: worker.skill_dirs.clone(), saved: false } })
+        assert s.settings.input.text() == "/old\n/theirs"
+    }
+}

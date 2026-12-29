@@ -38,6 +38,10 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         r.send(mut d, ui.app.MAIN, .Focus, { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) })
         r.invalidate(ui.app.MAIN)
     }
+    // Blood routes resize and blur after input. Hold the release AND the
+    // rest of this bounded poll batch so a key cannot overtake Cancel or
+    // type into the field selected before the click. Nothing crosses turns.
+    let deferred: Vec<Msg> = []
     let alive = r.next(
         mut d,
         { _, mut sh =>
@@ -60,14 +64,25 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
             if s.stage.review_id() != 0 { magi.app.Observer.mark(.ReviewDraw, s.stage.review_id()) }
             magi.app.Observer.mark(.Draw, s.stage.wraps())
         },
-        { mut s, move msg, mut cmds => act(mut s, engine, move msg, mut cmds) },
+        { mut s, move msg, mut cmds =>
+            if msg is .WindowChanged {
+                // Subsequent input aimed at an invalidated target must not
+                // act on the original field or confirm the previous preview.
+                if s.stage.scene.state.running {
+                    // Stop is independent of the pointer target.
+                    deferred.retain({ input => input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0 })
+                } else { deferred.clear() }
+                act(mut s, engine, move msg, mut cmds)
+            } else if !deferred.is_empty() || (msg is .Control { .. } && s.stage.scene.picking == .Settings && !s.stage.reviewing()) {
+                deferred.push(move msg)
+            } else { act(mut s, engine, move msg, mut cmds) }
+        },
     )
-    if d.settings_click is .Some(click) {
-        d.settings_click = .None
-        if alive {
-            d.stage.click(engine, click.0, click.1)
-            r.invalidate(ui.app.MAIN)
+    if alive && !deferred.is_empty() {
+        for msg in move deferred {
+            let _ = r.send(mut d, ui.app.MAIN, move msg, { mut s, move input, mut cmds => act(mut s, engine, move input, mut cmds) })
         }
+        r.invalidate(ui.app.MAIN)
     }
     d.displayed = d.stage.review_id()
     alive

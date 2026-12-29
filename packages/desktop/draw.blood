@@ -236,6 +236,12 @@ priv fn draw_paths(mut v: ui.View<Msg>, d: Desk, inner: f32) {
     }
 }
 
+/// Screen slots can be reused during a press. A field belongs to one
+/// settings preview, even if another field moves into exactly its bounds.
+fn settings_row_key(id: u64, row: magi.app.Strip, position: u64) -> u64 {
+    if row.field is .Some(index) { id*32+index } else { position }
+}
+
 priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.90)) })
     let wide = sheet_width(d)
@@ -252,7 +258,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                     bg: if row.focus { .Some(ink(magi.app.SCAB)) } else { .None }, radius: 5.0,
                     hover_bg: if row.field.is_some() { .Some(ink(magi.app.CLOT)) } else { .None },
                 })
-                v.row_ix(i, ui.Box { style, h: .Fixed(step), align: .Center }) { mut v =>
+                v.row_ix(settings_row_key(id, row, i), ui.Box { style, h: .Fixed(step), align: .Center }) { mut v =>
                     if row.field is .Some(index) { v.on_click(.Control { action: .Field { row: index }, id }) }
                     for j in 0..row.cells.len() {
                         let cell = row.cells[j]
