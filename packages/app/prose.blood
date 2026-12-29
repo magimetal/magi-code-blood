@@ -38,6 +38,7 @@ priv fn inline_marks(line: str, mut marks: Vec<Mark>) -> str {
         let n = if !code && i+1 < line.len() && line.byte(i+1) == c { 2u64 } else { 1u64 }
         let start = i+n
         if start == line.len() || line.byte(start) == ' ' { i += n; continue }
+        if !code && (line.byte(start) == '.' || line.byte(start) == '/') { i = start; continue }
         let .Ok(distance) = try line[start..].find(line[i..start]) else { break }
         let end = start + distance
         let after = end+n
@@ -45,6 +46,11 @@ priv fn inline_marks(line: str, mut marks: Vec<Mark>) -> str {
             i = start
             continue
         }
+        // A dot before a suffix belongs to a filename, not sentence
+        // punctuation. Prefer literal Python dunder names over strong text.
+        let suffix = after+1 < line.len() && line.byte(after) == '.' && !boundary(line.byte(after+1))
+        let dunder = c == '_' && n == 2 && !line[start..end].contains(" ")
+        if !code && (suffix || dunder) { i = after; continue }
         out.push(line[plain..i])
         let from = out.len()
         out.push(line[start..end])

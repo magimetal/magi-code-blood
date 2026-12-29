@@ -138,7 +138,9 @@ fn Book.wrap(mut b: Book, first: str, rest: str, text: str, ink: Ink, marks: [Ma
             // A prose break consumes the separating space. A literal line
             // must retain it, even when the next row starts with a space.
             let literal = ink == .Code || ink == .CallCode || ink == .Output || ink == .Failure || ink == .Step
-            at = if literal && cut.end > at { cut.end } else { cut.next }
+            // style_runs leaves index at the first mark not yet finished.
+            let in_code = index < marks.len() && marks[index].code && marks[index].start <= cut.end
+            at = if (literal || in_code) && cut.end > at { cut.end } else { cut.next }
             if at >= line.len() { break }
         }
     }

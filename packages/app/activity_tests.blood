@@ -148,3 +148,52 @@ test "M15 literal wrap keeps spaces in scripts, code, and raw output" {
         assert joined == text
     }
 }
+
+test "PR99 preserve filenames, identifiers and globs beside emphasis on stream and replay" {
+    let s = Scene.new(1, 0)
+    let text = ""
+    for part in ["Open __init__", ".py and __main", "__.py in the root directory.\n",
+                 "pkg/__init__.py snake_case a__b__c __name__ *.py **/*.py *test*.py\n",
+                 "**Inspecting the route** and _checking_ the *files*."] {
+        text.push(part)
+        s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+        compare_rows(mut s, 90, 90)
+    }
+    assert s.book.rows[0].text == "Open __init__.py and __main__.py in the root directory."
+    assert s.book.rows[1].text == "pkg/__init__.py snake_case a__b__c __name__ *.py **/*.py *test*.py"
+    assert s.book.rows[2].text == "Inspecting the route and checking the files."
+    assert s.book.rows[2].runs[0].strong
+    let answer = magi.core.Event.Said { role: .Assistant, text }
+    let live = s.book.rows.clone()
+    s.hear(.Signal { signal: .Fact { event: answer.clone() } })
+    s.lay_book(90, 90)
+    let replay = Book {}
+    replay.lay(magi.core.State.replay([answer]), 90, false)
+    assert s.book.rows == live && replay.rows == live
+}
+
+test "PR99 wrapped inline code preserves all spaces and Unicode across stream boundaries" {
+    for command in ["printf \"very important value  testing\"", "echo \"界界   é         🩸    text\""] {
+        let s = Scene.new(2, 0)
+        let text = "Run this: `$command` now."
+        for part in ["Run this: `", command.clone(), "` now."] {
+            s.hear(.Signal { signal: .Stream { flow: .Text { delta: part.clone() } } })
+            compare_rows(mut s, 40, 40)
+        }
+        let answer = magi.core.Event.Said { role: .Assistant, text }
+        for width in [40u64, 9, 16] {
+            s.lay_book(width, width)
+            let joined = ""
+            for row in s.book.rows {
+                assert std.text.str_width(row.text) <= width
+                for run in row.runs { if run.code { joined.push(run.text) } }
+            }
+            assert joined == command
+            let replay = Book {}
+            replay.lay(magi.core.State.replay([answer.clone()]), width, false)
+            assert replay.rows == s.book.rows
+        }
+        s.hear(.Signal { signal: .Fact { event: answer } })
+        compare_rows(mut s, 40, 40)
+    }
+}
