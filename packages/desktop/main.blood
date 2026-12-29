@@ -22,18 +22,18 @@ priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Ch
     })
 }
 
-// Only keep edits that belong to the unchanged prompt. Never replay
-// activation, picker or decision keys on a replacement focus target.
-priv fn prompt_edit(input: Msg) -> bool {
+// After resize or blur, discard stale pointer targets. A disclosure never
+// changes focus. Wheel motion and text still belong to the same prompt
+// until a keyboard transition or another pointer target intervenes.
+priv fn replay_input(mut route: magi.app.CancelledRoute, input: Msg, stage: magi.app.Stage, engine: magi.app.Engine) -> bool {
     match input {
-        .Text { .. } | .Compose { .. } => true
-        .Key { code, mods, .. } => match code {
-            ui.tokens.KEY_LEFT | ui.tokens.KEY_RIGHT | ui.tokens.KEY_UP | ui.tokens.KEY_DOWN |
-            ui.tokens.KEY_HOME | ui.tokens.KEY_END | ui.tokens.KEY_BACKSPACE | ui.tokens.KEY_DELETE => true
-            'a' | 'e' | 'j' | 'u' | 'w' | 'z' => (mods & ui.tokens.MOD_CTRL) != 0
-            _ => false
+        .Key { code, mods, .. } => route.route_key(stage, engine, code, mods)
+        .Text { .. } | .Compose { .. } | .Wheel { .. } => route == .Prompt
+        .Control { action: .Details { .. }, .. } | .WindowChanged => false
+        .Control { .. } | .Raise { .. } | .Focus => {
+            if route == .Prompt { route = .Discard }
+            false
         }
-        _ => false
     }
 }
 
@@ -57,6 +57,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     // rest of this bounded poll batch so a key cannot overtake Cancel or
     // type into the field selected before the click. Nothing crosses turns.
     let deferred: Vec<Msg> = []
+    let cancelled: Option<magi.app.CancelledRoute> = .None
     let alive = r.next(
         mut d,
         { _, mut sh =>
@@ -81,19 +82,11 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { mut s, move msg, mut cmds =>
             if msg is .WindowChanged {
-                // A cancelled disclosure leaves the prompt focused. Keep its
-                // edits in order only up to the first possible destination
-                // change. Dropping Ctrl-, but keeping the next Backspace,
-                // for example, would edit the prompt instead of Skills.
-                let prompt = !deferred.is_empty() && s.stage.scene.picking == .Nothing && !s.stage.reviewing()
-                if prompt { cmds.focus(ui.key("root")) }
-                deferred.retain({ input =>
-                    if input is .Control { action: .Details { .. }, .. } { return false }
-                    if prompt && prompt_edit(input) { return true }
-                    prompt = false
-                    // Stop does not depend on which field was targeted.
-                    s.stage.scene.state.running && input is .Key { code, mods, .. } && code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0
-                })
+                if !deferred.is_empty() && cancelled.is_none() {
+                    let prompt = s.stage.scene.picking == .Nothing && !s.stage.reviewing()
+                    if prompt { cmds.focus(ui.key("root")) }
+                    cancelled = .Some(if prompt { .Prompt } else { .StopOnly })
+                }
                 act(mut s, engine, move msg, mut cmds)
             } else if !deferred.is_empty() || (msg is .Control { action, .. } && (action is .Details { .. } || s.stage.scene.picking == .Settings) && !s.stage.reviewing()) {
                 deferred.push(move msg)
@@ -101,7 +94,9 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
     )
     if alive && !deferred.is_empty() {
+        let route = cancelled ?? magi.app.CancelledRoute.Discard
         for msg in move deferred {
+            if cancelled.is_some() && !replay_input(mut route, msg, d.stage, engine) { continue }
             let _ = r.send(mut d, ui.app.MAIN, move msg, { mut s, move input, mut cmds => act(mut s, engine, move input, mut cmds) })
         }
         r.invalidate(ui.app.MAIN)
