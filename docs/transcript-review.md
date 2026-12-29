@@ -6,9 +6,22 @@ On 4e341bd the script returned normally but its command failed. A twelve-row car
 
 [Settings](settings-review.md) puts the value first. Here the value is the recorded outcome. The second line gives the call number and action. The script’s return is evidence about the script alone. The same distinction matters for the selected model versus the highlighted row. Bone carries the text, lighter Ash keeps secondary information readable, and crimson marks focus and trouble. The terminal keeps its half-block drips. Desktop keeps the wall, larger headings and hover states. At short heights it gives some bottom padding and heading size back to the transcript.
 
+## PR #99 review fixes
+
+The first version lost a click’s target when a later result grew to 36 rows. The shared viewport now uses the clicked block if normal reflow would hide it. The desktop test also clicks Show details, commits 界 and resizes to 950×710 in one event batch. The stale click is cancelled and the draft reads `draft界`. These captures use the same temporary setup as the gallery, with candidate application sources e9c4d33. The anchor pair sends a synthetic details action to Stage. The adapter tests separately exercise routed clicks.
+
+| Reproduction | Terminal | Desktop |
+| --- | --- | --- |
+| First failure above a long second result | ![Selected failure at 55×20](images/transcript/after/t-anchor-55.png) | ![Selected failure at 550×640](images/transcript/after/d-anchor-550.png) |
+| Python files and two literal spaces before testing | ![Literal text at 40×20](images/transcript/after/t-literal-40.png) | ![Literal text at 420×300](images/transcript/after/d-literal-420.png) |
+
+[67-column activity and route](images/transcript/after/t-literal-67.png). The guarded combined journey checks the active and idle phases through the last row of the resized prompt, then the full 120-column footer. A read-only return with the shell object shape stays raw. The expanded examples below label decoded values as script data.
+
+In the two-omission session below, start at the first result. Press Right three times, Left three times, then Right. Check **result 2 · event 15** with pauses and in a burst. A shared test varies reply delivery at every key and checks the inclusion ordinal on deliberate Enter. The guarded journey checks the real event, rejection at its configured budget and the original inclusion workflow.
+
 ## Matched captures
 
-Synthetic Stage inputs on main (4e341bd) and the candidate application sources (e8a322f). Separate temporary capture builds seeded the same events and draft, set the initial size and held each state for a frame. The end state uses each version’s own boundary text. The terminal images render captured PTY cells in Menlo with pyte and Pillow. Desktop images are native window captures at the stated point sizes. These illustrate layout, not timing, disk effects, real approvals or physical input. The capture hooks are not in either launcher. The guarded journeys separately test interaction.
+Synthetic Stage inputs on main (4e341bd) and the original candidate application sources (e8a322f). The expanded examples were refreshed at e9c4d33. Separate temporary capture builds seeded the same events and draft, set the initial size and held each state for a frame. The end state uses each version’s own boundary text. The terminal images render captured PTY cells in Menlo with pyte and Pillow. Desktop images are native window captures at the stated point sizes. These illustrate layout, not timing, disk effects, real approvals or physical input. The capture hooks are not in either launcher. The guarded journeys separately test interaction.
 
 ### Terminal
 
@@ -70,6 +83,8 @@ app="$PWD/dist/magi-code-blood"
 4. Report exact SHA, OS, device, scaling, dimensions, screenshots, input sequence, expected and actual focus, bytes and journal. Coordinate fixes in app, tui and desktop with the PR author. Retest the affected steps on the integrated build. The generated captures above are not a physical pass.
 
 ## Local measurements
+
+Review recheck at e9c4d33: one guarded 200-turn, 1,024-event stream per adapter returned 15,312 bytes. Terminal / desktop edit to frame: 0.383 / 3.202 ms. Total layout: 1.180 / 1.214 ms. Daily queued dispatch: 52.832 / 21.327 ms. Quiet, watched and panel five-second intervals had zero ticks, wakes or draws. These are smoke observations. The paired results below are from the earlier candidate.
 
 Apple M5 Pro, macOS 27.0.1 arm64. Blood 0.0.25, tokenizer 0.2.0, unchanged lock and grants, existing caches, frozen release builds. No concurrent builds. Main 4e341bd45beab59467230d15ff68159bb56aa9a1 versus e8a322fa11ead7011cfdf036d56e966efde2926f. Later documentation and seed script do not affect the binaries. [M14 protocol and clock limits](development.md#m14-closeout-replay). Terminal is a 120×40 PTY and desktop is a headless 980×720 paint proxy. No physical latency claims.
 

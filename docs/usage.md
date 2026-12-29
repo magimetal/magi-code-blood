@@ -39,7 +39,7 @@ If the switch interrupts your first queued prompt, the original session appears 
 
 A tool card reports the recorded operations, for example **1 command failed · 3 reads completed**. A script can return normally after a command exits with an error. Even a failed command can change files. Missing outcomes are unknown, not successful. For an uncertain write, inspect the target and any hidden `.magi-recover-` copy before you retry.
 
-Press **Ctrl-O** or click **Show details** to expand the transcript’s cards together. Scroll to see the script, steps in order, recorded times, errors and returned text. Recognized shell results show line breaks, exit status and dropped bytes above the raw result. The display cannot restore bytes cut before recording. Press Ctrl-O or click **Hide details** to collapse again. This does not decide a review or submit your draft.
+Press **Ctrl-O** or click **Show details** to expand the transcript’s cards together. Clicking keeps the chosen card in view. Ctrl-O keeps the reading position or follows the tail. Scroll to see the tool name, script, ordered steps, recorded times, errors and returned text. When the call records a shell step, **Returned data** can show line breaks, a code and dropped bytes above the raw result. These values come from the script, not an independent check of the command. Use the recorded step for its outcome. The display cannot restore bytes cut before recording. Press Ctrl-O or click **Hide details** to collapse again. This does not decide a review or submit your draft.
 
 Answers and progress use lightweight headings, lists, emphasis, inline code and triple-backtick fences. Use fences for literal multi-line examples and diffs. The transcript never applies Markdown to scripts or tool output.
 
