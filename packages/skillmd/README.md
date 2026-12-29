@@ -57,7 +57,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
 ## Front matter
 
-Both operations inspect at most the first 16 KiB, including delimiters. The first line must be `---`. The next line containing only `---` ends the header. LF and CRLF work. The instruction body can be larger and need not be UTF-8.
+The first line must be `---`. The next line containing only `---` ends the header. Both delimiters, including the last hyphen, must fit in the first 16 KiB. The closing delimiter must end at EOF or be followed by LF or CRLF.
+
+Both operations use up to two bytes of lookahead beyond 16 KiB only to verify that line ending. Those bytes never enter the YAML parser. The parser treats the end of its input as EOF. Pass the complete file or, for larger files, at least the first 16,386 bytes. The instruction body can be larger and need not be UTF-8.
 
 Use a single UTF-8 YAML mapping. The parser validates aliases and rejects duplicate keys. Its limits are 16 levels, 512 nodes, 16 alias expansions and 16 KiB of decoded data. Extra fields must parse but do not appear in the result. Supply scalar values directly, not aliases:
 

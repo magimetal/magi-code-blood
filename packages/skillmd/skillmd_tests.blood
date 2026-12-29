@@ -72,21 +72,54 @@ priv fn write_doc(root: str, name: str, doc: str) needs { std.sys.Fs } fails { s
     std.sys.write_text(std.path.join(dir, "SKILL.md"), doc)?
 }
 
-test "parse and discover only the first 16 KiB, including both delimiters" {
+priv fn boundary_header(size: u64) -> str {
     let prefix = "---\nname: a\ndescription: ok\n#"
-    let padding = std.text.repeat("x", 16_384 - prefix.len() - 4)
-    let exact = "$prefix$padding\n---"
-    let over = "$prefix$padding!\n---"
+    let padding = std.text.repeat("x", size - prefix.len() - 4)
+    "$prefix$padding\n---"
+}
+
+test "parse requires a complete closing line at the 16 KiB boundary" {
+    let path = "a/SKILL.md"
+    let exact = boundary_header(16_384)
+    let early = boundary_header(16_383)
+    for suffix in ["", "\n", "\r\n"] {
+        assert parse("$exact$suffix", path).is_some()
+        assert parse("$early$suffix", path).is_some()
+    }
+    for suffix in ["oops\n", "\r", "\roops\n", "-\n"] {
+        assert parse("$exact$suffix", path).is_none()
+        assert parse("$early$suffix", path).is_none()
+    }
+    assert parse(boundary_header(16_385), path).is_none()
+}
+
+priv fn check_boundary(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = "$root/first"
+    let second = "$root/second"
+    let roots = [first.clone(), second.clone()]
+    write_doc(second, "a", header("a", "fallback"))?
+    let exact = boundary_header(16_384)
+    let early = boundary_header(16_383)
     let large = std.text.repeat("body", 10_000)
-    let path = "/root/a/SKILL.md"
-    assert parse(exact, path).is_some()
-    assert parse(over, path).is_none()
-    assert parse("$exact\n$large", path).is_some()
-    provide { std.sys.MemFs } {
-        write_doc("/root", "a", over)?
-        assert discover(["/root"]).is_empty()
-        write_doc("/root", "a", "$exact\n$large")?
-        assert discover(["/root"]) == [Metadata { name: "a", description: "ok", path }]
+    for doc in [exact.clone(), "$exact\n$large", "$exact\r\n$large", "$early\r\n$large"] {
+        write_doc(first, "a", doc)?
+        assert discover(roots) == [Metadata { name: "a", description: "ok", path: "$first/a/SKILL.md" }]
+    }
+    for doc in ["${exact}oops\n", "$exact\r", "$exact\roops\n", "$early\r", "$early\roops\n", boundary_header(16_385)] {
+        write_doc(first, "a", doc)?
+        assert discover(roots) == [Metadata { name: "a", description: "fallback", path: "$second/a/SKILL.md" }]
+    }
+}
+
+test "MemFs skips a malformed boundary delimiter before resolving duplicates" {
+    provide { std.sys.MemFs } { check_boundary("/root")? }
+}
+
+test "disk discovery skips a malformed boundary delimiter before resolving duplicates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("skillmd")?
+        defer temp.close_quiet()
+        check_boundary(temp.path())?
     }
 }
 

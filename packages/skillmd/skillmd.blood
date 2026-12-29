@@ -20,12 +20,6 @@ priv fn valid_name(name: str) -> bool {
     true
 }
 
-priv fn yaml_delimiter(line: [u8]) -> bool {
-    let lf: [u8] = "---"
-    let crlf: [u8] = "---\r"
-    line == lf || line == crlf
-}
-
 /// Parse the bounded prefix of a file named <name>/SKILL.md, without filesystem access.
 /// Return None for an invalid path, missing header or invalid metadata.
 pub fn parse(bytes: [u8], path: str) -> Option<Metadata> {
@@ -40,14 +34,19 @@ pub fn parse(bytes: [u8], path: str) -> Option<Metadata> {
 
 priv fn front_matter(input: [u8]) -> Option<[u8]> {
     let bytes = input[..std.num.min(input.len(), HEADER_BYTES)]
-    let first = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
-    if first == bytes.len() || !yaml_delimiter(bytes[..first]) { return .None }
-    let start = first + 1
+    let start: u64 = if std.bytes.starts_with(bytes, "---\n") { 4 }
+        else if std.bytes.starts_with(bytes, "---\r\n") { 5 }
+        else { return .None }
     let at = start
     while at < bytes.len() {
-        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
-        if yaml_delimiter(bytes[at..end]) { return .Some(bytes[start..at]) }
-        at = end + 1
+        // All three hyphens must fit. Only the line ending may cross the limit.
+        if std.bytes.starts_with(bytes[at..], "---") {
+            let tail = input[at + 3..]
+            if tail.is_empty() || tail[0] == '\n' || std.bytes.starts_with(tail, "\r\n") {
+                return .Some(bytes[start..at])
+            }
+        }
+        at = std.bytes.find_byte(bytes, at, bytes.len(), '\n') + 1
     }
     .None
 }
@@ -82,6 +81,14 @@ priv fn load_skill(dir: str, name: str) -> Option<Metadata> needs { std.sys.Fs }
     if stat.kind != .File || stat.nlink > 1 { return .None }
     let head = std.bytes.Bytes.new()
     let .Ok(_) = try std.sys.Fs.read_at(fd, 0, HEADER_BYTES, mut head) else { return .None }
+    if head.len() == HEADER_BYTES {
+        let extra: u64 = if std.bytes.ends_with(head, "\n---") { 2 }
+            else if std.bytes.ends_with(head, "\n---\r") { 1 }
+            else { 0 }
+        if extra > 0 {
+            let .Ok(_) = try std.sys.Fs.read_at(fd, HEADER_BYTES, extra, mut head) else { return .None }
+        }
+    }
     let (declared, description) = parse_fields(head.view_of(), name)?
     .Some(Metadata { name: move declared, description: move description, path: move path })
 }
