@@ -10,7 +10,7 @@ pub struct Model {
 }
 
 /// The reply also holds long instructions for each model, about 1 MB in total.
-const MAX_MODELS_BYTES: u64 = 16_777_216
+pub const MAX_MODELS_BYTES: u64 = 16_777_216
 
 /// Reads the reply of the server. Models that it marks as hidden are left out.
 pub fn parse_models(body: str) -> Vec<Model> fails { Failure } {

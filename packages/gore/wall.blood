@@ -4,50 +4,50 @@ namespace gore
 pub const CELL: f32 = 4.0
 
 /// Height that stands for a dry wall. Heights from here to 0 say how far away the edge of the liquid is.
-const DRY: f32 = -8.0
+pub const DRY: f32 = -8.0
 /// Height of a drop at its middle for each point of its half width.
-const STEEP: f32 = 0.42
+pub const STEEP: f32 = 0.42
 /// Half width below which a run hangs still until more blood reaches it.
-const HOLD: f32 = 7.5
+pub const HOLD: f32 = 7.5
 /// Half width of the track for each point of half width of the head.
-const NECK: f32 = 0.50
+pub const NECK: f32 = 0.50
 /// Height of the flat wet track that a head leaves.
-const FLAT: f32 = 1.2
+pub const FLAT: f32 = 1.2
 /// Cells along one side of a tile. Only tiles that changed are painted again.
-const TILE: u64 = 8
+pub const TILE: u64 = 8
 
 /// The way down that blood takes from one place at the top.
-struct Track {
+pub struct Track {
     /// Place across the wall for each row that blood has reached.
-    xs: Vec<f32> = []
-    start: f32
+    pub xs: Vec<f32> = []
+    pub start: f32
     /// The track that this one joined. Below the last row the blood follows that one.
-    host: Option<u64> = .None
+    pub host: Option<u64> = .None
     /// How heavy this place bleeds.
-    size: f32
+    pub size: f32
     /// Seconds until the next run.
-    wait: f32
+    pub wait: f32
     /// The next run takes a new place.
-    renew: bool = false
+    pub renew: bool = false
 }
 
 /// A heavy head of blood that runs down a track.
 @derive(Copy)
-struct Head {
-    track: u64
-    y: f32
+pub struct Head {
+    pub track: u64
+    pub y: f32
     /// Half width.
-    size: f32
+    pub size: f32
     /// Half width as it shows. It follows the size smoothly.
-    shown: f32
+    pub shown: f32
     /// Half width that it still grows to at the top.
-    grow: f32
-    speed: f32 = 0.0
+    pub grow: f32
+    pub speed: f32 = 0.0
     /// The rows above this one already carry the track.
-    laid: u64 = 0
+    pub laid: u64 = 0
     /// It ran into another head and sinks into it.
-    fused: bool = false
-    done: bool = false
+    pub fused: bool = false
+    pub done: bool = false
 }
 
 /// Blood that runs down a wall. Heavy heads lay wet tracks, follow old ones, run together, and hang still
@@ -163,7 +163,8 @@ priv fn Wall.tip(w: Wall, track: u64) -> f32 {
 }
 
 /// Place of a track across the wall at a row. Below its end it follows the track that it joined.
-fn Wall.across(w: Wall, track: u64, row: u64) -> f32 {
+/// Requires an existing track index. An invalid index traps.
+pub fn Wall.across(w: Wall, track: u64, row: u64) -> f32 {
     let at = track
     for _ in 0..w.tracks.len() {
         if row < w.tracks[at].xs.len() { return w.tracks[at].xs[row] }
