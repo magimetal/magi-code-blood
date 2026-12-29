@@ -126,9 +126,10 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     let fd = bound(t, r.root, r.data, writing)?
     errdefer std.sys.Fs.close_quiet(move fd)
     if r.action is .Read { offset, limit } {
-        let text = select_lines(contents(fd)?, offset, limit)
+        let text = contents(fd)?
+        let selected = select_lines(text, offset, limit)
         std.sys.Fs.close_quiet(move fd)
-        return (codemode.Reply.text(text), .Completed)
+        return (codemode.Reply.text(selected), .Completed)
     }
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     let original = snapshot(fd)?
