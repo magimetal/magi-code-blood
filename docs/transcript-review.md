@@ -90,6 +90,25 @@ Synthetic Stage inputs on main (4e341bd) and the original candidate application 
 | Last result · 420×260 | ![Last result before](images/transcript/before/d-last-420.png) | ![Last result after](images/transcript/after/d-last-420.png) |
 | End · 420×260 | ![End before](images/transcript/before/d-end-420.png) | ![End after](images/transcript/after/d-end-420.png) |
 
+## Integrated release replay on Blood 0.0.26
+
+Frozen launchers at `9c619e99ad70c4332cab8d3221aaa709a895ddaa`, with the [signed-out sessions below](#parallel-distribution-work). These captures use generated input, not physical devices. The terminal images render PTY cells with pyte, Menlo and Pillow. The first five use truecolor. The last uses the 256-color palette. Desktop captures show the native window at one pixel per point. The comparison used text, OCR and pixel samples, not a human assessment of legibility.
+
+| State | Terminal | Desktop |
+| --- | --- | --- |
+| Mixed | [120×40](images/transcript/integrated/t-ordinary.png) | [980×720](images/transcript/integrated/d-ordinary.png) |
+| Ctrl-O | [120×40](images/transcript/integrated/t-expanded.png) | [980×720](images/transcript/integrated/d-expanded.png) |
+| Collapsed after resize | [55×20](images/transcript/integrated/t-narrow.png) | [550×640](images/transcript/integrated/d-narrow.png) |
+| At the tail | [40×12](images/transcript/integrated/t-minimum.png) | [420×260](images/transcript/integrated/d-minimum.png) |
+| Invalid Skills path | [40×12](images/transcript/integrated/t-skills.png) | [420×260](images/transcript/integrated/d-skills.png) |
+| Last omitted result | [40×12](images/transcript/integrated/t-last.png) | [420×260](images/transcript/integrated/d-last.png) |
+
+Compared with the [staged examples](#matched-captures), the releases show a local-history warning and a signed-out footer. The model is GPT-5.5 high rather than GPT-5.4 high Fast. The 120-column footer shows 302561 input, 99% cached and 76551 session output. At 55 columns the model and effort survive the shorter status. The truecolor terminal background matches Night. In 256 colors it maps to `#080808`. The desktop background sample stayed at `#0e0507`.
+
+The failure and three reads fit together at both ordinary and narrow widths. Expanding shows code 1, the literal stars and the separate script return. At the minimum sizes the warning pushes the collapsed card above the tail. Page Up in the terminal reveals it without moving the caret. After canceling Settings, typing at the original caret produced `pla界n` in the terminal and `plaxn` on desktop. Both short Skills editors kept the invalid path, warning and actions.
+
+After terminal compaction, desktop reopened the same local checkpoint. Right ×3, Left returned to result 2, event 15 in both apps. The earlier staged image used a different event number. Reopening the mixed session back in the terminal left its journal byte-identical. This tests local replay, not a handoff of authenticated work. Use the [foreground fixture](development.md#foreground-approvals-and-stop) separately for grants, actual decisions and Stop. It does not transfer its session between apps.
+
 ## Parallel distribution work
 
 The independent physical-input reviewer owns [#52](https://github.com/magimetal/magi-code-blood/issues/52). Use the exact head in the handoff and a separate worktree. Do not sign in. Run these commands from the repository root with the head in HEAD_SHA. Choose one app per launch. Run the sample command again for a clean pair of sessions.
