@@ -1,4 +1,4 @@
-namespace magi.tui
+namespace magi.tui.adapter
 
 priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Channel<magi.app.Beat>, waker: terminal.Waker) needs { magi.app.Observer, std.sys.Clock, terminal.TermWakeSys } {
     magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
@@ -81,16 +81,4 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
         if !saved { std.sys.Stdio.eprintln("Session not saved on exit. Check for changes before repeating work."); return 1 }
     }
     if status == 0 { 0 } else { 1 }
-}
-
-pub fn main() -> u8 {
-    provide { magi.app.Quiet, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        if magi.app.worker() is .Some(status) { return status }
-        std.sys.Process.ignore_sigpipe()
-        let .Ok(setup) = try magi.app.Setup.from_env() else {
-            std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
-            return 1
-        }
-        provide { magi.app.LiveSession } { run(setup, { _ => () }) }
-    }
 }

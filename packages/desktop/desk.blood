@@ -1,4 +1,4 @@
-namespace magi.desktop
+namespace magi.desktop.adapter
 
 /// Type sizes and row heights in points.
 const TEXT_PT: f32 = 14.0
@@ -216,6 +216,12 @@ priv fn copied(d: Desk) -> str {
     let last = ""
     for block in t.blocks { if block is .Assistant { text } { last = text.clone() } }
     last
+}
+
+// Only route events handled below. Clicks use on_click, not raw pointer input.
+priv fn listen(mut v: ui.View<Msg>) {
+    let mask = ui.InputMask.of(.Key).with(.Text).with(.Composing).with(.Wheel)
+    v.on_input_masked(mask, on_input)
 }
 
 priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {

@@ -20,8 +20,9 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](../packages/gore/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
 | `packages/app` | Everything that both front ends share | No |
-| `packages/tui` | Terminal front end on `tui` | No |
-| `packages/desktop` | Desktop front end on `ui` and `ui.app` | No |
+| `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
+| `packages/tui` | Terminal adapter on `tui`, shared with `tests/interactive` | No |
+| `packages/desktop` | Window adapter on `ui` and `ui.app`, shared with `tests/interactive` | No |
 | [`ps`](../vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
 
 ## Flow

@@ -1,4 +1,4 @@
-namespace magi.desktop
+namespace magi.desktop.adapter
 
 priv fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
@@ -199,7 +199,7 @@ priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
                         }
                         // A canceled click leaves this child focused. Intercept
                         // its keys before toolkit Enter/Space activation.
-                        v.on_input({ move e => on_input(move e) })
+                        listen(mut v)
                     }
                 }
             }
@@ -279,7 +279,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                                 let style = v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font })
                                 v.text("label", cell.text, style)
                             }
-                            v.on_input({ move e => on_input(move e) })
+                            listen(mut v)
                             v.rect("gap$j", ui.Box { w: .Fixed(6.0) })
                         } else {
                             let style = match cell.tone {
@@ -292,7 +292,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                         }
                     }
                 }
-                if row.field.is_some() { v.on_input({ move e => on_input(move e) }) }
+                if row.field.is_some() { listen(mut v) }
             }
         }
     }
@@ -338,7 +338,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                                 }
                             }
                         }
-                        if toggle { v.on_input({ move e => on_input(move e) }) }
+                        if toggle { listen(mut v) }
                     }
                 }
             }
@@ -359,5 +359,5 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
         else if scene.picking == .Settings { draw_settings(mut v, d) }
         else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
-    v.on_input({ move e => on_input(move e) })
+    listen(mut v)
 }

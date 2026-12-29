@@ -1,4 +1,4 @@
-namespace magi.desktop
+namespace magi.desktop.adapter
 
 /// Of the window host, only this call is safe from another thread. The program provides it at its root.
 pub shareable extern service WakeSys {
@@ -62,7 +62,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         mut d,
         { _, mut sh =>
             sh.window_with(ui.app.MAIN, "magi-code", ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size.new(FIRST_W, FIRST_H), min: .Some(ui.app.Size.new(420.0, 260.0)) }
+                kind: .Standard { initial_size: ui.Size.new(FIRST_W, FIRST_H), min: .Some(ui.Size.new(420.0, 260.0)) }
                 capacity: 1024
             })
             sh.on_change({ _ => Msg.WindowChanged })
@@ -182,18 +182,4 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
         if !saved { std.sys.Stdio.eprintln("Session not saved on exit. Check for changes before repeating work."); return 1 }
     }
     0
-}
-
-pub fn main() -> u8 {
-    provide { std.os.Libc, magi.app.Quiet, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, WakeSys } {
-        if magi.app.worker() is .Some(status) { return status }
-        std.sys.Process.ignore_sigpipe()
-        let .Ok(setup) = try magi.app.Setup.from_env() else {
-            std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
-            return 1
-        }
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        provide { magi.app.LiveSession } { run(setup, mut r, { _ => () }, { _ => () }) }
-    }
 }

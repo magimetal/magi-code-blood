@@ -1,4 +1,4 @@
-namespace magi.tui
+namespace magi.tui.adapter
 
 test "decoded Unicode paste and slash completion survive repeated status and height boundaries" {
     let stage = magi.app.Stage.new(73, 26)

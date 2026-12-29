@@ -1,0 +1,13 @@
+/// `magi.tui`: magi-code in a terminal.
+Package {
+    name: "magi.tui"
+    entry: "magi.tui.main"
+    deps: [
+        Dep { name: "magi.tui.adapter", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    ffi: Ffi {}
+}

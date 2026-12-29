@@ -1081,7 +1081,7 @@ pub shareable extern service BrowserSys {
 }
 
 test "an empty model never enters a selection write" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test } {
         let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
         std.sys.Fs.make_dir_all(setup.sessions())?
         let desk = Desk.fresh(setup.cwd)

@@ -1,4 +1,4 @@
-namespace magi.desktop
+namespace magi.desktop.adapter
 
 test "the prompt wraps, and the caret follows" {
     assert lay_prompt("", 0, 10) == Prompt { rows: [""] }
@@ -932,6 +932,38 @@ priv fn press_details(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engin
     let y = (rect.y + 9.0).to_i64()
     if press { click(host, x, y) }
     (host, x, y)
+}
+
+priv layer CountDraws(draws: std.sync.Channel<bool>): magi.app.Observer {
+    fn painted(_rows: [magi.app.Row], _prompt: [str]) {}
+    fn mark(point: magi.app.Pulse, _value: u64) {
+        if point is .BeginDraw { let _ = draws.send(true) }
+    }
+}
+
+test "pointer motion over details skips drawing without losing clicks or committed text" {
+    let draws: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move draws)
+    provide { CountDraws(draws), ui.WindowHost, WakeSys } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        let (host, x, y) = press_details(mut r, mut d, engine, false)
+        let before = draws.len()
+        assert before > 0
+        for i in 0..20 {
+            poke(host, ui.engine.EV_MOVE, (x + i.to_i64()) * 16, y * 16)
+            r.wake_now()
+            assert turn(mut r, mut d, engine)
+        }
+        assert draws.len() == before
+        click(host, x, y)
+        type_letter(host, '界')
+        flush_review(mut r, mut d, engine)
+        assert d.stage.scene.opened && d.stage.input.text() == "draft界"
+    }
 }
 
 test "PR99 desktop keeps the clicked failure above a long second result" {

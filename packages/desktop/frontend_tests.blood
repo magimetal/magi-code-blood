@@ -1,4 +1,4 @@
-namespace magi.desktop
+namespace magi.desktop.adapter
 
 test "posted Unicode and slash completion survive picker dismissal and focus changes" {
     provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
