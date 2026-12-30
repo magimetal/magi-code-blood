@@ -1,5 +1,42 @@
 # Frontend measurements and limits
 
+## M15.5 integrated replay
+
+[Integrated checks and package decisions](development.md#m155-integrated-review). A = e25c15f (before #113), B = 1f2d5f3 (merged #113), C = a498b8b (tool ownership follow-up). Apple M5 Pro, macOS 27.0.1 arm64, Blood 0.0.26, OpenSSL 4.1.1. Separate clean frozen release builds, warm caches, no concurrent builds. Background load varied. All inputs were synthetic.
+
+**The large-message allocation savings reproduced.** Repeated the [pump probe](#ownership-probe) on A and B with 64 batches of 15 signals per shape. Six release runs per build agreed. For 64 KiB text, 2,112 allocations and 126,468,608 cumulative bytes fell to 192 and 624,128. Restart and 16-byte text took 192 and 624,128 on both. This measures only the pump, not rendering or delivery time.
+
+### Paired timing
+
+Used the [guarded stream recipe](#guarded-streaming-and-pressure) with 200 turns, 4,096 deltas and 61,200 answer bytes. Six alternating pairs per adapter in each column. Reversed means reversed checkout arguments, still subtracting A from the newer build by trial index and adapter. Values are median paired changes in ms except RSS. All 96 processes in the table completed.
+
+| Adapter and measure | B minus A | Reversed | C minus A | Reversed |
+| --- | ---: | ---: | ---: | ---: |
+| Desktop longest inbox send | -0.672 | -0.576 | +1.354 | +0.232 |
+| Desktop active edit | -0.015 | -0.286 | -0.186 | -0.011 |
+| Desktop first answer | -0.025 | -0.039 | +0.047 | +0.012 |
+| Desktop Enter to final fragment | +10.738 | -4.455 | -1.160 | +4.952 |
+| Desktop whole-process CPU | -4.913 | -11.599 | +4.053 | +12.858 |
+| Terminal longest inbox send | -0.006 | +0.074 | -0.058 | -0.357 |
+| Terminal active edit | -0.036 | +0.006 | +0.008 | +0.027 |
+| Terminal Enter to final fragment | -1.042 | +0.591 | -0.107 | -14.170 |
+| Terminal end RSS (KiB) | +272 | +192 | +120 | +280 |
+
+Desktop maximum send time rose in 6 of 12 B/A and 8 of 12 C/A pairs. The earlier 10 of 12 result didn't repeat consistently. Three B/B pairs differed by -2.490 to -0.838 ms. In three B then C pairs and six with reversed arguments, median C minus B was +0.024 and +0.927 ms for longest send, +0.978 and -0.620 ms for active edit. C changes tool code, not the stream pump. In six observer pairs on C, tracing changed median paired desktop whole-process CPU by -8.791 ms. These extra 72 processes all completed. Keep tracking the desktop tail. The spread and changed signs don't justify changing queue capacity or wake timing.
+
+Terminal end RSS was higher in all 12 B/A pairs and 10 of 12 C/A pairs. The difference was already present after opening history and typing the draft, **before Enter**: +296 and +192 KiB B/A, +128 and +240 KiB C/A. Paired changes in RSS growth during submission were -56, -24, -32 and -24 KiB respectively. The extra 16 KiB in the executable text segment doesn't explain the full difference. No attribution to a particular allocation or evidence of a general speedup.
+
+### Guarded journeys on C
+
+Both adapters passed streaming, delayed consumption, three retained 4,096-event answers, pressure, pressure-exit, daily, phases, review, grant revocation, Stop at review and during work, queue, switch, recovery, isolated refusal and settled idle. Six foreground harness tests passed. Terminal / headless desktop observations:
+
+- Delayed pump: longest worker send 50.234 / 49.079 ms. Input appeared before stream end. Across three retained answers, RSS rose from 45,584 to 47,936 / 73,104 to 79,792 KiB. History grew too.
+- Pressure Stop through disconnect and editable draft: 0.48 / 33.64 ms. Paused-pump shutdown: 26.335 / 28.323 ms (expected terminal loss 1 / desktop Quit 0). Both reopened and continued.
+- Three runs each, alternating daily and phases first. Median queued submission to fixture receipt: 3.280 / 49.340 ms daily and 53.603 / 47.169 ms with retry. The retry reused the body, dropped speculative text and didn't repeat the edit. Both finished with zero children. These intervals include Stop and dispatch.
+- Empty, watched draft (five seconds), panel, persistent error and paused review each had zero ticks, wakes and draws. Authority checks continued at review. Negative controls detected one / two draws.
+
+Both shipping launchers passed Seatbelt checks. Signed-out terminal startup and context controls passed. The signed-out desktop stayed up for four seconds before test termination, a process check only. Nested Seatbelt refused installation (71) with no Direct fallback. Native isolated edits passed separately. No live accounts, physical presentation, second machine or distribution sign-off. M15 acceptance stands. Independent physical checks remain under #52.
+
 ## M15.5 shared frontend cleanup
 
 **The pump no longer copies large payloads twice.** Small inline deltas and Restart didn't allocate payload buffers on either build. The guarded stream didn't show a general CPU, latency or memory improvement.

@@ -29,6 +29,41 @@ test "a limited read borrows from a million short lines" {
     check_range_allocations("a\n".repeat(1_048_576))
 }
 
+@budget(max_heap_allocs: 0)
+priv fn check_worker_frame(move frame: std.bytes.Bytes) fails { std.sys.IoError, std.Malformed } {
+    let line = single_frame(move frame)?
+    assert line.len() == 65537 && line.ends_with("🩸\n")
+}
+
+test "worker transfers one frame and rejects malformed or coalesced input" {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("🩸".repeat(16384))
+    frame.push_byte('\n')
+    check_worker_frame(move frame)?
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(255)
+    bad.push_byte('\n')
+    let bad_result: Option<str> = try single_frame(move bad)
+    assert bad_result.is_none()
+    let two = std.bytes.Bytes.new()
+    two.push_str("{}\n{}\n")
+    let two_result: Option<str> = try single_frame(move two)
+    assert two_result.is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_single_result(move text: str) {
+    let output = report([], move text)
+    assert output.len() == MAX_RESULT_BYTES && output.ends_with("界")
+}
+
+test "Code Mode returns an owned result without copying at the limit" {
+    let text = "a".repeat(MAX_RESULT_BYTES - 3)
+    check_single_result("${text}界")
+    let long = "${text}界!"
+    assert report([], long.clone()) == shorten(long, MAX_RESULT_BYTES)
+}
+
 test "Code Mode shortens after joining logs and rendering the last value" {
     assert report([], readable("")) == "(no output)"
     assert report([""], "") == ""

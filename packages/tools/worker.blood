@@ -29,8 +29,8 @@ priv fn read_phase() -> Phase needs { std.sys.Stdio } fails { std.sys.IoError, s
 }
 
 priv const MAX_FRAME: u64 = 40_000_000
-priv fn single_frame(bytes: std.bytes.Bytes) -> str fails { std.sys.IoError, std.Malformed } {
-    let line = bytes.to_str()?
+priv fn single_frame(move bytes: std.bytes.Bytes) -> str fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.into_str(move bytes)?
     if line.len() < 2 || line[..line.len()-1].contains("\n") { fail std.sys.io(.Invalid, "worker") }
     line
 }
@@ -39,7 +39,7 @@ priv fn receive(limit: u64 = MAX_FRAME) -> str needs { std.sys.Stdio } fails { s
     let bytes = std.bytes.Bytes.new()
     loop {
         if std.sys.Stdio.read_in(mut bytes)? == 0 || bytes.len() > limit { fail std.sys.io(.Invalid, "worker") }
-        if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(bytes)? }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(move bytes)? }
     }
 }
 
@@ -119,7 +119,7 @@ priv fn roundtrip(mut child: std.sys.IoChild, text: str, cancel: std.tasks.Cance
             .Ok(_) => {}
         }
         if bytes.len() > limit { fail std.sys.io(.Invalid, "worker") }
-        if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(bytes)? }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { return single_frame(move bytes)? }
     }
 }
 
