@@ -9,6 +9,8 @@ pub enum Command {
     Preview { epoch: u64 },
     Compact { session: str, serial: u64, ticket: str, action: ViewAction, draft: str = "" },
     Send { text: str, generation: u64 = 0 },
+    /// The UI holds a rejected draft. Make its origin reachable on departure.
+    KeepOrigin { session: str },
     Continue { session: str, generation: u64 },
     /// Ends the running turn or the waiting sign-in.
     Stop,

@@ -1385,6 +1385,57 @@ def picker_target(buf):
     return tuple(map(int, match.groups())) if match else None
 
 
+def prompt_switch(root, server, trap, mode, case, prompt):
+    directory = root/'state/sessions'
+    directory.mkdir(exist_ok=True)
+    parent = directory/'zzzz-prompt.jsonl'
+    choice = dict(Selected=dict(model='gpt-5.5', effort=''))
+    events = [dict(Opened=dict(id=parent.stem, cwd=str(root/'work'), at_ms=1)), choice,
+              'TurnStarted', dict(Said=dict(role='User', text='prior')), dict(TurnEnded=dict(end='Done'))]
+    parent.write_text(''.join(json.dumps(e)+'\n' for e in events))
+    before = set(directory.glob('*.jsonl'))
+    server.replies = []
+    with launch(root, server, trap, mode, prompt=prompt, target=parent.stem) as (wait, buf, proc, slave):
+        def key(data, marker):
+            wait(case+' '+marker.decode(), lambda: marker in buf, data)
+
+        wait('startup refusal', lambda: b'prompt:held' in buf, keep=True)
+        require(set(directory.glob('*.jsonl')) == before, 'refusal created a journal')
+        if case == 'prompt-new':
+            key(b'/new \r', b'history:false')
+        else:
+            wait('select parent', lambda: picker_target(buf) == (0, 0), b'\x02')
+            if case == 'prompt-fork':
+                key(b'i', b'library:F fork')
+                key(b'f', b'library:Ctrl-Y fork')
+                key(b'\x19', b'share:local')
+            else:
+                key(b'\r', b'share:local')
+        key(b'/restore \r', b'restore:empty')
+        added = set(directory.glob('*.jsonl')) - before
+        require(len(added) == (2 if case == 'prompt-fork' else 1), 'missing draft origin')
+        origin, = [p for p in added if len(p.read_bytes().splitlines()) == 2]
+        opening, selected = map(json.loads, origin.read_bytes().splitlines())
+        require(opening['Opened']['id'] == origin.stem and selected == choice, 'wrong draft origin')
+        key(b'\x02', b'library:I read')
+        index = sorted(directory.glob('*.jsonl'), reverse=True).index(origin)
+        for i in range(index):
+            key(b'\x1b[B' if mode == 'terminal' else b'\x0e', f'selected:{i+1} '.encode())
+        # The switch fixture holds the second destination until this draft
+        # is visible. Returning must not overwrite it with the startup text.
+        key(b'\r', b'ack-held')
+        wait('origin with newer draft', lambda: b'ack-released' in buf and
+             re.search(rb'bytes:6 [^\n]*history:false', buf), b'from-B')
+        key(b'\x03', b'cursor:0 ')
+        key(b'/restore \r', b'prompt:literal')
+        key(b'\x03', b'cursor:0 ')
+        key(b'/restore \r', b'restore:empty')
+    require(not server.failed and not server.seen and server.connections == 1, 'unexpected prompt traffic')
+    require(all(b'/quit' not in p.read_bytes() for p in added | {parent}), 'draft persisted')
+    parent.unlink()
+    print(mode, case, 'origin restored, captures 0 guard 1', flush=True)
+
+
 def prompt_trial(root, server, trap, mode, case, previous):
     state = root/'state'
     store = state/'auth.json'
@@ -1396,6 +1447,9 @@ def prompt_trial(root, server, trap, mode, case, previous):
     if case == 'prompt-edit':
         (state/'hold-startup').touch()
         prompt = 'early'
+    if case in ('prompt-new', 'prompt-open', 'prompt-fork'):
+        store.unlink()
+        return prompt_switch(root, server, trap, mode, case, prompt)
     if case == 'prompt-signed-out':
         store.unlink()
     if case == 'prompt-blocked':
@@ -2454,7 +2508,8 @@ BOTH = ('terminal', 'desktop')
 DESKTOP = ('desktop',)
 # A group's first case names it. Keep settings-dependent restarts together.
 GROUPS = (
-    (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked', 'prompt-restart')),
+    (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',
+            'prompt-new', 'prompt-open', 'prompt-fork', 'prompt-restart')),
     (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
     (DESKTOP, ('unicode',)), (DESKTOP, ('quit',)), (DESKTOP, ('pending',)),
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),

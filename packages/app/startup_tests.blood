@@ -9,6 +9,26 @@ test "launch prompt accepts a single literal argument" {
     }
 }
 
+test "launch prompt reserves repeated options but accepts an attached literal" {
+    provide { std.sys.Stdio.Capture } {
+        assert (try launch_prompt(["--prompt", "--prompt=private"])).is_err()
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("private")
+        assert launch_prompt(["--prompt=--prompt"])? == "--prompt"
+        assert launch_prompt(["--prompt=--prompt=second"])? == "--prompt=second"
+        assert launch_prompt(["--prompt", "--prompt-like text"])? == "--prompt-like text"
+    }
+}
+
+test "launch prompt validates the effective multiline paste" {
+    provide { std.sys.Stdio.Capture } {
+        for blank in ["\u{200e}", "\x1b[31m  \x1b[0m", "\t\r\n　\u{200f}"] {
+            assert (try launch_prompt(["--prompt", blank.clone()])).is_err()
+        }
+        let prompt = launch_prompt(["--prompt", "  東京\r\n🩸  "])?
+        assert Stage.new(1, 0, prompt).input.text() == "  東京\n🩸  "
+    }
+}
+
 test "launch prompt errors never print input" {
     let cases: Vec<Vec<str>> = [["--prompt"], ["--prompt", ""], ["--prompt", " \n\t　"], ["--prompt", "--prompt"],
                                ["--prompt", "private", "--prompt"], ["--prompt", "private", "--prompt", "again"],
@@ -114,6 +134,7 @@ test "launch prompt stays recoverable across blocked startup and later login" {
             s.schedule(engine)
             assert s.input.is_empty() && s.scene.waiting == 0
             assert s.scene.state.blocks[0] is .Notice { text } && text.contains("/restore")
+            assert engine.commands.try_recv() is .Ok(.KeepOrigin { session: "fresh" })
             s.hear(login(9))
             s.schedule(engine)
             assert engine.commands.try_recv() is .Ok(.Preview { .. }) && engine.commands.try_recv().is_err()

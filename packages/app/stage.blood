@@ -101,6 +101,7 @@ priv fn submit_startup(mut s: Stage, engine: Engine) {
     let startup = std.mem.replace(mut s.startup, Startup {})
     if s.scene.requested != 0 || s.scene.waiting != 0 || s.scene.state.running || s.scene.picking != .Nothing { return }
     if !startup.problem.is_empty() {
+        engine.send(.KeepOrigin { session: s.scene.state.id.clone() })
         s.rejected.push((s.scene.state.id.clone(), s.input.text().clone()))
         s.input.clear()
         s.literal = false
@@ -133,7 +134,8 @@ pub fn Stage.new(seed: u64, drips: u64, prompt: str = "") -> Stage {
     let s = Stage { scene: Scene.new(seed, drips), input: tui.TextInputState.multiline(), settings: SettingsPanel { input: tui.TextInputState.multiline() } }
     if !prompt.is_empty() {
         s.literal = true
-        let _ = s.input.paste(prompt)
+        // launch_prompt has already normalized this as a multiline paste.
+        s.input.set_text(prompt.clone())
         s.startup.armed = true
     }
     move s

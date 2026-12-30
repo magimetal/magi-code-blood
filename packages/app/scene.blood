@@ -83,7 +83,7 @@ pub fn Scene.new(seed: u64, drips: u64) -> Scene {
 
 pub fn Scene.hear(mut s: Scene, beat: Beat) {
     match beat {
-        .Click { .. } => {}
+        .Click { .. } | .FirstFrame => {}
         .Tick => {
             let fall = TICK_MS.to_f32() / 3000.0
             s.warmth = if s.state.running { 1.0 } else { std.num.max<f32>(0.0, s.warmth - fall) }

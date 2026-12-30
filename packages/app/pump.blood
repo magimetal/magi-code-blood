@@ -15,6 +15,8 @@ pub enum Beat {
     Signal { signal: magi.core.Signal },
     /// Time to move the blood. It comes only while something moves, so an idle program sleeps.
     Tick,
+    /// Resume scheduling after the terminal has settled its initial editor frame.
+    FirstFrame,
     Click { action: Control, id: u64 },
 }
 
