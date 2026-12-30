@@ -134,7 +134,7 @@ priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
     if !w.mapped || w.capacity == 0 { "context ? | " } else { "~${c.next} next | " }
 }
 
-priv struct Warm { key: str, base: Cost, cut: u64, usage: Vec<str>, keep: Option<u64> = .None }
+priv struct Warm { key: str, base: Cost, applied: View, usage: Vec<str>, keep: Option<u64> = .None }
 
 priv fn draft_cost(base: Cost, tail: Cost) -> Cost {
     let cost = base.clone()
@@ -216,10 +216,10 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
         let tail = draft_tail(counter, choice, desk.id, work.draft)
         if !current_preview(e, work) { return true }
         let cost = draft_cost(found.base, tail)
-        if tail.quality != .Unavailable && (usable_input(w) == 0 || cost.next < usable_input(w) * w.trigger / 100) {
+        if tail.quality != .Unavailable && (pressure_basis(w) == 0 || cost.next < pressure_basis(w) * w.trigger / 100) {
             if !same_inputs(e, setup, desk, controls, settings, choice, effective.backend, rules) { return false }
             choice.keep = found.keep
-            return show_cost(e, work, choice, cost, w, found.cut, found.usage, [], "", out)
+            return show_cost(e, work, choice, cost, w, found.applied, found.usage, [], "", out)
         }
     }
     warm = .None
@@ -248,7 +248,11 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
     if work.omission.is_some() && cost.quality != .Unavailable { changes.push("With result: ~${cost.next} next, ${cost.bytes} bytes") }
     if work.manual || preview.reason != .Original {
         changes.push("Wire: ${preview.before.bytes} -> ${cost.bytes} bytes; ${preview.before.ordinary} -> ${cost.ordinary} ordinary")
+        if preview.reason == .Results { changes.push("Preview only • saves ~${preview.selected.saved} tokens") }
         changes.push(explain(preview))
+        if preview.reason == .Results { range_rows(preview.selected, "Preview", mut changes) }
+    } else if automatic(w) && cost.next >= pressure_basis(w) * w.trigger / 100 {
+        changes.push("Auto found no safe savings. Text and the latest tool batch stay. Review Recent turns or use /new.")
     }
     let usage: Vec<str> = []
     usage_rows(desk.history, effective, mut usage)
@@ -259,13 +263,13 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
             base.ordinary = base.ordinary.saturating_sub(tail.ordinary)
             base.next = base.next.saturating_sub(tail.ordinary)
             base.bytes = base.bytes.saturating_sub(tail.bytes)
-            warm = .Some(Warm { key: previous.clone(), keep: choice.keep, base, cut: current.cut, usage: usage.clone() })
+            warm = .Some(Warm { key: previous.clone(), keep: choice.keep, base, applied: current.clone(), usage: usage.clone() })
         }
     }
     let applicable = work.manual || (work.omission.is_some() && (preview.reason == .Original || preview.reason == .Results))
     let ticket = if applicable { review_ticket(desk, stamp, work.draft, work.omission) } else { "" }
     if !same_inputs(e, setup, desk, controls, settings, choice, effective.backend, rules) { return false }
-    show_cost(e, work, choice, cost, w, current.cut, usage, changes, ticket, out)
+    show_cost(e, work, choice, cost, w, current, usage, changes, ticket, out)
 }
 
 // Keep untrusted history on one bounded, escaped line per field.
@@ -293,18 +297,31 @@ priv fn describe_result(history: [magi.core.Event], event: u64, n: u64, selected
     rows.push("Recorded: ${excerpt(output)}")
 }
 
-priv fn show_cost(e: Engine, work: Preview, choice: Choice, cost: Cost, w: Window, cut: u64, usage: [str], changes: [str], ticket: str, out: std.sync.Sink<magi.core.Signal>) -> bool {
+priv fn range_rows(selected: View, label: str, mut rows: Vec<str>) {
+    if selected.cut > 0 { rows.push("$label • closed prefix [0, ${selected.cut})") }
+    for batch in selected.batches {
+        rows.push("$label • tool batch [${batch.start}, ${batch.end})")
+    }
+}
+
+priv fn show_cost(e: Engine, work: Preview, choice: Choice, cost: Cost, w: Window, applied: View, usage: [str], changes: [str], ticket: str, out: std.sync.Sink<magi.core.Signal>) -> bool {
     let effort = if choice.effort.is_empty() { "default" } else { choice.effort.clone() }
     let rows: Vec<str> = ["${choice.model} ($effort)"]
     for line in changes { rows.push(line.clone()) }
-    if cut > 0 { rows.push("Reduced prefix [0, $cut); /compact then R restores") }
-    else { rows.push("Full original view") }
+    if extent(applied) > 0 {
+        if applied.saved > 0 { rows.push("Applied • last reduction saved ~${applied.saved} tokens") }
+        range_rows(applied, "Applied", mut rows)
+        rows.push("/compact then R restores originals")
+    } else { rows.push("Full original view") }
     rows.push(planning_label(w))
-    if automatic(w) { rows.push("Auto ${w.trigger}%, target ${w.target}%; last ${w.recent} turns protected") }
-    else { rows.push("Auto off • /context settings") }
+    if automatic(w) { rows.push("Auto ${w.trigger}%, target ${w.target}%; protect ${w.recent} closed turns") }
+    else { rows.push("Auto off • ${inactive_reason(w)} • /context settings") }
+    if automatic(w) && usable_input(w) == 0 {
+        rows.push("Estimated pressure at ~${pressure_basis(w)*w.trigger/100} tokens; not a limit")
+    }
     if w.mode == .Local { rows.push("Local ceiling ${w.ceiling}; input limit ${usable_input(w)}") }
     if choice.keep is .Some(event) && work.omission.is_none() { rows.push("Event $event included for next turn only. U to undo.") }
-    if cut > 0 { rows.push("I inspect omitted results • local only") }
+    if extent(applied) > 0 { rows.push("I inspect omitted results • local only") }
     let status = context_rows(cost, w, mut rows)
     if choice.keep is .Some(event) && work.omission.is_none() { status = "once #$event | $status" }
     for line in usage { rows.push(line.clone()) }

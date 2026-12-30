@@ -87,7 +87,7 @@ Use `/context` in either app. Press Ctrl-K to inspect an unsent draft without su
 Moving the cursor does not start another estimate. Typing replaces any waiting estimate. Drafts larger than 1 MiB show an unavailable preview. This does not truncate the draft or bypass checks on submission. Wait for the current estimate before relying on the panel. An estimate grants no permission.
 
 - `~… next` estimates input, not cost. The panel separates wire bytes and ordinary tokens from provider usage. Component counts use separate boundaries; do not add them. Cached tokens still occupy space. Last-turn totals count all accepted steps against turn budgets, not the context limit.
-- `context ?` on default `gpt-6.2-sol` means no verified encoding. Unknown encoding or capacity → no automatic reduction under Verified only. Manual preview still works. Opaque records add uncertainty. Tokenizer unavailable → no reduction; dispatch stops if an input limit needs checking. [Model evidence and limits](context.md).
+- `context ?` on default `gpt-6.2-sol` means no verified encoding. Estimated mode can still act on local pressure. Verified only needs both encoding and capacity. Manual preview still works. Opaque records add uncertainty. Tokenizer unavailable → no reduction; dispatch stops if an input limit needs checking. [Model evidence and limits](context.md).
 - Verified only reserves 16,384 reply tokens and 8,192 safety tokens from known effective capacity. At 90% of remaining input, try to reach 75%. The app checks each model step. Off stops automatic reduction, not verified size checks. Execution budgets do not increase capacity.
 
 ### Change context settings
@@ -96,19 +96,25 @@ Open `/context settings` or press F5 in Settings. The slash command starts at **
 
 Up/Down selects a field. Right cycles a choice or edits a number. Type digits; Backspace corrects them. Left inherits one field. Ctrl-R resets this section at this scope. Press Ctrl-S, check limits and inherited values, then confirm with Ctrl-Y. Esc cancels. If a save conflicts, refresh saved preferences before trying again. Context edits do not change execution permissions or usage. A turn uses its starting policy.
 
-To opt in on the default model, select Local and enter a local input ceiling (for example, 30,000). `local ~` uses ordinary o200k_base tokens for request JSON plus framing allowances. The ceiling is the final input budget. Reply and safety reserves are not subtracted again. A known comparable provider budget still caps it. Local percentages are **not** provider occupancy or a fit guarantee.
+**Estimated** is the default. On GPT-6.2 Sol and GPT-6.3 Astra, it uses local token counts and the catalog window minus reserves to decide when to try reducing. That estimate cannot block a send. The provider can still refuse. With unknown capacity, choose Local or compact manually. Verified limits still apply even with Auto set to Off.
+
+To enforce your own limit, select Local and enter a local input ceiling (for example, 30,000). `local ~` uses ordinary o200k_base tokens for request JSON plus framing allowances. The ceiling is the final input budget. Reply and safety reserves are not subtracted again. A known comparable provider budget still caps it. Local percentages are **not** provider occupancy or a fit guarantee.
 
 | Field | Allowed values |
 | --- | --- |
-| Auto / Local input tokens | Verified only, Off, Local / unset or 1–1,000,000; required for Local |
+| Auto / Local input tokens | Estimated, Verified only, Off, Local / unset or 1–1,000,000; required for Local |
 | Trigger / target | 1–100% each; target below trigger |
 | Reply / safety | 1–250,000 tokens each; combined below known effective capacity |
-| Recent turns | 1–1,000 closed turns (default 3), plus active work |
+| Recent turns | 1–1,000 closed turns (default 3). Try 1 if large recent reads block progress |
 | Old results / Above bytes | References (default) or Preserve all / 1–16,777,216 bytes; strictly above 2,048 by default |
 
 **Before using an existing session:** older binaries cannot read a session after its first checkpoint, including an automatic one. Keep a protected backup if you need to go back. Compaction does not delete local data. Tool results, user input and usage remain in the session file.
 
-Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels the preview. Enter applies the proposed view. R restores the original view. If the worker is busy, try the change again when idle. Esc closes the inspector without stopping other work. While the panel says **APPLYING CONTEXT**, Esc or Ctrl-C requests Stop. Wait for the result, then press Esc to return to the editor. Apply again after restoring to rebuild. A no-op writes nothing. The panel reports the covered event range, starting at zero. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
+In a long turn, the app keeps the latest batch of tool results together. Once another batch finishes, earlier successful results can become references. A failed check keeps its output without protecting a separate successful read. Messages, failed calls and uncertain effects stay intact. Recent turns protects closed turns from new reductions. It doesn't undo references already made during a turn.
+
+Open `/context` to check why Auto is off or why a request is too large. **Preview only** predicts savings. **Applied** reports the last saved reduction for the current view, even after restart. The numbers estimate input tokens, not charges. Older checkpoints have no savings figure. If most of the request is text, references won't help. Shorten the prompt or start a new conversation.
+
+Use `/compact` on a saved, idle session. Preview is local and free of provider requests. Esc cancels the preview. Enter applies the proposed view. R restores the original view. If the worker is busy, try the change again when idle. Esc closes the inspector without stopping other work. While the panel says **APPLYING CONTEXT**, Esc or Ctrl-C requests Stop. Wait for the result, then press Esc to return to the editor. Apply again after restoring to rebuild. A no-op writes nothing. The panel lists the closed prefix and reduced tool batches separately. Event numbers start at zero. A batch can remain reduced even if its turn later failed or was cancelled. Old successful tool output can become a reference. Check originals with Ctrl-O before relying on omitted details. Assistant messages stay byte-for-byte intact, including repeated lines. No model writes summaries.
 
 ### Include one recorded result
 
@@ -198,7 +204,7 @@ After interruption, check files and commands before repeating work. A step recor
 
 Saving does not confirm a failed switch. If both actions are necessary, press Ctrl-S to save, check the directory after saving, then press Ctrl-S to confirm. Enter sends the draft.
 
-When a cancelled or failed turn ends with only your prompt, the text stays in the local transcript. It does not go into later requests. Submit it again if you still want it to run. Completed tool results remain in context.
+When a cancelled or failed turn ends with only your prompt, the text stays in the local transcript. It does not go into later requests. Submit it again if you still want it to run. Completed tool results remain in the journal. The provider may see references instead of bulky successes.
 
 ## Project rules
 

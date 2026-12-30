@@ -1,0 +1,79 @@
+namespace magi.app
+
+// Offline counterfactuals. No model, disk or tool execution. One deterministic
+// response per shape; test required facts, not natural language quality.
+test "long task comparison" {
+    provide { std.sys.Host } {
+        let .Ok(t) = try magi_tokenizer.Tokenizer.new() else { assert false; return }
+        for shape in ["mixed", "active", "recent", "text", "overflow", "short", "blocked", "changed", "pressure"] {
+            let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+            let turns: u64 = match shape { "mixed" | "changed" | "pressure" => 7, "recent" => 3, _ => 1 }
+            let active = shape == "active"
+            let size: u64 = match shape { "recent" => 6500, "pressure" | "changed" => 2500, _ => 4000 }
+            let fact = match shape { "mixed" => "failure-3", "active" => "last-4", "changed" => "old:E819", _ => "pin:R7" }
+            let draft = if shape == "blocked" { "word ".repeat(51000) } else if active { "" } else { "Apply the exact recorded value; no guessing." }
+            for i in 0..turns {
+                history.push(.TurnStarted)
+                history.push(.Said { role: .User, text: "pin:R7; use the last result" })
+                let calls: u64 = if active { 5 } else if turns > 1 && i < 4 { 1 } else { 0 }
+                for j in 0..calls {
+                    let output = "bulk 🩸 ".repeat(size)
+                    if i == 0 && shape == "changed" { output.push("old:E819") }
+                    output.push("last-$j")
+                    history.push(.Called { id: "read$j", name: "code_mode", args: "{}" })
+                    history.push(.Returned { id: "read$j", output, ok: true })
+                    if shape == "mixed" {
+                        history.push(.Called { id: "check", name: "code_mode", args: "{}" })
+                        history.push(.Returned { id: "check", output: "failure-$i", ok: false })
+                    }
+                }
+                if !active {
+                    let text = if shape == "overflow" { "decision ".repeat(55000) } else if shape == "text" { "decision ".repeat(42000) } else { "decision $i" }
+                    history.push(.Said { role: .Assistant, text })
+                    history.push(.TurnEnded { end: .Done })
+                }
+            }
+            for mode in ["before", "baseline", "local3", "local1", "first", "summary", "recover"] {
+                if mode == "recover" && shape != "changed" { continue }
+                let start = std.perf.now_ns()
+                let extra: u64 = 0
+                let view = View {}
+                let summary = ""
+                if mode == "summary" {
+                    let source = project(Choice {}, "rules", "test", history, "Summarize for continuation; no tools.")
+                    extra = t.count_ordinary(source.body())
+                    summary = match shape {
+                        "mixed" => "pin:R7 checks failed, last failure-3",
+                        "active" => "pin:R7 reads done, last-4",
+                        "changed" => "pin:R7 previous diagnostic, file now changed",
+                        _ => "pin:R7 keep prior decision",
+                    }
+                } else if mode != "before" {
+                    view.legacy = mode == "baseline"
+                    view.cut = protected_cut(history, if mode == "local1" { 1 } else { 3 })
+                    if !view.legacy && earlier_batch(history) is .Some(batch) { view.batches.push(batch) }
+                    if mode == "first" {
+                        if shape != "changed" && shape != "pressure" { continue }
+                        view.cut = 7
+                    }
+                    if mode == "recover" { view.keep = occurrence(history, view, 0) }
+                }
+                let request = if mode == "summary" {
+                    project(Choice {}, "rules", "test", [.Said { role: .Assistant, text: summary }], draft)
+                } else { projection(Choice {}, "rules", "test", history, draft, view) }
+                let body = request.body()
+                let cost = t.count_ordinary(body) + 256 + 16*request.items.len()
+                let elapsed = (std.perf.now_ns()-start)/1000
+                let present = body.contains(fact)
+                assert present == (shape != "changed" || mode == "before" || mode == "recover")
+                if shape == "mixed" || active {
+                    assert (cost > 50000) == (mode == "before" || mode == "baseline")
+                    if mode == "summary" { assert extra > 50000 }
+                }
+                if shape == "blocked" { assert cost > 50000 }
+                if shape == "recent" && mode != "summary" { assert (cost < 50000) == (mode == "local1") }
+                std.sys.Stdio.eprintln("$shape $mode ${body.len()} $cost $present $extra $elapsed")
+            }
+        }
+    }
+}

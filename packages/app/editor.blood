@@ -437,7 +437,7 @@ fn budget_text(key: magi.core.Limit, value: Option<u64>) -> str {
 
 fn field_text(key: magi.core.ContextKey, value: u64) -> str {
     match key {
-        .Mode => match value { 0 => "Verified only", 1 => "Off", _ => "Local" }
+        .Mode => match value { 0 => "Verified only", 1 => "Off", 2 => "Local", _ => "Estimated" }
         .Outputs => if value == 0 { "References" } else { "Preserve all" }
         .Ceiling if value == 0 => "unset"
         _ => "$value"
@@ -452,7 +452,9 @@ fn context_help(p: SettingsPanel) -> str {
         if w.capacity == 0 { return "Provider capacity unknown. Auto uses local limit." }
         return "Local limit capped by known usable input"
     }
-    if !automatic(w) { "Auto off; verified limits still checked" } else { "Auto uses estimated input; no fit guarantee" }
+    if !automatic(w) { return "Auto off: ${inactive_reason(w)}. Limits still apply." }
+    if !w.mapped { return "Estimated pressure only. No enforced input limit." }
+    "Auto uses estimated input; no fit guarantee"
 }
 
 test "context resets only its scope and rejects malformed or masked edits" {

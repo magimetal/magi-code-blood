@@ -1579,6 +1579,10 @@ def journey(root, server, trap, mode, case, duration=0):
             (root/'trace').touch()
             (root/'phases').touch()
             replies[5:6] = [(REPLY, replay)]*2
+    if case == 'compaction':
+        rules = dict(context=[dict(key='Mode', value=2), dict(key='Ceiling', value=32000)])
+        replies += [tool('read0', "console.log('🩸'.repeat(6000))"),
+                    tool('read1', "console.log('🩸'.repeat(6000))"), (REPLY, F['FINAL'])]
     if case == 'selective':
         rules = dict(context=[dict(key='Mode', value=2), dict(key='Ceiling', value=7000)])
         replies += [(REPLY, HTTPS['dependent']), (REPLY, F['FINAL']), (REPLY, F['FINAL'])]
@@ -2022,6 +2026,16 @@ def journey(root, server, trap, mode, case, duration=0):
             wait('ack', finished)
             print(json.dumps(dict(mode=mode, scenario='stop', closed_ms=round((cancel-start)*1000, 2),
                                   journal_ms=round((time.monotonic()-start)*1000, 2))))
+        elif case == 'compaction':
+            wait('close catalog', lambda: b'pick:none' in buf, b'\x1b')
+            wait('long turn', lambda: len(server.seen) == 5 and b'running:false counted:true' in buf, b'go\r')
+            journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+            wait('applied reduction', lambda: b'result:applied' in buf and b'result:batch' in buf, b'\x0b')
+            require(b'result:prefix' not in buf, 'active batch shown as closed prefix')
+            saved = journal.read_bytes()
+            require(saved.count(b'"Checkpoint"') == 1 and saved.count(b'"Returned"') == 2, 'lost results')
+            require('context_omission' in call_output(server.seen[4][1], 'read0') and
+                    call_output(server.seen[4][1], 'read1').count('🩸') == 6000, 'wrong active batch')
         elif case == 'queue':
             for i, step in enumerate(STEPS):
                 keys = b'\x1b[B' if mode == 'terminal' and step.action == b'\x0e' else step.action
@@ -2450,6 +2464,22 @@ def journey(root, server, trap, mode, case, duration=0):
                 source.read_text() == 'old', 'shutdown journal or late effect')
     require(not server.failed and not server.replies and server.connections == len(replies)+1, 'capture count')
     require(not select.select([trap], [], [], 0)[0], 'unexpected connection')
+    if case == 'compaction':
+        for _ in range(2):
+            server.connections = 0
+            server.seen.clear()
+            with launch(root, server, trap, mode, target=journal.stem) as (wait, buf, proc, _):
+                wait('find compacted turn', lambda: picker_target(buf) is not None, b'\x02')
+                selected, index = picker_target(buf)
+                for i in range(selected, index):
+                    wait('select compacted', lambda: picker_target(buf) == (i+1, index),
+                         b'\x1b[B' if mode == 'terminal' else bytes([14]))
+                wait('open compacted', lambda: b'share:local' in buf, b'\r')
+                wait('saved savings', lambda: b'result:applied' in buf and b'result:batch' in buf, b'\x0b')
+                require(b'result:prefix' not in buf, 'reloaded batch shown as closed prefix')
+                require(b'result:preview' not in buf, 'applied view shown as proposal')
+            require(journal.read_bytes() == saved and server.connections == 1 and not server.seen,
+                    'reload changed history or sent a request')
     if case == 'pressure-exit':
         saved = journal.read_bytes()
         server.connections = 0
@@ -2515,7 +2545,8 @@ GROUPS = (
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
     (BOTH, ('combined', 'combined-restart')), (BOTH, ('speed', 'speed-restart')),
     (BOTH, ('defaults',)), (BOTH, ('session', 'expired')), (BOTH, ('trust', 'restart', 'other', 'return-project')),
-    (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)), (BOTH, ('switch',)),
+    (BOTH, ('isolated',)), (BOTH, ('queue',)), (BOTH, ('selection',)), (BOTH, ('selective',)),
+    (BOTH, ('compaction',)), (BOTH, ('switch',)),
     (BOTH, ('recovery',)), (BOTH, ('review',)), (BOTH, ('stale',)), (BOTH, ('authority',)),
     (BOTH, ('stream',)), (BOTH, ('pressure',)), (BOTH, ('pressure-exit',)), (BOTH, ('daily',)), (BOTH, ('phases',)), (BOTH, ('stop-review',)), (BOTH, ('run',)), (BOTH, ('redirect',)), (BOTH, ('logout',)),
     (BOTH, ('relaunch',)), (BOTH, ('idle-login', 'idle-fast', 'idle-abandoned')),

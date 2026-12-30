@@ -143,7 +143,7 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
             .Oversized => fail magi.core.ModelError.Oversized
             .Unavailable => if choice.keep.is_some() || usable_input(w) > 0 { fail magi.core.ModelError.Failed { message: "Tokenizer unavailable. Cannot verify input size." } }
             .Results => {
-                let point = saved_view(history, thread, choice.model, decision.selected.cut, w)
+                let point = saved_view(history, thread, choice.model, decision.selected, w)
                 if source is .Some(snapshot) {
                     let setup = snapshot.0
                     let .Ok(current) = try checked_settings(setup) else { fail magi.core.ModelError.Cancelled }

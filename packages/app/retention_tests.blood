@@ -126,7 +126,7 @@ test "one occurrence survives bounded replanning and cannot bypass fit or Preser
     w.mode = .Local
     w.trigger = 100
     w.target = 99
-    history.push(.Checkpoint { point: saved_view(history, "test", choice.model, 13, w) })
+    history.push(.Checkpoint { point: saved_view(history, "test", choice.model, View { cut: 13 }, w) })
     let c = Counter.new()
     defer Counter.release(move c)
     provide { std.tasks.PoolTasks } {
@@ -164,6 +164,399 @@ test "forged omission, failed and interrupted turns are not selectable" {
     let selected = View { cut: eligible(history) }
     assert occurrence(history, selected, 0) == .Some(22) && occurrence(history, selected, 1).is_none()
     assert selected_items(history, selected)[2] is .Output { text, .. } && text == fake
+}
+
+test "active reduction keeps latest parallel group, missing outcomes and unresolved effects" {
+    let big = "read ".repeat(700)
+    let history = long_turns(1)
+    let start = history.len()
+    history.push(.TurnStarted)
+    for id in ["done", "unknown", "missing", "denied", "failed"] {
+        history.push(.Called { id: id.clone(), name: "code_mode", args: "{}" })
+        history.push(.ToolStep { call_id: id.clone(), tool: "read", detail: "source" })
+        if id != "missing" {
+            let status: magi.core.Status = match id { "unknown" => .Unknown, "denied" => .Denied, _ => .Completed }
+            history.push(.ToolOutcome { call_id: id.clone(), ordinal: 1, status, elapsed_ms: 0 })
+        }
+        history.push(.Returned { id: id.clone(), output: big.clone(), ok: id != "failed" })
+    }
+    let end = history.len()
+    for id in ["a", "b"] { history.push(.Called { id: id.clone(), name: "code_mode", args: "{}" }) }
+    history.push(.Returned { id: "a", output: big.clone(), ok: true })
+    assert !coherent(history)
+    history.push(.Returned { id: "b", output: big.clone(), ok: true })
+    assert coherent(history)
+    let batch = magi.core.Batch { start, end }
+    assert earlier_batch(history) == .Some(batch)
+    let selected = View { batches: [batch], saved: 600 }
+    let w = window_for(DEFAULT_MODEL)
+    let point = saved_view(history, "test", DEFAULT_MODEL, selected, w)
+    history.push(.Checkpoint { point })
+    history.push(.TurnEnded { end: .Done })
+    for _ in 0..2 {
+        history = std.json.decode<Vec<magi.core.Event>>(std.json.encode(history))?
+        let restored = active_view(history, "test", DEFAULT_MODEL)
+        assert restored == selected
+        assert occurrence(history, restored, 0) == .Some(start+4)
+        assert occurrence(history, restored, 1).is_none()
+        let pinned = restored.clone()
+        pinned.keep = .Some(start+4)
+        assert selected_items(history, pinned) == to_items(history)
+    }
+    assert active_view(history, "test", "other") == View {}
+    w.minimum += 1
+    assert retained(history, "test", DEFAULT_MODEL, w) == View {}
+    history.push(.Checkpoint { point: checkpoint(history, "test", DEFAULT_MODEL, 0, false) })
+    assert active_view(history, "test", DEFAULT_MODEL) == View {}
+}
+
+test "advancing a cut keeps acknowledged batches after cancellation or failure" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let endings: Vec<magi.core.TurnEnd> = [.Cancelled, .Failed { message: "stopped" }]
+            for end in endings {
+                let events = long_turns(0)
+                events.push(.TurnStarted)
+                events.push(.Said { role: .User, text: "keep the latest" })
+                for id in ["first", "second", "latest"] {
+                    events.push(.Called { id: id.clone(), name: "code_mode", args: "{}" })
+                    events.push(.Returned { id: id.clone(), output: "$id ".repeat(1100), ok: true })
+                }
+                let choice = Choice {}
+                let w = window_for(choice.model)
+                w.mode = .Local
+                w.ceiling = 50000
+                let live = plan(c, choice, "rules", "test", events, "", true, w)
+                assert live.reason == .Results && live.selected.cut == 0
+                events.push(.Checkpoint { point: saved_view(events, "test", choice.model, live.selected, w) })
+                events.push(.TurnEnded { end: end.clone() })
+                let later = long_turns(12)
+                for i in 1..later.len() { events.push(later[i].clone()) }
+                let current = retained(events, "test", choice.model, w)
+                choice.keep = occurrence(events, current, 0)
+                assert choice.keep == .Some(4)
+                let maximum = plan(c, choice, "rules", "test", events, "go", true, w)
+                assert maximum.reason == .Results && maximum.selected.cut > 10
+                assert maximum.selected.batches == current.batches
+                // The minimum fits only if second stays omitted. Search again
+                // with more headroom to exercise an intermediate closed cut.
+                w.ceiling = maximum.cost.next
+                let tight = plan(c, choice, "rules", "test", events, "go", false, w)
+                assert tight.reason == .Results && tight.selected == maximum.selected
+                w.ceiling += 5000
+                let winner = plan(c, choice, "rules", "test", events, "go", false, w)
+                assert winner.reason == .Results && winner.selected.cut < maximum.selected.cut
+                assert winner.selected.batches == current.batches
+                events.push(.Checkpoint { point: saved_view(events, "test", choice.model, winner.selected, w) })
+                for _ in 0..2 {
+                    events = std.json.decode<Vec<magi.core.Event>>(std.json.encode(events)) ?? []
+                    let restored = retained(events, "test", choice.model, w)
+                    assert restored.cut == winner.selected.cut && restored.keep.is_none()
+                    assert occurrence(events, restored, 0) == .Some(4)
+                    assert occurrence(events, restored, 1) == .Some(6)
+                    assert occurrence(events, restored, 2) == .Some(14)
+                    let again = plan(c, choice, "rules", "test", events, "go", false, w)
+                    assert again.reason == .Original && again.selected == winner.selected
+                    let items = selected_items(events, again.selected)
+                    assert items[2] is .Output { text, .. } && text == "first ".repeat(1100)
+                    assert items[4] is .Output { text, .. } && text.contains("context_omission")
+                    assert items[6] is .Output { text, .. } && text == "latest ".repeat(1100)
+                    assert selected_items(events, restored)[2] is .Output { text, .. } && text.contains("context_omission")
+                }
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+priv fn legacy_history() -> Vec<magi.core.Event> {
+    let events = long_turns(0)
+    events.push(.TurnStarted)
+    events.push(.Called { id: "read", name: "code_mode", args: "{}" })
+    events.push(.ToolStep { call_id: "read", tool: "read", detail: "source" })
+    events.push(.Returned { id: "read", output: "historic ".repeat(500), ok: true })
+    events.push(.TurnEnded { end: .Done })
+    let tail = long_turns(3)
+    for i in 1..tail.len() { events.push(tail[i].clone()) }
+    events
+}
+
+test "legacy reductions preserve successful returns without explicit outcomes" {
+    let events = legacy_history()
+    let cut = eligible(events)
+    for version in [1u64, 2u64] {
+        let point = checkpoint(events, "test", DEFAULT_MODEL, cut, false)
+        point.version = version
+        if version == 2 { point.digest = retention_digest(point.digest, cut, window_for(DEFAULT_MODEL)) }
+        events.push(.Checkpoint { point })
+        let view = active_view(events, "test", DEFAULT_MODEL)
+        assert view.legacy && occurrence(events, view, 0) == .Some(4)
+        assert selected_items(events, view)[1] is .Output { text, .. } && text.contains("context_omission")
+    }
+    assert occurrence(events, View { cut }, 0).is_none()
+}
+
+test "legacy pin survives v3 publication and second planning only for its turn" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            for version in [1u64, 2u64] {
+                let events = legacy_history()
+                let w = window_for(DEFAULT_MODEL)
+                w.mode = .Local
+                w.ceiling = 7000
+                let legacy = checkpoint(events, "test", DEFAULT_MODEL, eligible(events), false)
+                legacy.version = version
+                if version == 2 { legacy.digest = retention_digest(legacy.digest, legacy.cut, w) }
+                events.push(.Checkpoint { point: legacy })
+                let tail = long_turns(8)
+                for i in 1..tail.len() { events.push(tail[i].clone()) }
+                let original = retained(events, "test", DEFAULT_MODEL, w)
+                let choice = Choice { keep: occurrence(events, original, 0) }
+                assert choice.keep == .Some(4)
+                let preview = plan(c, choice, "rules", "test", events, "go", false, w)
+                events.push(.TurnStarted)
+                events.push(.Said { role: .User, text: "go" })
+                let first = plan(c, choice, "rules", "test", events, "", false, w)
+                assert first.reason == .Results && first.selected == preview.selected
+                let point = saved_view(events, "test", DEFAULT_MODEL, first.selected, w)
+                assert point.version == 3
+                let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+                defer std.sync.Channel.release(move ch)
+                let out = ch.sink()
+                defer std.sync.Sink.release(move out)
+                let pending: Vec<magi.core.Event> = []
+                provide { std.sys.MemFs, magi.core.Journal.File("/test") } {
+                    for event in events { assert (try magi.core.Journal.append(event)).is_ok() }
+                    assert (try magi.core.publish_view(mut events, mut pending, point, out)).is_ok()
+                    assert pending.is_empty() && ch.try_recv() is .Ok(.Fact { event: .Checkpoint { .. } })
+                    let loaded: Option<magi.core.Loaded> = try magi.core.load_session("/test")
+                    let .Some(saved) = loaded else { assert false; continue }
+                    assert saved.events == events
+                }
+                let second = plan(c, choice, "rules", "test", events, "", false, w)
+                assert second.reason == .Original && second.selected == first.selected
+                assert selected_items(events, second.selected)[1] is .Output { text, .. } && text == "historic ".repeat(500)
+                events.push(.TurnEnded { end: .Done })
+                let restored = retained(events, "test", DEFAULT_MODEL, w)
+                assert !restored.legacy && restored.keep.is_none() && occurrence(events, restored, 0) != .Some(4)
+                // V3 now keeps the uncertain result unconditionally. Its old
+                // pin must not be accepted in a subsequent turn.
+                events.push(.TurnStarted)
+                events.push(.Said { role: .User, text: "go" })
+                assert plan(c, choice, "rules", "test", events, "", false, w).reason == .Invalid
+                assert plan(c, Choice {}, "rules", "test", events, "", false, w).reason == .Original
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+priv fn small_live_result(mut events: Vec<magi.core.Event>, output: str) {
+    events.push(.Called { id: "small", name: "code_mode", args: "{}" })
+    events.push(.Returned { id: "small", output: output.clone(), ok: true })
+    events.push(.Called { id: "last", name: "code_mode", args: "{}" })
+    events.push(.Returned { id: "last", output: "latest", ok: true })
+}
+
+test "closed only fits when a tiny live reference grows past Local" {
+    let events = long_turns(4)
+    events.push(.TurnStarted)
+    small_live_result(mut events, "ok")
+    let w = window_for(DEFAULT_MODEL)
+    w.mode = .Local
+    w.minimum = 1
+    let closed = View { cut: eligible(events), minimum: 1 }
+    let combined = closed.clone()
+    combined.batches.push(magi.core.Batch { start: 25, end: 28 })
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let choice = Choice {}
+            for n in [900u64, 90u64] {
+                events[4] = .Returned { id: "call0", output: "line ".repeat(n), ok: true }
+                let cost = estimate(c, projection(choice, "rules", "test", events, "", closed), "", w)
+                w.ceiling = cost.next
+                let larger = estimate(c, projection(choice, "rules", "test", events, "", combined), "", w)
+                assert larger.next > w.ceiling
+                let result = plan(c, choice, "rules", "test", events, "", false, w)
+                // One combined cut misses fit alone, the other also misses savings.
+                assert saves_enough(result.before, larger) == (n == 900)
+                assert result.reason == .Results && result.cost == cost && result.selected.batches.is_empty()
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+priv fn short_closed_then_live(size: u64) -> Vec<magi.core.Event> {
+    let events = long_turns(4)
+    for i in 0..4 { events[4+i*6] = .Returned { id: "call$i", output: "ok", ok: true } }
+    events.push(.TurnStarted)
+    events.push(.Said { role: .User, text: "read and check" })
+    small_live_result(mut events, "bulk 🩸 ".repeat(size))
+    events
+}
+
+test "live only default pressure records no empty closed prefix" {
+    let events = short_closed_then_live(105000)
+    let w = window_for(DEFAULT_MODEL)
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let result = plan(c, Choice {}, "rules", "test", events, "", false, w)
+            assert result.reason == .Results && result.before.next >= pressure_basis(w)*90/100
+            assert result.selected.cut == 0
+            events.push(.Checkpoint { point: saved_view(events, "test", DEFAULT_MODEL, result.selected, w) })
+            let saved = retained(events, "test", DEFAULT_MODEL, w)
+            let rows: Vec<str> = []
+            range_rows(saved, "Applied", mut rows)
+            assert rows == ["Applied • tool batch [25, 29)"]
+            assert occurrence(events, saved, 0) == .Some(28)
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "live only fits when a tiny closed reference grows past Local" {
+    let events = short_closed_then_live(900)
+    let w = window_for(DEFAULT_MODEL)
+    w.mode = .Local
+    w.minimum = 1
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let choice = Choice {}
+            let live = View { minimum: 1 }
+            assert extend_batch(events, mut live)
+            let cost = estimate(c, projection(choice, "rules", "test", events, "", live), "", w)
+            w.ceiling = cost.next
+            let combined = live.clone()
+            combined.cut = eligible(events)
+            assert estimate(c, projection(choice, "rules", "test", events, "", combined), "", w).next > w.ceiling
+            let result = plan(c, choice, "rules", "test", events, "", false, w)
+            assert result.reason == .Results && result.cost == cost && result.selected.cut == 0
+            assert result.selected.batches == live.batches
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "earlier closed cut fits Local when the last eligible turn grows" {
+    let events = long_turns(1)
+    let first = events.len()
+    events.push(.TurnStarted)
+    events.push(.Said { role: .User, text: "check" })
+    events.push(.Called { id: "small", name: "code_mode", args: "{}" })
+    events.push(.Returned { id: "small", output: "ok", ok: true })
+    events.push(.Called { id: "check", name: "code_mode", args: "{}" })
+    events.push(.Returned { id: "check", output: "failure", ok: false })
+    events.push(.TurnEnded { end: .Done })
+    let tail = long_turns(1)
+    for i in 1..tail.len() { events.push(tail[i].clone()) }
+    let w = window_for(DEFAULT_MODEL)
+    w.mode = .Local
+    w.minimum = 1
+    w.recent = 1
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let choice = Choice {}
+            let smaller = View { cut: first, minimum: 1 }
+            let maximum = View { cut: protected_cut(events, 1), minimum: 1 }
+            let cost = estimate(c, projection(choice, "rules", "test", events, "", smaller), "", w)
+            w.ceiling = cost.next
+            assert estimate(c, projection(choice, "rules", "test", events, "", maximum), "", w).next > w.ceiling
+            for manual in [false, true] {
+                let result = plan(c, choice, "rules", "test", events, "", manual, w)
+                assert result.reason == .Results && result.cost == cost && result.selected.cut == first
+                assert occurrence(events, result.selected, 1).is_none()
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "zero omission batch never adds or extends the displayed range" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            for prior in [false, true] {
+                let events = long_turns(4)
+                let w = window_for(DEFAULT_MODEL)
+                let saved = View {}
+                events.push(.TurnStarted)
+                if prior {
+                    events.push(.Called { id: "big", name: "code_mode", args: "{}" })
+                    events.push(.Returned { id: "big", output: "large ".repeat(600), ok: true })
+                    events.push(.Called { id: "next", name: "code_mode", args: "{}" })
+                    events.push(.Returned { id: "next", output: "short", ok: true })
+                    saved.batches.push(magi.core.Batch { start: 25, end: 28 })
+                    events.push(.Checkpoint { point: saved_view(events, "test", DEFAULT_MODEL, saved, w) })
+                }
+                small_live_result(mut events, "ok")
+                let extension = saved.clone()
+                assert !extend_batch(events, mut extension) && extension == saved
+                let winner = plan(c, Choice {}, "rules", "test", events, "", true, w)
+                assert winner.reason == .Results && winner.selected.batches == saved.batches
+                let rows: Vec<str> = []
+                range_rows(winner.selected, "Preview", mut rows)
+                assert rows[0] == "Preview • closed prefix [0, 7)"
+                if prior { assert rows.len() == 2 && rows[1] == "Preview • tool batch [25, 28)" }
+                else { assert rows.len() == 1 }
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "unavailable final recount never selects an unacknowledged candidate" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let choice = Choice {}
+    let w = window_for(choice.model)
+    assert automatic(w) && usable_input(w) == 0
+    let events = long_turns(5)
+    let current = View { cut: 7, saved: 900 }
+    events.push(.Checkpoint { point: saved_view(events, "test", choice.model, current, w) })
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork { plan(c, choice, "rules", "test", events, "", false, w) }
+            assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+            assert c.results.send(Cost { bytes: 900000, next: 440000, quality: .UnknownEncoding }).is_ok()
+            assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Candidate { .. })
+            assert c.results.send(Cost { bytes: 800000, next: 400000, quality: .UnknownEncoding }).is_ok()
+            assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+            c.results.close()
+            let result = std.tasks.Task.join_ok(move task)
+            assert result.reason == .Unavailable
+            assert result.selected == current
+            assert projection(choice, "rules", "test", events, "", result.selected).body() == project(choice, "rules", "test", events, "").body()
+            c.close()
+        }
+    }
 }
 
 test "synthetic usage counts cached tokens once and keeps measured limits distinct" {

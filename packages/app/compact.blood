@@ -2,12 +2,12 @@ namespace magi.app
 
 priv fn explain(decision: Plan) -> str {
     match decision.reason {
-        .Original => "No useful safe reduction."
+        .Original => "No useful safe reduction. Only bulky, settled successes qualify."
         .Invalid => "Unmatched call or result. Check original history."
         .Unavailable => "Tokenizer unavailable."
         .Cancelled | .Superseded => "Stopped. View unchanged."
-        .Oversized => "Too large. Shorten input or rules, or use /new."
-        .Results => "Replace bulky successes in [0, ${decision.selected.cut}) with references."
+        .Oversized => "Too large. Input limit exceeded. Review Recent turns, shorten input or use /new."
+        .Results => "Replace eligible successful tool results with references."
     }
 }
 
@@ -54,13 +54,13 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, cached: Settings, 
     let w = policy(choice.model, effective)
     if !valid_policy(w) { return "Invalid policy. Review /context settings." }
     let current_view = retained(desk.history, desk.id, choice.model, w)
-    let cut: u64 = 0
+    let selected = View {}
     if ordinal is .Some(n) {
         let .Some(event) = occurrence(desk.history, current_view, n) else { return stale }
         choice.keep = .Some(event)
     }
     if action == .Restore {
-        if current_view.cut == 0 { return "Already using original history." }
+        if extent(current_view) == 0 { return "Already using original history." }
         let cost = estimate(counter, projection(choice, rules, desk.id, desk.history, draft, View {}), draft, w)
         if cost.quality == .Unavailable { return "Tokenizer unavailable. View unchanged." }
         if !fits(w, cost.next) { return "Original too large. Saved view unchanged." }
@@ -68,7 +68,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, cached: Settings, 
         if action == .Reduce && desk.included.is_some() { return "Undo the selected result with U before reducing again." }
         let result = mandatory_plan(counter, choice, rules, desk.id, desk.history, draft, action == .Reduce, w, cancel)
         if result.reason != .Results && !(ordinal.is_some() && result.reason == .Original) { return explain(result) }
-        cut = result.selected.cut
+        selected = result.selected
     }
     if !same_inputs(engine, setup, desk, controls, settings, choice, effective.backend, rules) { return stale }
     if cancel.is_cancelled() || engine.gate.with_mutex({ mut g => g.destinations != 0 || g.closing }) { return "Stopped. View unchanged." }
@@ -76,7 +76,7 @@ priv fn compact(engine: Engine, setup: Setup, mut desk: Desk, cached: Settings, 
         desk.included = .Some(Inclusion { event, stamp })
         return "Event $event included for next turn only. Ctrl-K then U to undo."
     }
-    let point = saved_view(desk.history, desk.id, choice.model, cut, w)
+    let point = saved_view(desk.history, desk.id, choice.model, selected, w)
     provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), desk.id)) } {
         if (try magi.core.publish_view(mut desk.history, mut desk.pending, point, out)).is_err() {
             tell(out, .Unsaved { text: "Unsaved context. /save retries storage only." })

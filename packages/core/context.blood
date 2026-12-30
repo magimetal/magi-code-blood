@@ -13,7 +13,8 @@ pub fn context_keys() -> Vec<ContextKey> {
 
 pub fn ContextKey.initial(k: ContextKey) -> u64 {
     match k {
-        .Mode | .Ceiling | .Outputs => 0
+        .Mode => 3
+        .Ceiling | .Outputs => 0
         .Trigger => 90
         .Target => 75
         .Reserve => 16384
@@ -25,7 +26,7 @@ pub fn ContextKey.initial(k: ContextKey) -> u64 {
 
 pub fn ContextKey.maximum(k: ContextKey) -> u64 {
     match k {
-        .Mode => 2
+        .Mode => 3
         .Outputs => 1
         .Trigger | .Target => 100
         .Recent => 1000

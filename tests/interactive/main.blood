@@ -283,7 +283,10 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         if panel.title == "APPLYING CONTEXT" { row.push(" result:applying") }
         if panel.title == "CONTEXT RESULT" { row.push(" result:finished") }
         for line in panel.rows {
-            if line.starts_with("Wire:") { row.push(" result:preview") }
+            if line.starts_with("Preview only • saves ~") { row.push(" result:preview") }
+            if line.starts_with("Applied • last reduction saved ~") { row.push(" result:applied") }
+            if line.starts_with("Applied • tool batch [") { row.push(" result:batch") }
+            if line.starts_with("Applied • closed prefix [") { row.push(" result:prefix") }
             if line.contains("I inspect") { row.push(" result:inspect") }
             if line.starts_with("Recorded:") && line.contains("historic-74193") { row.push(" result:historic") }
             if line.starts_with("With result: ~") { row.push(" result:cost") }

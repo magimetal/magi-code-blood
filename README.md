@@ -95,7 +95,7 @@ Pass one nonblank argument. A missing or blank value or a repeated flag prints u
 | [Set limits](docs/usage.md#execution-controls) | Open `/settings` to set permissions and budgets for this session, this project or all projects. |
 | [Allow project edits](docs/usage.md#permissions) | Check the path in `/permissions workspace`. Press Ctrl-U for this session, Ctrl-W to save for this project, or Esc to cancel. Shell commands still ask unless a session rule overrides the preset. |
 
-The default model has no verified token encoding, so automatic compaction stays off unless you [set a local input limit](docs/usage.md#change-context-settings). Back up older sessions before upgrading. Older binaries can't read sessions with checkpoints.
+On the default model, [automatic compaction](docs/usage.md#change-context-settings) uses an estimate to decide when to shorten tool output. It makes no extra provider calls and imposes no input ceiling. Back up older sessions before upgrading. Older binaries can't read sessions with checkpoints.
 
 ## Safety and storage
 
