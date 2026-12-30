@@ -109,8 +109,7 @@ test "context shortcut opens scoped edits without applying pasted settings" {
     let _ = s.press(e, ui.tokens.KEY_ENTER, 0)
     assert s.scene.picking == .Settings && s.settings.scope == .Session
     assert e.commands.try_recv().is_err()
-    s.control(e, .Change, 0)
-    s.control(e, .Change, 0)
+    for _ in 0..3 { s.control(e, .Change, 0) }
     s.control(e, .Apply, 0)
     assert !s.settings.confirm && !s.settings.saving
     s.control(e, .Next, 0)

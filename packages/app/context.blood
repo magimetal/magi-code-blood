@@ -5,7 +5,7 @@ namespace magi.app
 priv enum Quality { Estimate, UnknownEncoding, Opaque, Unavailable }
 
 @derive(Copy, Eq, Show, std.Json)
-priv enum Automatic { Verified, Off, Local }
+priv enum Automatic { Verified, Off, Local, Estimated }
 
 @derive(Copy, Eq, Show, std.Json)
 priv enum Evidence { Catalog, Mapping, Both, Unknown }
@@ -17,8 +17,8 @@ priv struct Window {
     capacity: u64
     mapped: bool
     evidence: Evidence = .Unknown
-    revision: u64 = 3
-    mode: Automatic = .Verified
+    revision: u64 = 4
+    mode: Automatic = .Estimated
     ceiling: u64 = 0
     reserve: u64 = 16384
     safety: u64 = 8192
@@ -41,7 +41,7 @@ priv fn window_for(model: str) -> Window {
 
 priv fn policy(model: str, c: magi.core.Controls) -> Window {
     let w = window_for(model)
-    w.mode = match c.context(.Mode).0 { 0 => .Verified, 2 => .Local, _ => .Off }
+    w.mode = match c.context(.Mode).0 { 0 => .Verified, 2 => .Local, 3 => .Estimated, _ => .Off }
     w.ceiling = c.context(.Ceiling).0
     w.reserve = c.context(.Reserve).0
     w.safety = c.context(.Safety).0
@@ -64,7 +64,23 @@ priv fn usable_input(w: Window) -> u64 {
     if verified == 0 { w.ceiling } else { std.num.min(verified, w.ceiling) }
 }
 
-priv fn automatic(w: Window) -> bool { w.mode != .Off && !w.preserve && usable_input(w) > 0 }
+// Scheduling only. Never use the catalog fallback to refuse dispatch.
+priv fn pressure_basis(w: Window) -> u64 {
+    if w.mode == .Estimated && !w.mapped {
+        return w.capacity.saturating_sub(w.reserve).saturating_sub(w.safety)
+    }
+    usable_input(w)
+}
+
+priv fn automatic(w: Window) -> bool { w.mode != .Off && !w.preserve && pressure_basis(w) > 0 }
+
+priv fn inactive_reason(w: Window) -> str {
+    if w.preserve { return "Preserve all: no reduction" }
+    if w.mode == .Off { return "Off selected" }
+    if w.capacity == 0 && w.mode != .Local { return "unknown capacity" }
+    if !w.mapped && w.mode == .Verified { return "Verified only: unknown encoding" }
+    "no usable budget"
+}
 
 priv fn planning_label(w: Window) -> str {
     if w.mode == .Local { return "Local o200k_base; not provider occupancy" }

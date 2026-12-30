@@ -64,7 +64,8 @@ priv fn score(mut errors: Errors, n: u64, input: u64, w: Window) {
     errors.under = std.num.max(errors.under, input.saturating_sub(n))
     let room = usable_input(w)
     if room > 0 { compare_rule(mut errors.oversized, n > room, input > room) }
-    if automatic(w) {
+    // Soft pressure is not a comparable provider input limit.
+    if room > 0 && automatic(w) {
         let trigger = room * w.trigger / 100
         let target = room * w.target / 100
         compare_rule(mut errors.trigger, n >= trigger, input >= trigger)
@@ -185,7 +186,7 @@ priv fn paired(id: str, number: u64, shape: str, request: codex.Request, w: Wind
     let kind = if winner.selected.keep.is_some() { "selective" } else if winner.selected.cut > 0 { "reduced" } else { "full" }
     let group = Cohort { model: request.model.clone(), policy: w.clone(), source: "synthetic", shape: shape.clone(), view_kind: kind }
     Pair { group, measured: sample.attempt.clone(), sent: wire_attempt(id, number, request), observed: accepted.clone(),
-        cost: winner.cost.clone(), input, cached, selected: winner.selected, items: request.items.len(), unsent_before: winner.reason == .Results }
+        cost: winner.cost.clone(), input, cached, selected: winner.selected.clone(), items: request.items.len(), unsent_before: winner.reason == .Results }
 }
 
 test "calibration rejects different equal length bodies and wrong attempts before scoring either estimator" {
@@ -241,7 +242,7 @@ test "calibration matches the winning serialized request, not the unsent alterna
                 assert pair.cost.next == pair.cost.ordinary + 256 + 16 * pair.items + 512 * pair.cost.opaque
                 if shape == "compact" {
                     assert pair.unsent_before && winner.cost.next < winner.before.next
-                    let point = saved_view(history, "test", choice.model, winner.selected.cut, w)
+                    let point = saved_view(history, "test", choice.model, winner.selected, w)
                     history.push(.Checkpoint { point })
                     choice.keep = .Some(4)
                 }

@@ -41,6 +41,17 @@ pub enum Trace {
     Finish { status: Status, elapsed_ms: u64, change: Option<Change> = .None },
 }
 
+/// Settled tool batches reduced while their turn was active, before the
+/// ordinary closed-turn prefix catches up. Both bounds are event offsets.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Batch { pub start: u64, pub end: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Reduction {
+    pub batches: Vec<Batch>
+    pub saved: u64
+}
+
 /// Derived view only. No output text, instructions or credentials.
 @derive(Eq, Show, std.Json)
 pub struct Checkpoint {
@@ -51,6 +62,8 @@ pub struct Checkpoint {
     pub digest: str
     pub cut: u64
     pub summarize: bool
+    @std.Json(omit_empty)
+    pub reduction: Option<Reduction> = .None
 }
 
 /// One durable fact in a session. A session file holds one event per line.

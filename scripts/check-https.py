@@ -2711,6 +2711,121 @@ class HTTPS(unittest.TestCase):
         self.assertTrue(path.read_bytes() == original)
         self.assertEqual(self.connections, 0)
 
+    def test_context_mixed(self):
+        path = self.case.session('long')
+        header = path.read_bytes()
+        self.serve([(200, FINAL)])
+        for ok in (True, False):
+            path.write_bytes(header)
+            with path.open('a') as out:
+                for n in range(7):
+                    events = ['TurnStarted', dict(Said=dict(role='User', text='retain constraint %d' % n))]
+                    if n < 4:
+                        for name, result, success in [('read', 'bulk 🩸 '*4000, True), ('check', 'status %d' % n, ok)]:
+                            call = name + str(n)
+                            events += [dict(Called=dict(id=call, name='code_mode', args='{}')),
+                                       dict(Returned=dict(id=call, output=result, ok=success))]
+                    events += [dict(Said=dict(role='Assistant', text='decision %d' % n)), dict(TurnEnded=dict(end='Done'))]
+                    for event in events:
+                        print(json.dumps(event, ensure_ascii=False), file=out)
+            actor = self.reopen()
+            check = self.case.check_actor
+            prefix = path.read_bytes()
+            preview = check(actor, 'preview', 'Wire:')
+            before, after = map(int, re.search(r'([0-9]+) -> ([0-9]+) ordinary', preview).groups())
+            self.assertGreater(before, 64000)
+            self.assertLess(after, 2000)
+            self.assertEqual(path.read_bytes(), prefix)
+            self.finish_actor(actor)
+        policy = [dict(key='Mode', value=2), dict(key='Ceiling', value=50000)]
+        (self.root/'state/settings.json').write_text(json.dumps({'global': dict(context=policy)}))
+        actor = self.reopen()
+        check(actor, 'continue', 'History sharing')
+        check(actor, 'send', 'done')
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertEqual(path.read_bytes().count(b'Checkpoint'), 1)
+        items = json.loads(self.requests[0][1])['input']
+        outputs = [i['output'] for i in items if i.get('type') == 'function_call_output']
+        self.assertEqual(outputs[1::2], ['status %d' % i for i in range(4)])
+        self.assertEqual(sum('context_omission' in o for o in outputs), 2)
+        self.assertEqual(self.connections, 1)
+
+    def test_context_active_batches(self):
+        self.active_batches(False)
+
+    def test_context_failed_batch_inclusion(self):
+        self.active_batches(True)
+
+    def active_batches(self, fail):
+        path = self.history(0)
+        with path.open('a') as out:
+            for event in ['TurnStarted', dict(Said=dict(role='User', text='keep')),
+                          dict(Said=dict(role='Assistant', text='seen')), dict(TurnEnded=dict(end='Done'))]:
+                print(json.dumps(event), file=out)
+        policy = [dict(key='Mode', value=2), dict(key='Ceiling', value=32000)]
+        (self.root/'state/settings.json').write_text(json.dumps({'global': dict(context=policy)}))
+        def large(i):
+            return fixture['stream'](fixture['call']('read%d' % i, "console.log('🩸'.repeat(6000))"),
+                                     fixture['completed']())
+        reply = self.failed_stream('error') if fail else FINAL
+        self.serve([(200, large(0)), (200, large(1)), (200, 'abort'), (200, reply)] + [(200, FINAL)]*(2 if fail else 1))
+        actor, check = self.reopen(), self.case.check_actor
+        check(actor, 'continue', 'History sharing')
+        check(actor, 'send', 'Provider context full after tool work' if fail else 'done')
+        self.finish_actor(actor)
+        saved = path.read_bytes()
+        self.assertEqual(saved.count(b'Checkpoint'), 1)
+        self.assertEqual(saved.count(b'"Called"'), 2)
+        self.assertEqual(saved.count(b'"Returned"'), 2)
+        self.assertEqual(self.requests[2][1], self.requests[3][1])
+        def results():
+            return [i['output'] for i in json.loads(self.requests[-1][1])['input']
+                    if i.get('type') == 'function_call_output']
+        first, last = results()
+        self.assertIn('context_omission', first)
+        self.assertEqual(last.count('🩸'), 6000)
+        if fail:
+            # Later completed work forces the closed cut past the failed turn.
+            policy = [dict(key='Mode', value=2), dict(key='Ceiling', value=50000)]
+            (self.root/'state/settings.json').write_text(json.dumps({'global': dict(context=policy)}))
+            with path.open('a') as out:
+                for i in range(7):
+                    for event in ['TurnStarted', dict(Said=dict(role='User', text='later')),
+                                  dict(Called=dict(id='later', name='code_mode', args='{}')),
+                                  dict(Returned=dict(id='later', output='bulk 🩸 '*(3000 if i < 4 else 1), ok=True)),
+                                  dict(TurnEnded=dict(end='Done'))]:
+                        print(json.dumps(event, ensure_ascii=False), file=out)
+            actor = self.reopen()
+            check(actor, 'continue', 'History sharing')
+            check(actor, 'draft go', 'cost')
+            rows = json.loads(check(actor, 'results', '['))
+            self.assertTrue(any(r.startswith('Preview • closed prefix') for r in rows))
+            self.assertTrue(any(r.startswith('Preview • tool batch') for r in rows))
+            check(actor, 'include', 'Event ')
+            check(actor, 'submit', 'done')
+            self.finish_actor(actor)
+            self.assertEqual(results()[0].count('🩸'), 6000)
+            self.assertEqual(results()[1], last)
+            self.assertTrue(path.read_bytes().startswith(saved))
+            saved = path.read_bytes()
+            self.assertEqual(saved.count(b'Checkpoint'), 2)
+        for _ in range(2):
+            actor = self.reopen()
+            panel = check(actor, 'context', '[')
+            self.assertIn('Applied • last reduction saved ~', panel)
+            self.assertIn('Applied • tool batch [', panel)
+            self.assertEqual('Applied • closed prefix [' in panel, fail)
+            check(actor, 'results', '[')
+            self.assertEqual(path.read_bytes(), saved)
+            self.finish_actor(actor)
+        actor = self.reopen()
+        check(actor, 'continue', 'History sharing')
+        check(actor, 'send', 'done')
+        self.assertEqual(len(results()), 9 if fail else 2)
+        self.assertEqual(results()[:2], [first, last])
+        self.assertTrue(path.read_bytes().startswith(saved))
+        self.assertEqual(path.read_bytes().count(b'"Called"'), 9 if fail else 2)
+
     def test_context_auto(self):
         path = self.history(200, 450)
         (self.root/'state/settings.json').write_text(json.dumps(dict(model='gpt-5.5', effort='')))
@@ -2824,6 +2939,36 @@ class HTTPS(unittest.TestCase):
         self.assertEqual(saved.get('permission_epoch', 0), 0)
         self.assertEqual(self.connections, 0)
 
+
+    def test_context_estimated_pressure(self):
+        path = self.history(12, 9000)
+        prefix = path.read_bytes()
+        self.serve([(200, FINAL)]*4)
+        check = self.case.check_actor
+        for model, mode in [('gpt-6.2-sol', 0), ('gpt-6.2-sol', 1), ('gpt-6.2-sol', None),
+                            ('gpt-6.3-astra', None)]:
+            path.write_bytes(prefix)
+            policy = [] if mode is None else [dict(key='Mode', value=mode)]
+            (self.root/'state/settings.json').write_text(json.dumps({'global': dict(context=policy), 'model': model}))
+            actor = self.reopen()
+            opened = path.read_bytes()
+            panel = check(actor, 'context', '[')
+            if mode is None:
+                self.assertIn('Estimated pressure', panel)
+                self.assertIn('Preview only', panel)
+                self.assertNotIn('Applied •', panel)
+            else:
+                self.assertIn('Auto off', panel)
+            self.assertEqual(path.read_bytes(), opened)
+            check(actor, 'continue', 'History sharing')
+            check(actor, 'send', 'done')
+            self.finish_actor(actor)
+            body = self.requests[-1][1]
+            self.assertEqual(json.loads(body)['model'], model)
+            self.assertEqual(b'context_omission' in body, mode is None)
+            self.assertTrue(path.read_bytes().startswith(prefix))
+            self.assertEqual(path.read_bytes().count(b'Checkpoint'), int(mode is None))
+        self.assertEqual(self.connections, 4)
 
     def test_context_default_local(self):
         path = self.history(40, 450)

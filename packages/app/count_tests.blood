@@ -22,7 +22,7 @@ test "exact Codex evidence, revision and selection bind warm and manual requests
     }
     for model in ["gpt-6.2-astra", "gpt-6.3-astra", DEFAULT_MODEL] {
         let w = window_for(model)
-        assert !automatic(w) && w.evidence == .Catalog && w.capacity == (if model == DEFAULT_MODEL { 475000 } else { 258400 })
+        assert automatic(w) && usable_input(w) == 0 && w.evidence == .Catalog && w.capacity == (if model == DEFAULT_MODEL { 475000 } else { 258400 })
     }
     for model in ["gpt-5.5 ", "gpt-5.6", "GPT-6.2-sol", "gpt-6.3-astra-x"] { assert window_for(model).evidence == .Unknown }
     let desk = Desk { id: "test", cwd: "/repo", saved: true, history: long_turns(5) }
@@ -88,6 +88,9 @@ test "speed draft tail deltas exactly match unsegmented wire recounts across edi
 
 test "explicit local ceilings never enlarge effective Codex constraints" {
     let c = magi.core.Controls {}
+    let soft = policy(DEFAULT_MODEL, c)
+    assert automatic(soft) && pressure_basis(soft) == 450424 && fits(soft, 500000)
+    c.session.set_context(.Mode, 0)
     assert !automatic(policy(DEFAULT_MODEL, c))
     assert !automatic(policy("gpt-5.5-fake", c))
     c.session.set_context(.Mode, 2)
