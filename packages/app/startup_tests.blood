@@ -1,0 +1,174 @@
+namespace magi.app
+
+test "launch prompt accepts a single literal argument" {
+    provide { std.sys.Stdio.Capture } {
+        assert launch_prompt([])? == ""
+        for text in ["  東京 🩸\n\"quotes\"  ", "-one", "--help", "--", "/quit"] {
+            assert launch_prompt(["--prompt", text.clone()])? == text
+        }
+    }
+}
+
+test "launch prompt reserves repeated options but accepts an attached literal" {
+    provide { std.sys.Stdio.Capture } {
+        assert (try launch_prompt(["--prompt", "--prompt=private"])).is_err()
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("private")
+        assert launch_prompt(["--prompt=--prompt"])? == "--prompt"
+        assert launch_prompt(["--prompt=--prompt=second"])? == "--prompt=second"
+        assert launch_prompt(["--prompt", "--prompt-like text"])? == "--prompt-like text"
+    }
+}
+
+test "launch prompt validates the effective multiline paste" {
+    provide { std.sys.Stdio.Capture } {
+        for blank in ["\u{200e}", "\x1b[31m  \x1b[0m", "\t\r\n　\u{200f}"] {
+            assert (try launch_prompt(["--prompt", blank.clone()])).is_err()
+        }
+        let prompt = launch_prompt(["--prompt", "  東京\r\n🩸  "])?
+        assert Stage.new(1, 0, prompt).input.text() == "  東京\n🩸  "
+    }
+}
+
+test "launch prompt errors never print input" {
+    let cases: Vec<Vec<str>> = [["--prompt"], ["--prompt", ""], ["--prompt", " \n\t　"], ["--prompt", "--prompt"],
+                               ["--prompt", "private", "--prompt"], ["--prompt", "private", "--prompt", "again"],
+                               ["--prompt", "private", "extra"]]
+    for args in cases {
+        provide { std.sys.Stdio.Capture } {
+            assert (try launch_prompt(args)).is_err()
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.starts_with("Usage:") && !err.contains("private") && !err.contains("extra")
+        }
+    }
+}
+
+priv fn opening(id: str = "fresh") -> Beat {
+    .Signal { signal: .Switched { events: [.Opened { id: id.clone(), cwd: "/here", at_ms: 1 }] } }
+}
+
+priv fn login(generation: u64 = 7, signed_in: bool = true) -> Beat {
+    .Signal { signal: .Account { signed_in, generation, url: "" } }
+}
+
+priv fn permissions() -> Beat {
+    .Signal { signal: .ControlsChanged { controls: magi.core.Controls { identity: "here" }, ack: false, error: "" } }
+}
+
+test "launch prompt waits for each startup signal and joins early Enter once" {
+    provide { Quiet } {
+        for order in [[login(), opening(), permissions()], [opening(), permissions(), login()], [permissions(), login(), opening()]] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let text = "  /quit 東京 🩸\n\"literal\"  "
+            let s = Stage.new(1, 0, text)
+            for beat in order {
+                s.schedule(engine)
+                assert s.input.text() == text && s.input.caret() == text.len()
+                assert s.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+                assert engine.commands.try_recv().is_err()
+                s.hear(beat)
+                s.hear(beat)
+            }
+            s.schedule(engine)
+            assert s.input.is_empty() && s.scene.waiting == 1
+            assert engine.commands.try_recv() is .Ok(.Send { text: prompt, generation: 7 }) && prompt == text.trim()
+            for beat in [Beat.Tick, login(), permissions(), opening()] {
+                s.hear(beat)
+                s.schedule(engine)
+                assert s.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+                assert engine.commands.try_recv().is_err()
+            }
+        }
+    }
+}
+
+test "launch prompt hands control to the editor before readiness" {
+    provide { Quiet } {
+        for paste in [false, true] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let s = Stage.new(1, 0, "/logout")
+            s.hear(login())
+            if paste { s.write("!") } else { let _ = s.press(engine, '!', 0) }
+            s.hear(opening())
+            s.hear(permissions())
+            s.schedule(engine)
+            assert s.input.text() == "/logout!" && s.scene.waiting == 0
+            assert engine.commands.try_recv() is .Ok(.Preview { .. })
+            let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert engine.commands.try_recv() is .Ok(.Send { text: "/logout!", generation: 7 })
+            s.schedule(engine)
+            assert engine.commands.try_recv().is_err()
+        }
+    }
+}
+
+test "launch prompt never follows a switch or survives clearing" {
+    provide { Quiet } {
+        for clear in [false, true] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let s = Stage.new(1, 0, "here only")
+            s.hear(login())
+            s.hear(opening())
+            if clear { let _ = s.press(engine, 'c', ui.tokens.MOD_CTRL) }
+            else { s.hear(opening("other")) }
+            s.hear(permissions())
+            s.schedule(engine)
+            assert s.input.is_empty() == clear && s.scene.waiting == 0
+            assert engine.commands.try_recv() is .Ok(.Preview { .. }) && engine.commands.try_recv().is_err()
+        }
+    }
+}
+
+test "launch prompt stays recoverable across blocked startup and later login" {
+    provide { Quiet } {
+        for failure in [login(1, false), login(8), Beat.Signal { signal: .Problem { text: "Invalid settings." } }] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let s = Stage.new(1, 0, "/restore")
+            if !(failure is .Signal { signal: .Account { signed_in: false, .. } }) { s.hear(login()) }
+            s.hear(failure)
+            s.hear(opening())
+            s.hear(permissions())
+            s.schedule(engine)
+            assert s.input.is_empty() && s.scene.waiting == 0
+            assert s.scene.state.blocks[0] is .Notice { text } && text.contains("/restore")
+            assert engine.commands.try_recv() is .Ok(.KeepOrigin { session: "fresh" })
+            s.hear(login(9))
+            s.schedule(engine)
+            assert engine.commands.try_recv() is .Ok(.Preview { .. }) && engine.commands.try_recv().is_err()
+            s.write("/restore ")
+            let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert s.input.text() == "/restore" && s.slash.matches.is_empty()
+            let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+            assert engine.commands.try_recv() is .Ok(.Send { text: "/restore", generation: 9 })
+        }
+    }
+}
+
+test "launch prompt rejection keeps newer typing and restores a slash literally" {
+    provide { Quiet } {
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let s = Stage.new(1, 0, "/logout")
+        s.hear(login())
+        s.hear(opening())
+        s.hear(permissions())
+        s.schedule(engine)
+        assert engine.commands.try_recv() is .Ok(.Send { text: "/logout", generation: 7 })
+        s.write("new draft")
+        s.hear(login(8))
+        s.hear(.Signal { signal: .Rejected { prompt: "/logout" } })
+        assert s.input.text() == "new draft" && s.scene.waiting == 0
+        let _ = s.press(engine, 'c', ui.tokens.MOD_CTRL)
+        s.write("/restore ")
+        let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert s.input.text() == "/logout" && engine.commands.try_recv().is_err()
+        let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert engine.commands.try_recv() is .Ok(.Send { text: "/logout", generation: 8 })
+        s.write("/logout ")
+        let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert engine.commands.try_recv() is .Ok(.SignOut { .. })
+    }
+}

@@ -1,13 +1,13 @@
-namespace magi.tui
+namespace magi.tui.adapter
 
-priv fn ink(hex: u32) -> tui.Color { tui.Color.hex(hex) }
+priv fn ink(hex: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(hex) }
 
 /// Size of one cell in the points of `gore`. Smaller than a real cell, so that beads are wider than one cell.
 const CELL_W: f32 = 3.5
 const CELL_H: f32 = 7.0
 
 /// The color of one pixel. Close shades become equal, so a slow change does not send the whole strip again.
-priv fn shade(blood: gore.Canvas, x: u64, y: u64) -> tui.Color {
+priv fn shade(blood: gore.Canvas, x: u64, y: u64) -> ui.tokens.PackedColor {
     let at = (y * blood.width + x) * 4
     let hex = (blood.rgba[at].to_u32() << 16) | (blood.rgba[at + 1].to_u32() << 8) | blood.rgba[at + 2].to_u32()
     if hex == magi.app.NIGHT { ink(hex) } else { ink(hex & 0xf8f8f8) }

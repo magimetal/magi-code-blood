@@ -1,0 +1,142 @@
+namespace skillmd
+
+/// Owned catalog entry. No instruction body or other YAML fields.
+@derive(Eq, Show)
+pub struct Metadata {
+    pub name: str
+    pub description: str
+    pub path: str
+}
+
+priv const HEADER_BYTES: u64 = 16_384
+priv const MAX_SKILLS: u64 = 256
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+/// Parse the bounded prefix of a file named <name>/SKILL.md, without filesystem access.
+/// Return None for an invalid path, missing header or invalid metadata.
+pub fn parse(bytes: [u8], path: str) -> Option<Metadata> {
+    if !path.ends_with("SKILL.md") || path.contains("\0") { return .None }
+    if std.path.file_name_view(path)? != "SKILL.md" { return .None }
+    let dir = std.path.parent_view(path)?
+    let name = std.path.file_name_view(dir)?
+    if !valid_name(name) { return .None }
+    let (declared, description) = parse_fields(bytes, name)?
+    .Some(Metadata { name: move declared, description: move description, path: path.clone() })
+}
+
+priv fn front_matter(input: [u8]) -> Option<[u8]> {
+    let bytes = input[..std.num.min(input.len(), HEADER_BYTES)]
+    let start: u64 = if std.bytes.starts_with(bytes, "---\n") { 4 }
+        else if std.bytes.starts_with(bytes, "---\r\n") { 5 }
+        else { return .None }
+    let at = start
+    while at < bytes.len() {
+        // All three hyphens must fit. Only the line ending may cross the limit.
+        if std.bytes.starts_with(bytes[at..], "---") {
+            let tail = input[at + 3..]
+            if tail.is_empty() || tail[0] == '\n' || std.bytes.starts_with(tail, "\r\n") {
+                return .Some(bytes[start..at])
+            }
+        }
+        at = std.bytes.find_byte(bytes, at, bytes.len(), '\n') + 1
+    }
+    .None
+}
+
+priv fn parse_fields(input: [u8], name: str) -> Option<(str, str)> {
+    let src = front_matter(input)?
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    let .Ok(_) = try yaml.Doc.parse_view_into_with(src, yaml.Options {
+        max_input_bytes: HEADER_BYTES, max_depth: 16, max_nodes: 512,
+        max_alias_expansions: 16, max_decoded_bytes: HEADER_BYTES,
+        allow_duplicate_keys: false, validate_aliases: true,
+    }, mut scratch, mut doc) else { return .None }
+    let root = doc.root_id()?
+    let declared = doc.as_str_with(src, doc.get_with(src, root, "name")?)?
+    if declared != name { return .None }
+    let raw = doc.as_str_with(src, doc.get_with(src, root, "description")?)?
+    if std.text.char_count(raw) > 1024 { return .None }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.is_empty() { return .None }
+    if trimmed.len() == raw.len() { return .Some((move declared, move raw)) }
+    .Some((move declared, trimmed.to_owned()))
+}
+
+priv fn load_skill(dir: str, name: str) -> Option<Metadata> needs { std.sys.Fs } {
+    if !valid_name(name) { return .None }
+    let path = std.path.join(dir, "SKILL.md")
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if stat.kind != .File || stat.nlink > 1 { return .None }
+    let head = std.bytes.Bytes.new()
+    let .Ok(_) = try std.sys.Fs.read_at(fd, 0, HEADER_BYTES, mut head) else { return .None }
+    if head.len() == HEADER_BYTES {
+        let extra: u64 = if std.bytes.ends_with(head, "\n---") { 2 }
+            else if std.bytes.ends_with(head, "\n---\r") { 1 }
+            else { 0 }
+        if extra > 0 {
+            let .Ok(_) = try std.sys.Fs.read_at(fd, HEADER_BYTES, extra, mut head) else { return .None }
+        }
+    }
+    let (declared, description) = parse_fields(head.view_of(), name)?
+    .Some(Metadata { name: move declared, description: move description, path: move path })
+}
+
+priv fn child_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    let names: Vec<str> = []
+    for entry in move entries {
+        if entry.kind == .Dir && !entry.name.starts_with(".") { names.push(move entry.name) }
+    }
+    names.sort()
+    names
+}
+
+priv fn add_skill(mut skills: Vec<Metadata>, move skill: Metadata) {
+    for known in skills { if known.name == skill.name { return } }
+    skills.push(move skill)
+}
+
+/// Visit direct skills before children of directories without a valid skill.
+priv fn scan_skills(root: str, mut skills: Vec<Metadata>) needs { std.sys.Fs } {
+    let groups: Vec<str> = []
+    for name in child_dirs(root) {
+        if skills.len() >= MAX_SKILLS { return }
+        let dir = std.path.join(root, name)
+        let skill = load_skill(dir, name)
+        match move skill {
+            .Some(found) => add_skill(mut skills, move found)
+            .None => groups.push(move dir)
+        }
+    }
+    for group in groups {
+        if skills.len() >= MAX_SKILLS { return }
+        for name in child_dirs(group) {
+            if skills.len() >= MAX_SKILLS { return }
+            let skill = load_skill(std.path.join(group, name), name)
+            let .Some(found) = move skill else { continue }
+            add_skill(mut skills, move found)
+        }
+    }
+}
+
+/// Visit roots in order, skipping unreadable or invalid entries. First valid name wins.
+pub fn discover(roots: [str]) -> Vec<Metadata> needs { std.sys.Fs } {
+    let skills: Vec<Metadata> = []
+    for root in roots {
+        if skills.len() >= MAX_SKILLS { break }
+        scan_skills(root, mut skills)
+    }
+    skills
+}

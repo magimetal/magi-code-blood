@@ -6,7 +6,7 @@ Read [the architecture](architecture.md) first. Its rules decide where code belo
 
 Run `./dev help` from the repository root. Help and `./dev ui --list` need only Python 3 on the development Mac. Follow [Quick start](../README.md#quick-start) once per checkout through `blood pkg fetch`. Check `git diff --exit-code HEAD -- package.lock`. The wrapper disables automatic toolchain downloads and sets `BLOOD_CC` to the repository's OpenSSL wrapper. It respects `OPENSSL_PREFIX`.
 
-Blood 0.0.25 keeps workspace stores and packages in the user cache, not in the checkout. A new worktree need not start cold. After switching from 0.0.22, fetch the committed lock with `blood pkg fetch` rather than updating it. Keep the check before a frozen build: `--frozen` requires locked, offline inputs but still allows cache writes.
+Blood 0.0.27 keeps workspace stores and packages in the user cache, not in the checkout. A new worktree need not start cold. After switching toolchains, fetch the committed lock with `blood pkg fetch` rather than updating it. Keep the check before a frozen build: `--frozen` requires locked, offline inputs but still allows cache writes.
 
 Reproduce one problem first. For a session picker regression:
 
@@ -17,7 +17,7 @@ Reproduce one problem first. For a session picker regression:
 ./dev quick
 ~~~
 
-`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.25 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
+`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.27 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
 
 | Change | While editing | Before pushing |
 | --- | --- | --- |
@@ -27,6 +27,8 @@ Reproduce one problem first. For a session picker regression:
 | Shared UI or sessions | Pick a group with its restarts | Quick and affected groups on both adapters |
 | One adapter | Select its frontend | Quick and smoke the affected release |
 | Tooling, workflow or broad refactor | Exercise changed commands and failures | Quick, targeted integration and compare coverage in CI |
+
+To check desktop input routing, run `./dev test packages/desktop -k 'pointer motion over details'`. After the headless window settles, the test counts `BeginDraw` marks during 20 separate pointer moves over a disclosure. It then clicks and commits 界 to the draft. On Blood 0.0.26 the five unfiltered registrations produced 41 draw calls during motion. Filtering for key, text, composition and wheel produced none. These counts measure callback entries, not frame rate or physical input latency.
 
 Run `./dev quick` once on the candidate. It runs `blood test packages`, `blood check`, a lock diff against HEAD, `blood lint packages`, `git diff --check` and `git diff --cached --check`. Check committed whitespace separately with `git diff --check origin/main...HEAD`. Investigate failures and repeat the smallest useful case.
 
@@ -62,6 +64,8 @@ For diagnosis on a supported Mac, `./dev full` fetches dependencies and runs the
 | Saved event | `packages/core/event.blood`; old session files must still load |
 | Look of one app | `packages/tui` or `packages/desktop` |
 | Blood | `packages/gore` |
+| Command capture | `packages/proctail` for process ownership and bounded bytes, `packages/tools/bash.blood` for deadlines, launcher readiness and script results |
+| Skill metadata and discovery | `packages/skillmd` for parsing and traversal, `packages/app/skills.blood` for roots, preferences and prompt bytes |
 
 ## Capabilities
 
@@ -69,7 +73,16 @@ Each `package.blood` lists what its code may reach, such as files or the network
 
 ## Check packages before sharing
 
-[`codex`](../packages/codex/README.md), [`codemode`](../packages/codemode/README.md), and [`gore`](../packages/gore/README.md) can be fetched from Git without either app. Their READMEs contain the dependency grants and examples that consumers need.
+The [reusable package table](../README.md#reusable-blood-packages) and `packages/*/README.md` must list the same libraries. Each package gets an independent consumer. To add one:
+
+1. Check `blood guide packages` and existing first-party libraries. Keep app policy and `magi.*` dependencies out. Declare capabilities, dependencies and any native symbols in `package.blood`.
+2. Mark exports and their fields `pub`. Use `priv` for new implementation details. Compare `blood map --sig 'gore.*'`, `blood show --sig gore.Wall` and `blood show --callers gore.Wall.paint` with the previous revision. Bare names are public on 0.0.27. Check external consumers too. Document migration separately before removing access.
+3. Follow [gore](../packages/gore/README.md). Under `## Install` and `## Example`, put the manifest and offline main in fenced `blood` blocks. Copy the `deps` block layout, including indentation. Use the canonical Git URL, `rev: "FULL_COMMIT_SHA"` and the package path. Explain versions, grants, opt-ins and limits. Return nonzero if the example fails.
+4. Include the package license and attribution. Add the README link to the root package table, update the [license table](../README.md#license) and mark the package reusable in [architecture](architecture.md#packages). Commit before testing.
+
+Run `./dev test packages/proctail packages/tools/bash.blood packages/tools/bash_tests.blood` for [command capture](../packages/proctail/README.md). Run `./dev native integrity test_pipe_` for Direct and `./dev native --run-only integrity test_isolation_` on the same build for Seatbelt. Check Stop-to-ready and process disappearance separately, before fixture teardown.
+
+Run `./dev test packages/skillmd packages/app/skills_tests.blood` for the [skill metadata library](../packages/skillmd/README.md) and its app integration. The library tests use `MemFs` for ordering and a disposable directory for hard links and symlinks. The app tests check the exact prompt suffix and the separate discovery and prompt limits. Use `./dev native integrity test_isolation_linked_context` to check the repository trust boundary.
 
 Run the distribution check against the commit you plan to share:
 
@@ -77,11 +90,46 @@ Run the distribution check against the commit you plan to share:
 sh scripts/check-package-distribution.sh HEAD
 ```
 
-The check installs each package from a local Git clone into a separate temporary project, then builds and runs its README example. It tests the specified commit, not uncommitted edits. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
+The check reads both lists and the examples from the requested revision. It rejects an empty list or a mismatch. It validates the advertised Git dependency before substituting the local clone and commit. For Code Mode, it first checks the complete Git grant, then remaps both URLs. Keep the grant immediately after the dependency. The checker verifies the locked URL, path and commit of each library and Code Mode’s sibling `ps` before checking and running each example. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
+
+Run `python3 -B tests/test-package-distribution.py` to exercise the checker with a disposable Git repository. The test checks faulty commits with corrected working files, then checks the good commit with faulty working files.
+
+| Fault | Expected failure |
+| --- | --- |
+| Remove one package row or add one without a README | Inventory mismatch |
+| Remove every package row | Empty inventory |
+| Use a branch, a hardcoded commit, a lookalike URL or the wrong package path | Source rejected before locking |
+| Omit the Code Mode grant, change its source or capabilities, or put the right grant in a comment | Source rejected before locking |
+| Remove the Example block or call a nonexistent function | Extraction or Blood check fails |
+| Make the example return 9 | The checker exits 9 |
+
+### Blood 0.0.27 package choices
+
+- The app uses `ui.doc.LengthLimit.fit_prefix` to fit whole graphemes into the first 96 bytes of a context excerpt. Escape the result afterwards. Neither that display budget nor the editor’s caret position determines how much history the model receives. Keep byte tails in proctail and exact byte limits in tools.
+- In the terminal, CR and encoded Enter submit a prompt. LF decodes as Ctrl-J. The shared multiline editor already handles it, Shift-Enter and Alt-Enter. Don’t translate pasted newlines into key presses. The desktop uses the same editor, not a native `ui.TextField`. Check decoded input and undo with `./dev test packages/tui/frontend_tests.blood packages/desktop/frontend_tests.blood`.
+- Skill headers use YAML string views, not float conversion. PsychoScript passes explicit Unicode script properties through to regex. The default for bare script names still includes script extensions. Keep the vendor copy unchanged.
+- The [MCP packages](https://github.com/anomalyco/blood/tree/v0.0.27/pkg/mcp) could test a future protocol adapter in memory with `client` and `testing`, then carry messages over `http` or `process`. Skills, tasks and events describe remote operations. They don’t implement local ordered skill discovery, journal recovery or cancellation of an owned process group. The stdio runner is not Code Mode’s child protocol or a byte-tail collector. MCP OAuth discovery doesn’t replace Codex login, PKCE or token rotation. Keep [verified transport](secure-transport.md) at the client boundary.
+- For future image previews, check `image.crop` and `image.resample_region` before copying pixels. The new font parser reads font tables, not shaped text or caret geometry. Keep the existing UI layout and the one-symbol worker wake service. `std.path.anchor_in` resolves paths lexically, not repository trust or symlink confinement.
+
+### M15.5 integrated review
+
+Compared b9ab743 through 1f2d5f32bf32eb3024f747e736ff09e66e502e6a (#109 through #113). Tested the ownership follow-up at **a498b8b6a4024a308db19edc42725d1e800abe85**. See [paired stream and idle results](frontend-measurements.md#m155-integrated-replay). No local blocker for #59. Require all three workers and Blood checks on the merge candidate.
+
+Blood 0.0.26 (26b18274) verified 24 locked dependencies including magi_tokenizer 0.2.0 (bab9faf). No change to the lock, workspace grants, native sources or bindings. App now reaches YAML through skillmd (Fs, with Env for tests only). Tools grants proctail Clock, Process and Scheduler. Neither adds FFI. The OpenSSL wrapper supplied the Homebrew libssl path for runtime loading, not a link-time dependency. Both launchers retained DNS-SD.
+
+- Compared normalized Blood signatures and struct fields with the baseline. All 99 declarations and 75 public fields of codex, codemode and gore remain. All five libraries mark exports explicitly and have no Magi dependencies. The first three retain Apache-2.0, PsychoScript MIT, skillmd and proctail AGPL-3.0-or-later. The checker regression passed. Each committed README installed, checked and ran from a separate local Git consumer. This checks the resolver, not public hosting or a clean machine.
+- Quick passed 329 package tests (261 executed, 68 cached), check, lint and diffs. The fresh release guard selection passed all 13 Code Mode and tool tests. With both shipping entry points, dead-code lint reported ten definitions, including fixture probes and public library APIs. Adding integrity and interactive left zero dead and nine test-only definitions. Don't prune external entry points by launcher reachability.
+- Built frozen tui, desktop, integrity and interactive. After builds, 57 serial integrity cases passed: 19 review, 21 isolation, 11 pipe and six script, cancellation and retry cases. One private HTTPS context/review control passed. In a separate boundary check, both Direct and Isolated returned the last line plus LF from 8,388,608 copies of `a\n` at exactly 16 MiB (offset 8,388,608, limit 2). The refusal fixture also checked invalid UTF-8 beyond the requested line and an oversized file.
+
+**Where ownership matters.** In a disposable release test, sample per-thread `std.perf.heap_bytes()` around each call after building its input. On 1f2d5f3, passing a single 65,536-byte ASCII return value and no logs through `report` allocated 131,192 bytes. On a498b8b it allocated zero. At 1 MiB, including shortening, the same call went from 1,278,088 to 229,400 bytes. Passing 1 MiB of ASCII plus LF to `single_frame` went from 2,097,160 to zero. `Bytes.into_str` validates UTF-8 and transfers the allocation, including spare capacity. These counts exclude input creation, JSON decoding and child execution. They don't measure peak memory. Keep the reusable parent decoder on borrowed bytes. The edit path still needs the original for stale checks and rollback.
+
+**Reuse decisions.** A build-log viewer can use proctail directly. `run_bytes` stops the producer on overflow. It can't replace the tail collector or the bidirectional file and script protocols. An editor can parse an unsaved skill with skillmd. Root trust, preference overrides, prompt limits, shell deadlines and the Seatbelt marker remain app or tools policy. Keep LF selection on `find_byte` views rather than allocating a vector of lines. Session recovery commits only newline-terminated records and reports damaged event positions. A generic log reader doesn't need that contract. Keep the short loop local and continue using Blood HTTP's SSE parser and diff's unified patch functions.
+
+One upstream candidate: a shareable event post in `ui` for a build-log window receiving worker notifications. In a separate headless Blood project, calling `ui.WindowHost.post_event` inside a fork failed with `worker_violation`. A one-symbol shareable service like the desktop adapter's posted a numbered event that the owner polled and verified. The initial combined run hit a 50 s command timeout. A separate frozen build and four executions passed. Keep the narrow binding here until the host exposes that operation separately. Don't share the whole window service or publish a second UI package.
 
 ## Execution integrity
 
-Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.25 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
+Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.27 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
 
 Use the Quick start compiler setting for every build, including standalone consumers. The offline certificate fixture needs a recent OpenSSL CLI with both `x509 -not_before` and `-not_after`. It checks support before creating certificates. Neither app runs this command.
 
@@ -148,7 +196,7 @@ macOS: after building release binaries, run the [Seatbelt checks and measurement
 
 ## Context verification
 
-Blood 0.0.25 resolves one `magi_tokenizer` dependency from `packages/app`. Use `blood pkg fetch` in a clean checkout, then `blood check`. Add `--frozen` to the three release builds. Check `git diff --exit-code HEAD -- package.lock`. The [published tag](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) pins 0.2.0 at path `blood`. Upstream CI owns vocabulary generation and six-encoding tests. App tests cover tokenizer contracts and planner parity. No separate tokenizer checkout or test target here.
+Blood 0.0.27 resolves one `magi_tokenizer` dependency from `packages/app`. Use `blood pkg fetch` in a clean checkout, then `blood check`. Add `--frozen` to the three release builds. Check `git diff --exit-code HEAD -- package.lock`. The [published tag](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) pins 0.2.0 at path `blood`. Upstream CI owns vocabulary generation and six-encoding tests. App tests cover tokenizer contracts and planner parity. No separate tokenizer checkout or test target here.
 
 Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY for scoped Local confirmation, reset, Ctrl-K, paste, deletion and external settings. Check desktop separately with disposable HOME, project and MAGI_CODE_BLOOD_HOME: save a Session Local ceiling, reopen, check the source, reset and confirm. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.
 
@@ -179,7 +227,44 @@ Before installing synthetic state, the harness probes the real worker under the 
 
 The private observer emits numeric event markers only on existing work. Shipping roots provide a no-op layer. Timing arrays contain sample count, median and maximum in milliseconds. Idle checks exclude observer bytes, require a live process, and reject a redundant draw even when the displayed fields do not change. The desktop pipe polls for shutdown every 50 ms without posting idle UI events. The second destination acknowledgement in the switch case waits for draft presentation, with a three-second watchdog.
 
-For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model ` with trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
+For a manual foreground check, run `python3 -B scripts/check-interactive.py --window`. Verify the printed PID owns the fixture window before typing. Follow the prompts: `/model` with a trailing space, Return, wait for discovery, Esc, `go` and Return. Check the synthetic src proposal. Press Ctrl-R then Ctrl-Y separately for Inspect and for mutation. Close only that window after the harness confirms the edit. Do not sign in. If identity is unclear, interrupt the harness.
+
+### Foreground approvals and Stop
+
+Run one command at a time, in a fresh checkout at the agreed revision. Each builds the frozen test executable and starts a new guarded fixture with Direct execution and Read = Ask. Use only synthetic text. Do not sign in, run the executable yourself or reuse this state with a release app.
+
+~~~sh
+./dev ui --manual terminal
+./dev ui --manual desktop
+~~~
+
+Use a dedicated foreground terminal with no redirection. Start at 120×40. Check that Ctrl-, opens Settings before starting the prompts, then press Esc. If the terminal cannot distinguish Ctrl-, from plain comma, report that limitation. The terminal adapter takes over that tty and receives resize notifications. For desktop, verify the window belongs to the **printed PID** before typing. Stop if the identity, path or command differs. Keep these instructions visible elsewhere. Wait for each proposal and for each turn to finish. Submit the prompt words exactly as shown. Allow once means Ctrl-R then Ctrl-Y or a fresh primary click.
+
+1. Type `/model` followed by a space and Return. Wait for discovery. Press Esc.
+2. Send `read`. Check the disposable `work/src` target. Try pressing Remember, dragging out and releasing. Try a focus change or resize while pressed. The review must stay open. Deliberately choose Remember (Ctrl-R then Ctrl-G). Open Settings with Ctrl-, or `/settings`, then F2. Check the one grant. Ctrl-X revokes it. Press Esc.
+3. Send `again`. Require another read review. Allow once. Send `deny`. Allow Inspect once. Hold Ctrl-Y across the transition. The mutation must still need a decision. Release and press Esc to deny it.
+4. Send `edit`. Approve Inspect and the `old` → `new` replacement separately. Check the proposal after each transition. Use fresh gestures or rearm for each decision.
+5. Send `hold`. Review only `echo $$ > shell-pid; sleep 8; touch late` in the disposable project. Allow once. **While the command runs**, type `plan` without Return, open Settings with Ctrl-, then press Ctrl-C. Expect Stopped. Press Esc if needed. Check the draft and caret. Send that draft with a fresh Return. After the final reply, press Ctrl-C at the empty prompt to quit.
+
+Allow six minutes through denial and four more to start the shell. Stop before the eight-second sleep finishes. After Stop, allow one minute to submit and another to quit. If the command finishes first, start a fresh run.
+
+The harness checks seven reviews, grants 0 → 1 → 0, both read results, file bytes after denial and replacement, absence of `late` and the ordered journal. It checks the shell's process group as soon as Stopped appears, before waiting for the follow-up. The draft must be exactly `plan` with the caret at 4 in Settings, at Stop and back in the prompt. Correcting a lost draft or caret later does not count. The observer emits a fixed marker for the synthetic draft, never arbitrary typed text.
+
+For the automated failure checks, run:
+
+~~~sh
+./dev build interactive
+python3 -B tests/test-dev.py
+python3 -B tests/test-foreground.py -v
+~~~
+
+The PTY test passes `--foreground-events` to the guarded terminal runner. It waits for both rendered text and fixed checkpoints on a separate pipe. In order: `catalog` means the fixture model arrived, `prompt` means the picker closed on an empty idle prompt, `submitted` confirms the first request contained the exact message `read`, and `review` confirms proposal 1. A timeout reports the last checkpoints and whether the text arrived. EOF fails immediately. The slow-reader case uses 13-byte reads and a nonblocking tty to exercise output backpressure without resending input.
+
+The PTY tests interrupt the guarded runner during the first read review and again while Bash and its sleeper are live. They repeat with a stalled fixture to force termination after the one-second grace period. The fixture owns a private OS session. Bash creates another process group in that session. On teardown the runner checks kernel session membership before signaling any remaining group, even if the shell has been reparented. It never takes a signal target from the project PID file. Both groups must disappear before the command could finish naturally. The normal Stop check runs **before** teardown, so cleanup cannot turn a leak into a pass.
+
+Keyboard input and capability replies still go directly to the fixture. The harness relays output through a PTY that mirrors the operator’s window size. It tracks the mode changes Blood actually sends, including Kitty keyboard pushes and DEC pixel mouse (1016), theme (2031) and grapheme (2027) reporting. On exit it undoes only changes still outstanding. The tests check termios and the control sequences with no replies and with simulated settable, already enabled and mixed modes. An existing mode must not be reset. Each Kitty push must have exactly one pop.
+
+These checks do not identify physical input or prove that a gesture was intentional. Report any early decision even if the harness passes. The two foreground runs do not share a writer or session.
 
 ## Settings verification
 
@@ -304,7 +389,7 @@ Run the last command in TRACE too. This pure layout profile uses no account, pro
 
 ## File review verification
 
-Blood 0.0.25 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
+Blood 0.0.27 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
 
 Run `./dev native integrity test_review`, then `./dev native --run-only integrity test_isolation` and `./dev native --run-only https test_context_review_control` on that build. Leave both full suites to CI. For release measurements run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
 
@@ -321,4 +406,4 @@ Fresh checkout at db5cf56 on an existing development Mac, not a clean machine. A
 
 In both guarded adapters, project 東京 remembered Workspace after restart. Two file changes needed no decisions. One shell request needed one decision. A different directory still asked before editing. Native desktop startup was a process smoke test, not a visual check.
 
-For [physical QA #52](https://github.com/magimetal/magi-code-blood/issues/52), use the guarded window procedure above with a human present. Record revision, OS, terminal, devices and scaling. Check held keys across Inspect and Allow, grant/revoke, Escape, Stop, Unicode paste and composition, drag-out, focus changes, resize and recovery. Verify final bytes and journal. Do not substitute headless events for physical input or [live account checks #32](https://github.com/magimetal/magi-code-blood/issues/32).
+For [physical QA #52](https://github.com/magimetal/magi-code-blood/issues/52), use the [guarded foreground runs](#foreground-approvals-and-stop) with a human present. Record revision, OS, terminal, devices and scaling. Check held keys across Inspect and Allow, grant/revoke, Escape, Stop, Unicode paste and composition, drag-out, focus changes, resize and recovery. Verify final bytes and journal. Do not substitute headless events for physical input or [live account checks #32](https://github.com/magimetal/magi-code-blood/issues/32).

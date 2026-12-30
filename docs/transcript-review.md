@@ -6,6 +6,37 @@ On 4e341bd the script returned normally but its command failed. A twelve-row car
 
 [Settings](settings-review.md) puts the value first. Here the value is the recorded outcome. The second line gives the call number and action. The script’s return is evidence about the script alone. The same distinction matters for the selected model versus the highlighted row. Bone carries the text, lighter Ash keeps secondary information readable, and crimson marks focus and trouble. The terminal keeps its half-block drips. Desktop keeps the wall, larger headings and hover states. At short heights it gives some bottom padding and heading size back to the transcript.
 
+## Approval gestures on Blood 0.0.26
+
+Two automated checks reproduced unintended approvals on bf1553c. Neither changed the look of a button. Check the **decision and grant**, not just the highlighted row.
+
+| Sequence | Before | Expected after cancellation |
+| --- | --- | --- |
+| Terminal, 120×40. In the guarded read review, press Remember at column 27, row 23. Drag to 1,1 and release. | The press granted a session read. | No grant. Ctrl-R still arms this request. Ctrl-G grants the read, and revocation removes it. |
+| Desktop, 980×720. Press Allow once. Deliver resize and release together over the button. | The review reported a sent decision. | Still awaiting review. A fresh click works. Repeat with Remember, blur, and a resize that settles before release. Ctrl-C must still stop. |
+
+Re-review at 71e079b found three more cases:
+
+- Queue a click or just a press before a second desktop proposal replaces the first at the same coordinates. Neither Allow once nor Remember should reach the second request. A fresh click after presentation should reach it exactly once. The headless tests check the engine's answer, including when the queue spans polls.
+- At 40×12, replace 1,500 lines with a 54,000-byte file. The page indicator wraps. Allow once accepts column 13, row 9, not the empty cell above it (one-based). Compare every cell with the rendered hit map, including clipped rows.
+- At Remember in the terminal, press the primary button, release the secondary button there, then release the primary. The review must stay open. Only a fresh primary click grants the read. Revoke and repeat the read: this time approve with Ctrl-R then Ctrl-G. Check both results and the journal.
+
+Run `./dev test packages/tui packages/desktop -k 'M15 '`, `./dev test packages/tui packages/desktop -k PR102` and `./dev ui grant`. These checks do not replace the [independent device pass](#parallel-distribution-work). For that pass, use only supported [guarded reviews](development.md#interactive-frontend-verification) for decisions. Record any sequence the fixture doesn't offer as blocked.
+
+### Desktop input queued across proposals
+
+On f4d2a44, the desktop could arm a replacement request before its input marker arrived. It could also lose that marker or ignore a fresh click in the same poll. These headless tests use two read proposals at the same coordinates and check the second request's engine answer for both **Allow once** and **Remember**.
+
+| Generated sequence | Before | Retest |
+| --- | --- | --- |
+| Queue 80 scroll events and Ctrl-R, with or without Ctrl-Y or Ctrl-G. Replace the proposal before polling. | The second proposal received the decision or stayed armed for a later key. | No answer, even after a fresh decision key alone. A fresh Ctrl-R and decision work. Ctrl-C still stops immediately. |
+| After presentation, append 254 text events and a release. Drain nine turns. | The release evicted the marker. The review ignored subsequent clicks. | The review stays closed to approval until a replacement marker arrives. The next click works. |
+| Queue a click immediately behind the marker. Also try a press before the marker and release after it. | A fresh click needed a second attempt. | The first complete fresh click works. A press spanning the boundary does not. |
+
+The marker belongs to one presentation. The desktop posts it after drawing and can retry once on the next poll. New input while waiting renews that bounded allowance. No timer, elapsed time or poll count enables approval. Button handlers stay registered so the press can be checked in event order.
+
+Run `./dev test packages/desktop -k 'PR102 fence'` and `./dev test packages/desktop packages/tui -k PR102 --release --guard`. The five new tests and four earlier PR102 tests passed. The guarded `./dev ui review` journey recorded zero ticks, wakes and draws during paused review on both adapters. Physical input remains open under #52.
+
 ## PR #99 review fixes
 
 The first version lost a click’s target when a later result grew to 36 rows. The shared viewport now uses the clicked block if normal reflow would hide it. The desktop test also clicks Show details, commits 界 and resizes to 950×710 in one event batch. The stale click is cancelled and the draft reads `draft界`. These captures use the same temporary setup as the gallery, with candidate application sources e9c4d33. The anchor pair sends a synthetic details action to Stage. The adapter tests separately exercise routed clicks.
@@ -58,6 +89,58 @@ Synthetic Stage inputs on main (4e341bd) and the original candidate application 
 | Review · 420×260 | ![Review before](images/transcript/before/d-review-420.png) | ![Review after](images/transcript/after/d-review-420.png) |
 | Last result · 420×260 | ![Last result before](images/transcript/before/d-last-420.png) | ![Last result after](images/transcript/after/d-last-420.png) |
 | End · 420×260 | ![End before](images/transcript/before/d-end-420.png) | ![End after](images/transcript/after/d-end-420.png) |
+
+## Integrated release replay on Blood 0.0.26
+
+Frozen launchers at `9c619e99ad70c4332cab8d3221aaa709a895ddaa`, with the [signed-out sessions below](#parallel-distribution-work). These captures use generated input, not physical devices. The terminal images render PTY cells with pyte, Menlo and Pillow. The first five use truecolor. The last uses the 256-color palette. Desktop captures show the native window at one pixel per point. The comparison used text, OCR and pixel samples, not a human assessment of legibility.
+
+| State | Terminal | Desktop |
+| --- | --- | --- |
+| Mixed | [120×40](images/transcript/integrated/t-ordinary.png) | [980×720](images/transcript/integrated/d-ordinary.png) |
+| Ctrl-O | [120×40](images/transcript/integrated/t-expanded.png) | [980×720](images/transcript/integrated/d-expanded.png) |
+| Collapsed after resize | [55×20](images/transcript/integrated/t-narrow.png) | [550×640](images/transcript/integrated/d-narrow.png) |
+| At the tail | [40×12](images/transcript/integrated/t-minimum.png) | [420×260](images/transcript/integrated/d-minimum.png) |
+| Invalid Skills path | [40×12](images/transcript/integrated/t-skills.png) | [420×260](images/transcript/integrated/d-skills.png) |
+| Last omitted result | [40×12](images/transcript/integrated/t-last.png) | [420×260](images/transcript/integrated/d-last.png) |
+
+Compared with the [staged examples](#matched-captures), the releases show a local-history warning and a signed-out footer. The model is GPT-5.5 high rather than GPT-5.4 high Fast. The 120-column footer shows 302561 input, 99% cached and 76551 session output. At 55 columns the model and effort survive the shorter status. The truecolor terminal background matches Night. In 256 colors it maps to `#080808`. The desktop background sample stayed at `#0e0507`.
+
+The failure and three reads fit together at both ordinary and narrow widths. Expanding shows code 1, the literal stars and the separate script return. At the minimum sizes the warning pushes the collapsed card above the tail. Page Up in the terminal reveals it without moving the caret. After canceling Settings, typing at the original caret produced `pla界n` in the terminal and `plaxn` on desktop. Both short Skills editors kept the invalid path, warning and actions.
+
+After terminal compaction, desktop reopened the same local checkpoint. Right ×3, Left returned to result 2, event 15 in both apps. The earlier staged image used a different event number. Reopening the mixed session back in the terminal left its journal byte-identical. This tests local replay, not a handoff of authenticated work. Use the [foreground fixture](development.md#foreground-approvals-and-stop) separately for grants, actual decisions and Stop. It does not transfer its session between apps.
+
+## Post-merge verification · 0b0d653
+
+**Generated input only.** The [#103 merge](https://github.com/magimetal/magi-code-blood/commit/0b0d653d795eef8cda3f40a62479c0d078d530fd) was tested in a separate worktree with fresh frozen builds of both releases and the guarded fixture. Blood 0.0.26, magi_tokenizer 0.2.0, macOS 27.0.1 (26A434), Mac17,8, Apple M5 Pro. The built-in display ran at 2056×1329 pt with 2× backing. The terminal ran in a foreground PTY without a human operator. Cua Driver 0.34.0 targeted native windows by PID.
+
+### Signed-out releases
+
+Repeating the [six comparisons above](#integrated-release-replay-on-blood-0026) reproduced the mixed outcome, literal output, minimum-size scrolling, invalid path warning and bounded navigation. After local compaction in the terminal, desktop reopened the checkpoint. Right ×3 then Left returned to result 2, event 15. Reopening the mixed session back in the terminal left its journal unchanged.
+
+In the [Settings walkthrough](settings-review.md#walkthrough), both apps saved Workspace for `ember` only. Shell commands still required approval. After restart, **This session** inherited **Allow** for file edits from the project. The other project still showed **Ask**. Cancelling the reset left the settings bytes unchanged.
+
+Opening the interrupted synthetic journal showed one completed write and one unknown edit. Both releases kept the recovery warning visible before expansion, recorded a failed script return and one interrupted turn end, and left the project files alone.
+
+| Collapsed recovery · terminal 120×40 | Desktop 980×720 |
+| --- | --- |
+| ![Unknown edit and hidden-copy guidance in the terminal](images/transcript/integrated/t-recovery.png) | ![Unknown edit and hidden-copy guidance on desktop](images/transcript/integrated/d-recovery.png) |
+
+### Guarded foreground runs
+
+Both [six-prompt journeys](development.md#foreground-approvals-and-stop) exited successfully. Terminal drag-out and resize left Remember pending. Repeated unarmed Ctrl-Y did not approve the replacement edit. The runner checked seven proposals and grants 0 → 1 → 0.
+
+| Prompt | Tool outcome | Turn end | Observed effect |
+| --- | --- | --- | --- |
+| read | Completed | Done | Read old, remembered the grant, then revoked it |
+| again | Completed | Done | Fresh review, read old once |
+| deny | Denied | Done | src remained old |
+| edit | Completed | Done | src became new |
+| hold | Cancelled | Cancelled | Shell group gone at Stop, no late file |
+| plan | No tool | Done | Fresh Return sent the preserved draft |
+
+The desktop runs verified the printed fixture PID before input. During the eight-second command, after entering `plan`, the sequence was Show details → Ctrl-comma → Ctrl-C → resize from 980×720 to 950×710. The [full sequence](images/transcript/integrated/d-stop-full.png), [no click](images/transcript/integrated/d-stop-noclick.png) and [no resize](images/transcript/integrated/d-stop-noresize.png) all passed. The runner checked the exact draft and caret 4 on every delivered frame from Settings through prompt return. Terminal attributes matched after exit.
+
+Some earlier attempts missed the Stop window or lost the target window. Aborting the outer controller left fixture processes that required separate cleanup. Those attempts do not count as passes. OCR could not reliably distinguish the final character after wheel → 界. The [physical review](#parallel-distribution-work) still needs real IME, held gestures, focus, scrolling, legibility and terminal restoration. The guarded sessions were independent. Authenticated handoff and live-provider behavior remain unverified.
 
 ## Parallel distribution work
 

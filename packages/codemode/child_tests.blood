@@ -26,6 +26,14 @@ test "a returned object becomes JSON" {
     }
 }
 
+test "Unicode regex distinguishes Script from Script_Extensions" {
+    provide { std.sys.Clock.Live } {
+        // U+0301 is inherited, but appears in the Greek script extensions.
+        let got = eval(r"return [/\p{Script=Greek}/u.test('α'), /\p{Script=Greek}/u.test('\u0301'), /\p{Script_Extensions=Greek}/u.test('\u0301')]")
+        assert got == Message.Done { value: "[true,false,true]", logs: [] }
+    }
+}
+
 test "numbers are written as JavaScript writes them" {
     provide { std.sys.Clock.Live } {
         let got = eval("return [-0, -3, 1e15, 0.5, NaN, 1 / 0]")
@@ -43,6 +51,16 @@ test "a script can catch a refused call and log it" {
     provide { std.sys.Clock.Live } {
         let got = eval("try { nope() } catch (e) { console.log(e.message) }")
         assert got == Message.Done { value: "", logs: ["no nope"] }
+    }
+}
+
+test "owned logs survive both successful and failed scripts" {
+    provide { std.sys.Clock.Live } {
+        let log = "界".repeat(1024)
+        let script = "console.log('$log'); "
+        assert eval("${script}return 1") == Message.Done { value: "1", logs: [log.clone()] }
+        let .Failed { logs, .. } = eval("${script}throw new Error('failed')") else { assert false; return }
+        assert logs == [move log]
     }
 }
 

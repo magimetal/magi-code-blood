@@ -92,13 +92,18 @@ priv fn run_child(
         if line.len() > options.max_message_bytes { return failed("the script sent more than ${options.max_message_bytes} bytes") }
         if left_ns == 0 { return failed("the script ran longer than ${options.compute_ms} ms") }
         if line.view_of()[line.len() - 1] != '\n' { continue }
-        let message = try { std.json.decode<Message>(line.to_str()?)? } catch {
+        let message = try {
+            // Validate the entire frame, including fields the decoder may skip.
+            let bytes = line.view_of()
+            std.bytes.validate_utf8(bytes)?
+            std.json.decode_bytes<Message>(bytes)?
+        } catch {
             std.Malformed { .. } | std.json.Bad { .. } => return failed("the script process sent an invalid message")
         }
         line.clear()
-        match message {
-            .Done { value, logs } => return .Done { value: value.clone(), logs: logs.clone() }
-            .Failed { message: why, logs } => return .Failed { message: why.clone(), logs: logs.clone() }
+        match move message {
+            .Done { value, logs } => return .Done { value, logs }
+            .Failed { message: why, logs } => return .Failed { message: why, logs }
             .Call { name, args } => {
                 let answer = std.json.encode(serve(name, args))
                 answer.push("\n")

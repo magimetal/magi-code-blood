@@ -30,12 +30,12 @@ pub struct Drop {
 }
 
 /// Longest step in seconds. After a pause the blood goes on where it was.
-const MAX_STEP: f32 = 0.1
-const GRAVITY: f32 = 1.9
+pub const MAX_STEP: f32 = 0.1
+pub const GRAVITY: f32 = 1.9
 /// Seconds of one breath.
-const BREATH: f32 = 5.0
+pub const BREATH: f32 = 5.0
 /// Seconds until a trail is dry. It is shorter than the time that any bead needs to fill.
-const DRYING: f32 = 14.0
+pub const DRYING: f32 = 14.0
 
 @derive(Eq, Show)
 pub struct Pool {

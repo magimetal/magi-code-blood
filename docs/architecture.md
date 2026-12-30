@@ -19,10 +19,15 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | [`codemode`](../packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](../packages/gore/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
+| [`proctail`](../packages/proctail/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
+| [`skillmd`](../packages/skillmd/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
 | `packages/app` | Everything that both front ends share | No |
-| `packages/tui` | Terminal front end on `tui` | No |
-| `packages/desktop` | Desktop front end on `ui` and `ui.app` | No |
+| `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
+| `packages/tui` | Terminal adapter on `tui`, shared with `tests/interactive` | No |
+| `packages/desktop` | Window adapter on `ui` and `ui.app`, shared with `tests/interactive` | No |
 | [`ps`](../vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
+
+The [standalone libraries](../README.md#reusable-blood-packages) expose no `magi.*` types. The client owns transport and login, not conversation policy. The script runner owns the child protocol, not host permissions or output shortening. The painters own the pixel buffers, not a display or timer. Keep those boundaries in [independent consumer checks](development.md#check-packages-before-sharing).
 
 ## Flow
 
@@ -58,6 +63,18 @@ Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Ma
 ### Verified Codex transport
 
 Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_live resets endpoint options and installs codex.Verified(codex.SYSTEM_CA) over Blood HTTP. Only the trusted parent handles credentials. Launch Services opens the authorization page. TLS stays inside the process, with no experimental fallback. See [decision and route table](secure-transport.md).
+
+### Command output
+
+Blood's `std.sys.run_bytes` stops the producer on overflow. A build must be able to finish even when only its last diagnostics fit. [proctail](../packages/proctail/README.md) uses `spawn_io` to keep reading, count discarded bytes and stop the owned group on return. Code Mode and file workers still use their own bidirectional protocols.
+
+Tools chooses the command, environment, working directory and earlier shell or turn deadline. Direct merges stderr with stdout. Isolated discards launcher stderr and requires a leading `!` on stdout. Tools checks that first byte before capture, so it never counts toward the 1 MiB tail or dropped bytes. Without it, even exit 125 cannot prove the command ran. Tools maps spawn phases, decodes the tail with lossy UTF-8 and reports the existing `Ran` result. See [stopping a command](execution-controls.md#stopping-a-command).
+
+### Skill discovery
+
+The worker in `magi.app` resolves the project root and checks the repository skill directory before adding it. The home directory comes next, then configured paths in order, with `~/` expanded by the app. Both the picker and the prompt use this same root selection.
+
+`skillmd` reads a bounded prefix through `std.sys.Fs` and returns the first 256 unique names with descriptions and paths. The app applies preferences afterwards. A disabled skill stays in the picker and still shadows later definitions. Only the app serializes enabled metadata into the prompt, with a 32 KiB budget for JSON lines. Discovery never activates skills or loads supporting files.
 
 ### Next request and retained history
 

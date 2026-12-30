@@ -1,4 +1,96 @@
-namespace magi.tui
+namespace magi.tui.adapter
+
+test "thought italics and transcript bands remain terminal styles" {
+    let thought = row_style(.Thought)
+    assert thought.italic && !thought.bold && thought.foreground == ink(magi.app.ASH)
+    assert !row_style(.CallHint).italic && row_style(.CallHint).background == ink(magi.app.CLOT)
+    assert row_style(.CallError).background == ink(magi.app.SCAB)
+    assert row_style(.CallRunning).bold && row_style(.CallRunning).foreground == ink(magi.app.GOLD)
+}
+
+priv fn feed(mut h: tui.TestApp<magi.app.Beat>, mut stage: magi.app.Stage, engine: magi.app.Engine, raw: [u8]) {
+    let events = h.feed_bytes(raw)
+    assert !events.is_empty()
+    for event in events { provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, event, raw) } }
+}
+
+test "prequeued readiness paints the settled launch prompt before a single submission" {
+    provide { magi.app.Quiet } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let h = tui.TestApp.new<magi.app.Beat>(100, 30)
+        let s = Screen { stage: magi.app.Stage.new(73, 26, "paint this first"), awaiting_frame: true, blood: gore.Canvas.new() }
+        let inbox = std.sync.Channel.new<magi.app.Beat>(3)
+        defer std.sync.Channel.release(move inbox)
+        let signals: Vec<magi.core.Signal> = [
+            .Account { signed_in: true, url: "", generation: 3 },
+            .Switched { events: [.Opened { id: "fresh", cwd: "/here", at_ms: 1 }] },
+            .ControlsChanged { controls: magi.core.Controls { identity: "here" }, ack: false, error: "" },
+        ]
+        for signal in signals { assert inbox.try_send(.Signal { signal: signal.clone() }).is_ok() }
+        while (inbox.try_recv()) is .Ok(beat) { receive_beat(mut s, beat, engine) }
+        let _ = h.draw({ mut v =>
+            draw_screen(mut s, mut v)
+            let _ = post_first_frame(mut s, inbox)
+        })
+        assert h.contains("paint this first")
+        assert s.stage.scene.waiting == 0
+        let .Ok(beat) = inbox.try_recv() else { assert false; return }
+        assert beat is .FirstFrame && inbox.try_recv().is_err()
+        receive_beat(mut s, beat, engine)
+        assert s.stage.scene.waiting == 1 && s.stage.input.is_empty()
+        receive_beat(mut s, .Tick, engine)
+        assert s.stage.scene.waiting == 1
+    }
+}
+
+test "decoded LF edits the draft and only Enter submits" {
+    let decoder = tui.TestApp.new<magi.app.Beat>(80, 24)
+    let lf = decoder.feed_bytes("\n")
+    assert lf.len() == 1 && lf[0] is .Key { code: 'j', mods: ui.tokens.MOD_CTRL, .. }
+    for enter in ["\r", "\x1b[13u"] {
+        let stage = magi.app.Stage.new(73, 26)
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let h = tui.TestApp.new<magi.app.Beat>(80, 24)
+        for raw in ["\n", "\x1b[13;2u", "\x1b[13;3u"] {
+            feed(mut h, mut stage, engine, "a")
+            feed(mut h, mut stage, engine, raw)
+        }
+        assert stage.input.text() == "a\na\na\n"
+        feed(mut h, mut stage, engine, "\x1b\n")
+        feed(mut h, mut stage, engine, [138u8])
+        assert stage.input.text() == "a\na\na\n"
+        feed(mut h, mut stage, engine, "\x1b[200~界\nend\x1b[201~")
+        assert stage.input.text() == "a\na\na\n界\nend" && stage.scene.waiting == 0
+        feed(mut h, mut stage, engine, enter)
+        assert stage.input.text().is_empty() && stage.scene.waiting == 1
+    }
+}
+
+test "decoded LF cannot submit Settings or approve a review" {
+    let stage = magi.app.Stage.new(73, 26)
+    let engine = magi.app.Engine.new()
+    defer magi.app.Engine.release(move engine)
+    let h = tui.TestApp.new<magi.app.Beat>(80, 24)
+    stage.hear(.Signal { signal: .SkillDirs { dirs: ["/tmp"], saved: false } })
+    feed(mut h, mut stage, engine, "draft")
+    feed(mut h, mut stage, engine, "\x1b[44;5u")
+    assert stage.scene.picking == .Settings && stage.settings.input.text() == "/tmp"
+    feed(mut h, mut stage, engine, "\n")
+    assert stage.settings.input.text() == "/tmp\n"
+    assert stage.scene.picking == .Settings && stage.settings.hint() != "Saving settings…"
+    assert stage.input.text() == "draft"
+    feed(mut h, mut stage, engine, "\x1b[27u")
+    assert stage.scene.picking == .Nothing
+    let proposal = magi.core.Proposal { id: 1, cwd: "/", target: "src", operation: "edit", summary: "fixture", remember: false }
+    stage.hear(.Signal { signal: .Review { proposal } })
+    for raw in ["\x12", "\n", "\r"] { feed(mut h, mut stage, engine, raw) }
+    assert stage.lines(40)[1].starts_with("Armed:")
+    feed(mut h, mut stage, engine, "\x19")
+    assert stage.lines(40)[1] == "Sent: allow once"
+    assert stage.input.text() == "draft" && stage.scene.waiting == 0
+}
 
 test "decoded Unicode paste and slash completion survive repeated status and height boundaries" {
     let stage = magi.app.Stage.new(73, 26)
@@ -7,9 +99,7 @@ test "decoded Unicode paste and slash completion survive repeated status and hei
     let canvas = gore.Canvas.new()
     let h = tui.TestApp.new<magi.app.Beat>(80, 24)
     let paste = "\x1b[200~draft界🩸é\x1b[201~"
-    let events = h.feed_bytes(paste)
-    assert events.len() > 0
-    for event in events { provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, event, paste) } }
+    feed(mut h, mut stage, engine, paste)
     assert stage.input.text() == "draft界🩸é"
     for cols in [67u16, 68u16, 69u16, 119u16] {
         for rows in [13u16, 14u16, 23u16, 24u16] {
@@ -19,12 +109,10 @@ test "decoded Unicode paste and slash completion survive repeated status and hei
         }
     }
     for raw in ["\x03", "/mode", "\r"] {
-        let keys = h.feed_bytes(raw)
-        assert !keys.is_empty()
-        for event in keys { provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, event, raw) } }
+        feed(mut h, mut stage, engine, raw)
     }
     assert stage.input.text() == "/model"
     assert stage.scene.picking == .Nothing
-    for event in h.feed_bytes("\r") { provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, event, "\r") } }
+    feed(mut h, mut stage, engine, "\r")
     assert stage.scene.picking == .Model
 }

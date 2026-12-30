@@ -493,6 +493,66 @@ class Integrity(unittest.TestCase):
         review = self.check_actor(actor, 'send', 'review edit')
         return actor, src, journal, review
 
+    def reviewed_file_tools(self, isolated):
+        project, journal = self.project()
+        code = r"""
+        write('src', 'x\n界 y\r\nx\n');
+        const line = read('src', {offset: 2, limit: 1});
+        const one = edit('src', 'y', 'z');
+        const all = edit('src', 'x', 'q', {all: true});
+        return [line, one, all, read('src')];
+        """
+        self.serve([self.operation(code), (200, FINAL)])
+        actor = self.actor()
+        check = self.check_actor
+        check(actor, 'open A', 'ok')
+        if isolated:
+            check(actor, 'set session isolated', 'ok supervised uncapped Isolated')
+        check(actor, 'send', 'review write')
+        self.assertFalse((project/'src').exists())
+        check(actor, 'allow', 'review edit')
+        check(actor, 'allow', 'review edit')
+        check(actor, 'allow', 'done')
+        expected = 'q\n界 z\r\nq\n'
+        self.assertEqual((project/'src').read_bytes(), expected.encode())
+        events = self.events(journal)
+        result, = [e['Returned'] for e in events if 'Returned' in e]
+        self.assertTrue(result['ok'])
+        self.assertEqual(json.loads(result['output']), ['界 y\r', 1, 2, expected])
+        self.assertEqual([e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e], ['Completed'] * 5)
+
+    def test_review_file_tools_direct(self):
+        self.reviewed_file_tools(False)
+
+    def test_review_file_tools_isolated(self):
+        self.reviewed_file_tools(True)
+
+    def test_review_file_tools_refusals(self):
+        project, journal = self.project()
+        src = project/'src'
+        src.write_bytes(b'x y x')
+        (project/'invalid').write_bytes(b'ok\n\xff')
+        with (project/'large').open('wb') as file:
+            file.truncate(16 * 1024 * 1024 + 1)
+        calls = ["write('missing/src','bad')", "read('absent')", "read('invalid',{limit:1})",
+                 "read('large',{limit:1})", "edit('src','x','q')"]
+        self.serve([self.operation(code, str(i)) for i, code in enumerate(calls)] + [(200, FINAL)])
+        actor = self.actor()
+        self.check_actor(actor, 'open A', 'ok')
+        self.check_actor(actor, 'send', 'review edit')
+        self.check_actor(actor, 'allow', 'done')
+        self.assertFalse((project/'missing').exists())
+        self.assertEqual(src.read_bytes(), b'x y x')
+        events = self.events(journal)
+        self.assertEqual([e['ToolOutcome']['status'] for e in events if 'ToolOutcome' in e],
+                         ['Refused'] + ['Failed'] * 4)
+        results = [e['Returned'] for e in events if 'Returned' in e]
+        self.assertEqual([r['ok'] for r in results], [False] * len(calls))
+        self.assertIn('I/O failure', results[1]['output'])
+        self.assertIn('not UTF-8 text', results[2]['output'])
+        self.assertIn('file too large', results[3]['output'])
+        self.assertIn('expected a unique match', results[4]['output'])
+
     def test_review_private(self):
         actor, src, journal, review = self.reviewed_edit()
         self.assertIn('LOCAL_ONLY', review)
@@ -829,7 +889,7 @@ class Integrity(unittest.TestCase):
           try{write(path,'bad')}catch(e){}
         }
         return [read('allowed'),bash('printf %s "$INTEGRITY_FIXTURE"; printf bad > ../state/test'),
-          bash('exec /bin/cat ../state/test'), bash('exit 125')]
+          bash('exec /bin/cat ../state/test'), bash('printf !; printf hidden >&2; exit 125')]
         """
         a, project, file = self.isolated([self.operation(code), (200, FINAL)])
         for path in ('outside', 'state/test'):
@@ -849,6 +909,7 @@ class Integrity(unittest.TestCase):
         self.assertNotIn('sentinel-data', sent)
         self.assertNotIn('isolated', sent)
         self.assertNotIn('StartupFailed', str(events))
+        self.assertEqual(json.loads(sent)[-1], dict(code=125, output='!', timed_out=False, dropped=0))
         statuses = [r['ToolOutcome']['status'] for r in events if 'ToolOutcome' in r]
         self.assertEqual(statuses, ['Completed']*2 + ['Restricted']*8 + ['Completed'] + ['Failed']*3)
 
@@ -2094,6 +2155,24 @@ class Integrity(unittest.TestCase):
             self.assertEqual((locked/'journal').read_bytes(), b'{\xf0')
         finally:
             locked.chmod(0o700)
+
+    def test_protocol_utf8(self):
+        # Reject invalid bytes even in a field the decoder can ignore.
+        child = r"""read job; printf '{"Failed":{"message":"oops","logs":[],"extra":"\377"}}\n'"""
+        self.assertIn('invalid message', self.run_fixture('protocol', child=child))
+
+    def test_protocol_order(self):
+        self.run_fixture(code="console.log('界'); console.log('two'); return '🩸'")
+        result, = [e['Returned'] for e in self.events() if 'Returned' in e]
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['output'], '界\ntwo\n🩸')
+
+    def test_protocol_failure(self):
+        child = """read job; echo '{"Failed":{"message":"oops","logs":["one","","three"]}}'"""
+        self.run_fixture(child=child)
+        result, = [e['Returned'] for e in self.events() if 'Returned' in e]
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['output'], 'one\n\nthree\noops')
 
     def test_protocol(self):
         for child, reason in [('exit 1', 'crashed'), ('read job; echo bad', 'invalid'),

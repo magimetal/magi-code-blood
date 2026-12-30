@@ -1,5 +1,93 @@
 namespace magi.app
 
+priv layer PumpTrace(marks: std.sync.Channel<(Pulse, u64)>): Observer {
+    fn painted(_rows: [Row], _prompt: [str]) {}
+    fn mark(point: Pulse, value: u64) { assert marks.try_send((point, value)).is_ok() }
+}
+
+test "pump preserves payloads and observes Restart even when it has no bytes" {
+    let signals = std.sync.Channel.new<magi.core.Signal>(16)
+    defer std.sync.Channel.release(move signals)
+    let inbox = std.sync.Channel.new<Beat>(16)
+    defer std.sync.Channel.release(move inbox)
+    let marks = std.sync.Channel.new<(Pulse, u64)>(16)
+    defer std.sync.Channel.release(move marks)
+    let expected: Vec<magi.core.Signal> = [
+        .Stream { flow: .Thought { delta: "界" } },
+        .Stream { flow: .Restart },
+        .Stream { flow: .Text { delta: "🩸".repeat(16384) } },
+        .Context { session: "A", revision: 7, selection: .None, status: "ok", ticket: "test", rows: ["row".repeat(500)] },
+        .Destination { serial: 9, storage_only: false, error: "", events: [.Said { role: .User, text: "draft" }] },
+        .Fact { event: .Returned { id: "call", output: "done", ok: true } },
+    ]
+    for signal in expected { assert signals.send(signal.clone()).is_ok() }
+    signals.close()
+    provide { std.sys.Clock.Fixed, PumpTrace(marks) } {
+        let wakes = 0u64
+        pump(signals, inbox) {
+            let .Ok(beat) = inbox.try_recv() else { assert false; return }
+            if wakes == 0 {
+                assert beat is .Tick && marks.try_recv() is .Ok((.Tick, 0))
+            } else {
+                assert beat is .Signal { signal } && signal == expected[wakes-1]
+                if wakes == 4 { assert marks.try_recv() is .Ok((.Delivery, 7)) }
+                if wakes == 5 { assert marks.try_recv() is .Ok((.Destination, 9)) }
+            }
+            assert marks.try_recv() is .Ok((.Wake, 0))
+            observe_receive(beat)
+            if wakes >= 1 && wakes <= 3 {
+                let bytes = [3u64, 0, 65536][wakes-1]
+                assert marks.try_recv() is .Ok((.Forward, f)) && f == bytes
+                assert marks.try_recv() is .Ok((.Posted, p)) && p == bytes
+                assert marks.try_recv() is .Ok((.Receive, r)) && r == bytes
+            }
+            if wakes == 6 { assert marks.try_recv() is .Ok((.Result, 0)) }
+            assert marks.try_recv().is_err()
+            wakes += 1
+        }
+        assert wakes == expected.len()+1
+    }
+}
+
+test "Stop reaches active work with a full inbox and close releases the pump to drain" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let .Some(active) = engine.begin() else { assert false; return }
+    defer std.tasks.CancelSource.close(move active)
+    let signals = std.sync.Channel.new<magi.core.Signal>(16)
+    defer std.sync.Channel.release(move signals)
+    let inbox = std.sync.Channel.new<Beat>(16)
+    defer std.sync.Channel.release(move inbox)
+    let marks = std.sync.Channel.new<(Pulse, u64)>(16)
+    defer std.sync.Channel.release(move marks)
+    // The initial tick fills the last slot. The first stream send cannot finish.
+    for _ in 0..15 { assert inbox.try_send(.Tick).is_ok() }
+    assert signals.send(.Stream { flow: .Text { delta: "x".repeat(4096) } }).is_ok()
+    assert signals.send(.Stream { flow: .Restart }).is_ok()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, PumpTrace(marks) } {
+        scope {
+            let task = fork { pump(signals, inbox) { () } }
+            assert marks.recv_timeout(2_000_000_000) is .Ok((.Tick, 0))
+            assert marks.recv_timeout(2_000_000_000) is .Ok((.Wake, 0))
+            assert marks.recv_timeout(2_000_000_000) is .Ok((.Wake, 0))
+            assert marks.recv_timeout(2_000_000_000) is .Ok((.Forward, 4096))
+            engine.send(.Stop)
+            assert active.is_cancelled() && marks.try_recv().is_err()
+            engine.close()
+            inbox.close()
+            signals.close()
+            std.tasks.Task.join_ok(move task)
+            assert marks.try_recv() is .Ok((.Posted, 4096))
+            assert marks.try_recv() is .Ok((.Wake, 0))
+            assert marks.try_recv() is .Ok((.Forward, 0))
+            assert marks.try_recv() is .Ok((.Posted, 0))
+            assert marks.try_recv().is_err()
+            for _ in 0..16 { assert inbox.try_recv() is .Ok(.Tick) }
+            assert inbox.try_recv() is .Err(.Closed)
+        }
+    }
+}
+
 priv fn next_preview(e: Engine) -> Preview {
     let empty = Preview { revision: 0, session: "", draft: "", manual: false, watch: false }
     let .Ok(.Preview { epoch }) = e.commands.try_recv() else { assert false; return empty }

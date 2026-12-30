@@ -1,4 +1,4 @@
-namespace magi.desktop
+namespace magi.desktop.adapter
 
 priv fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
@@ -11,21 +11,6 @@ priv fn text_style(mut v: ui.View<Msg>, faces: Faces, hex: u32, bold: bool) -> u
 /// One row of text that already fits.
 priv fn line(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.StyleId) {
     v.text_box(key, if text.is_empty() { " " } else { text }, .Fixed(width), .Fixed(LINE), style)
-}
-
-priv fn row_look(kind: magi.app.Ink) -> (u32, bool) {
-    match kind {
-        .Blank | .Assistant => (magi.app.BONE, false)
-        .User => (magi.app.BONE, true)
-        .Heading => (magi.app.ARTERY, true)
-        .Code | .CallCode => (magi.app.GOLD, false)
-        .Thought | .CallHint => (magi.app.ASH, false)
-        .Output | .Step => (magi.app.BONE, false)
-        .Call => (magi.app.BONE, true)
-        .CallRunning | .CallLabel => (magi.app.GOLD, true)
-        .CallError => (magi.app.ARTERY, true)
-        .Failure | .Notice => (magi.app.ARTERY, false)
-    }
 }
 
 /// Pixels of the picture along one side of a cell. The renderer smooths them.
@@ -169,6 +154,7 @@ priv fn draw_list(mut v: ui.View<Msg>, d: Desk) {
 }
 
 priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
+    if !d.review_ready { v.key(.Hotkey { id: d.review_fence }, ui.Mods {}, .ReviewReady) }
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(magi.app.NIGHT, 0.78)) })
     let wide = if d.width < 550.0 { d.width - 12.0 } else { d.width * 0.86 }
     let inner = wide - 16.0
@@ -193,13 +179,14 @@ priv fn draw_review(mut v: ui.View<Msg>, d: Desk) {
                 v.row_ix(100 + row, ui.Box { gap: 6.0 }) { mut v =>
                     for i in row * 3..std.num.min(row * 3 + 3, buttons.len()) {
                         // Pointer down belongs to one proposal, never a replacement at the same location.
+                        let blocked = !d.review_ready && d.stage.wait_for_release(buttons[i].action)
                         v.row_ix(d.stage.button_id()*8+i, ui.Box { style: button, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
                             v.on_click(.Control { action: buttons[i].action, id: d.stage.button_id() })
                             v.text("t", buttons[i].label, label)
                         }
                         // A canceled click leaves this child focused. Intercept
                         // its keys before toolkit Enter/Space activation.
-                        v.on_input({ move e => on_input(move e) })
+                        listen(mut v, blocked)
                     }
                 }
             }
@@ -279,7 +266,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                                 let style = v.style(ui.Style { color: .Some(ink(magi.app.BONE)), font })
                                 v.text("label", cell.text, style)
                             }
-                            v.on_input({ move e => on_input(move e) })
+                            listen(mut v)
                             v.rect("gap$j", ui.Box { w: .Fixed(6.0) })
                         } else {
                             let style = match cell.tone {
@@ -292,7 +279,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, d: Desk) {
                         }
                     }
                 }
-                if row.field.is_some() { v.on_input({ move e => on_input(move e) }) }
+                if row.field.is_some() { listen(mut v) }
             }
         }
     }
@@ -315,7 +302,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                 v.col("book", ui.Box { h: .Fixed(room), pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
                     for i in d.from..d.to {
                         let row = scene.book.rows[i]
-                        let (hex, bold) = row_look(row.ink)
+                        let (hex, bold) = row.ink.look()
                         // Leave the blood visible through the transcript, including tool cards.
                         let style = if large_titles(d) && row.ink.is_header() {
                             v.style(ui.Style { color: .Some(ink(hex)), font: ui.Font.sized(HEADER_PT, d.faces.bold), skip_text_measure: true })
@@ -338,7 +325,7 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
                                 }
                             }
                         }
-                        if toggle { v.on_input({ move e => on_input(move e) }) }
+                        if toggle { listen(mut v) }
                     }
                 }
             }
@@ -359,5 +346,5 @@ priv fn draw(d: Desk, mut v: ui.View<Msg>) {
         else if scene.picking == .Settings { draw_settings(mut v, d) }
         else if scene.picking != .Nothing { draw_list(mut v, d) }
     }
-    v.on_input({ move e => on_input(move e) })
+    listen(mut v)
 }

@@ -11,11 +11,12 @@ Package {
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "gore" }
+        Dep { name: "ui.doc", source: .Blood }
         Dep { name: "ui.tokens", source: .Blood }
         // Only the text editor of the prompt. It draws nothing here.
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "yaml", source: .Blood }
+        Dep { name: "skillmd", caps: [.Fs] }
         Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", tag: "blood-v0.2.0", path: "blood" } }
     ]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]

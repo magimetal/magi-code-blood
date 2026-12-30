@@ -9,6 +9,8 @@ pub enum Command {
     Preview { epoch: u64 },
     Compact { session: str, serial: u64, ticket: str, action: ViewAction, draft: str = "" },
     Send { text: str, generation: u64 = 0 },
+    /// The UI holds a rejected draft. Make its origin reachable on departure.
+    KeepOrigin { session: str },
     Continue { session: str, generation: u64 },
     /// Ends the running turn or the waiting sign-in.
     Stop,
@@ -96,9 +98,9 @@ pub fn slash_commands() -> Vec<Help> {
 }
 
 /// Reads one line of input. Text that does not start with a known `/word` goes to the model.
-pub fn read_entry(line: str) -> Entry {
+pub fn read_entry(line: str, literal: bool = false) -> Entry {
     let text = line.trim_view()
-    if !text.starts_with("/") { return .Run { command: .Send { text: text.to_owned() } } }
+    if literal || !text.starts_with("/") { return .Run { command: .Send { text: text.to_owned() } } }
     let words = std.text.words_views(text)
     match words[0] {
         "/context" => if words.len() == 1 { .Context }

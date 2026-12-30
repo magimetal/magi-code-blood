@@ -18,6 +18,7 @@ import ssl
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -253,8 +254,97 @@ def refusal(root, server, trap, fault):
     print('composition', fault, 'refused before engine; connections 0, browser 0', flush=True)
 
 
+class TerminalModes:
+    # Track what Blood 0.0.26 actually sends, never infer changes from replies.
+    # A mode reported already set needs no change. Kitty is a stack, not a bit.
+    pairs = {f'\x1b[?{n}h'.encode(): f'\x1b[?{n}l'.encode()
+             for n in (1049, 1004, 2004, 1003, 1006, 2048, 1016, 2031, 2027, 2026)}
+    pairs.update({b'\x1b[?25l': b'\x1b[?25h', b'\x1b[>31u': b'\x1b[<u'})
+    pattern = re.compile(b'|'.join(map(re.escape, (*pairs, *pairs.values()))))
+    overlap = max(map(len, pairs)) - 1
+
+    def __init__(self):
+        self.tail = b''
+        self.undo = []
+
+    def observe(self, chunk):
+        data = self.tail + chunk
+        for match in self.pattern.finditer(data):
+            if match.end() <= len(self.tail):
+                continue
+            code = match.group()
+            if code in self.pairs:
+                reset = self.pairs[code]
+                if reset == b'\x1b[<u' or reset not in self.undo:
+                    self.undo.append(reset)
+            elif code in self.undo:
+                self.undo.remove(code)
+        self.tail = data[-self.overlap:]
+
+    def relay(self, chunk):
+        # Blood temporarily sets O_NONBLOCK while reading. The foreground
+        # tty can share that file description with our output (dup2).
+        deadline = time.monotonic() + 1
+        while chunk:
+            try:
+                size = os.write(1, chunk)
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                require(left > 0 and select.select([], [1], [], left)[1], 'terminal output stalled')
+                continue
+            require(size > 0, 'terminal output')
+            self.observe(chunk[:size])
+            chunk = chunk[size:]
+
+    def restore(self):
+        if self.undo:
+            # Undo only outstanding changes; Blood may already have undone some.
+            reset = b''.join(reversed(self.undo))
+            reset = reset.replace(b'\x1b[?1049l', b'\x1b]8;;\x1b\\\x1b[0m\x1b[r\x1b[?1049l')
+            self.relay(reset)
+
+
+def cleanup_session(session):
+    # start_new_session prevents outsiders joining. Even after reparenting,
+    # Bash and its sleeper keep that session but have their own process group.
+    # Ask only for our user's PIDs, never trust a PID from a project file.
+    members = subprocess.check_output(['/bin/ps', '-x', '-o', 'pid='], timeout=2)
+    groups = {session}
+    for pid in map(int, members.split()):
+        try:
+            if os.getsid(pid) != session:
+                continue
+            group = os.getpgid(pid)
+            if group > 1 and group not in groups and os.getsid(pid) == session:
+                os.killpg(group, signal.SIGKILL)
+                groups.add(group)
+        except ProcessLookupError:
+            continue
+    for group in groups:
+        require_group_gone(group)
+
+
+def shutdown_fixture(proc, foreground, approvals):
+    try:
+        # Give Blood time to restore screen and input modes, even on failure.
+        if foreground and proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(1)
+    finally:
+        # start_new_session isolates this group. Don't leave children behind
+        # even if its leader exited during the grace period.
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(3)
+        finally:
+            if approvals:
+                cleanup_session(proc.pid)
+
+
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None):
+def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = restriction(port)
@@ -262,17 +352,45 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
-    if target is not None:
-        cmd.append(target)
+    if target is not None or prompt is not None:
+        cmd.append(target or '')
+    if prompt is not None:
+        cmd.extend(['--prompt', prompt])
+    # Keep the process group and private observer pipe even with a real tty.
+    # Only this explicit mode inherits the operator's input. Never inject keys.
+    foreground = exit_case == 'approvals' and mode == 'terminal'
+    if foreground:
+        require(os.isatty(0) and os.isatty(1) and os.ttyname(0) == os.ttyname(1)
+                and os.tcgetpgrp(0) == os.getpgrp(), 'run --manual terminal in a foreground terminal')
     master, slave = pty.openpty()
     try:
-        saved = termios.tcgetattr(slave)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+        saved = termios.tcgetattr(0 if foreground else slave)
+        if foreground:
+            # Input stays on the operator's tty. Relay output from a tty with
+            # identical dimensions and no extra output transformations.
+            modes = TerminalModes()
+            attrs = termios.tcgetattr(slave)
+            attrs[1] &= ~termios.OPOST
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            def copy_size():
+                size = fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
+            copy_size()
+        else:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
         terminal = mode == 'terminal'
         io = slave if terminal else subprocess.PIPE
-        proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=io, stdout=io,
+        proc = subprocess.Popen(cmd, cwd=root/project, env=env, stdin=0 if foreground else io, stdout=io,
                                 stderr=subprocess.PIPE, start_new_session=True)
+        resize = None
         try:
+            if foreground:
+                # start_new_session keeps the child out of the tty's foreground group.
+                def resized(*_):
+                    copy_size()
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, signal.SIGWINCH)
+                resize = signal.signal(signal.SIGWINCH, resized)
             source = master if terminal else proc.stdout.fileno()
             dest = master if terminal else proc.stdin.fileno()
             buf = bytearray()
@@ -288,6 +406,9 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     sources.remove(fd)
+                    return
+                if foreground and fd == source:
+                    modes.relay(chunk)
                     return
                 data = tails[fd] + chunk
                 require(b'blocked-connect' not in data and b'blocked-browser' not in data, 'forbidden attempt')
@@ -321,8 +442,9 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 server.process_cpu_ms = round(1000*(usage.ru_utime+usage.ru_stime), 3)
                 return True
 
-            def wait(phase, test, send=b'', timeout=8):
-                buf.clear()
+            def wait(phase, test, send=b'', timeout=8, *, keep=False):
+                if not keep:
+                    buf.clear()
                 if send:
                     require(os.write(dest, send) == len(send), 'input delivery')
                 end = time.monotonic()+timeout
@@ -342,9 +464,13 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
                                    f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
 
-            wait('start', lambda: b'guard-ready' in buf and (mode == 'window' or (
+            wait('start', lambda: b'guard-ready' in buf and (foreground or mode == 'window' or (
                 b'window-ready' in buf if not terminal else b'\x1b[' in buf)), timeout=20)
             yield wait, buf, proc, slave
+            if exit_case == 'approvals':
+                require(proc.wait(5) == 0, 'manual exit')
+                check_attempts()
+                return
             # Capture, observer delivery and PTY shutdown are independent.
             # Drain the final connection marker before sending exit keys;
             # collect() handles split markers and the exit check stays exact.
@@ -401,13 +527,29 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 saved[3] &= ~termios.PENDIN
                 require(after == saved, 'PTY restoration')
         finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(3)
-            proc.stderr.close()
-            if not terminal:
-                proc.stdin.close()
-                proc.stdout.close()
+            if resize is not None:
+                signal.signal(signal.SIGWINCH, resize)
+            try:
+                shutdown_fixture(proc, foreground, exit_case == 'approvals')
+            finally:
+                proc.stderr.close()
+                if not terminal:
+                    proc.stdin.close()
+                    proc.stdout.close()
+                if foreground:
+                    forced = proc.returncode == -signal.SIGKILL
+                    try:
+                        # A graceful exit can leave its last resets in the PTY.
+                        while not forced and select.select([master], [], [], 0)[0]:
+                            chunk = os.read(master, 65536)
+                            if not chunk:
+                                break
+                            modes.relay(chunk)
+                    finally:
+                        if forced:
+                            termios.tcflush(0, termios.TCIFLUSH)
+                        termios.tcsetattr(0, termios.TCSANOW if forced else termios.TCSAFLUSH, saved)
+                        modes.restore()
     finally:
         os.close(slave)
         if master is not None:
@@ -1146,10 +1288,224 @@ def daily(mode, wait, buf, proc, source, server, previous, replay):
                           fence_ms=delays, decision_ms=decisions, samples=samples)))
 
 
+def foreground_read(wait, buf, server):
+    # A welcome-screen fragment (/logout) isn't a picker dismissal. Report
+    # only fixed checkpoints to the PTY test, never the frame or request body.
+    def checkpoint(name, ready):
+        wait(name, ready, keep=True)
+        print('foreground:', name, file=sys.stderr, flush=True)
+
+    checkpoint('catalog', lambda: b' catalog:fixture' in buf and
+               [route for route, _ in server.seen] == [TOKEN, MODELS])
+    catalog = buf.index(b' catalog:fixture')
+    checkpoint('prompt', lambda: re.search(rb'review:0 pick:none bytes:0 [^\n]*waiting:0 running:false ',
+                                          buf[catalog:]))
+    wait('read submission', lambda: len(server.seen) >= 3, keep=True)
+    route, body = server.seen[2]
+    prompt = dict(type='message', role='user', content=[dict(type='input_text', text='read')])
+    require(route == REPLY and json.loads(body)['input'][-1] == prompt, 'unexpected first prompt')
+    print('foreground: submitted', file=sys.stderr, flush=True)
+    checkpoint('review', lambda: b'review:1 pick:none ' in buf)
+
+
+def verify_approval_frames(buf):
+    # Coalesce repaints, not decisions. Check every replacement, including
+    # both Inspect steps, and require revocation *before* the second read.
+    reviews = []
+    grants = []
+    for review, count in re.findall(rb'turn:\d+ review:(\d+) [^\n]*? grants:(\d+) ', buf):
+        if not grants or grants[-1] != int(count):
+            grants.append(int(count))
+        if int(review) and (not reviews or reviews[-1] != int(review)):
+            require(grants == ([0] if not reviews else [0, 1, 0]), 'wrong grant at review')
+            reviews.append(int(review))
+    require(reviews == list(range(1, 8)) and grants == [0, 1, 0], 'missing review, grant or revoke')
+    # Check the first Settings frame and every delivered change through the
+    # return to the prompt. A later repair must not erase an earlier failure.
+    checking = returned = False
+    for row in buf.rpartition(b'review:7 ')[2].splitlines():
+        if b' pick:' not in row:
+            continue
+        fields = row.split()
+        running = b'running:true' in fields
+        if not checking:
+            if b'pick:settings' not in fields:
+                continue
+            require(running, 'Settings opened after the shell ended')
+            checking = True
+        if returned and (b'waiting:1' in fields or running):
+            break  # deliberate send clears the prompt
+        require(b'draft:plan' in fields and b'bytes:4' in fields and b'cursor:4' in fields,
+                'manual draft or caret changed')
+        if not running:
+            require(b'stopped:true' in fields, 'shell finished without Stop')
+            if b'pick:none' in fields:
+                returned = True
+    require(returned, 'missing Settings, Stop or return to prompt')
+
+
+def require_group_gone(group, timeout=3):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass  # Darwin can report EPERM during teardown, not proof of exit.
+        require(time.monotonic() < deadline, 'manual shell group still live')
+        time.sleep(.01)
+
+
+def verify_approval_history(journal, source):
+    # Compare in journal order so a late outcome cannot belong to the next turn.
+    actual = []
+    for event in map(json.loads, journal.read_bytes().splitlines()):
+        if 'Said' in event and event['Said']['role'] == 'User':
+            actual.append(event['Said']['text'])
+        elif 'ToolOutcome' in event:
+            outcome = event['ToolOutcome']
+            actual.append((outcome['call_id'], outcome['status']))
+        elif 'TurnEnded' in event:
+            actual.append(event['TurnEnded']['end'])
+    require(actual == [
+        'read', ('remember', 'Completed'), 'Done',
+        'again', ('once', 'Completed'), 'Done',
+        'deny', ('deny', 'Denied'), 'Done',
+        'edit', ('change', 'Completed'), 'Done',
+        'hold', ('hold', 'Cancelled'), 'Cancelled',
+        'plan', 'Done',
+    ], 'manual prompts, decisions or turn ownership')
+    require(source.read_bytes() == b'new' and not (source.parent/'late').exists(), 'manual effects')
+
+
 def picker_target(buf):
     # Both indices must come from one loaded picker frame, not the empty hint.
     match = re.search(rb'pick:session [^\n]* selected:(\d+) target:(\d+) library:I read ', buf)
     return tuple(map(int, match.groups())) if match else None
+
+
+def prompt_switch(root, server, trap, mode, case, prompt):
+    directory = root/'state/sessions'
+    directory.mkdir(exist_ok=True)
+    parent = directory/'zzzz-prompt.jsonl'
+    choice = dict(Selected=dict(model='gpt-5.5', effort=''))
+    events = [dict(Opened=dict(id=parent.stem, cwd=str(root/'work'), at_ms=1)), choice,
+              'TurnStarted', dict(Said=dict(role='User', text='prior')), dict(TurnEnded=dict(end='Done'))]
+    parent.write_text(''.join(json.dumps(e)+'\n' for e in events))
+    before = set(directory.glob('*.jsonl'))
+    server.replies = []
+    with launch(root, server, trap, mode, prompt=prompt, target=parent.stem) as (wait, buf, proc, slave):
+        def key(data, marker):
+            wait(case+' '+marker.decode(), lambda: marker in buf, data)
+
+        wait('startup refusal', lambda: b'prompt:held' in buf, keep=True)
+        require(set(directory.glob('*.jsonl')) == before, 'refusal created a journal')
+        if case == 'prompt-new':
+            key(b'/new \r', b'history:false')
+        else:
+            wait('select parent', lambda: picker_target(buf) == (0, 0), b'\x02')
+            if case == 'prompt-fork':
+                key(b'i', b'library:F fork')
+                key(b'f', b'library:Ctrl-Y fork')
+                key(b'\x19', b'share:local')
+            else:
+                key(b'\r', b'share:local')
+        key(b'/restore \r', b'restore:empty')
+        added = set(directory.glob('*.jsonl')) - before
+        require(len(added) == (2 if case == 'prompt-fork' else 1), 'missing draft origin')
+        origin, = [p for p in added if len(p.read_bytes().splitlines()) == 2]
+        opening, selected = map(json.loads, origin.read_bytes().splitlines())
+        require(opening['Opened']['id'] == origin.stem and selected == choice, 'wrong draft origin')
+        key(b'\x02', b'library:I read')
+        index = sorted(directory.glob('*.jsonl'), reverse=True).index(origin)
+        for i in range(index):
+            key(b'\x1b[B' if mode == 'terminal' else b'\x0e', f'selected:{i+1} '.encode())
+        # The switch fixture holds the second destination until this draft
+        # is visible. Returning must not overwrite it with the startup text.
+        key(b'\r', b'ack-held')
+        wait('origin with newer draft', lambda: b'ack-released' in buf and
+             re.search(rb'bytes:6 [^\n]*history:false', buf), b'from-B')
+        key(b'\x03', b'cursor:0 ')
+        key(b'/restore \r', b'prompt:literal')
+        key(b'\x03', b'cursor:0 ')
+        key(b'/restore \r', b'restore:empty')
+    require(not server.failed and not server.seen and server.connections == 1, 'unexpected prompt traffic')
+    require(all(b'/quit' not in p.read_bytes() for p in added | {parent}), 'draft persisted')
+    parent.unlink()
+    print(mode, case, 'origin restored, captures 0 guard 1', flush=True)
+
+
+def prompt_trial(root, server, trap, mode, case, previous):
+    state = root/'state'
+    store = state/'auth.json'
+    store.write_text(json.dumps(dict(account_id=server.account, login_id='guarded', access=server.bearer,
+                                     refresh='unused', expires_at_ms=9000000000000)))
+    prompt = '  /quit 東京 🩸\n"literal"  '
+    stop = case == 'prompt-stop'
+    send = stop or case == 'prompt'
+    if case == 'prompt-edit':
+        (state/'hold-startup').touch()
+        prompt = 'early'
+    if case in ('prompt-new', 'prompt-open', 'prompt-fork'):
+        store.unlink()
+        return prompt_switch(root, server, trap, mode, case, prompt)
+    if case == 'prompt-signed-out':
+        store.unlink()
+    if case == 'prompt-blocked':
+        (state/'settings.json').write_text('{')
+    if case == 'prompt-restart':
+        prompt = None
+
+    def journals():
+        return set((state/'sessions').glob('*.jsonl')) - previous
+
+    def verify(users, endings):
+        journal, = journals()
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        require(events[0]['Opened']['cwd'] == str(root/'work'), 'wrong initial directory')
+        require([e['Said']['text'] for e in events if 'Said' in e and e['Said']['role'] == 'User'] == users
+                and [e['TurnEnded']['end'] for e in events if 'TurnEnded' in e] == endings, 'prompt journal')
+        require([route for route, _ in server.seen] == [REPLY]*len(users), 'unexpected prompt traffic')
+        for (_, body), text in zip(server.seen, users):
+            message = dict(type='message', role='user', content=[dict(type='input_text', text=text)])
+            data = json.loads(body)
+            require(data['model'] == 'gpt-5.5' and data['input'][-1] == message, 'prompt submission')
+
+    def first_reply(_):
+        # The first user message must already be on disk when the server sees it.
+        verify([prompt.strip()], [])
+        return 'stop' if stop else F['FINAL']
+
+    server.replies = [(REPLY, first_reply), (REPLY, F['FINAL'])] if send else []
+    with launch(root, server, trap, mode, prompt=prompt) as (wait, buf, proc, slave):
+        if case == 'prompt-edit':
+            wait('initial draft', lambda: b'bytes:5 ' in buf, keep=True)
+            wait('keep early edit', lambda: re.search(rb'counted:true [^\n]*signed:true [^\n]*prompt:edited', buf), b' edit')
+            (state/'hold-startup').unlink()
+        elif prompt is not None:
+            wait('startup editor', lambda: b'prompt:literal' in buf, keep=True)
+        if send:
+            if stop:
+                wait('startup stream', lambda: server.streaming.is_set() and b'running:true' in buf, keep=True)
+                wait('startup Stop', lambda: server.stopped.is_set() and b'stopped:true' in buf, b'\x1b')
+            else:
+                wait('startup completion', lambda: b'prompt:done' in buf, keep=True)
+            end = 'Cancelled' if stop else 'Done'
+            verify([prompt.strip()], [end])
+            journal, = journals()
+            wait('typed follow-up', lambda: journal.read_bytes().count(b'TurnEnded') == 2 and b'prompt:done' in buf,
+                 b'follow up\r')
+            verify([prompt.strip(), 'follow up'], [end, 'Done'])
+        elif case in ('prompt-blocked', 'prompt-signed-out'):
+            wait('startup refusal', lambda: b'prompt:held' in buf, keep=True)
+            wait('editable recovery', lambda: b'prompt:literal' in buf, b'/restore \r')
+        elif prompt is None:
+            wait('ordinary restart', lambda: b'waiting:0 running:false counted:true' in buf, keep=True)
+    require(not server.failed and not server.replies and server.connections == 1+len(server.seen), 'startup connections')
+    if not send:
+        require(not journals() and not server.seen, 'unexpected startup work')
+    print(mode, case, 'captures', len(server.seen), 'guard 1', flush=True)
 
 
 def journey(root, server, trap, mode, case, duration=0):
@@ -1203,15 +1559,21 @@ def journey(root, server, trap, mode, case, duration=0):
     # Extra inspection decision is a test override, not Supervised's default.
     rules = {} if case in ('defaults', 'trust', 'session') else dict(permissions=[dict(key='Read', value='Ask')])
     replay = AttemptReplay() if case == 'phases' else None
+    def tool(name, code):
+        return REPLY, F['stream'](F['call'](name, code), F['completed']())
+    long_shell = "return bash('echo $$ > shell-pid; sleep 8; touch late')"
+    if case == 'approvals':
+        for key in ('remember', 'once', 'deny', 'change'):
+            code = "return read('src')" if key in ('remember', 'once') else "return edit('src','old','new')"
+            replies += [tool(key, code), (REPLY, F['FINAL'])]
+        replies += [tool('hold', long_shell), (REPLY, F['FINAL'])]
     if case in ('daily', 'phases'):
         rules = {}
-        def tool(name, code):
-            return REPLY, F['stream'](F['call'](name, code), F['completed']())
         replies += [tool('mixed', "const r=bash('printf bad-check; exit 1'); if(r.code!==1) throw 'status'; "
                                   "return [r,read('src'),read('src'),read('src')]"),
                     tool('change', "return edit('src','old','new')"),
                     tool('test', "return bash('grep -qx new src && printf passed-check')"),
-                    (REPLY, F['FINAL']), tool('long', "return bash('echo $$ > shell-pid; sleep 8; touch late')"),
+                    (REPLY, F['FINAL']), tool('long', long_shell),
                     (REPLY, F['FINAL'])]
         if replay:
             (root/'trace').touch()
@@ -1279,8 +1641,8 @@ def journey(root, server, trap, mode, case, duration=0):
             replies += [(REPLY, F['stream'](F['call'](key, code), F['completed']())), (REPLY, F['FINAL'])]
         replies.append((REPLY, F['FINAL']))
     if case == 'grant':
-        read = F['call']('remember', "return read('src')")
-        replies += [(REPLY, F['stream'](read, F['completed']())), (REPLY, F['FINAL'])]
+        for key in ('remember', 'again'):
+            replies += [tool(key, "return read('src')"), (REPLY, F['FINAL'])]
     if case == 'restore':
         replies += [(TOKEN, HTTPS['TOKEN']), (REPLY, F['FINAL'])]
     server.replies = replies.copy()
@@ -1291,9 +1653,11 @@ def journey(root, server, trap, mode, case, duration=0):
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
+    if case.startswith('prompt'):
+        return prompt_trial(root, server, trap, mode, case, previous)
     if case == 'stream':
         return stream_trial(root, server, trap, mode, *server.shape)
-    exit_case = case if case in ('pressure-exit','quit','pending','invalid','eof','partial') else ''
+    exit_case = case if case in ('approvals','pressure-exit','quit','pending','invalid','eof','partial') else ''
     if case == 'selective':
         synthetic = store.read_bytes()
         store.unlink()
@@ -1318,6 +1682,34 @@ def journey(root, server, trap, mode, case, duration=0):
     target = parent.stem if case == 'selective' else recovered.stem if case == 'recovery' else None
     with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None,
                 target=target) as (wait, buf, proc, slave):
+        if case == 'approvals':
+            if mode == 'window':
+                print('Fixture PID', proc.pid, 'Verify window before typing. Follow docs/development.md.', flush=True)
+            if server.foreground_events:
+                foreground_read(wait, buf, server)
+            wait('manual denial', lambda: len(server.seen) >= 8, timeout=360, keep=True)
+            require(source.read_bytes() == b'old', 'denied edit changed src')
+            ready = source.parent/'shell-pid'
+            wait('manual shell startup', lambda: ready.exists() and ready.stat().st_size, timeout=240, keep=True)
+            shell = int(ready.read_text())
+            require(shell > 1 and os.getsid(shell) == proc.pid and os.getpgid(shell) == shell,
+                    'expected a live fixture shell group leader')
+            # Probe as soon as Stop settles, not after Esc, Return or fixture cleanup.
+            wait('manual Stop', lambda: b' stopped:true' in buf or len(server.seen) >= 12, timeout=12, keep=True)
+            require(b' stopped:true' in buf, 'shell finished without Stop')
+            require_group_gone(shell)
+            wait('manual resume', lambda: len(server.seen) >= 12, timeout=60, keep=True)
+            verify_approval_frames(buf)
+            wait('manual close', lambda: proc.poll() is not None, timeout=60)
+            # One guard probe, token, catalog, four tool/result pairs, hold and plan.
+            require(not server.failed and not server.replies and server.connections == 13
+                    and [route for route, _ in server.seen] == [TOKEN, MODELS] + [REPLY]*10,
+                    'manual request sequence')
+            for index, key in [(3, 'remember'), (5, 'once')]:
+                require('old' in call_output(server.seen[index][1], key), 'missing read result: '+key)
+            journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
+            verify_approval_history(journal, source)
+            return
         if case == 'selective':
             def step(data, marker):
                 wait('selective '+marker.decode(), lambda: marker in buf, data)
@@ -1908,7 +2300,23 @@ def journey(root, server, trap, mode, case, duration=0):
         elif case == 'grant':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf, b'\x1b')
             wait('read proposal', lambda: b'review:1 ' in buf, b'read\r')
-            wait('remember read', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf), b'\x12\x07')
+            if mode == 'terminal':
+                # Remember, 120x40. With no intervening key, even the eventual
+                # primary release must not revive a mismatched gesture.
+                primary = b'\x1b[<0;27;23M'
+                release = b'\x1b[<0;27;23m'
+                secondary_up = b'\x1b[<2;27;23m'
+                cancelled = (b'\x1b[<2;27;23M' + secondary_up +
+                             primary + b'\x1b[<0;1;1m' +
+                             primary + b'\x1b[<32;1;1M\x1b[<0;1;1m' +
+                             primary + secondary_up + release)
+                wait('cancel Remember', lambda: b'Armed:' in buf or b'grants:1' in buf, cancelled+b'\x12')
+                require(b'Armed:' in buf and b'grants:1' not in buf and len(server.seen) == 3,
+                        'cancelled release granted a read')
+            wait('remember read', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf),
+                 primary+release if mode == 'terminal' else b'\x12\x07')
+            require(len(server.seen) == 4 and 'old' in call_output(server.seen[3][1], 'remember'),
+                    'granted read did not return the source')
             wait('read draft', lambda: re.search(rb'cursor:13 estimate:[1-9]', buf), b'watched draft')
             before = int(re.findall(rb'cursor:13 estimate:(\d+)', buf)[-1])
             wait('skills', lambda: b'pick:settings bytes:13' in buf, b'\x1b[44;5u' if mode == 'terminal' else b'\x1d')
@@ -1945,6 +2353,12 @@ def journey(root, server, trap, mode, case, duration=0):
                     snapshot(mode, 'pointer rules', buf)['Delivery'] == 1, 'missed pointer refresh')
             rules.unlink()
             require(len(server.seen) == 4, 'pointer dispatch')
+            # Revocation must force another review. Keep keyboard approval
+            # coverage independent of the first terminal pointer grant.
+            wait('revoked read', lambda: b'review:2 ' in buf, b'\x15read\r')
+            wait('keyboard grant', lambda: re.search(rb'running:false counted:true [^\n]*grants:1', buf), b'\x12\x07')
+            require(len(server.seen) == 6 and 'old' in call_output(server.seen[5][1], 'again'),
+                    'missing read after revocation')
         elif case == 'logout':
             wait('dismiss', lambda: b'pick:none bytes:0' in buf and b'signed:true' in buf, b'\x1b')
             wait('signed out', lambda: b'signed:false' in buf and not store.exists(), b'/logout \r')
@@ -2061,11 +2475,12 @@ def journey(root, server, trap, mode, case, duration=0):
                 'unhealthy relaunch')
     if case == 'recovery':
         recovered.unlink()
-    if case in ('defaults', 'trust', 'restart', 'other', 'return-project', 'session', 'expired'):
+    if case in ('defaults', 'grant', 'trust', 'restart', 'other', 'return-project', 'session', 'expired'):
         journal, = set((root/'state/sessions').glob('*.jsonl')) - previous
         events = [json.loads(line) for line in journal.read_text().splitlines()]
         outcomes = [e['ToolOutcome'] for e in events if 'ToolOutcome' in e]
-        expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'trust': ['Completed'] * 3,
+        expected = {'defaults': ['Completed', 'Denied', 'Completed'], 'grant': ['Completed'] * 2,
+                    'trust': ['Completed'] * 3,
                     'restart': ['Completed'], 'other': ['Denied'], 'return-project': ['Completed'], 'session': ['Completed'], 'expired': ['Denied']}[case]
         require([end['status'] for end in outcomes] == expected, 'unexpected workflow outcome')
     if case in ('review', 'isolated'):
@@ -2093,6 +2508,8 @@ BOTH = ('terminal', 'desktop')
 DESKTOP = ('desktop',)
 # A group's first case names it. Keep settings-dependent restarts together.
 GROUPS = (
+    (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',
+            'prompt-new', 'prompt-open', 'prompt-fork', 'prompt-restart')),
     (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
     (DESKTOP, ('unicode',)), (DESKTOP, ('quit',)), (DESKTOP, ('pending',)),
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
@@ -2113,17 +2530,21 @@ def parse_args(argv=None):
     parser.add_argument('--slow', action='store_true', help='stream: hold pump until active edit')
     parser.add_argument('--turns', type=int, choices=(2, 200))
     parser.add_argument('--events', type=int, choices=(16, 1024, 4096))
+    parser.add_argument('--foreground-events', action='store_true', help='report first-read checkpoints to the PTY test')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--list', action='store_true', help='list groups in execution order')
     mode.add_argument('--idle', type=int, help='only run settled wake probe, in seconds')
+    mode.add_argument('--manual', choices=BOTH, help='foreground approval and Stop checks; see docs/development.md')
     mode.add_argument('--window', action='store_true', help='manual foreground journey, no automation')
     mode.add_argument('--isolated', choices=('positive', 'refusal'), help='require one specific outcome on both adapters')
     args = parser.parse_args(argv)
+    if args.foreground_events and args.manual != 'terminal':
+        parser.error('--foreground-events requires --manual terminal')
     if (args.repeat or args.slow or args.events or args.turns) and args.group != 'stream':
         parser.error('--repeat, --slow, --events and --turns require stream')
     if args.slow and args.events == 16:
         parser.error('--slow needs a burst')
-    if args.list or args.window or args.isolated or args.idle is not None:
+    if args.list or args.window or args.manual or args.isolated or args.idle is not None:
         if args.group is not None or args.frontend:
             parser.error('special modes cannot take a group or frontend')
     if args.idle is not None and args.idle <= 0:
@@ -2146,6 +2567,13 @@ def dispatch(root, server, trap, options):
     server.shape = (options.turns or 200, options.events or 1024, options.slow, options.repeat)
     for fault in ('factory', 'missing', 'port', 'browser'):
         refusal(root, server, trap, fault)
+    if options.manual:
+        server.foreground_events = options.foreground_events
+        print('Follow docs/development.md: read, again, deny, edit, hold, plan. Do not sign in.', flush=True)
+        mode = 'window' if options.manual == 'desktop' else 'terminal'
+        journey(root, server, trap, mode, 'approvals')
+        print(options.manual, '7 reviews; grants 0 -> 1 -> 0; denied: old; approved: new; shell stopped; plan sent')
+        return
     if options.window:
         journey(root, server, trap, 'window', 'manual')
         return

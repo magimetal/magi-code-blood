@@ -17,10 +17,16 @@ pub layer Quiet: Observer {
     fn mark(_point: Pulse, _value: u64) {}
 }
 
-/// Logical bytes, not heap size. Restart is an ordered zero-byte update.
-pub fn observe_stream(beat: Beat, point: Pulse) needs { Observer } {
-    if point is .Receive && beat is .Signal { signal: .Fact { event: .Returned { .. } } } { Observer.mark(.Result, 0) }
-    if beat is .Signal { signal: .Stream { flow } } { Observer.mark(point, flow_bytes(flow)) }
+/// Logical bytes, not heap size. Restart is Some(0), not a missing update.
+priv fn stream_bytes(beat: Beat) -> Option<u64> {
+    if beat is .Signal { signal: .Stream { flow } } { return .Some(flow_bytes(flow)) }
+    .None
+}
+
+/// Called by the receiving adapter before dispatch, possibly before Posted.
+pub fn observe_receive(beat: Beat) needs { Observer } {
+    if beat is .Signal { signal: .Fact { event: .Returned { .. } } } { Observer.mark(.Result, 0) }
+    if stream_bytes(beat) is .Some(n) { Observer.mark(.Receive, n) }
 }
 
 fn flow_bytes(flow: magi.core.Flow) -> u64 {
@@ -30,7 +36,7 @@ fn flow_bytes(flow: magi.core.Flow) -> u64 {
     }
 }
 
-pub fn observe_beat(beat: Beat) needs { Observer } {
+priv fn observe_beat(beat: Beat) needs { Observer } {
     if beat is .Tick { Observer.mark(.Tick, 0) }
     if beat is .Signal { signal: .Context { revision, .. } } { Observer.mark(.Delivery, revision) }
     if beat is .Signal { signal: .Destination { serial, .. } } { Observer.mark(.Destination, serial) }

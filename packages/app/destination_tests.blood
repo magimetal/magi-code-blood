@@ -87,8 +87,10 @@ priv layer RefuseStart(header: bool): magi.core.Journal needs { magi.core.Journa
     }
 }
 
+// Both fixtures drive commands and drain signals synchronously. Use the native
+// task layer: Blood 0.0.26's simulated VM can't clear the text editor cache.
 test "header and turn start failures reject both sends, not newer typing or next project" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let setup = isolated()
         std.sys.Fs.make_dir_all(setup.sessions())?
         for header in [true, false] {
@@ -149,7 +151,7 @@ test "header and turn start failures reject both sends, not newer typing or next
 }
 
 test "recovery commands preserve typing while acknowledgement waits" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let setup = isolated()
         std.sys.Fs.make_dir_all(setup.sessions())?
         for command in ["/save", "/abandon"] {

@@ -1,7 +1,7 @@
 namespace codemode
 
 /// Deepest nesting that crosses between a script and its parent.
-const MAX_DEPTH: u64 = 64
+pub const MAX_DEPTH: u64 = 64
 
 /// Appends `value` as JSON. What JSON cannot hold becomes `null`, as in `JSON.stringify`.
 priv fn push_json(mut out: str, value: ps.Value, depth: u64) {
@@ -35,7 +35,7 @@ priv fn push_json(mut out: str, value: ps.Value, depth: u64) {
 }
 
 /// Largest whole number below which every whole `f64` is exact.
-const MAX_SAFE: f64 = 9007199254740991.0
+pub const MAX_SAFE: f64 = 9007199254740991.0
 
 /// Writes whole numbers without a fraction, as JavaScript does. JSON has no NaN or infinity.
 priv fn push_number(mut out: str, n: f64) {

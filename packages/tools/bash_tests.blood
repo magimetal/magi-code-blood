@@ -1,0 +1,56 @@
+namespace magi.tools
+
+test "Direct Bash merges stderr, preserves a leading bang and maps signal status" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let ran = run_bash("/", r"printf '!'; pwd >&2; kill -TERM $$", .None, stop.token())?
+        assert ran == (Ran { code: 143, output: "!/\n", timed_out: false, dropped: 0 })
+    }
+}
+
+test "Bash counts dropped raw bytes before lossy UTF-8 decoding" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let ran = run_bash("/", "printf 'é'; /usr/bin/head -c 1048575 /dev/zero", .None, stop.token())?
+        assert ran.code == 0 && !ran.timed_out && ran.dropped == 1
+        assert ran.output.starts_with("�") && ran.output.len() == KEEP_BYTES + 2
+    }
+}
+
+test "launcher marker is required exactly once, independent of exit 125" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let cmd = std.sys.command("/bin/sh")
+        cmd.env = .Some([])
+        for script in ["exit 125", "printf x; exit 0"] {
+            cmd.args = ["-c", script.clone()]
+            let refused = run_command(cmd, .Null, .LauncherMarker, .None, stop.token(), .None, { _ => () })?
+            assert !refused.ready
+        }
+        cmd.args = ["-c", "printf hidden >&2; printf '!!'; exit 125"]
+        let ran = run_command(cmd, .Null, .LauncherMarker, .None, stop.token(), .None, { _ => () })?
+        assert ran.ready && ran.result == (Ran { code: 125, output: "!", timed_out: false, dropped: 0 })
+    }
+}
+
+test "environment, stream routing and launcher readiness are independent" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let cmd = std.sys.command("/bin/sh")
+        cmd.env = .Some(["BUILD=log"])
+        cmd.args = ["-c", r"printf %s $BUILD; printf error >&2"]
+        let merged = run_command(cmd, .MergeStdout, .Immediate, .None, stop.token(), .None, { _ => () })?
+        assert merged.ready && merged.result.output == "logerror"
+        let quiet = run_command(cmd, .Null, .Immediate, .None, stop.token(), .None, { _ => () })?
+        assert quiet.ready && quiet.result.output == "log"
+        cmd.env = .None
+        cmd.args = ["-c", "printf '!'; /usr/bin/head -c 4194304 /dev/zero; printf '!'"]
+        let marked = run_command(cmd, .Null, .LauncherMarker, .None, stop.token(), .None, { _ => () })?
+        assert marked.ready && marked.result.code == 0 && marked.result.output.ends_with("!")
+        assert marked.result.output.len() == KEEP_BYTES && marked.result.dropped == 3 * KEEP_BYTES + 1
+    }
+}

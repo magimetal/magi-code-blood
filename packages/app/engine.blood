@@ -528,6 +528,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.rest()
                 tell(out, .Problem { text })
             }
+            .KeepOrigin { session } => {
+                // Ordered before any subsequent New, Open or Fork. As for a
+                // rejected Send, ensure_origin saves only on departure.
+                if session == desk.id && !desk.saved { desk.needs_listing = true }
+            }
             .Send { text, generation } => {
                 Observer.mark(.Admit, 0)
                 let included = std.mem.take(mut desk.included)
@@ -822,7 +827,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
 
 priv fn tell_skills(setup: Setup, cwd: str, settings: Settings, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } {
     let skills = discover_skills(cwd, setup.user_home, settings.skill_dirs)
-    tell(out, .Skills { catalog: skill_catalog(skills, settings.skill_policy) })
+    tell(out, .Skills { catalog: skill_catalog(move skills, settings.skill_policy) })
 }
 
 fn Desk.ensure_origin(mut d: Desk, setup: Setup, mut lease: Option<std.os.Fd>, out: std.sync.Sink<magi.core.Signal>) needs { std.sys.Fs } fails { LocalError } {
@@ -1081,7 +1086,7 @@ pub shareable extern service BrowserSys {
 }
 
 test "an empty model never enters a selection write" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test } {
         let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }
         std.sys.Fs.make_dir_all(setup.sessions())?
         let desk = Desk.fresh(setup.cwd)

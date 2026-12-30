@@ -1,66 +1,58 @@
 <h1 align="center">🩸 magi-code: Blood Edition</h1>
 
 <p align="center">
-  <strong>A coding agent that bleeds while it works.</strong><br>
-  <a href="https://magi-code.app">magi-code</a>, remade from the ground up in <a href="https://blood-lang.org">Blood</a> for your terminal and your desktop.
+  <strong>A coding agent for your terminal and desktop, written in <a href="https://blood-lang.org">Blood</a>.</strong><br>
+  Review edits as Codex works and pick up the same conversation in either app.
 </p>
 
 <p align="center">
-  <a href="docs/usage.md">Usage</a> ·
-  <a href="docs/code-mode.md">Code mode</a> ·
-  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/usage.md">User guide</a> ·
+  <a href="docs/code-mode.md">Code Mode</a> ·
   <a href="#reusable-blood-packages">Packages</a> ·
   <a href="docs/development.md">Development</a> ·
   <a href="SECURITY.md">Security</a>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop.png" alt="The magi-code desktop app after it fixed a failing test, with blood running down the window behind the text" width="850">
+  <a href="docs/images/desktop.png"><img src="docs/images/desktop.png" alt="Desktop app showing a test failure, the fix and a passing test, with blood running down the window" width="100%"></a><br>
+  <sub>In this early demo and its <a href="docs/images/terminal.png">terminal version</a>, a local stand-in plays the model. The edit and test runs are real.</sub>
 </p>
 
-You type a task. The model writes a script, magi-code runs it in your project, and the blood runs until the work is done. At rest it sets, and nothing is drawn.
-
-## Why a second magi-code?
-
-The [original](https://magi-code.app) is written in Rust and has many features. Blood Edition starts again with an empty directory and takes only the features that matter most today.
-
-| Kept | Left out |
-| --- | --- |
-| Code mode, now the only tool | Separate file, search, web and image tools |
-| Codex sign-in with a ChatGPT subscription | Claude, Antigravity and other providers |
-| Saved sessions and context compaction | File rewind |
-| `AGENTS.md` project rules, skill discovery and visibility | Hooks, MCP servers and themes |
-| Terminal app and local file review | Subagents |
-
-The desktop app and the blood are new. Both editions can be installed together, because Blood Edition keeps its files in `~/.magi-code-blood`.
+We rebuilt [magi-code](https://magi-code.app) in Blood around one provider, Codex, and one tool, `code_mode`. It bleeds while it works. On the desktop, drops merge and leave tracks down the window. In the terminal, they drip from the top edge.
 
 ## Highlights
 
-- **One tool:** the model gets only `code_mode`. One script can read, edit, write and run commands, so related steps take one call instead of many.
-- **Two apps, one core:** the terminal app and the desktop app share the agent, the sessions, the commands and the keys.
-- **Codex integration:** sign in with `/login` using a ChatGPT subscription. No API key is needed.
-- **Sessions:** each one is a plain JSON Lines file. Close the app, and open the session again later.
-- **Blood application and HTTP client:** OpenSSL handles verified TLS and PKCE through a small C adapter. The macOS apps use native browser and window APIs.
-- **Real gore:** the desktop blood is a simulation. Heavy drops run down the window, leave tracks and merge. A new turn or a failed tool makes it surge.
+- **[Code Mode](docs/code-mode.md).** One JavaScript call can run a failing test, edit the file and rerun the test. Only the two exit codes need to go back to Codex.
+- **See what ran.** Press Ctrl-O to see the script, each step's outcome and the returned text. You can spot a failed command even if the script succeeded.
+- **Review edits.** When prompted, compare the proposal with the file on disk. Approving a preview doesn't approve the edit. [`/diff`](docs/usage.md#review-file-changes) shows `write` and `edit` attempts from the last completed turn, not changes made through the shell.
+- **Try another approach.** [Fork a session](docs/usage.md#sessions) at an earlier turn without losing the original conversation. Both sessions use the files as they are now.
+- **Keep the output you need.** [Compact a conversation](docs/usage.md#inspect-and-reduce-context) without deleting the original history. You can bring a saved test result back for one turn without rerunning the test.
+
+## Screenshots
+
+| Terminal transcript | Expanded tool call | Project permissions |
+| --- | --- | --- |
+| [![Terminal transcript with a failed route check](docs/images/transcript/integrated/t-ordinary.png)](docs/images/transcript/integrated/t-ordinary.png) | [![Desktop transcript with the script and its results](docs/images/transcript/integrated/d-expanded.png)](docs/images/transcript/integrated/d-expanded.png) | [![Project permissions in desktop Settings](docs/images/settings/desktop-after.png)](docs/images/settings/desktop-after.png) |
 
 ## Quick start
 
 > [!WARNING]
-> **Experimental preview. Not for production.** Work only in trusted projects. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Commands run with your privileges and can bypass file controls. JavaScript runs in a separate process, not a sandbox. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited.
+> **Experimental preview. Not for production.** Use trusted projects only. The default, Direct + Supervised, allows ordinary project reads and asks before writes and shell commands. Direct commands run with your privileges and can bypass file permissions set in the app. The JavaScript process is not a sandbox. The [OpenSSL integration](docs/secure-transport.md) and Blood dependencies remain unaudited.
 
-On Apple silicon macOS, install Apple command line tools, [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Homebrew. From repository root:
+You'll need an Apple silicon Mac, Apple's Command Line Tools, Homebrew and [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27). From the repository root:
 
 ```sh
 brew install openssl
 export BLOOD_CC="$PWD/scripts/openssl-cc"
 unset BLOOD_TOOLCHAIN
 export BLOOD_TOOLCHAIN_AUTO=0
-blood --version  # expect 0.0.25
+blood --version  # expect 0.0.27
 blood pkg fetch
 blood check
 ```
 
-Build both apps natively. Launch one with fresh private state outside the project. No guest, signing setup or daemon required.
+Build both apps, then launch either one from this checkout. This example keeps your first session in a private temporary directory.
 
 ```sh
 mkdir -p dist
@@ -71,85 +63,61 @@ MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood
 # Or: MAGI_CODE_BLOOD_HOME="$preview_home" ./dist/magi-code-blood-desktop
 ```
 
-In a trusted project, preview `/permissions workspace`. Check the project path and press Ctrl-W to allow project edits across restarts, Ctrl-U for this session only, or Esc to cancel. Commands still ask unless a higher rule overrides this choice. See [reset and overrides](docs/usage.md#permissions).
+Enter [`/login`](docs/usage.md#sign-in) and sign in with your ChatGPT subscription in the browser. You don't need an API key. Try asking:
 
-Use `/settings` to review saved Global and Workspace choices. Session overrides expire when you leave. Full Access can remove prompts. The optional [macOS Isolated preview](docs/isolation.md) requires an executable and private state outside the project. It restricts individual operations, not the entire app. No child processes or network in the preview shell. If unavailable, it refuses rather than switching to Direct.
+> Where does the terminal app handle Ctrl-O? Trace it back to the shared code.
 
-To use Codex, type `/login`, sign in through the browser with your ChatGPT subscription, then send a task. Use `/quit` to leave. See [Security](SECURITY.md) for known limitations and how to report a vulnerability.
+Type `/` to browse commands. Press Esc to stop a turn. Enter `/quit` to exit.
 
-<p align="center">
-  <img src="docs/images/terminal.png" alt="The same task in the magi-code terminal app, with a rail of dripping blood at the top" width="850">
-</p>
+To run the [offline tests](docs/development.md#commands) without signing in, use `blood test packages` from the repository root.
 
-<p align="center"><sub>In both screenshots, a local stand-in plays the model. The scripts, the edit and the test runs are real.</sub></p>
+## Start with a task
 
-## Commands and keys
+After signing in, launch either app from the project directory. Use the same `MAGI_CODE_BLOOD_HOME` if you set one for sign-in.
 
-| Command | Effect |
-| --- | --- |
-| `/new` | Start a session |
-| `/sessions` | Open an old session |
-| `/context`, Ctrl-K | Inspect next request; Ctrl-K keeps your draft |
-| `/context settings` | Choose automatic policy, input limits and protected history |
-| `/compact` | Preview and apply a smaller conversation view or restore originals. Files stay unchanged. |
-| `/restore` | Recover a rejected prompt for editing, not a file or prior session state |
-| `/diff` or Ctrl-D | Review the latest completed turn's writes and edits locally. No rollback. |
-| `/login`, `/logout` | Sign in or out |
-| `/model` | List the models and choose one |
-| `/model name [effort]` | Choose a model by name |
-| `/effort` | Choose a reasoning level for the current model |
-| `/effort level` | Set a level directly, or use `default` to reset |
-| `/skills` | Choose which [discovered skills](docs/usage.md#skills-and-settings) the agent sees. Visibility does not run a skill. |
-| `/settings` | Skill directories, permissions, budgets, execution and context (Tab switches sections) |
-| `/permissions`, `/budgets`, `/execution` | Preview or edit [execution controls](docs/usage.md#execution-controls) |
-| `/quit` | Leave |
-
-| Key | Effect |
-| --- | --- |
-| Enter | Send |
-| Esc | Stop the turn |
-| Ctrl-C | Clear the prompt, else stop, else quit |
-| Ctrl-O | Show or hide full scripts and results |
-| Page Up, Page Down, wheel | Scroll |
-
-The [usage guide](docs/usage.md) has the rest: settings, files, project rules and a terminal tip.
-
-**Experimental context policy:** [Check model coverage and recovery](docs/usage.md#inspect-and-reduce-context) before opening old sessions. Older binaries cannot read checkpoints. Original history stays on disk. Default `gpt-6.2-sol` lacks a verified encoding → no provider estimate or automatic reduction by default. To enable local planning, choose Local and set an explicit input ceiling. Local counts do not measure provider occupancy.
-
-Before an Ask write, inspect the proposed change against the working file. Read access and permission to change it are separate. No read authority → no original text or counts. A stale decision cannot apply to a replacement proposal. See [review controls](docs/usage.md#review-file-changes) and [limits](docs/execution-controls.md#local-file-review).
-
-## How it works
-
-The terminal and desktop apps render the same `Stage` and forward input to it. `packages/core` owns the agent loop and sessions. `packages/app` owns the behavior shared by both front ends.
-
-```mermaid
-flowchart LR
-    T[Terminal app] --> S[Shared stage and scene]
-    D[Desktop app] --> S
-    S -->|commands| E[Engine and agent loop]
-    E -->|signals| S
-    E <-->|Responses API| M[ChatGPT]
-    E --> C[Script in a child process]
-    C -->|read, edit, write, bash| E
+```sh
+./dist/magi-code-blood --prompt "Fix the failing tests"
+./dist/magi-code-blood-desktop --prompt "Review this project"
 ```
 
-The script process has no file, network or process access of its own. It asks magi-code to run each function, and a script that crashes the engine cannot take the app down with it.
+The app fills the prompt box, sends the text once when ready and stays open for review, Stop and follow-ups. A leading slash is [literal text](docs/usage.md#start-with-a-task). If you're signed out or startup blocks the send, use `/restore` to recover the draft. Signing in won't send it.
+
+Pass one nonblank argument. A missing or blank value or a repeated flag prints usage and exits with an error. **Keep secrets out of `--prompt`.** Shell history and process listings can expose the command line.
+
+## Everyday use
+
+| I want to... | In either app |
+| --- | --- |
+| [Choose a model](docs/usage.md#choose-the-model) | Use `/model` and `/effort`. Check [speed options](docs/usage.md#choose-codex-speed) with `/fast status` or `/ultrafast status`. |
+| [Resume a conversation](docs/usage.md#sessions) | In `/sessions`, press I to read a conversation locally or Enter to open it. Use `/continue` to decide whether to share that history with Codex. |
+| [Inspect the next request](docs/usage.md#inspect-and-reduce-context) | Press Ctrl-K with a draft in place. Use `/compact` to preview a shorter history. |
+| [Give Codex project rules](docs/usage.md#project-rules) | Put `AGENTS.md` in the launch directory. Choose which [skills](docs/usage.md#skills-and-settings) Codex sees with `/skills`. |
+| [Set limits](docs/usage.md#execution-controls) | Open `/settings` to set permissions and budgets for this session, this project or all projects. |
+| [Allow project edits](docs/usage.md#permissions) | Check the path in `/permissions workspace`. Press Ctrl-U for this session, Ctrl-W to save for this project, or Esc to cancel. Shell commands still ask unless a session rule overrides the preset. |
+
+The default model has no verified token encoding, so automatic compaction stays off unless you [set a local input limit](docs/usage.md#change-context-settings). Back up older sessions before upgrading. Older binaries can't read sessions with checkpoints.
+
+## Safety and storage
+
+Both apps use `~/.magi-code-blood` by default, separate from the Rust edition. Set `MAGI_CODE_BLOOD_HOME` to use another directory, as in the quick start. Keep it private and outside your project. It holds credentials and [plain-text session files](docs/usage.md#files) with prompts, scripts and results.
+
+Full Access can remove approval prompts. The optional [macOS Isolated preview](docs/isolation.md) restricts individual operations, not the whole app. Keep the executable and app data outside the project. The preview shell can't start child processes or use the network. If isolation is unavailable, magi-code refuses the operation rather than switching to Direct. See [Security](SECURITY.md) for limits and private reporting.
 
 ## Reusable Blood packages
 
-These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.25 and pin the library to a Git commit from this repository. Each package README has a manifest you can copy, the required capability grants, and an example you can run.
+These libraries work without either app. Each README includes a manifest and an example for Blood 0.0.27. Replace `FULL_COMMIT_SHA` with the commit you reviewed.
 
 | Package | What it does |
 | --- | --- |
-| [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and lets the caller answer named host functions. Blood fetches the vendored PsychoScript engine from the same Git commit. |
-| [`codex`](packages/codex/README.md) | Signs in with a ChatGPT subscription, lists models, and streams Codex replies. The caller provides the HTTP services. Use codex.Verified with system roots. |
-| [`gore`](packages/gore/README.md) | Simulates blood and paints it into RGBA pixels for a renderer. It needs no capabilities or other packages. |
+| [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. |
+| [`codex`](packages/codex/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Requires OpenSSL and explicit FFI approval. |
+| [`gore`](packages/gore/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
+| [`proctail`](packages/proctail/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |
+| [`skillmd`](packages/skillmd/README.md) | Finds skills across directories and parses `SKILL.md` metadata. |
 
-Before sharing a commit, run `sh scripts/check-package-distribution.sh HEAD`. It installs each library from Git into a separate temporary project and runs its README example without credentials. See [the development guide](docs/development.md#check-packages-before-sharing) for details.
+## Development
 
-## Status
-
-Blood Edition is young. Not tested yet: Linux, Windows, and input method text in the desktop app.
+Both apps share [one agent loop and one interface](docs/architecture.md). See the [development guide](docs/development.md) for `./dev` builds, offline tests and [package checks](docs/development.md#check-packages-before-sharing). Linux, Windows and desktop input methods remain untested.
 
 ## License
 
@@ -159,4 +127,5 @@ Copyright (C) 2026 magimetal and contributors.
 | --- | --- |
 | [`codemode`](packages/codemode/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](packages/gore/LICENSE) | `Apache-2.0` |
 | [`vendor/psychoscript`](vendor/psychoscript/LICENSE) | `MIT` |
+| [`proctail`](packages/proctail/LICENSE), [`skillmd`](packages/skillmd/LICENSE) | `AGPL-3.0-or-later` |
 | Everything else, including both apps | [`AGPL-3.0-or-later`](LICENSE) |

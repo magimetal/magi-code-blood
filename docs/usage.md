@@ -25,6 +25,25 @@ A normal refresh needs no action. If a different window signs out or signs in ag
 
 Login, confirmation and restoration don't send a prompt. Review the text and submit it yourself.
 
+## Start with a task
+
+Run either command from the project directory. These examples assume the binaries are in `./dist`.
+
+```sh
+./dist/magi-code-blood --prompt "Fix the failing tests"
+./dist/magi-code-blood-desktop --prompt "Review this project"
+```
+
+The app starts a fresh session and fills the editor. Once the session, sign-in and execution settings are ready, the app sends the task once. You don't need to press Enter. The selected model and normal permissions apply. Review changes, press Esc to stop or type a follow-up in the same window.
+
+Quote the task as one shell argument. It can contain Unicode, embedded quotes, newlines or a leading dash. The editor handles it like pasted text and trims outer whitespace on submission. A leading slash stays literal: `--prompt "/quit"` sends the text to the model rather than closing the app. A repeated option or a value that's missing or blank after paste cleanup prints usage without the text and exits with status 2.
+
+To send the literal text `--prompt` or `--prompt=second`, attach the value: `--prompt=--prompt` or `--prompt=--prompt=second`. With a space between the options, the app treats the second one as a repeated flag.
+
+If you start editing or switch sessions first, the draft stays under your control. If you're signed out or startup blocks the send, read the notice, fix the problem and use `/restore` in the original session. If you switch away first, look for `(no words)` in the session picker. The app saves the session opening and model choice on departure, not the rejected text. Review the restored text and press Enter yourself. Signing in or reopening a session never triggers the launch task. Recover unsent text before quitting.
+
+**Don't put secrets on the command line.** Your shell may save the command in its history. Other processes may see the arguments while the app runs. As with typed prompts, [session files](#files) store accepted text in plain text.
+
 ## Give it work
 
 Type a task and press Enter. Press Shift-Enter for a new line. Some terminals do not report Shift with Enter; use Alt-Enter there.
@@ -55,7 +74,7 @@ In the desktop app, Command-V pastes. Command-C copies the last answer, or the s
 
 Both apps use the same keys. Open `/diff` for the latest completed turn, even when signed out. If slash completion is open, Enter completes the command; press Enter again to run it. Ctrl-D opens it without replacing your draft. Neither action asks the provider or rereads files.
 
-- Each new decision starts unarmed. Press Ctrl-R, then Ctrl-Y to allow once. Holding a key cannot approve the next decision, even on terminals without repeat flags. An intentional button click works without Ctrl-R. Enter and Space never approve. Esc denies; Ctrl-C stops.
+- Each new decision starts unarmed. Press Ctrl-R, then Ctrl-Y to allow once. Holding a key cannot approve the next decision, even on terminals without repeat flags. To approve with the pointer, press and release the primary button on **Allow once** or **Remember**. In the terminal, releasing a different button cancels the gesture. This needs no Ctrl-R. If the window resizes or the request changes, check the proposal again and make a fresh click. Enter and Space never approve. Esc denies; Ctrl-C stops.
 - **Inspect** permits one local preview, not a script read or mutation. Ctrl-G cannot remember inspection. Denying inspection stops this attempt. At **write** or **edit**, check the quoted directory, complete target, proposed change and coverage before approving separately.
 - Up/Down or wheel pages through text. Right jumps to a hunk; repeat for the next. Left returns to the target or list. In completed review, Tab selects the next attempt, including repeated paths. Esc closes this read-only view. Hunk headers give original and proposed starting lines. Signs mark additions and deletions. Non-ASCII and invisible characters use JSON escapes; a missing final newline has its own marker.
 - **Metadata only** means no baseline was disclosed. Large, binary or long-line files may have no hunks. Automatic operations do not prompt for review. A stale target or changed permission invalidates approval → check current state and start a fresh request. Never replay an uncertain operation without checking the file.

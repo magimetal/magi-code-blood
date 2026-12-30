@@ -1,18 +1,27 @@
-namespace magi.tui
+namespace magi.tui.adapter
 
-priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Channel<magi.app.Beat>, waker: terminal.Waker) needs { magi.app.Observer, std.sys.Clock, terminal.TermWakeSys } {
-    magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
-        // The screen may have closed already.
-        magi.app.observe_beat(beat)
-        magi.app.observe_stream(beat, .Forward)
-        let _ = inbox.send(beat.clone())
-        magi.app.observe_stream(beat, .Posted)
-        let _ = waker.wake()
-    })
+priv fn receive_beat(mut s: Screen, beat: magi.app.Beat, engine: magi.app.Engine) needs { magi.app.Observer } {
+    magi.app.observe_receive(beat)
+    if beat is .Click { action, id } {
+        if s.stage.wait_for_release(action) { s.pressed = .Some((action, id)) }
+        else { s.stage.click(engine, action, id) }
+    }
+    else { s.stage.hear(beat) }
+    if !s.awaiting_frame { s.stage.schedule(engine) }
+}
+
+// Focus settling can run draw several times before painting. Keep the draft
+// intact through all passes. tui.run drains this inbox only on the next turn.
+priv fn post_first_frame(mut s: Screen, inbox: std.sync.Channel<magi.app.Beat>) -> bool {
+    if !s.awaiting_frame { return false }
+    s.awaiting_frame = false
+    // A full inbox already guarantees another receive_beat. Never block here.
+    let _ = inbox.try_send(.FirstFrame)
+    true
 }
 
 /// Shows the screen until the user quits. Returns the process exit status.
-pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs {
+pub fn run(setup: magi.app.Setup, prompt: str, presented: |magi.app.Stage| -> ()) -> u8 needs {
     std.sys.Env, magi.app.SessionTask, magi.app.Observer, std.sys.Clock,
     std.tasks.Tasks, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
@@ -29,37 +38,33 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
     let engine = magi.app.Engine.new()
     defer magi.app.Engine.release(move engine)
 
-    let screen = Screen { stage: magi.app.Stage.new(std.sys.Clock.now(), 26), blood: gore.Canvas.new() }
+    let screen = Screen { stage: magi.app.Stage.new(std.sys.Clock.now(), 26, prompt), awaiting_frame: !prompt.is_empty(), blood: gore.Canvas.new() }
     let waker = wake.waker()
     let status: i32 = 0
     scope {
         let worker = fork { magi.app.SessionTask.serve(engine, setup, out) }
-        let pumper = fork { run_pump(signals, inbox, waker) }
+        let pumper = fork {
+            magi.app.pump(signals, inbox) { let _ = waker.wake() }
+        }
         status = tui.run(
             mut rt, mut screen, config, wake, inbox,
             { mut s, mut v =>
                 magi.app.Observer.mark(.BeginDraw, 0)
-                resize_screen(mut s, v.width().to_u64(), v.height().to_u64())
-                draw(mut s.stage, mut s.blood, mut v)
+                draw_screen(mut s, mut v)
                 magi.app.Observer.mark(.Draw, s.stage.wraps())
                 s.displayed = s.stage.review_id()
                 presented(s.stage)
+                if post_first_frame(mut s, inbox) { let _ = waker.wake() }
             },
             { mut s, move beat =>
-                magi.app.observe_stream(beat, .Receive)
-                if beat is .Click { action, id } {
-                    if action is .Details { .. } || (!s.stage.reviewing() && s.stage.scene.picking == .Settings) { s.pressed = .Some((action, id)) }
-                    else { s.stage.click(engine, action, id) }
-                }
-                else { s.stage.hear(beat) }
-                s.stage.schedule(engine)
+                receive_beat(mut s, beat, engine)
                 .Redraw
             },
             { mut s, event, raw =>
                 if s.displayed != s.stage.review_id() && event is .Key { code, mods, .. } && !(code == 'c' && (mods & ui.tokens.MOD_CTRL) != 0) { return .Redraw }
                 if s.pressed is .Some(pair) {
                     s.pressed = .None
-                    if event is .Mouse { kind, col, row, .. } && kind == terminal.MOUSE_RELEASE &&
+                    if event is .Mouse { kind, button: 0, col, row, .. } && kind == terminal.MOUSE_RELEASE &&
                         release_inside(s, pair.0, col.to_u64(), row.to_u64()) {
                         s.stage.click(engine, pair.0, pair.1)
                         s.stage.schedule(engine)
@@ -81,16 +86,4 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
         if !saved { std.sys.Stdio.eprintln("Session not saved on exit. Check for changes before repeating work."); return 1 }
     }
     if status == 0 { 0 } else { 1 }
-}
-
-pub fn main() -> u8 {
-    provide { magi.app.Quiet, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        if magi.app.worker() is .Some(status) { return status }
-        std.sys.Process.ignore_sigpipe()
-        let .Ok(setup) = try magi.app.Setup.from_env() else {
-            std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
-            return 1
-        }
-        provide { magi.app.LiveSession } { run(setup, { _ => () }) }
-    }
 }

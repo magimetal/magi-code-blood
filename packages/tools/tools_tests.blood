@@ -1,32 +1,76 @@
 namespace magi.tools
 
-test "read returns exact text, or the lines asked for" {
-    provide { std.sys.MemFs } {
-        write_file("/d/a.txt", "one\ntwo\nthree\n")?
-        assert read_file("/d/a.txt", .None, .None)? == "one\ntwo\nthree\n"
-        assert read_file("/d/a.txt", .Some(2), .Some(1))? == "two"
-        assert read_file("/d/a.txt", .Some(99), .None)? == ""
-    }
+test "read selects LF-separated lines without normalizing the text" {
+    let text = "one\r\n\n界🩸\n"
+    assert select_lines(text, .None, .None) == text
+    assert select_lines(text, .None, .Some(1)) == "one\r"
+    assert select_lines(text, .Some(0), .Some(2)) == "one\r\n"
+    assert select_lines(text, .Some(2), .None) == "\n界🩸\n"
+    assert select_lines(text, .Some(2), .Some(1)) == ""
+    assert select_lines(text, .Some(3), .Some(1)) == "界🩸"
+    assert select_lines(text, .Some(3), .Some(2)) == "界🩸\n"
+    assert select_lines(text, .Some(3), .Some(std.u64.MAX)) == "界🩸\n"
+    assert select_lines(text, .Some(4), .None) == ""
+    assert select_lines(text, .Some(std.u64.MAX), .Some(1)) == ""
+    assert select_lines(text, .Some(1), .Some(0)) == ""
+    assert select_lines("", .None, .Some(1)) == ""
+    assert select_lines("\n\n", .None, .Some(2)) == "\n"
+    assert select_lines("a\nb", .Some(2), .Some(1)) == "b"
+    assert select_lines("a\nb", .Some(3), .None) == ""
 }
 
-test "edit refuses missing and ambiguous text and leaves the file alone" {
-    provide { std.sys.MemFs } {
-        write_file("/a.txt", "x y x")?
-        assert (try edit_file("/a.txt", "z", "q", false)).is_err()
-        assert (try edit_file("/a.txt", "x", "q", false)).is_err()
-        assert (try edit_file("/a.txt", "", "q", false)).is_err()
-        assert read_file("/a.txt", .None, .None)? == "x y x"
-        assert edit_file("/a.txt", "y", "z", false)? == 1
-        assert edit_file("/a.txt", "x", "q", true)? == 2
-        assert read_file("/a.txt", .None, .None)? == "q z q"
-    }
+@budget(max_heap_allocs: 0)
+priv fn check_range_allocations(text: str) {
+    assert select_lines(text, .Some(1), .Some(1)) == "a"
+    assert select_lines(text, .Some(1_048_576), .Some(2)) == "a\n"
 }
 
-test "a missing file says so" {
-    provide { std.sys.MemFs } {
-        let .Err(e) = try read_file("/none", .None, .None) else { assert false; return }
-        assert e.message == "cannot read /none: not found"
-    }
+test "a limited read borrows from a million short lines" {
+    check_range_allocations("a\n".repeat(1_048_576))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_worker_frame(move frame: std.bytes.Bytes) fails { std.sys.IoError, std.Malformed } {
+    let line = single_frame(move frame)?
+    assert line.len() == 65537 && line.ends_with("🩸\n")
+}
+
+test "worker transfers one frame and rejects malformed or coalesced input" {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("🩸".repeat(16384))
+    frame.push_byte('\n')
+    check_worker_frame(move frame)?
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(255)
+    bad.push_byte('\n')
+    let bad_result: Option<str> = try single_frame(move bad)
+    assert bad_result.is_none()
+    let two = std.bytes.Bytes.new()
+    two.push_str("{}\n{}\n")
+    let two_result: Option<str> = try single_frame(move two)
+    assert two_result.is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_single_result(move text: str) {
+    let output = report([], move text)
+    assert output.len() == MAX_RESULT_BYTES && output.ends_with("界")
+}
+
+test "Code Mode returns an owned result without copying at the limit" {
+    let text = "a".repeat(MAX_RESULT_BYTES - 3)
+    check_single_result("${text}界")
+    let long = "${text}界!"
+    assert report([], long.clone()) == shorten(long, MAX_RESULT_BYTES)
+}
+
+test "Code Mode shortens after joining logs and rendering the last value" {
+    assert report([], readable("")) == "(no output)"
+    assert report([""], "") == ""
+    assert report(["a", "b"], readable("[1,2]")) == "a\nb\n[1,2]"
+    let first = "a".repeat(32_767)
+    let last = "b".repeat(32_767)
+    assert report(["$first🩸"], "界$last") == "$first\n[... 5 bytes cut ...]\n界$last"
 }
 
 test "a long result keeps both ends and whole characters" {

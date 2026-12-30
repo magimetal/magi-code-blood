@@ -38,7 +38,7 @@ priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Ma
         if std.sys.Stdio.read_in(mut line)? == 0 { break }
         if line.view_of()[line.len() - 1] == '\n' { break }
     }
-    line.to_str()?
+    std.bytes.Bytes.into_str(move line)?
 }
 
 priv fn ask(message: Message) -> Reply needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -46,13 +46,13 @@ priv fn ask(message: Message) -> Reply needs { std.sys.Stdio } fails { std.sys.I
     std.json.decode<Reply>(receive()?)?
 }
 
-priv fn evaluate(job: Job) -> Message needs { ps.Host, ps.Secrets, std.sys.Clock } {
+priv fn evaluate(move job: Job) -> Message needs { ps.Host, ps.Secrets, std.sys.Clock } {
     let spec = ps.run_spec_default()
-    for name in job.functions { spec.globals.push(ps.Global.HostFn { name: name.clone() }) }
+    for name in move job.functions { spec.globals.push(ps.Global.HostFn { name }) }
     spec.limits.max_heap_bytes = .Some(job.max_heap_bytes)
-    let outcome = ps.run_pure(spec, ps.Script { name: "script.js", code: job.code.clone() })
-    let logs = outcome.logs.clone()
-    match outcome.result {
+    let outcome = ps.run_pure(spec, ps.Script { name: "script.js", code: move job.code })
+    let logs = move outcome.logs
+    match move outcome.result {
         ps.RunResult.Done { value } => {
             if value is ps.Value.Undefined { return .Done { value: "", logs } }
             let json = ""
@@ -70,7 +70,7 @@ priv fn evaluate(job: Job) -> Message needs { ps.Host, ps.Secrets, std.sys.Clock
 pub fn child_main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     try {
         let job = std.json.decode<Job>(receive()?)?
-        let result = provide { Remote, ps.InternalSecrets } { evaluate(job) }
+        let result = provide { Remote, ps.InternalSecrets } { evaluate(move job) }
         send(result)?
         0
     } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => 1 }
