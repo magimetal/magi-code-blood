@@ -1,5 +1,24 @@
 namespace magi.app
 
+test "transcript foreground and base emphasis for every row kind" {
+    assert Ink.Blank.look() == (BONE, false)
+    assert Ink.User.look() == (BONE, true)
+    assert Ink.Assistant.look() == (BONE, false)
+    assert Ink.Heading.look() == (ARTERY, true)
+    assert Ink.Code.look() == (GOLD, false)
+    assert Ink.Thought.look() == (ASH, false)
+    assert Ink.Notice.look() == (ARTERY, false)
+    assert Ink.Call.look() == (BONE, true)
+    assert Ink.CallRunning.look() == (GOLD, true)
+    assert Ink.CallError.look() == (ARTERY, true)
+    assert Ink.CallLabel.look() == (GOLD, true)
+    assert Ink.CallCode.look() == (GOLD, false)
+    assert Ink.CallHint.look() == (ASH, false)
+    assert Ink.Step.look() == (BONE, false)
+    assert Ink.Output.look() == (BONE, false)
+    assert Ink.Failure.look() == (ARTERY, false)
+}
+
 test "motion settles exactly at eight seconds and never catches up after review" {
     provide { std.sys.Clock.Test } {
         let m = Motion { rest_at: AFTERGLOW_NS }

@@ -1,10 +1,23 @@
 namespace magi.app
 
-/// What a row of the transcript is. A front end gives each one a color.
+/// What a row of the transcript is.
 @derive(Copy, Eq, Show)
 pub enum Ink {
     Blank, User, Assistant, Heading, Code, Thought, Notice,
     Call, CallRunning, CallError, CallLabel, CallCode, CallHint, Step, Output, Failure,
+}
+
+/// Foreground RGB and base bold emphasis, before inline runs and native styling.
+pub fn Ink.look(kind: Ink) -> (u32, bool) {
+    match kind {
+        .Blank | .Assistant | .Step | .Output => (BONE, false)
+        .User | .Call => (BONE, true)
+        .Heading | .CallError => (ARTERY, true)
+        .Failure | .Notice => (ARTERY, false)
+        .Code | .CallCode => (GOLD, false)
+        .CallRunning | .CallLabel => (GOLD, true)
+        .Thought | .CallHint => (ASH, false)
+    }
 }
 
 /// A prose heading or tool card title, not a label within a card.

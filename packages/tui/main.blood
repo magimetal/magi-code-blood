@@ -1,16 +1,5 @@
 namespace magi.tui.adapter
 
-priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Channel<magi.app.Beat>, waker: terminal.Waker) needs { magi.app.Observer, std.sys.Clock, terminal.TermWakeSys } {
-    magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
-        // The screen may have closed already.
-        magi.app.observe_beat(beat)
-        magi.app.observe_stream(beat, .Forward)
-        let _ = inbox.send(beat.clone())
-        magi.app.observe_stream(beat, .Posted)
-        let _ = waker.wake()
-    })
-}
-
 /// Shows the screen until the user quits. Returns the process exit status.
 pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs {
     std.sys.Env, magi.app.SessionTask, magi.app.Observer, std.sys.Clock,
@@ -34,7 +23,9 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
     let status: i32 = 0
     scope {
         let worker = fork { magi.app.SessionTask.serve(engine, setup, out) }
-        let pumper = fork { run_pump(signals, inbox, waker) }
+        let pumper = fork {
+            magi.app.pump(signals, inbox) { let _ = waker.wake() }
+        }
         status = tui.run(
             mut rt, mut screen, config, wake, inbox,
             { mut s, mut v =>
@@ -45,7 +36,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
                 presented(s.stage)
             },
             { mut s, move beat =>
-                magi.app.observe_stream(beat, .Receive)
+                magi.app.observe_receive(beat)
                 if beat is .Click { action, id } {
                     if s.stage.wait_for_release(action) { s.pressed = .Some((action, id)) }
                     else { s.stage.click(engine, action, id) }

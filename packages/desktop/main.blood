@@ -11,17 +11,6 @@ const WAKE_KIND: u64 = 0x4002
 const FIRST_W: f32 = 980.0
 const FIRST_H: f32 = 720.0
 
-priv fn run_pump(signals: std.sync.Channel<magi.core.Signal>, inbox: std.sync.Channel<magi.app.Beat>, host: u64) needs { magi.app.Observer, std.sys.Clock, WakeSys } {
-    magi.app.pump(signals, { (beat: magi.app.Beat) -> () =>
-        // The window may have closed already.
-        magi.app.observe_beat(beat)
-        magi.app.observe_stream(beat, .Forward)
-        let _ = inbox.send(beat.clone())
-        magi.app.observe_stream(beat, .Posted)
-        let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0)
-    })
-}
-
 // After resize or blur, discard stale pointer targets. A disclosure never
 // changes focus. Wheel motion and text still belong to the same prompt
 // until a keyboard transition or another pointer target intervenes.
@@ -169,10 +158,12 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
     ready(host)
     scope {
         let worker = fork { magi.app.SessionTask.serve(engine, setup, out) }
-        let pumper = fork { run_pump(signals, inbox, host) }
+        let pumper = fork {
+            magi.app.pump(signals, inbox) { let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) }
+        }
         loop {
             while (inbox.try_recv()) is .Ok(beat) {
-                magi.app.observe_stream(beat, .Receive)
+                magi.app.observe_receive(beat)
                 desk.stage.hear(beat)
                 if beat is .Tick { desk.blood.step(magi.app.TICK_MS, desk.stage.scene.pool.pace()) }
                 r.invalidate(ui.app.MAIN)

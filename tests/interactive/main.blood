@@ -588,6 +588,18 @@ pub fn main() -> u8 {
     }
 }
 
+test "Restart can reach the adapter before the pump records Posted" {
+    let t = Traffic {}
+    let _ = t.note(.Decode, 0, 1)
+    let _ = t.note(.Sent, 0, 2)
+    let _ = t.note(.Forward, 0, 3)
+    assert t.signals.items == 0 && t.inbox.items == 1 && t.inbox.bytes == 0
+    let _ = t.note(.Receive, 0, 4)
+    let _ = t.note(.Posted, 0, 5)
+    assert t.inbox.items == 0 && t.inbox.count == 1 && t.received == 1
+    assert t.inbox.longest == 2
+}
+
 test "stream observer accounts five handoffs without allocating per delta" {
     provide { std.sys.Host } {
         let release = std.sync.Channel.new<bool>(1)

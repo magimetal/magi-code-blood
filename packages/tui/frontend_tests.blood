@@ -1,5 +1,13 @@
 namespace magi.tui.adapter
 
+test "thought italics and transcript bands remain terminal styles" {
+    let thought = row_style(.Thought)
+    assert thought.italic && !thought.bold && thought.foreground == ink(magi.app.ASH)
+    assert !row_style(.CallHint).italic && row_style(.CallHint).background == ink(magi.app.CLOT)
+    assert row_style(.CallError).background == ink(magi.app.SCAB)
+    assert row_style(.CallRunning).bold && row_style(.CallRunning).foreground == ink(magi.app.GOLD)
+}
+
 test "decoded Unicode paste and slash completion survive repeated status and height boundaries" {
     let stage = magi.app.Stage.new(73, 26)
     let engine = magi.app.Engine.new()
