@@ -46,6 +46,16 @@ test "a script can catch a refused call and log it" {
     }
 }
 
+test "owned logs survive both successful and failed scripts" {
+    provide { std.sys.Clock.Live } {
+        let log = "界".repeat(1024)
+        let script = "console.log('$log'); "
+        assert eval("${script}return 1") == Message.Done { value: "1", logs: [log.clone()] }
+        let .Failed { logs, .. } = eval("${script}throw new Error('failed')") else { assert false; return }
+        assert logs == [move log]
+    }
+}
+
 test "an uncaught error names its line" {
     provide { std.sys.Clock.Live } {
         let .Failed { message, .. } = eval("const a = 1\nthrow new Error('burst')") else { assert false; return }
