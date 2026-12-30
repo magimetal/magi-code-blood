@@ -135,7 +135,7 @@ priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
 }
 
 /// Shows the window until the user closes it. Returns the process exit status.
-pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready: |u64| -> (), presented: |magi.app.Stage| -> ()) -> u8 needs {
+pub fn run(setup: magi.app.Setup, prompt: str, mut r: ui.app.Runner<ui.app.Main, Msg>, ready: |u64| -> (), presented: |magi.app.Stage| -> ()) -> u8 needs {
     magi.app.SessionTask, magi.app.Observer, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, WakeSys
 } {
     let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.new(16)
@@ -148,7 +148,7 @@ pub fn run(setup: magi.app.Setup, mut r: ui.app.Runner<ui.app.Main, Msg>, ready:
     defer magi.app.Engine.release(move engine)
 
     let seed = std.sys.Clock.now()
-    let desk = Desk { stage: magi.app.Stage.new(seed, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(seed) }
+    let desk = Desk { stage: magi.app.Stage.new(seed, 0, prompt), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(seed) }
     desk.stage.scene.pool.gush()
     if !open(mut r, mut desk, engine) {
         std.sys.Stdio.eprintln("magi-code-blood: no window can be opened here")

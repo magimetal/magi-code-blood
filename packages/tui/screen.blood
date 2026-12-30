@@ -3,6 +3,7 @@ namespace magi.tui.adapter
 priv struct Screen {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
+    priv awaiting_frame: bool = false
     priv approvals: Vec<(magi.app.Control, ui.tokens.Area)> = []
     priv pressed: Option<(magi.app.Control, u64)> = .None
     priv columns: u64 = 0

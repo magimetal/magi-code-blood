@@ -277,13 +277,13 @@ priv fn Scene.choose_here(mut s: Scene) -> bool {
 }
 
 /// Handles one submitted line.
-pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
+pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = false) -> Next {
     if !(s.view_review is .Idle) { s.held = true; return .Stay }
     s.held = false
     if line.trim().is_empty() { return .Stay }
     s.back = 0
     s.sharing = .None
-    match read_entry(line) {
+    match read_entry(line, literal) {
         .Continue => {
             if s.requested == s.acknowledged && !s.confirm && !s.unsaved {
                 s.sharing = .Some(.Continue { session: s.state.id.clone(), generation: s.generation })

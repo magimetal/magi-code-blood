@@ -1,0 +1,18 @@
+namespace magi.app
+
+@derive(cli.Command)
+priv struct Launch {
+    @cli.Command(allow_hyphen_values: true)
+    priv prompt: Option<str>
+}
+
+/// The interactive arguments only, after private worker or harness dispatch.
+/// Never report cli.Usage: a diagnostic can contain the offending argument.
+pub fn launch_prompt(args: Vec<str>) -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    if args.is_empty() { return "" }
+    if (try cli.parse<Launch>(args)) is .Ok(options) && options.prompt is .Some(text) && text != "--prompt" {
+        for c in text.chars() { if !std.text.is_whitespace(c) { return text.clone() } }
+    }
+    std.sys.Stdio.eprintln("Usage: pass --prompt TASK once with nonblank text, or omit it.")
+    fail std.Malformed { at: 0 }
+}

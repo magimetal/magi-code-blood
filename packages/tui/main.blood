@@ -1,7 +1,7 @@
 namespace magi.tui.adapter
 
 /// Shows the screen until the user quits. Returns the process exit status.
-pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs {
+pub fn run(setup: magi.app.Setup, prompt: str, presented: |magi.app.Stage| -> ()) -> u8 needs {
     std.sys.Env, magi.app.SessionTask, magi.app.Observer, std.sys.Clock,
     std.tasks.Tasks, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
@@ -18,7 +18,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
     let engine = magi.app.Engine.new()
     defer magi.app.Engine.release(move engine)
 
-    let screen = Screen { stage: magi.app.Stage.new(std.sys.Clock.now(), 26), blood: gore.Canvas.new() }
+    let screen = Screen { stage: magi.app.Stage.new(std.sys.Clock.now(), 26, prompt), awaiting_frame: !prompt.is_empty(), blood: gore.Canvas.new() }
     let waker = wake.waker()
     let status: i32 = 0
     scope {
@@ -34,6 +34,8 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
                 magi.app.Observer.mark(.Draw, s.stage.wraps())
                 s.displayed = s.stage.review_id()
                 presented(s.stage)
+                // tui.run can drain the inbox before drawing the first frame.
+                if s.awaiting_frame { s.awaiting_frame = false; s.stage.schedule(engine) }
             },
             { mut s, move beat =>
                 magi.app.observe_receive(beat)
@@ -42,7 +44,7 @@ pub fn run(setup: magi.app.Setup, presented: |magi.app.Stage| -> ()) -> u8 needs
                     else { s.stage.click(engine, action, id) }
                 }
                 else { s.stage.hear(beat) }
-                s.stage.schedule(engine)
+                if !s.awaiting_frame { s.stage.schedule(engine) }
                 .Redraw
             },
             { mut s, event, raw =>

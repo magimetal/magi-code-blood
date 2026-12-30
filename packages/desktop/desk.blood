@@ -190,7 +190,10 @@ priv fn act(mut d: Desk, engine: magi.app.Engine, move msg: Msg, mut cmds: ui.Cm
                 let _ = d.stage.press(engine, text.byte(0).to_u32(), 0)
             } else { d.stage.write(text) }
         }
-        .Compose { text } => d.composing = text
+        .Compose { text } => {
+            if !text.is_empty() { d.stage.take_over() }
+            d.composing = text
+        }
         .Wheel { points } => {
             let total = d.slack + points / LINE
             let rows = std.num.max<f32>(total, 0.0 - total).to_u64()

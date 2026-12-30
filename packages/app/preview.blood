@@ -59,17 +59,21 @@ pub fn Stage.update_context(mut s: Stage, e: Engine) {
 }
 
 pub fn Stage.schedule(mut s: Stage, e: Engine) needs { Observer } {
+    if s.startup.armed {
+        if !s.startup.account || !s.startup.controls || s.scene.state.id.is_empty() { return }
+        submit_startup(mut s, e)
+    }
     s.admit(e, { revision => Observer.mark(.Enqueue, revision) })
 }
 
-priv fn context_draft(text: str) -> str { match read_entry(text) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
+priv fn context_draft(text: str, literal: bool) -> str { match read_entry(text, literal) { .Run { command: .Send { text: prompt } } => prompt, _ => "" } }
 
 priv fn Stage.admit(mut s: Stage, e: Engine, enqueue: |u64| -> ()) {
     if !s.dirty || !(s.scene.view_review is .Idle) || s.scene.state.id.is_empty() || s.scene.waiting != 0 || s.scene.state.running || s.scene.unsaved || s.scene.requested != s.scene.acknowledged { return }
     s.dirty = false
     let text = s.input.text()
     let oversized = text.len() > PREVIEW_BYTES
-    let draft = if oversized { "" } else { context_draft(text) }
+    let draft = if oversized { "" } else { context_draft(text, s.literal) }
     let panel = s.scene.picking == .Context
     let watch = !draft.is_empty() || panel
     let update = Preview { revision: s.scene.revision, session: s.scene.state.id.clone(), draft, watch, oversized, panel, omission: if panel { s.scene.omission } else { .None }, manual: panel && s.scene.compact && s.scene.omission.is_none() }

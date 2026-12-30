@@ -344,7 +344,7 @@ def shutdown_fixture(proc, foreground, approvals):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None):
+def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = restriction(port)
@@ -352,8 +352,10 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
-    if target is not None:
-        cmd.append(target)
+    if target is not None or prompt is not None:
+        cmd.append(target or '')
+    if prompt is not None:
+        cmd.extend(['--prompt', prompt])
     # Keep the process group and private observer pipe even with a real tty.
     # Only this explicit mode inherits the operator's input. Never inject keys.
     foreground = exit_case == 'approvals' and mode == 'terminal'
@@ -1383,6 +1385,75 @@ def picker_target(buf):
     return tuple(map(int, match.groups())) if match else None
 
 
+def prompt_trial(root, server, trap, mode, case, previous):
+    state = root/'state'
+    store = state/'auth.json'
+    store.write_text(json.dumps(dict(account_id=server.account, login_id='guarded', access=server.bearer,
+                                     refresh='unused', expires_at_ms=9000000000000)))
+    prompt = '  /quit 東京 🩸\n"literal"  '
+    stop = case == 'prompt-stop'
+    send = stop or case == 'prompt'
+    if case == 'prompt-edit':
+        (state/'hold-startup').touch()
+        prompt = 'early'
+    if case == 'prompt-signed-out':
+        store.unlink()
+    if case == 'prompt-blocked':
+        (state/'settings.json').write_text('{')
+    if case == 'prompt-restart':
+        prompt = None
+
+    def journals():
+        return set((state/'sessions').glob('*.jsonl')) - previous
+
+    def verify(users, endings):
+        journal, = journals()
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        require(events[0]['Opened']['cwd'] == str(root/'work'), 'wrong initial directory')
+        require([e['Said']['text'] for e in events if 'Said' in e and e['Said']['role'] == 'User'] == users
+                and [e['TurnEnded']['end'] for e in events if 'TurnEnded' in e] == endings, 'prompt journal')
+        require([route for route, _ in server.seen] == [REPLY]*len(users), 'unexpected prompt traffic')
+        for (_, body), text in zip(server.seen, users):
+            message = dict(type='message', role='user', content=[dict(type='input_text', text=text)])
+            data = json.loads(body)
+            require(data['model'] == 'gpt-5.5' and data['input'][-1] == message, 'prompt submission')
+
+    def first_reply(_):
+        # The first user message must already be on disk when the server sees it.
+        verify([prompt.strip()], [])
+        return 'stop' if stop else F['FINAL']
+
+    server.replies = [(REPLY, first_reply), (REPLY, F['FINAL'])] if send else []
+    with launch(root, server, trap, mode, prompt=prompt) as (wait, buf, proc, slave):
+        if case == 'prompt-edit':
+            wait('initial draft', lambda: b'bytes:5 ' in buf, keep=True)
+            wait('keep early edit', lambda: re.search(rb'counted:true [^\n]*signed:true [^\n]*prompt:edited', buf), b' edit')
+            (state/'hold-startup').unlink()
+        elif prompt is not None:
+            wait('startup editor', lambda: b'prompt:literal' in buf, keep=True)
+        if send:
+            if stop:
+                wait('startup stream', lambda: server.streaming.is_set() and b'running:true' in buf, keep=True)
+                wait('startup Stop', lambda: server.stopped.is_set() and b'stopped:true' in buf, b'\x1b')
+            else:
+                wait('startup completion', lambda: b'prompt:done' in buf, keep=True)
+            end = 'Cancelled' if stop else 'Done'
+            verify([prompt.strip()], [end])
+            journal, = journals()
+            wait('typed follow-up', lambda: journal.read_bytes().count(b'TurnEnded') == 2 and b'prompt:done' in buf,
+                 b'follow up\r')
+            verify([prompt.strip(), 'follow up'], [end, 'Done'])
+        elif case in ('prompt-blocked', 'prompt-signed-out'):
+            wait('startup refusal', lambda: b'prompt:held' in buf, keep=True)
+            wait('editable recovery', lambda: b'prompt:literal' in buf, b'/restore \r')
+        elif prompt is None:
+            wait('ordinary restart', lambda: b'waiting:0 running:false counted:true' in buf, keep=True)
+    require(not server.failed and not server.replies and server.connections == 1+len(server.seen), 'startup connections')
+    if not send:
+        require(not journals() and not server.seen, 'unexpected startup work')
+    print(mode, case, 'captures', len(server.seen), 'guard 1', flush=True)
+
+
 def journey(root, server, trap, mode, case, duration=0):
     print(mode, 'dispatch', case, flush=True)
     server.connections = 0
@@ -1528,6 +1599,8 @@ def journey(root, server, trap, mode, case, duration=0):
     store = root/'state/auth.json'
     store.write_text(json.dumps(dict(access='expired', refresh=server.canary,
                                      expires_at_ms=1, account_id='synthetic-account', login_id='guarded' if case in ('speed', 'combined', 'combined-restart') else '')))
+    if case.startswith('prompt'):
+        return prompt_trial(root, server, trap, mode, case, previous)
     if case == 'stream':
         return stream_trial(root, server, trap, mode, *server.shape)
     exit_case = case if case in ('approvals','pressure-exit','quit','pending','invalid','eof','partial') else ''
@@ -2381,6 +2454,7 @@ BOTH = ('terminal', 'desktop')
 DESKTOP = ('desktop',)
 # A group's first case names it. Keep settings-dependent restarts together.
 GROUPS = (
+    (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked', 'prompt-restart')),
     (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
     (DESKTOP, ('unicode',)), (DESKTOP, ('quit',)), (DESKTOP, ('pending',)),
     (DESKTOP, ('eof',)), (DESKTOP, ('invalid',)), (DESKTOP, ('partial',)),
