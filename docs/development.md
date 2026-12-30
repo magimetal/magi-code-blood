@@ -60,12 +60,81 @@ For diagnosis on a supported Mac, `./dev full` fetches dependencies and runs the
 | Slash command | `packages/app/command.blood`, then `engine.blood` or `scene.blood` |
 | Key that both apps use | `Stage.press` in `packages/app/stage.blood` |
 | Function for scripts | `packages/tools`, with its line in `TOOL_DESCRIPTION` |
-| Model request or reply | `packages/codex` and `packages/app/model.blood` |
 | Saved event | `packages/core/event.blood`; old session files must still load |
 | Look of one app | `packages/tui` or `packages/desktop` |
-| Blood | `packages/gore` |
-| Command capture | `packages/proctail` for process ownership and bounded bytes, `packages/tools/bash.blood` for deadlines, launcher readiness and script results |
-| Skill metadata and discovery | `packages/skillmd` for parsing and traversal, `packages/app/skills.blood` for roots, preferences and prompt bytes |
+
+### Reusable package ownership
+
+The table tracks each library's source and direct consumers, including test harnesses. Here `magi-code-blood` means `magimetal/magi-code-blood`. For rows marked Workspace, [workspace.blood](../workspace.blood) includes the package, and the listed manifests resolve it from the app checkout, including local edits. Those libraries have no app Git pin in `package.lock`. The Git revisions in the [standalone examples](../README.md#reusable-blood-packages) are for external consumers, not the app.
+
+| Library | Current canonical repository and source | App integration | App pin source and direct consumers | Focused checks from the app root |
+| --- | --- | --- | --- | --- |
+| skillmd | `magi-code-blood`: [packages/skillmd](../packages/skillmd) | [skills.blood](../packages/app/skills.blood) chooses roots, applies preferences and builds the prompt catalog. skillmd parses metadata and discovers skills. | Workspace: `packages/app/package.blood` | `./dev test packages/skillmd packages/app/skills_tests.blood` |
+| gore | `magi-code-blood`: [packages/gore](../packages/gore) | The [shared scene](../packages/app/scene.blood) owns the pool. The [terminal](../packages/tui/blood.blood) draws the canvas and the [desktop](../packages/desktop/main.blood) uses the wall. | Workspace: `packages/app/package.blood`, `packages/tui/package.blood` and `packages/desktop/package.blood` | `./dev test packages/gore packages/app/scene.blood packages/tui/screen.blood packages/desktop` |
+| proctail | `magi-code-blood`: [packages/proctail](../packages/proctail) | [bash.blood](../packages/tools/bash.blood) uses proctail for process ownership and bounded output. The tools own deadlines, launcher readiness and script results. | Workspace: `packages/tools/package.blood` | `./dev test packages/proctail packages/tools/bash_tests.blood` and `./dev native integrity test_pipe_` |
+| codemode | `magi-code-blood`: [packages/codemode](../packages/codemode) | [code_mode.blood](../packages/tools/code_mode.blood) runs scripts through codemode. The tools supply the host functions and approval policy. | Workspace: `packages/tools/package.blood` and `tests/native/package.blood`. codemode also resolves `ps` from [vendor/psychoscript](../vendor/psychoscript). | `./dev test packages/codemode packages/tools` and `./dev native integrity test_script` |
+| codex | `magi-code-blood`: [packages/codex](../packages/codex) | [model.blood](../packages/app/model.blood) and [setup.blood](../packages/app/setup.blood) connect the app to the provider client. The [terminal](../packages/tui_main/main.blood) and [desktop](../packages/desktop_main/main.blood) launchers supply `codex.Secure`. | Workspace: `packages/app/package.blood`, `packages/tui_main/package.blood`, `packages/desktop_main/package.blood`, `tests/native/package.blood` and `tests/interactive/package.blood` | `./dev test packages/codex packages/app` and `./dev native https test_trusted`. See [account continuity checks](#account-continuity-checks). |
+
+[#120](https://github.com/magimetal/magi-code-blood/issues/120) plans `magimetal/blood-<name>` repositories in table order. A planned repository name does not identify a usable source or install. Use the current repository column. When a library switches, update its row with the verified canonical repository, pin manifests and lock entry, and the new locations of its package and app checks.
+
+## Cross-repository work
+
+For app-only work, start magi-code at the app checkout's root as usual. Run the app checks there. No sibling checkout is needed, including when fixing a library that still lives in the app workspace.
+
+For a change that spans repositories, use a dedicated parent such as `magi-blood-dev/`. Keep only the app checkout and the package checkouts needed for the task there. Leave the parent outside any Git checkout and give each child its own Git history. Use real directories rather than symlinks. Put the app binary and application data outside the dedicated parent. Do not launch from your general development directory.
+
+Example layout for work after the skillmd split:
+
+~~~text
+magi-blood-dev/
+  AGENTS.md
+  magi-code-blood/
+  blood-skillmd/
+~~~
+
+Use a short `AGENTS.md` in the parent. Adapt the names to the checkouts for this task:
+
+~~~markdown
+# Coordinated app and package work
+
+- The app is in magi-code-blood/. The affected package is in blood-skillmd/.
+- Read AGENTS.md in both checkouts before making changes.
+- Run each command in the checkout it targets. Report each Git diff separately.
+- If a checkout is absent, report the missing path and stop that part of the task.
+- Ask for review of edits and shell commands. Do not change permissions or fetch a checkout on your own.
+~~~
+
+Start a new session from the dedicated parent. The app loads `AGENTS.md` from the session directory. It does not walk up to a parent or load guides from the child repositories. Ask the agent to read each affected checkout's `AGENTS.md` as a file before editing. A guide supplies instructions, not permissions.
+
+Check the directory and effective permissions before submitting the task. With the default Direct + Supervised settings, ordinary reads under the parent are allowed. Edits and shell commands ask. Paths outside the parent are still denied by the file tools. The parent is one permission scope: the app checkout's project settings do not carry over. An approved Direct shell command runs with host privileges. Review its complete command and do not use it to bypass a file refusal. See [Permissions](usage.md#permissions).
+
+Run Git with `git -C magi-code-blood diff` or `git -C blood-skillmd diff` from the parent. For a test, change into the intended checkout for that command. For example, use `(cd magi-code-blood && ./dev test packages/app/skills_tests.blood)` from the parent. Changing the shell's directory for a command does not move the session or change its permissions.
+
+### From a bug to a reviewed pin
+
+1. Reproduce the failure in the app as it builds from its committed inputs. Use the ownership map to separate library behavior from app policy. If both changes belong in this repo, use the usual app branch. If a library has moved, check the sibling's repository and revision before starting. Keep a separate branch and review history for each affected repository.
+2. Add a focused regression in the owning package and test the fix there. Test the app against that exact candidate in a disposable copy of the app workspace. Record the revision and whether local edits were included. Run affected app tests and exercise both front ends where behavior is shared. Keep the compiler pin and OpenSSL wrapper. Never edit the dependency cache or turn the normal checkout into a local-path build.
+3. Review the package change in its own repository. Follow the release standard in #120. Keep the public API, package name, source provenance, license and notices intact for an extraction. Release the reviewed commit under a versioned tag with notes. Verify the install and example from a fresh independent consumer against the published commit, without sibling checkouts or local URL remaps. A local candidate check does not prove the public install.
+4. In a linked app PR, pin the same full reviewed Git commit in every direct consumer and commit the regenerated `package.lock`. Check source URL, package path, commit, and any capability or FFI changes. Keep moving refs, local paths, submodules and vendored copies of the extracted library out of the app build. On first extraction, remove the in-tree implementation in the verified switch and update its ownership row, catalog and standalone checks.
+5. From the committed app candidate, verify the lock, standalone consumers, affected app checks and frozen builds without sibling sources. Link the package release and commit, app PR, independent consumer result and rollback. For a rollback, restore the previous working dependency declarations and matching lock together. For a first extraction, also restore the in-tree package and the matching docs and checks. Rerun the same checks without moving or deleting the published tag.
+
+For an incompatible change, keep the app on the last compatible pin until its migration is ready. Prefer a compatible transition release when possible. Otherwise document the break in the package release and test the app migration against the candidate before review. Land the app migration, all consumer pins and the lock together. Include the app-side API or settings changes in the rollback if they depend on the new version.
+
+### Tooling handoff
+
+The `./dev packages` command family does not exist yet. [#122](https://github.com/magimetal/magi-code-blood/issues/122) must provide offline status from one ownership inventory and the actual manifests and lock. It must offer explicit checkout into a chosen parent and reuse correct checkouts without discarding work. Candidate tests must use a disposable app copy and report the exact revision and any local edits. Pin updates need a preview and an explicit apply across every consumer and the lock, with a report of grant changes. Verification must work without sibling sources. Resolve paths from the chosen parent, even when the driver changes directory. Handle missing or wrong remotes, dirty or detached checkouts, unknown revisions, duplicate packages and inconsistent pins without overwriting unrelated work. Keep Code Mode's `ps` at the same revision. Preserve the compiler and OpenSSL wrapper. Leave publication, pushes and merges explicit. In disposable Git tests, prove a local candidate changes a result without affecting the pinned build. Then show a pin update, a repeat with no drift and a rollback.
+
+[#123](https://github.com/magimetal/magi-code-blood/issues/123) must keep CI and standalone checks working with both local and external libraries. Before moving Codex, account for the [readiness](../tests/secure-readiness.c) and [unavailable-backend](../tests/secure-unavailable.c) probes that include its C source directly. [#124](https://github.com/magimetal/magi-code-blood/issues/124) pilots the workflow with skillmd before the other packages move.
+
+### Walkthrough contract
+
+Use disposable Git repositories and separate throwaway `HOME` and `MAGI_CODE_BLOOD_HOME` for app checks. Keep Direct + Supervised, with no remembered grants or permission changes. A small text fixture is enough to check boundaries before testing real package code:
+
+1. In the app checkout, ask for a display-copy change. Expect the app guide to load, only the app file to change after approval, and one app diff. Deny the first edit review and verify that the original bytes stay unchanged. A shell diff still needs approval.
+2. In the dedicated parent, ask for a fixture library behavior change and a matching app text change. Expect only the parent guide to load automatically. Verify that the agent explicitly reads both repository guides, identifies which file belongs to each checkout and requests approval for each edit. Expect two separate diffs. Launching instead from the app child leaves the package outside the file boundary.
+3. Repeat from a parent without the required package checkout. Expect a missing directory in Git or a refusal when reading its guide with the file tool. Report the missing checkout before editing the app. Do not substitute another checkout, clone, or request more permissions to continue.
+
+Offline checks can verify instruction loading, file refusals, injected review decisions and per-checkout diffs. They do not show that a live agent reads and follows the guides or handles interactive approval correctly. Record those results separately.
 
 ## Capabilities
 

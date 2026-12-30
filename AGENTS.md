@@ -11,6 +11,18 @@ Blood coding agent with two binaries: `magi.tui.main` and `magi.desktop.main`.
 
 See [architecture](docs/architecture.md) for package boundaries and the [README](README.md) for a project overview.
 
+## Package ownership
+
+Use the [ownership map](docs/development.md#reusable-package-ownership) for each library's canonical repository, app integration, pin source and tests:
+
+- `skillmd` owns skill metadata and discovery. The app owns roots, preferences and prompt content.
+- `gore` owns the simulation and painting. The shared scene and both adapters decide how to display it.
+- `proctail` owns process lifetime and bounded output. The app's tools own shell policy.
+- `codemode` owns the script runner and child protocol. The app's tools own the host functions and their permissions.
+- `codex` owns the provider client. The app owns session behavior and when to call it.
+
+For app-only work, start at this checkout's root as usual. For a change that spans repositories, use the [dedicated parent](docs/development.md#cross-repository-work). Read each affected checkout's guide before editing. Keep Git and test commands in the checkout they target. If a required checkout is missing, report it. Do not widen permissions to reach it.
+
 ## Verify
 
 Reproduce the problem first. Use `./dev help` and the [development guide](docs/development.md#commands) to choose checks. Skip the full baseline.
