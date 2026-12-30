@@ -75,6 +75,39 @@ class Distribution(unittest.TestCase):
             result = check(good)
             self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_codemode_sources_before_remapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            package = repo / 'packages/codemode'
+            package.mkdir(parents=True)
+            (package / 'LICENSE').touch()
+            (repo / 'README.md').write_text('## Reusable Blood packages\n'
+                                            '| [`codemode`](packages/codemode/README.md) | JS |\n')
+            demo = package / 'README.md'
+            original = Path('packages/codemode/README.md').read_text()
+            start = original.index('    grants: [')
+            grant = original[start:original.index('\n}', start)]
+            wrong = grant.replace('github.com', 'github-com')
+            subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+            for change in [
+                '', wrong, grant.replace('vendor/psychoscript', 'packages/codemode'),
+                grant.replace('"ps"', '"other"'), grant.replace('[.Clock]', '[.Clock, .Fs]'),
+                grant.replace('source: .Git {', 'source: .Git { rev: "FULL_COMMIT_SHA"'),
+                '    grants: [Grant { via: ["codemode", "ps"], source: .Blood, caps: [.Clock] }]',
+                wrong + '\n// ' + grant.replace('\n', ' '), wrong + '\n' + grant,
+                '    name: """\n' + grant + '\n"""',
+            ]:
+                with self.subTest(change=change):
+                    demo.write_text(original.replace(grant, change))
+                    subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+                    subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                    'commit', '-qm', 'fault'], cwd=repo, check=True)
+                    demo.write_text(original)
+                    result = subprocess.run(['sh', Path('scripts/check-package-distribution.sh').resolve(), 'HEAD'],
+                                            cwd=repo, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Expected pinned Git source for packages/codemode', result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

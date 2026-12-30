@@ -4,13 +4,13 @@ List skills in an editor, CLI or agent. Parse an unsaved buffer or scan director
 
 ## Install
 
-Use Blood 0.0.26, the supported version. Save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID you reviewed and run `blood pkg lock`.
+Use Blood 0.0.27, the supported version. Save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID you reviewed and run `blood pkg lock`.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     caps: [.Fs, .Stdio]
     deps: [Dep { name: "skillmd", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"

@@ -4,24 +4,27 @@ Run a JavaScript function body in a child process and answer calls to named Bloo
 
 ## Install
 
-This package supports Blood 0.0.26. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency and grant into its configuration. In a workspace, put the grant in `workspace.blood`.
+This package supports Blood 0.0.27. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency and grant into its configuration. In a workspace, put the grant in `workspace.blood`.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     caps: [.Clock, .Env, .Process, .Scheduler, .Stdio]
     deps: [Dep { name: "codemode", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"
         rev: "FULL_COMMIT_SHA"
         path: "packages/codemode"
     }, caps: [.Clock, .Process, .Scheduler, .Stdio] }]
-    grants: [Grant { via: ["codemode", "ps"], caps: [.Clock] }]
+    grants: [Grant { via: ["codemode", "ps"], source: .Git {
+        url: "https://github.com/magimetal/magi-code-blood.git"
+        path: "vendor/psychoscript"
+    }, caps: [.Clock] }]
 }
 ```
 
-Blood fetches the vendored PsychoScript engine (`ps`) from the same Git revision. The engine needs a clock. Its first-party `regex` dependency needs no capabilities. `codemode` uses processes and stdio for the child, and the scheduler and clock for cancellation and time limits. Only the demo needs `.Env` to read its arguments. No FFI opt-in is required.
+Blood fetches the vendored PsychoScript engine (`ps`) from the same Git revision. Keep the revision on the dependency only. The grant names the sibling path and allows only the clock. Its first-party `regex` dependency needs no capabilities. `codemode` uses processes and stdio for the child, and the scheduler and clock for cancellation and time limits. Only the demo needs `.Env` to read its arguments. No FFI opt-in is required.
 
 ## Example
 

@@ -16,6 +16,15 @@ test "posted Unicode and slash completion survive picker dismissal and focus cha
         poke(host, ui.engine.EV_FOCUS, 1, 0)
         flush_review(mut r, mut d, engine)
         assert d.stage.input.text() == "draft界🩸é"
+        poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT.to_i64(), 0)
+        flush_review(mut r, mut d, engine)
+        let before = "draft界🩸".len()
+        assert d.stage.input.caret() == before
+        type_letter(host, '語')
+        flush_review(mut r, mut d, engine)
+        assert d.stage.input.text() == "draft界🩸語é"
+        review_key(mut r, mut d, engine, 'z', false)
+        assert d.stage.input.text() == "draft界🩸é" && d.stage.input.caret() == before
         review_key(mut r, mut d, engine, 'c', false)
         for ch in "/mode".chars() { type_letter(host, ch) }
         poke(host, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER.to_i64(), 0)

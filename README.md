@@ -48,14 +48,14 @@ The desktop app and the blood are new. Both editions can be installed together, 
 > [!WARNING]
 > **Experimental preview. Not for production.** Work only in trusted projects. Direct + Supervised allows ordinary project reads and asks before writes and shell commands. Commands run with your privileges and can bypass file controls. JavaScript runs in a separate process, not a sandbox. OpenSSL handles live TLS. This integration and Blood dependencies remain unaudited.
 
-On Apple silicon macOS, install Apple command line tools, [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Homebrew. From repository root:
+On Apple silicon macOS, install Apple command line tools, [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and Homebrew. From repository root:
 
 ```sh
 brew install openssl
 export BLOOD_CC="$PWD/scripts/openssl-cc"
 unset BLOOD_TOOLCHAIN
 export BLOOD_TOOLCHAIN_AUTO=0
-blood --version  # expect 0.0.26
+blood --version  # expect 0.0.27
 blood pkg fetch
 blood check
 ```
@@ -107,6 +107,7 @@ To use Codex, type `/login`, sign in through the browser with your ChatGPT subsc
 | Key | Effect |
 | --- | --- |
 | Enter | Send |
+| Shift-Enter or Alt-Enter | Insert a newline (also Ctrl-J in the terminal) |
 | Esc | Stop the turn |
 | Ctrl-C | Clear the prompt, else stop, else quit |
 | Ctrl-O | Show or hide full scripts and results |
@@ -137,7 +138,7 @@ The script process has no file, network or process access of its own. It asks ma
 
 ## Reusable Blood packages
 
-These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.26. Open a package README, copy its `package.blood` and `main.blood` examples into a separate directory, and replace `FULL_COMMIT_SHA` with the commit ID you reviewed. Follow the package setup instructions, then run `blood pkg lock` and `blood run`.
+These libraries work in other Blood projects without the agent or either front end. Use Blood 0.0.27. Open a package README, copy its `package.blood` and `main.blood` examples into a separate directory, and replace `FULL_COMMIT_SHA` with the commit ID you reviewed. Follow the package setup instructions, then run `blood pkg lock` and `blood run`.
 
 | Package | What it does |
 | --- | --- |
