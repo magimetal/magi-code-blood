@@ -422,9 +422,46 @@ test "live only default pressure records no empty closed prefix" {
             events.push(.Checkpoint { point: saved_view(events, "test", DEFAULT_MODEL, result.selected, w) })
             let saved = retained(events, "test", DEFAULT_MODEL, w)
             let rows: Vec<str> = []
-            range_rows(saved, "Applied", mut rows)
+            range_rows(events, saved, "Applied", mut rows)
             assert rows == ["Applied • tool batch [25, 29)"]
             assert occurrence(events, saved, 0) == .Some(28)
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "live only hides a retained legacy cut with no closed omissions" {
+    let events = legacy_history()
+    events[9] = .Returned { id: "call0", output: "historic ".repeat(500), ok: true }
+    let w = window_for(DEFAULT_MODEL)
+    w.mode = .Local
+    w.ceiling = 9000
+    let cut = eligible(events)
+    let legacy = checkpoint(events, "test", DEFAULT_MODEL, cut, false)
+    legacy.version = 2
+    legacy.digest = retention_digest(legacy.digest, cut, w)
+    events.push(.Checkpoint { point: legacy })
+    let later = long_turns(1)
+    for i in 1..later.len() { events.push(later[i].clone()) }
+    assert occurrence(events, retained(events, "test", DEFAULT_MODEL, w), 0) == .Some(4)
+    let start = events.len()
+    events.push(.TurnStarted)
+    small_live_result(mut events, "bulk 🩸 ".repeat(2300))
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let result = plan(c, Choice {}, "rules", "test", events, "", false, w)
+            assert result.reason == .Results && result.selected.cut == cut && cut > 0
+            let rows: Vec<str> = []
+            range_rows(events, result.selected, "Preview", mut rows)
+            events.push(.Checkpoint { point: saved_view(events, "test", DEFAULT_MODEL, result.selected, w) })
+            let saved = retained(events, "test", DEFAULT_MODEL, w)
+            assert saved.cut == cut && occurrence(events, saved, 0) == .Some(start+2)
+            range_rows(events, saved, "Applied", mut rows)
+            assert rows == ["Preview • tool batch [$start, ${start+3})", "Applied • tool batch [$start, ${start+3})"]
             c.close()
             std.tasks.Task.join_ok(move worker)
         }
@@ -521,7 +558,7 @@ test "zero omission batch never adds or extends the displayed range" {
                 let winner = plan(c, Choice {}, "rules", "test", events, "", true, w)
                 assert winner.reason == .Results && winner.selected.batches == saved.batches
                 let rows: Vec<str> = []
-                range_rows(winner.selected, "Preview", mut rows)
+                range_rows(events, winner.selected, "Preview", mut rows)
                 assert rows[0] == "Preview • closed prefix [0, 7)"
                 if prior { assert rows.len() == 2 && rows[1] == "Preview • tool batch [25, 28)" }
                 else { assert rows.len() == 1 }
