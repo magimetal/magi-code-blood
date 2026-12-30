@@ -3,6 +3,7 @@ namespace magi.desktop
 pub fn main() -> u8 {
     provide { std.os.Libc, magi.app.Quiet, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, magi.desktop.adapter.WakeSys } {
         if magi.app.worker() is .Some(status) { return status }
+        let .Ok(prompt) = try magi.app.launch_prompt(std.os.args()) else { return 2 }
         std.sys.Process.ignore_sigpipe()
         let .Ok(setup) = try magi.app.Setup.from_env() else {
             std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
@@ -10,6 +11,6 @@ pub fn main() -> u8 {
         }
         let r = ui.app.Runner.open<ui.app.Main, magi.desktop.adapter.Msg>()
         defer r.close()
-        provide { magi.app.LiveSession } { magi.desktop.adapter.run(setup, mut r, { _ => () }, { _ => () }) }
+        provide { magi.app.LiveSession } { magi.desktop.adapter.run(setup, prompt, mut r, { _ => () }, { _ => () }) }
     }
 }

@@ -63,6 +63,54 @@ priv fn read_skill_dirs(text: str) -> Result<Vec<str>, str> {
     .Ok(dirs)
 }
 
+// Only the composer owns the text. These flags live for the first desk only.
+priv struct Startup {
+    priv armed: bool = false
+    priv account: bool = false
+    priv controls: bool = false
+    priv problem: str = ""
+}
+
+/// A user action (including IME preedit) takes ownership of the draft.
+pub fn Stage.take_over(mut s: Stage) { s.startup.armed = false }
+
+priv fn Startup.observe(mut p: Startup, signal: magi.core.Signal, scene: Scene) {
+    match signal {
+        .Account { signed_in, generation, hint, .. } => {
+            if generation == 0 || (p.account && generation != scene.generation) { p.problem = "Sign-in changed." }
+            if !signed_in { p.problem = if hint.is_empty() { "Sign in with /login." } else { hint.clone() } }
+            p.account = true
+        }
+        .ControlsChanged { controls, error, .. } => {
+            if !error.is_empty() { p.problem = error.clone() }
+            else if controls.identity.is_empty() { p.problem = "Cannot verify the project." }
+            else if controls.execution().0 == .Isolated && controls.backend != .Seatbelt { p.problem = "Isolated execution unavailable." }
+            p.controls = true
+        }
+        // Initial storage/settings notices can precede Switched, which resets the transcript.
+        .Problem { text } => p.problem = text.clone()
+        .Switched { events } if !scene.state.id.is_empty() => {
+            if events.is_empty() || !(events[0] is .Opened { id, .. } && id == scene.state.id) { p.armed = false }
+        }
+        .Destination { .. } | .Review { .. } | .Fact { .. } => p.armed = false
+        _ => {}
+    }
+}
+
+priv fn submit_startup(mut s: Stage, engine: Engine) {
+    let startup = std.mem.replace(mut s.startup, Startup {})
+    if s.scene.requested != 0 || s.scene.waiting != 0 || s.scene.state.running || s.scene.picking != .Nothing { return }
+    if !startup.problem.is_empty() {
+        engine.send(.KeepOrigin { session: s.scene.state.id.clone() })
+        s.rejected.push((s.scene.state.id.clone(), s.input.text().clone()))
+        s.input.clear()
+        s.literal = false
+        s.scene.state.receive(.Problem { text: "Prompt not sent. ${startup.problem} Use /restore to edit." })
+        return
+    }
+    let _ = s.submit(engine)
+}
+
 /// The scene and the prompt under it. Every front end sends its keys here, so all of them obey the same keys.
 pub struct Stage {
     pub scene: Scene
@@ -70,6 +118,8 @@ pub struct Stage {
     pub slash: SlashPicker = SlashPicker {}
     pub settings: SettingsPanel
     pub layout: Sheet = Sheet {}
+    priv startup: Startup = Startup {}
+    priv literal: bool = false
     priv rejected: Vec<(str, str)> = []
     priv recovered: Map<str, u64> = Map.new()
     priv review: Option<magi.core.Proposal> = .None
@@ -80,13 +130,21 @@ pub struct Stage {
     priv page: u64 = 0
 }
 
-pub fn Stage.new(seed: u64, drips: u64) -> Stage {
-    Stage { scene: Scene.new(seed, drips), input: tui.TextInputState.multiline(), settings: SettingsPanel { input: tui.TextInputState.multiline() } }
+pub fn Stage.new(seed: u64, drips: u64, prompt: str = "") -> Stage {
+    let s = Stage { scene: Scene.new(seed, drips), input: tui.TextInputState.multiline(), settings: SettingsPanel { input: tui.TextInputState.multiline() } }
+    if !prompt.is_empty() {
+        s.literal = true
+        // launch_prompt has already normalized this as a multiline paste.
+        s.input.set_text(prompt.clone())
+        s.startup.armed = true
+    }
+    move s
 }
 
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
     if beat is .Signal { signal } {
+        if s.startup.armed { s.startup.observe(signal, s.scene) }
         if signal is .Destination { serial, storage_only, .. } {
             if serial <= s.scene.acknowledged || serial > s.scene.requested { return }
             // Destination arrives before its controls. Never carry preview across that gap.
@@ -270,6 +328,12 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
 /// Complete commands and the closed set of profile names, never arbitrary arguments.
 priv fn Stage.refresh_slash(mut s: Stage) {
     s.slash = SlashPicker {}
+    if s.literal {
+        if !s.input.is_empty() { return }
+        // Don't let Undo reintroduce a literal slash command in command mode.
+        s.input.clear()
+        s.literal = false
+    }
     let text = s.input.text()
     let prefix = text.trim()
     // Leading whitespace is fine, as in read_entry, but trailing whitespace starts arguments.
@@ -363,6 +427,9 @@ pub fn CancelledRoute.route_key(mut route: CancelledRoute, s: Stage, engine: Eng
 /// Handles one pressed key. `code` and `mods` are those of `ui.tokens`.
 pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bool = false) -> Next {
     let key = prompt_key(code, mods)
+    // Early Enter joins the pending send rather than racing initial sign-in.
+    if s.startup.armed && key == .Submit { return .Stay }
+    s.take_over()
     if s.scene.sharing is .Some(choice) && s.review.is_none() && s.scene.picking == .Nothing {
         if code == ui.tokens.KEY_ESCAPE {
             s.scene.sharing = .None
@@ -440,7 +507,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
             else if code == 'r' || code == 'R' { .Restore }
             else { return .Stay }
         if s.scene.state.running || s.scene.waiting > 0 || s.scene.requested != s.scene.acknowledged { return .Stay }
-        let draft = if action == .Undo { "" } else { context_draft(s.input.text()) }
+        let draft = if action == .Undo { "" } else { context_draft(s.input.text(), s.literal) }
         let serial = s.scene.local_serial + 1
         // Applying gives Esc the right to stop work. Reserve the idle worker first.
         if !engine.admit_idle(.Compact { session: s.scene.state.id.clone(), serial, ticket: s.scene.ticket.clone(), action, draft }) { return .Stay }
@@ -511,6 +578,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         if !s.input.is_empty() {
             s.invalidate_context()
             s.input.clear()
+            s.literal = false
             s.slash = SlashPicker {}
             return .Stay
         }
@@ -566,26 +634,7 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
         }
     }
     match s.input.handle_key(tui.KeyEvent { code, mods }) {
-        .Submit => {
-            s.invalidate_context()
-            let line = s.input.text()
-            if line.trim_view() == "/restore" {
-                s.input.clear()
-                for i in 0..s.rejected.len() {
-                    // An unsaved opening has no ID until its first successful repair.
-                    if !s.rejected[i].0.is_empty() && s.rejected[i].0 != s.scene.state.id { continue }
-                    if s.rejected.try_remove(i) is .Some(pair) { s.write(pair.1) }
-                    return .Stay
-                }
-                s.scene.state.receive(.Problem { text: "No unsent or refused prompts in this session." })
-                return .Stay
-            }
-            let next = s.scene.submit(line, engine)
-            if !s.scene.held { s.input.clear() }
-            s.slash = SlashPicker {}
-            if s.scene.picking == .Settings { s.settings.open(s.scene.section, s.scene.profile) }
-            next
-        }
+        .Submit => s.submit(engine)
         .Cancel => {
             s.scene.escape(engine)
             .Stay
@@ -595,8 +644,34 @@ pub fn Stage.press(mut s: Stage, engine: Engine, code: u32, mods: u8, repeat: bo
     }
 }
 
+priv fn Stage.submit(mut s: Stage, engine: Engine) -> Next {
+    s.invalidate_context()
+    let line = s.input.text()
+    if !s.literal && line.trim_view() == "/restore" {
+        s.input.clear()
+        for i in 0..s.rejected.len() {
+            // An unsaved opening has no ID until its first successful repair.
+            if !s.rejected[i].0.is_empty() && s.rejected[i].0 != s.scene.state.id { continue }
+            if s.rejected.try_remove(i) is .Some(pair) {
+                // Recovered user content is never a local command.
+                s.literal = pair.1.trim_view().starts_with("/")
+                s.write(pair.1)
+            }
+            return .Stay
+        }
+        s.scene.state.receive(.Problem { text: "No unsent or refused prompts in this session." })
+        return .Stay
+    }
+    let next = s.scene.submit(line, engine, s.literal)
+    if !s.scene.held { s.input.clear(); s.literal = false }
+    s.slash = SlashPicker {}
+    if s.scene.picking == .Settings { s.settings.open(s.scene.section, s.scene.profile) }
+    next
+}
+
 /// Puts typed or pasted text at the caret. An open list takes no text.
 pub fn Stage.write(mut s: Stage, text: str) {
+    s.take_over()
     if s.review.is_some() || s.scene.changes.open { return }
     if s.scene.picking == .Settings {
         if s.settings.section != .Skills { s.settings.type_number(text); return }

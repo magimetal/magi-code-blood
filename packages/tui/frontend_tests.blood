@@ -14,6 +14,36 @@ priv fn feed(mut h: tui.TestApp<magi.app.Beat>, mut stage: magi.app.Stage, engin
     for event in events { provide { magi.app.Quiet } { let _ = on_event(mut stage, engine, event, raw) } }
 }
 
+test "prequeued readiness paints the settled launch prompt before a single submission" {
+    provide { magi.app.Quiet } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let h = tui.TestApp.new<magi.app.Beat>(100, 30)
+        let s = Screen { stage: magi.app.Stage.new(73, 26, "paint this first"), awaiting_frame: true, blood: gore.Canvas.new() }
+        let inbox = std.sync.Channel.new<magi.app.Beat>(3)
+        defer std.sync.Channel.release(move inbox)
+        let signals: Vec<magi.core.Signal> = [
+            .Account { signed_in: true, url: "", generation: 3 },
+            .Switched { events: [.Opened { id: "fresh", cwd: "/here", at_ms: 1 }] },
+            .ControlsChanged { controls: magi.core.Controls { identity: "here" }, ack: false, error: "" },
+        ]
+        for signal in signals { assert inbox.try_send(.Signal { signal: signal.clone() }).is_ok() }
+        while (inbox.try_recv()) is .Ok(beat) { receive_beat(mut s, beat, engine) }
+        let _ = h.draw({ mut v =>
+            draw_screen(mut s, mut v)
+            let _ = post_first_frame(mut s, inbox)
+        })
+        assert h.contains("paint this first")
+        assert s.stage.scene.waiting == 0
+        let .Ok(beat) = inbox.try_recv() else { assert false; return }
+        assert beat is .FirstFrame && inbox.try_recv().is_err()
+        receive_beat(mut s, beat, engine)
+        assert s.stage.scene.waiting == 1 && s.stage.input.is_empty()
+        receive_beat(mut s, .Tick, engine)
+        assert s.stage.scene.waiting == 1
+    }
+}
+
 test "decoded LF edits the draft and only Enter submits" {
     let decoder = tui.TestApp.new<magi.app.Beat>(80, 24)
     let lf = decoder.feed_bytes("\n")

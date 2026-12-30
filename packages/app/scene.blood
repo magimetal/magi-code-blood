@@ -83,7 +83,7 @@ pub fn Scene.new(seed: u64, drips: u64) -> Scene {
 
 pub fn Scene.hear(mut s: Scene, beat: Beat) {
     match beat {
-        .Click { .. } => {}
+        .Click { .. } | .FirstFrame => {}
         .Tick => {
             let fall = TICK_MS.to_f32() / 3000.0
             s.warmth = if s.state.running { 1.0 } else { std.num.max<f32>(0.0, s.warmth - fall) }
@@ -277,13 +277,13 @@ priv fn Scene.choose_here(mut s: Scene) -> bool {
 }
 
 /// Handles one submitted line.
-pub fn Scene.submit(mut s: Scene, line: str, engine: Engine) -> Next {
+pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = false) -> Next {
     if !(s.view_review is .Idle) { s.held = true; return .Stay }
     s.held = false
     if line.trim().is_empty() { return .Stay }
     s.back = 0
     s.sharing = .None
-    match read_entry(line) {
+    match read_entry(line, literal) {
         .Continue => {
             if s.requested == s.acknowledged && !s.confirm && !s.unsaved {
                 s.sharing = .Some(.Continue { session: s.state.id.clone(), generation: s.generation })

@@ -528,6 +528,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.rest()
                 tell(out, .Problem { text })
             }
+            .KeepOrigin { session } => {
+                // Ordered before any subsequent New, Open or Fork. As for a
+                // rejected Send, ensure_origin saves only on departure.
+                if session == desk.id && !desk.saved { desk.needs_listing = true }
+            }
             .Send { text, generation } => {
                 Observer.mark(.Admit, 0)
                 let included = std.mem.take(mut desk.included)

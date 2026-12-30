@@ -71,6 +71,19 @@ Type `/` to browse commands. Press Esc to stop a turn. Enter `/quit` to exit.
 
 To run the [offline tests](docs/development.md#commands) without signing in, use `blood test packages` from the repository root.
 
+## Start with a task
+
+After signing in, launch either app from the project directory. Use the same `MAGI_CODE_BLOOD_HOME` if you set one for sign-in.
+
+```sh
+./dist/magi-code-blood --prompt "Fix the failing tests"
+./dist/magi-code-blood-desktop --prompt "Review this project"
+```
+
+The app fills the prompt box, sends the text once when ready and stays open for review, Stop and follow-ups. A leading slash is [literal text](docs/usage.md#start-with-a-task). If you're signed out or startup blocks the send, use `/restore` to recover the draft. Signing in won't send it.
+
+Pass one nonblank argument. A missing or blank value or a repeated flag prints usage and exits with an error. **Keep secrets out of `--prompt`.** Shell history and process listings can expose the command line.
+
 ## Everyday use
 
 | I want to... | In either app |

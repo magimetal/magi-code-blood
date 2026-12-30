@@ -127,6 +127,7 @@ def native_checks():
 def app_checks():
     terminal = build('tui')
     desktop = build('desktop')
+    run('python3', '-B', 'scripts/check-prompt.py', terminal, desktop)
     run('python3', '-B', 'scripts/check-seatbelt.py', terminal)
     run('python3', '-B', 'scripts/check-seatbelt.py', desktop)
     run('python3', '-B', 'scripts/check-context-ui.py', terminal)

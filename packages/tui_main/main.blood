@@ -3,11 +3,12 @@ namespace magi.tui
 pub fn main() -> u8 {
     provide { magi.app.Quiet, magi.app.BrowserSys, magi.app.NativeBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         if magi.app.worker() is .Some(status) { return status }
+        let .Ok(prompt) = try magi.app.launch_prompt(std.os.args()) else { return 2 }
         std.sys.Process.ignore_sigpipe()
         let .Ok(setup) = try magi.app.Setup.from_env() else {
             std.sys.Stdio.eprintln("magi-code-blood: the working directory cannot be read")
             return 1
         }
-        provide { magi.app.LiveSession } { magi.tui.adapter.run(setup, { _ => () }) }
+        provide { magi.app.LiveSession } { magi.tui.adapter.run(setup, prompt, { _ => () }) }
     }
 }

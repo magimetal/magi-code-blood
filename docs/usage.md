@@ -25,6 +25,25 @@ A normal refresh needs no action. If a different window signs out or signs in ag
 
 Login, confirmation and restoration don't send a prompt. Review the text and submit it yourself.
 
+## Start with a task
+
+Run either command from the project directory. These examples assume the binaries are in `./dist`.
+
+```sh
+./dist/magi-code-blood --prompt "Fix the failing tests"
+./dist/magi-code-blood-desktop --prompt "Review this project"
+```
+
+The app starts a fresh session and fills the editor. Once the session, sign-in and execution settings are ready, the app sends the task once. You don't need to press Enter. The selected model and normal permissions apply. Review changes, press Esc to stop or type a follow-up in the same window.
+
+Quote the task as one shell argument. It can contain Unicode, embedded quotes, newlines or a leading dash. The editor handles it like pasted text and trims outer whitespace on submission. A leading slash stays literal: `--prompt "/quit"` sends the text to the model rather than closing the app. A repeated option or a value that's missing or blank after paste cleanup prints usage without the text and exits with status 2.
+
+To send the literal text `--prompt` or `--prompt=second`, attach the value: `--prompt=--prompt` or `--prompt=--prompt=second`. With a space between the options, the app treats the second one as a repeated flag.
+
+If you start editing or switch sessions first, the draft stays under your control. If you're signed out or startup blocks the send, read the notice, fix the problem and use `/restore` in the original session. If you switch away first, look for `(no words)` in the session picker. The app saves the session opening and model choice on departure, not the rejected text. Review the restored text and press Enter yourself. Signing in or reopening a session never triggers the launch task. Recover unsent text before quitting.
+
+**Don't put secrets on the command line.** Your shell may save the command in its history. Other processes may see the arguments while the app runs. As with typed prompts, [session files](#files) store accepted text in plain text.
+
 ## Give it work
 
 Type a task and press Enter. Press Shift-Enter for a new line. Some terminals do not report Shift with Enter; use Alt-Enter there.

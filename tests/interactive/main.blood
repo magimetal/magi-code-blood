@@ -305,6 +305,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     if status.contains("Ultrafast ") { row.push(" speed:ultra") }
     if status.contains("Ultrafast→Std") { row.push(" speed:unsupported") }
     if s.scene.state.blocks.len() > 0 && s.scene.state.blocks[s.scene.state.blocks.len()-1] is .Notice { text } {
+        if text.starts_with("Prompt not sent.") && text.contains("/restore") { row.push(" prompt:held") }
         if text.starts_with("Context reduced.") { row.push(" result:reduced") }
         if text.starts_with("Event 10 included") { row.push(" result:included") }
         if text.starts_with("Context changed.") { row.push(" result:stale") }
@@ -335,6 +336,12 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         row.push(if s.scene.opened { " recovery:expanded" } else { " recovery:collapsed" })
     }
     let whisper = s.scene.whisper()
+    if s.input.text() == "  /quit 東京 🩸\n\"literal\"  " { row.push(" prompt:literal") }
+    if s.input.text() == "early edit" {
+        row.push(" prompt:edited")
+        let _ = release.try_send(true)
+    }
+    if whisper == "Turn complete" { row.push(" prompt:done") }
     if whisper == "Stopped" { row.push(" stopped:true") }
     if whisper.contains("Refreshing sign-in") { row.push(" login:refreshing") }
     if whisper.contains("Refresh incomplete") && whisper.contains("/login") { row.push(" login:stranded") }
@@ -434,9 +441,14 @@ priv fn stamp(tag: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln("@m:$tag:0:${std.sys.Clock.now()};")
 }
 
-priv layer Local(origin: str, ca: str, phases: bool): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<bool>): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     pub fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         if setup.open_browser || !valid(setup.client, origin) { return false }
+        // For the early edit case, the engine cannot publish any startup signal
+        // until the adapter has presented the modified draft.
+        if std.sys.Fs.exists("${setup.home}/hold-startup") ?? false {
+            if !release.recv_timeout(5_000_000_000).is_ok() { return false }
+        }
         provide { codex.Verified(ca) } {
             if phases { provide { Timing } { engine.serve(setup, out) } }
             else { engine.serve(setup, out) }
@@ -545,7 +557,7 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("@received:${result.received}:${result.first};")
             }
         }
-        provide { Events(release, trace, slow, phases, quiet, traffic), Connections(allowed, phases), Local(origin, "$root/fixture-ca.pem", phases) } {
+        provide { Events(release, trace, slow, phases, quiet, traffic), Connections(allowed, phases), Local(origin, "$root/fixture-ca.pem", phases, release) } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }
@@ -564,13 +576,15 @@ pub fn main() -> u8 {
                 return 64
             }
             let target = std.sys.Env.arg(3) ?? ""
+            let args = std.os.args()
+            let .Ok(prompt) = try magi.app.launch_prompt(if args.len() > 4 { args.slice(4, args.len()) } else { [] }) else { return 2 }
             let last = ""
             let turns: u64 = 0
-            if mode == "terminal" { return magi.tui.adapter.run(setup, { s => frame(s, target, mut last, mut turns, release) }) }
+            if mode == "terminal" { return magi.tui.adapter.run(setup, prompt, { s => frame(s, target, mut last, mut turns, release) }) }
             if mode == "window" {
                 let r = ui.app.Runner.open<ui.app.Main, magi.desktop.adapter.Msg>()
                 defer r.close()
-                return magi.desktop.adapter.run(setup, mut r, { _ => () }, { s => frame(s, target, mut last, mut turns, release) })
+                return magi.desktop.adapter.run(setup, prompt, mut r, { _ => () }, { s => frame(s, target, mut last, mut turns, release) })
             }
             if mode != "desktop" { return 64 }
             let r = ui.app.Runner.open_headless<ui.app.Main, magi.desktop.adapter.Msg>()
@@ -579,7 +593,7 @@ pub fn main() -> u8 {
             defer std.sync.Channel.release(move handles)
             scope {
                 let input = fork { feed(handles) }
-                let status = magi.desktop.adapter.run(setup, mut r, { h => let _ = handles.send(h) }, { s => frame(s, target, mut last, mut turns, release) })
+                let status = magi.desktop.adapter.run(setup, prompt, mut r, { h => let _ = handles.send(h) }, { s => frame(s, target, mut last, mut turns, release) })
                 handles.close()
                 if !std.tasks.Task.join_ok(move input) { return 65 }
                 return status
