@@ -6,7 +6,7 @@ Read [the architecture](architecture.md) first. Its rules decide where code belo
 
 Run `./dev help` from the repository root. Help and `./dev ui --list` need only Python 3 on the development Mac. Follow [Quick start](../README.md#quick-start) once per checkout through `blood pkg fetch`. Check `git diff --exit-code HEAD -- package.lock`. The wrapper disables automatic toolchain downloads and sets `BLOOD_CC` to the repository's OpenSSL wrapper. It respects `OPENSSL_PREFIX`.
 
-Blood 0.0.26 keeps workspace stores and packages in the user cache, not in the checkout. A new worktree need not start cold. After switching toolchains, fetch the committed lock with `blood pkg fetch` rather than updating it. Keep the check before a frozen build: `--frozen` requires locked, offline inputs but still allows cache writes.
+Blood 0.0.27 keeps workspace stores and packages in the user cache, not in the checkout. A new worktree need not start cold. After switching toolchains, fetch the committed lock with `blood pkg fetch` rather than updating it. Keep the check before a frozen build: `--frozen` requires locked, offline inputs but still allows cache writes.
 
 Reproduce one problem first. For a session picker regression:
 
@@ -17,7 +17,7 @@ Reproduce one problem first. For a session picker regression:
 ./dev quick
 ~~~
 
-`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.26 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
+`./dev test` forwards arguments to `blood test` with normal caching. Try a file without `-k`, a package such as `gore`, `--list` to inspect the selection or `./dev test --failed` after a fix. On Blood 0.0.27 a non-test file selects sibling tests and one-hop callers. Widen with `--all-reaching` for shared behavior. A name that matches nothing exits 2.
 
 | Change | While editing | Before pushing |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ Each `package.blood` lists what its code may reach, such as files or the network
 The [reusable package table](../README.md#reusable-blood-packages) and `packages/*/README.md` must list the same libraries. Each package gets an independent consumer. To add one:
 
 1. Check `blood guide packages` and existing first-party libraries. Keep app policy and `magi.*` dependencies out. Declare capabilities, dependencies and any native symbols in `package.blood`.
-2. Mark exports and their fields `pub`. Use `priv` for new implementation details. Compare `blood map --sig 'gore.*'`, `blood show --sig gore.Wall` and `blood show --callers gore.Wall.paint` with the previous revision. Bare names are public on 0.0.26. Check external consumers too. Document migration separately before removing access.
+2. Mark exports and their fields `pub`. Use `priv` for new implementation details. Compare `blood map --sig 'gore.*'`, `blood show --sig gore.Wall` and `blood show --callers gore.Wall.paint` with the previous revision. Bare names are public on 0.0.27. Check external consumers too. Document migration separately before removing access.
 3. Follow [gore](../packages/gore/README.md). Under `## Install` and `## Example`, put the manifest and offline main in fenced `blood` blocks. Copy the `deps` block layout, including indentation. Use the canonical Git URL, `rev: "FULL_COMMIT_SHA"` and the package path. Explain versions, grants, opt-ins and limits. Return nonzero if the example fails.
 4. Include the package license and attribution. Add the README link to the root package table, update the [license table](../README.md#license) and mark the package reusable in [architecture](architecture.md#packages). Commit before testing.
 
@@ -90,7 +90,7 @@ Run the distribution check against the commit you plan to share:
 sh scripts/check-package-distribution.sh HEAD
 ```
 
-The check reads both lists and the examples from the requested revision. It rejects an empty list or a mismatch. It checks the advertised Git dependency before substituting the local clone and commit. In each temporary project it also verifies the locked package path and commit, then checks and runs the example. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
+The check reads both lists and the examples from the requested revision. It rejects an empty list or a mismatch. It validates the advertised Git dependency before substituting the local clone and commit. For Code Mode, it first checks the complete Git grant, then remaps both URLs. Keep the grant immediately after the dependency. The checker verifies the locked URL, path and commit of each library and Code Mode’s sibling `ps` before checking and running each example. The examples run without credentials or network calls. Blood may fetch its first-party dependencies if they are not cached.
 
 Run `python3 -B tests/test-package-distribution.py` to exercise the checker with a disposable Git repository. The test checks faulty commits with corrected working files, then checks the good commit with faulty working files.
 
@@ -99,8 +99,17 @@ Run `python3 -B tests/test-package-distribution.py` to exercise the checker with
 | Remove one package row or add one without a README | Inventory mismatch |
 | Remove every package row | Empty inventory |
 | Use a branch, a hardcoded commit, a lookalike URL or the wrong package path | Source rejected before locking |
+| Omit the Code Mode grant, change its source or capabilities, or put the right grant in a comment | Source rejected before locking |
 | Remove the Example block or call a nonexistent function | Extraction or Blood check fails |
 | Make the example return 9 | The checker exits 9 |
+
+### Blood 0.0.27 package choices
+
+- The app uses `ui.doc.LengthLimit.fit_prefix` to fit whole graphemes into the first 96 bytes of a context excerpt. Escape the result afterwards. Neither that display budget nor the editor’s caret position determines how much history the model receives. Keep byte tails in proctail and exact byte limits in tools.
+- In the terminal, CR and encoded Enter submit a prompt. LF decodes as Ctrl-J. The shared multiline editor already handles it, Shift-Enter and Alt-Enter. Don’t translate pasted newlines into key presses. The desktop uses the same editor, not a native `ui.TextField`. Check decoded input and undo with `./dev test packages/tui/frontend_tests.blood packages/desktop/frontend_tests.blood`.
+- Skill headers use YAML string views, not float conversion. PsychoScript passes explicit Unicode script properties through to regex. The default for bare script names still includes script extensions. Keep the vendor copy unchanged.
+- The [MCP packages](https://github.com/anomalyco/blood/tree/v0.0.27/pkg/mcp) could test a future protocol adapter in memory with `client` and `testing`, then carry messages over `http` or `process`. Skills, tasks and events describe remote operations. They don’t implement local ordered skill discovery, journal recovery or cancellation of an owned process group. The stdio runner is not Code Mode’s child protocol or a byte-tail collector. MCP OAuth discovery doesn’t replace Codex login, PKCE or token rotation. Keep [verified transport](secure-transport.md) at the client boundary.
+- For future image previews, check `image.crop` and `image.resample_region` before copying pixels. The new font parser reads font tables, not shaped text or caret geometry. Keep the existing UI layout and the one-symbol worker wake service. `std.path.anchor_in` resolves paths lexically, not repository trust or symlink confinement.
 
 ### M15.5 integrated review
 
@@ -120,7 +129,7 @@ One upstream candidate: a shareable event post in `ui` for a build-log window re
 
 ## Execution integrity
 
-Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.26 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
+Run the native lane on Apple silicon macOS with Python 3, Blood 0.0.27 and [Homebrew OpenSSL](secure-transport.md). Leave loopback port 1455 free. No account or trust-store changes.
 
 Use the Quick start compiler setting for every build, including standalone consumers. The offline certificate fixture needs a recent OpenSSL CLI with both `x509 -not_before` and `-not_after`. It checks support before creating certificates. Neither app runs this command.
 
@@ -187,7 +196,7 @@ macOS: after building release binaries, run the [Seatbelt checks and measurement
 
 ## Context verification
 
-Blood 0.0.26 resolves one `magi_tokenizer` dependency from `packages/app`. Use `blood pkg fetch` in a clean checkout, then `blood check`. Add `--frozen` to the three release builds. Check `git diff --exit-code HEAD -- package.lock`. The [published tag](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) pins 0.2.0 at path `blood`. Upstream CI owns vocabulary generation and six-encoding tests. App tests cover tokenizer contracts and planner parity. No separate tokenizer checkout or test target here.
+Blood 0.0.27 resolves one `magi_tokenizer` dependency from `packages/app`. Use `blood pkg fetch` in a clean checkout, then `blood check`. Add `--frozen` to the three release builds. Check `git diff --exit-code HEAD -- package.lock`. The [published tag](https://github.com/magimetal/magi-tokenizer/tree/bab9fafb1ffb8ec37def9616e9f391f4937727d3/blood) pins 0.2.0 at path `blood`. Upstream CI owns vocabulary generation and six-encoding tests. App tests cover tokenizer contracts and planner parity. No separate tokenizer checkout or test target here.
 
 Run `python3 -B scripts/check-https.py -k test_context -v` and `python3 -B scripts/check-context-ui.py dist/magi-code-blood`. The first set also runs in the full offline HTTPS lane. The second uses a disposable PTY for scoped Local confirmation, reset, Ctrl-K, paste, deletion and external settings. Check desktop separately with disposable HOME, project and MAGI_CODE_BLOOD_HOME: save a Session Local ceiling, reopen, check the source, reset and confirm. For measurements run `INTEGRITY_FIXTURE=isolated dist/integrity context-probe`. See [fixture definitions, sample columns and limitations](context.md). Do not use account data for calibration.
 
@@ -380,7 +389,7 @@ Run the last command in TRACE too. This pure layout profile uses no account, pro
 
 ## File review verification
 
-Blood 0.0.26 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
+Blood 0.0.27 supplies `diff` to magi.tools. It declares no capabilities. The resolver requires FFI permission for its ten callback exports. The manifest lists those exact symbols; no new native source or library. Production uses Blood unified formatting and row parsing. Tests reconstruct supported changes with `apply_unified`. Never install a displayed patch.
 
 Run `./dev native integrity test_review`, then `./dev native --run-only integrity test_isolation` and `./dev native --run-only https test_context_review_control` on that build. Leave both full suites to CI. For release measurements run `python3 -B scripts/probe-review.py` from the checkout containing dist/integrity. It uses disposable actors and prints timings, sampled resident memory and raw patch sizes only. See [release evidence](review-measurements.md).
 

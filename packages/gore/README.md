@@ -4,13 +4,13 @@ Seeded blood animations for a window, terminal or other renderer. `Wall` simulat
 
 ## Install
 
-This package supports Blood 0.0.26. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency into its manifest instead. `gore` needs no capabilities, FFI or other packages.
+This package supports Blood 0.0.27. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency into its manifest instead. `gore` needs no capabilities, FFI or other packages.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     caps: []
     deps: [Dep { name: "gore", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"

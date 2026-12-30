@@ -1,5 +1,18 @@
 namespace magi.app
 
+test "context excerpts escape after fitting whole graphemes in 96 bytes" {
+    let ascii = "a".repeat(95)
+    assert excerpt("\n\"\\") == "\"\\n\\\"\\\\\""
+    assert excerpt("") == "\"\""
+    assert excerpt("$ascii!") == "\"$ascii!\""
+    assert excerpt("$ascii!?") == "\"$ascii!\"…"
+    assert excerpt("${ascii}é") == "\"$ascii\"…"
+    let prefix = "a".repeat(92)
+    assert excerpt("$prefix👩‍💻") == "\"$prefix\"…"
+    assert excerpt("$prefix🩸") == "\"$prefix🩸\""
+    assert excerpt("$prefix🩸x") == "\"$prefix🩸\"…"
+}
+
 priv fn long_turns(n: u64) -> Vec<magi.core.Event> {
     let events: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
     for i in 0..n {

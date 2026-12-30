@@ -6,13 +6,13 @@ Sign in with a ChatGPT subscription, list models, and stream Codex replies from 
 
 ## Install
 
-This package supports Blood 0.0.26. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency and grants into its configuration. In a workspace, put the grants in `workspace.blood`.
+This package supports Blood 0.0.27. For a standalone demo, save this as `package.blood` in an empty directory outside a workspace. Replace `FULL_COMMIT_SHA` with the full commit ID from the revision you are reading. Run `blood pkg lock`. For an existing project, copy the dependency and grants into its configuration. In a workspace, put the grants in `workspace.blood`.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [Dep { name: "codex", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"
@@ -20,10 +20,10 @@ Package {
         path: "packages/codex"
     }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     grants: [
-        Grant { via: ["codex", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["codex", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["codex", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["codex", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["codex", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["codex", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["codex", "http", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["codex", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```

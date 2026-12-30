@@ -266,7 +266,8 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
 
 // Keep untrusted history on one bounded, escaped line per field.
 priv fn excerpt(text: str) -> str {
-    let end = text.floor_char_boundary(std.num.min<u64>(text.len(), 96))
+    let limit = ui.doc.LengthLimit { unit: .Bytes, max: 96 }
+    let end = limit.fit_prefix(text)
     let value = std.json.encode(text[0..end])
     if end < text.len() { value.push("…") }
     value
