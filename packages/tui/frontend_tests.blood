@@ -43,8 +43,14 @@ test "decoded LF cannot submit Settings or approve a review" {
     let engine = magi.app.Engine.new()
     defer magi.app.Engine.release(move engine)
     let h = tui.TestApp.new<magi.app.Beat>(80, 24)
-    for raw in ["draft", "\x1b[44;5u", "\n"] { feed(mut h, mut stage, engine, raw) }
-    assert stage.scene.picking == .Settings
+    stage.hear(.Signal { signal: .SkillDirs { dirs: ["/tmp"], saved: false } })
+    feed(mut h, mut stage, engine, "draft")
+    feed(mut h, mut stage, engine, "\x1b[44;5u")
+    assert stage.scene.picking == .Settings && stage.settings.input.text() == "/tmp"
+    feed(mut h, mut stage, engine, "\n")
+    assert stage.settings.input.text() == "/tmp\n"
+    assert stage.scene.picking == .Settings && stage.settings.hint() != "Saving settings…"
+    assert stage.input.text() == "draft"
     feed(mut h, mut stage, engine, "\x1b[27u")
     assert stage.scene.picking == .Nothing
     let proposal = magi.core.Proposal { id: 1, cwd: "/", target: "src", operation: "edit", summary: "fixture", remember: false }
