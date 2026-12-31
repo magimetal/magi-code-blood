@@ -6,7 +6,7 @@ Typed streaming Chat Completions subset for Blood 0.0.27. No capabilities, nativ
 
 This package is in-tree, not published. An independent consumer can pin the exact Magi Code Blood commit and package path using this dependency (replace FULL_COMMIT_SHA with the committed revision containing the package):
 
-~~~blood
+```blood
 Package {
     name: "consumer"
     entry: "consumer.main"
@@ -16,13 +16,13 @@ Package {
         path: "packages/openai_compat"
     } }]
 }
-~~~
+```
 
 ## Example
 
 No credentials, networking or Magi imports. Feed events as a streaming SSE parser would:
 
-~~~blood
+```blood
 namespace consumer
 
 pub fn main() -> u8 {
@@ -33,6 +33,6 @@ pub fn main() -> u8 {
     let .Ok(answer) = try openai_compat.Stream.answer(move decoder) else { return 1 }
     if answer.text == "hello" && answer.call.is_none() && answer.usage.is_none() { 0 } else { 1 }
 }
-~~~
+```
 
 Copyright (C) 2026 magimetal and contributors. Licensed under [AGPL-3.0-or-later](../../LICENSE).
