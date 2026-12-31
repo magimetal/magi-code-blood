@@ -48,14 +48,25 @@ priv fn claude_run_native(run: ClaudeRun, projection: ClaudeProjection,
     state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
     needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     claude_check(state, stop)?
+    claude_input_size(projection.system.len())?
     let uid = std.os.current_euid() ?? fail ClaudeFailure.Local
     let root = claude_open_root(run.temp_parent, uid)?
     defer std.os.DirFd.close_quiet(move root)
-    let (name, dir, lease) = move claude_reserve(root, uid)?
+    let (name, dir, lease) = move claude_reserve(root, uid, stop)?
     defer std.os.DirFd.close_quiet(move dir)
     defer std.sys.Fs.close_quiet(move lease)
-    defer claude_finish_slot(root, dir, name, uid)
-    let files = claude_files(dir, std.path.join(std.path.join(run.temp_parent, CLAUDE_SLOT_ROOT), name), projection)?
+    let owner: ClaudeSlotOwner = .NeverSpawned
+    let path = std.path.join(std.path.join(run.temp_parent, CLAUDE_SLOT_ROOT), name)
+    let result = try claude_run_reserved(run, projection, state, stop, text, dir, path, mut owner)
+    claude_finish_slot(root, dir, name, uid, owner, stop)
+    match move result { .Ok(reply) => reply, .Err(err) => fail err }
+}
+
+priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection,
+    state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken,
+    text: |str| -> (), dir: std.os.DirFd, path: str, mut owner: ClaudeSlotOwner) -> magi.core.Reply
+    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let files = claude_files(dir, path, projection)?
     let listener = claude_listen()?
     let raw = {
         errdefer std.sys.Net.close_quiet(move listener)
@@ -64,7 +75,10 @@ priv fn claude_run_native(run: ClaudeRun, projection: ClaudeProjection,
         let base = "http://127.0.0.1:$port$route"
         let args = claude_argv(run.launcher, files, run.scope.model, run.effort)
         let cmd = claude_command(run.launcher, run.cli, run.cwd, base, args, files.root)?
+        claude_check(state, stop)?
         let child = claude_spawn(cmd)?
+        let pid = child.pid()
+        owner = if pid > 1 && pid <= 2_147_483_647 { .Spawned { pgid: pid.to_i32() } } else { .SpawnedUnknown }
         (std.os.into_raw(move listener), port, route, move child)
     }
     let (fd, port, route, child) = move raw

@@ -43,7 +43,7 @@ priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, esti
             fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
         }
         let stopped = cancel.is_cancelled() || result.failure == .Some(.Cancelled)
-        let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else { "Claude did not return a usable reply. No tool was released." }
+        let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else if result.failure == .Some(.InputTooLarge) { CLAUDE_INPUT_TOO_LARGE } else { "Claude did not return a usable reply. No tool was released." }
         if !result.partial.is_empty() {
             fail magi.core.ModelError.Partial { text: result.partial.clone(), message: if stopped { .None } else { .Some(message) } }
         }

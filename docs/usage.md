@@ -372,9 +372,9 @@ A forced app exit can leave private host instructions and MCP configuration
 there. Magi removes a stale slot only when it can lock the slot and prove the
 registered process group is gone. It leaves uncertain entries in place. At 32
 occupied slots it refuses the request without evicting a slot or changing the
-billing route.
+billing route. Restart Magi first to reclaim stale slots it can verify.
 
-After a reboot, before starting any Magi instance, you can remove that exact
+If the root is still full, reboot. Before starting any Magi instance, you can remove that exact
 scratch directory. Do not remove the state home or any session files.
 
 ## Remove the gap above the blood
