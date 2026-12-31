@@ -2,6 +2,6 @@
   "skillmd": {"url": "https://github.com/magimetal/blood-skillmd.git", "checkout": "blood-skillmd"},
   "gore": {"url": "https://github.com/magimetal/blood-gore.git", "checkout": "blood-gore"},
   "proctail": {"url": "https://github.com/magimetal/blood-proctail.git", "checkout": "blood-proctail"},
-  "codemode": {"member": "packages/codemode", "siblings": {"ps": "vendor/psychoscript"}},
+  "codemode": {"url": "https://github.com/magimetal/blood-codemode.git", "path": "packages/codemode", "siblings": {"ps": "vendor/psychoscript"}, "checkout": "blood-codemode"},
   "codex": {"member": "packages/codex"}
 }

@@ -54,6 +54,19 @@ def catalog(app, owners, pins):
         raise Problem(f'in-tree README mismatch: missing {missing}; uncataloged or stale {stale}')
 
 
+def package_readme(source, path, *, member):
+    readme = (source / path / 'README.md').read_text()
+    # A nested external package can point to the repository README instead of
+    # duplicating its install blocks. Keep the package README if it declares
+    # either section, so a missing or invalid block still fails validation.
+    # Follow only the explicit link to the root of the same pinned checkout.
+    if not member and path != '.' and not {'## Install', '## Example'}.intersection(readme.splitlines()):
+        root_link = '../' * len(Path(path).parts) + 'README.md'
+        if f'[repository README]({root_link})' in readme:
+            return (source / 'README.md').read_text()
+    return readme
+
+
 def block(readme, heading):
     section = opened = False
     lines = []
@@ -277,7 +290,7 @@ def check(root, rev):
                         raise Problem(f'{name}: missing package CI handoff file {path} at {pin}')
             env['MAGI_CODE_BLOOD_HOME'] = str(home)
             package = source / group[name]
-            readme = (package / 'README.md').read_text()
+            readme = package_readme(source, group[name], member=member)
             if not (package / 'LICENSE').is_file():
                 raise Problem(f'{name}: missing LICENSE at {pin}')
             manifest = packages['load'](source, Path(group[name]) / 'package.blood', 'Package')
