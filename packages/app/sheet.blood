@@ -459,9 +459,7 @@ priv fn Sheet.provider_rows(mut sheet: Sheet, p: SettingsPanel) {
         if d.active == "compatible" {
             if !d.key_name.is_empty() { sheet.note("Key: ${d.key_name} · ${d.key_source}", .Pending) }
             sheet.note("Sends prompts, project rules, and accepted tool results to this endpoint on submission.", .Pending)
-            if compatible_endpoint(d.base) is .Ok(endpoint) && !compatible_readiness(endpoint).is_empty() {
-                sheet.note(compatible_readiness(endpoint), .Pending)
-            }
+            sheet.note("Transport: ${if d.base.starts_with("https://") { "verified HTTPS" } else { "plain IPv4 loopback" }}. No connection check on save.")
         }
         sheet.note("Route change requires /new. Nothing is sent by saving.", .Pending)
     } else {

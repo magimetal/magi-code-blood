@@ -9,6 +9,7 @@ priv struct CompatibleEndpoint {
 
 priv fn compatible_endpoint(base: str) -> Result<CompatibleEndpoint, str> {
     let invalid = "Enter an API base URL such as http://127.0.0.1:8000/v1 or https://server.example/v1."
+    if base.starts_with("https://[") { return .Err("HTTPS requires a DNS name, not an IP literal.") }
     if base.len() > 2048 || base.contains("?") || base.contains("#") || base.contains("@") { return .Err(invalid) }
     // No encoded separators, dot-segments, controls or non-ASCII host aliases.
     for c in base.chars() {
@@ -25,14 +26,21 @@ priv fn compatible_endpoint(base: str) -> Result<CompatibleEndpoint, str> {
     if host == "chatgpt.com" || host == "auth.openai.com" { return .Err("Codex destinations are reserved for the Codex route.") }
     if local && host != "127.0.0.1" { return .Err("Plain HTTP is allowed only at literal 127.0.0.1.") }
     if !local {
-        if host.len() > 253 || host.ends_with(".") || !host.contains(".") { return .Err(invalid) }
+        let dns = "HTTPS requires a DNS name, without IP literals, underscores or a trailing root dot."
+        if host.len() > 253 || host.ends_with(".") || !host.contains(".") || host.contains("_") { return .Err(dns) }
         for label in host.split(".") {
             if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .Err(invalid) }
             for c in label.chars() { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return .Err(invalid) } }
         }
         let labels = host.split(".")
         let last = labels.pop() ?? ""
-        if last.is_empty() || last.byte(0) < 97 || last.byte(0) > 122 { return .Err(invalid) }
+        let hex = last.starts_with("0x")
+        let start = if hex { 2u64 } else { 0u64 }
+        let numeric = for i in start..last.len() {
+            let b = last.byte(i)
+            if !(if hex { std.text.is_ascii_hexdigit(b) } else { std.text.is_ascii_digit(b) }) { break false }
+        } else { true }
+        if numeric { return .Err(dns) }
     }
     let port = if local { 80u64 } else { 443u64 }
     if name_end < authority.len() {
@@ -108,21 +116,61 @@ priv fn finish_plain_connect(move started: std.os.TcpConnectStart, until: u64, c
     }
 }
 
-priv fn compatible_readiness(endpoint: CompatibleEndpoint) -> str {
-    if endpoint.local { "" } else { "Verified HTTPS is not available in this build. No request sent." }
+priv fn compatible_readiness(endpoint: CompatibleEndpoint) -> str needs { codex.Secure } {
+    if !endpoint.local && !codex.live_ready() { return "Verified HTTPS is unavailable. Check OpenSSL and system roots. No request sent." }
+    ""
 }
 
-priv fn compatible_open(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken) -> http.HttpStream
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { magi.core.ModelError } {
+priv fn compatible_connect_failure(err: codex.Failure, cancelled: bool) -> magi.core.ModelError {
+    if cancelled { return .Cancelled }
+    // The connector can report Cancelled or Timeout while acquiring local transport.
+    // Only our token establishes that the turn was cancelled.
+    .Failed { message: match err {
+        .Cancelled | .Unavailable => "Verified HTTPS is unavailable before headers.",
+        .Timeout => "Verified HTTPS connection timed out before headers.",
+        .Destination => "HTTPS destination refused. Use a DNS name that resolves only to global IPv4 addresses.",
+        .Trust { .. } => "HTTPS certificate or hostname verification failed. No HTTP request sent.",
+        _ => "Could not establish verified HTTPS (before headers)."
+    } }
+}
+
+priv fn compatible_open(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken, key: Option<CompatibleKey>) -> http.HttpStream
+    needs { codex.Web } fails { magi.core.ModelError } {
     let blocked = compatible_readiness(endpoint)
     if !blocked.is_empty() { fail magi.core.ModelError.Failed { message: blocked } }
-    // After the verified-connect pin lands, pass the same request through
-    // codex.connect_https(mut request, cancel) and HttpStream.open_tls_with_cancel.
-    // Live dispatch must never opt in to the fixture-only loopback exception.
+    if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+    if endpoint.local && key.is_some() { fail magi.core.ModelError.Failed { message: "Keys are allowed only on verified HTTPS endpoints." } }
     let req = http.ClientRequest.post("${endpoint.url}/chat/completions").with_header("accept", "text/event-stream") catch {
         _ => fail magi.core.ModelError.Failed { message: "Invalid compatible HTTP request." }
     }
-    let request = req.with_json_body(body).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
+    let connect_ms = 10_000u64
+    if deadline is .Some(until) {
+        let remaining = until.saturating_sub(std.sys.Clock.now())
+        if remaining < 1_000_000 { fail magi.core.ModelError.Failed { message: "Compatible connection timed out before headers." } }
+        connect_ms = std.num.min(connect_ms, remaining / 1_000_000)
+    }
+    let request = req.with_json_body(body).with_timeout(http.ClientTimeout { connect_ms, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
+    let config = http.StreamConfig { max_head_bytes: 65_536, max_body_bytes: .Some(16_777_216) }
+    if !endpoint.local {
+        let tls = codex.connect_https(mut request, cancel) catch { e => fail compatible_connect_failure(e, cancel.is_cancelled()) }
+        if cancel.is_cancelled() {
+            http.Tls.close(move tls)
+            fail magi.core.ModelError.Cancelled
+        }
+        // The connector and HTTP stream use the same validated request URL. The
+        // connector never sends HTTP; add the bearer only to this verified stream.
+        if key is .Some(secret) {
+            request = http.ClientRequest.with_bearer(move request, secret.value) catch {
+                _ => { http.Tls.close(move tls); fail magi.core.ModelError.Failed { message: "Invalid compatible authorization header." } }
+            }
+        }
+        return http.HttpStream.open_tls_with_cancel(move tls, request, config, cancel) catch {
+            _ => {
+                if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+                fail magi.core.ModelError.Failed { message: "Compatible connection failed before response headers." }
+            }
+        }
+    }
     let fd = plain_connect(endpoint.port, deadline, cancel) catch {
         CompatibleDial.Cancelled => fail magi.core.ModelError.Cancelled
         CompatibleDial.Deadline => fail magi.core.ModelError.Failed { message: "Compatible connection timed out before headers." }
@@ -131,7 +179,7 @@ priv fn compatible_open(endpoint: CompatibleEndpoint, body: str, deadline: Optio
             fail magi.core.ModelError.Failed { message: "Could not connect to the compatible endpoint (before headers)." }
         }
     }
-    http.HttpStream.open_fd_with_cancel(move fd, request, http.StreamConfig { max_head_bytes: 65_536, max_body_bytes: .Some(16_777_216) }, cancel) catch {
+    http.HttpStream.open_fd_with_cancel(move fd, request, config, cancel) catch {
         _ => {
             if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
             fail magi.core.ModelError.Failed { message: "Compatible connection failed before response headers." }
@@ -185,6 +233,18 @@ priv fn compatible_request(model: str, rules: str, history: [magi.core.Event]) -
     openai_compat.Request { model: model.clone(), messages, tool: openai_compat.Function { name: magi.tools.TOOL_NAME, description: magi.tools.TOOL_DESCRIPTION, parameters: schema } }
 }
 
+priv fn compatible_echo(answer: openai_compat.Answer, secret: str) -> bool {
+    if secret.is_empty() { return false }
+    if answer.text.contains(secret) { return true }
+    if answer.call is .Some(call) {
+        if call.id.contains(secret) || call.name.contains(secret) || call.arguments.contains(secret) { return true }
+        if (try std.json.Value.parse(call.arguments)) is .Ok(args) && args.get_view("code") is .Some(code) && code.as_str() is .Some(text) {
+            return text.contains(secret)
+        }
+    }
+    false
+}
+
 priv fn compatible_failure(err: openai_compat.Failure) -> magi.core.ModelError {
     if err == .RequestTooLarge { return .Oversized }
     .Failed { message: match err {
@@ -209,9 +269,9 @@ priv fn compatible_refused(status: u16) -> str {
     }
 }
 
-priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken,
+priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken, key: Option<CompatibleKey>,
     out: std.sync.Sink<magi.core.Signal>) -> openai_compat.Answer needs { Machine } fails { magi.core.ModelError } {
-    let stream = compatible_open(endpoint, body, deadline, cancel)?
+    let stream = compatible_open(endpoint, body, deadline, cancel, key)?
     defer http.HttpStream.close(move stream)
     // Fixed categories only. No error bodies, including ones that reflect credentials.
     if !stream.is_ok() { fail magi.core.ModelError.Failed { message: compatible_refused(stream.status()) } }
@@ -232,7 +292,7 @@ priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Opt
         if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
         let .Some(part) = event else { fail compatible_failure(.Interrupted) }
         let delta = openai_compat.Stream.push(mut reply, part.data) catch { e => fail compatible_failure(e) }
-        if delta is .Some(text) { tell(out, .Stream { flow: .Text { delta: text.clone() } }) }
+        if key.is_none() && delta is .Some(text) { tell(out, .Stream { flow: .Text { delta: text.clone() } }) }
     }
     openai_compat.Stream.answer(move reply) catch { e => fail compatible_failure(e) }
 }
@@ -250,7 +310,7 @@ priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls
             fail magi.core.ModelError.Cancelled
         }
         if cancel.is_cancelled() || !authority_current(setup, setup.cwd, settings, controls) { fail magi.core.ModelError.Cancelled }
-        let answer = compatible_stream(endpoint, body, deadline, cancel, out) catch {
+        let answer = compatible_stream(endpoint, body, deadline, cancel, key, out) catch {
             e => { tell(out, .Stream { flow: .Restart }); fail e }
         }
         if !key_current(setup, setup.cwd, settings, key) { let _ = invalidated_key(gate) }
@@ -261,6 +321,11 @@ priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls
         if answer.call is .Some(c) && !compatible_arguments(c.arguments) {
             tell(out, .Stream { flow: .Restart })
             fail compatible_failure(.UnsupportedTool)
+        }
+        // Never display speculative chunks on a keyed stream. Check the joined
+        // reply, including decoded arguments, before journaling or tool dispatch.
+        if key is .Some(secret) && compatible_echo(answer, secret.value) {
+            fail magi.core.ModelError.Failed { message: "Compatible reply contained the configured credential and was discarded." }
         }
         let events: Vec<magi.core.Event> = []
         if !answer.text.is_empty() { events.push(.Said { role: .Assistant, text: answer.text.clone() }) }

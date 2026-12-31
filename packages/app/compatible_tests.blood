@@ -12,7 +12,10 @@ test "compatible destination accepts only literal plaintext loopback" {
     }
     let .Ok(remote) = compatible_endpoint("https://HOST.example:443/proxy/v1") else { assert false; return }
     assert !remote.local && remote.url == "https://host.example/proxy/v1"
-    assert compatible_readiness(remote).contains("No request sent")
+    assert compatible_endpoint("https://server.0xAbCD/v1").is_err()
+    assert compatible_endpoint("https://with_under.example/v1").is_err()
+    assert compatible_endpoint("https://server.example./v1").is_err()
+    assert compatible_endpoint("https://localhost/v1").is_err()
 }
 
 test "compatible projection excludes private state and couples a tool result to its call" {
@@ -42,4 +45,23 @@ test "session identity binds exact compatible model and endpoint rather than a C
     next.base = "http://127.0.0.1:8721/v1"
     changed.compatible = .Some(move next)
     assert !route_matches(pinned, changed)
+}
+
+
+test "compatible transport classification uses the caller's cancellation state" {
+    assert compatible_connect_failure(.Cancelled, false) is .Failed { .. }
+    assert compatible_connect_failure(.Timeout, false) is .Failed { .. }
+    assert compatible_connect_failure(.Unavailable, false) is .Failed { .. }
+    assert compatible_connect_failure(.Unavailable, true) is .Cancelled
+}
+
+test "compatible keyed response rejects echoes in text and decoded tool arguments" {
+    let key = "FIXTURE-key"
+    let text = openai_compat.Answer { text: "echo: FIXTURE-key", call: .None, usage: .None }
+    assert compatible_echo(text, key)
+    let tool = openai_compat.Answer { text: "", call: .Some(openai_compat.Call {
+        id: "fixture", name: "code_mode", arguments: "{\"code\":\"FIXTURE\\u002dkey\"}"
+    }), usage: .None }
+    assert compatible_echo(tool, key)
+    assert !compatible_echo(text, "different")
 }

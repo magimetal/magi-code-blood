@@ -43,7 +43,7 @@ priv fn route_matches(choice: Choice, p: ProviderSettings) -> bool {
     p.compatible is .Some(config) && config.model == choice.model
 }
 
-priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.core.Controls) -> str {
+priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.core.Controls) -> str needs { codex.Secure } {
     if !route_matches(choice, p) { return "This session belongs to a different route. Use /new; nothing sent." }
     if p.active == .Codex { return "" }
     if controls.limit(.Input).0.is_some() || controls.limit(.Output).0.is_some() || policy(choice.model, controls).mode == .Local {
@@ -55,7 +55,7 @@ priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.c
     "Compatible endpoint is not configured."
 }
 
-priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false) needs { std.sys.Fs } {
+priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false) needs { std.sys.Fs, codex.Secure } {
     let choice = desk.choice
     let key_problem = ""
     let view = magi.core.ProviderView { generation: e.generation(), version: p.version, model: choice.model.clone() }

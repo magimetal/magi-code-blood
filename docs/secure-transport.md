@@ -73,7 +73,7 @@ compiler restriction, not a TLS readiness failure.
 |---|---|---|
 | Terminal and desktop | main provides Secure and Browser. Engine.serve_live keeps only the token path, resets Client and installs Verified(SYSTEM_CA). | macOS arm64 release smoke; missing roots show a shared notice, drafts remain usable. No real sign-in. |
 | Native integrity | Same Verified layer; one temporary CA, localhost mapped to 127.0.0.1. Separate plaintext M3 fixture permits literal loopback only. | Offline trust and HTTP tests, not evidence for public DNS or provider availability. |
-| Standalone codex | [README](https://github.com/magimetal/blood-codex/blob/87fb981b723a891717b8a4fcbd10102a307f2211/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
+| Standalone codex | [README](https://github.com/magimetal/blood-codex/blob/e7a61f89134092bfe3785142904d6dae0eed9646/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
 | Other platforms / prefixes | No live support claim. No backend chooser. | Unsupported builds not tested. Local features do not require successful TLS setup. |
 
 ## Credential routes
@@ -81,7 +81,7 @@ compiler restriction, not a TLS readiness failure.
 Before M4 the live engine selected Blood TLS and DNS. The token, model and
 Responses routes used Blood HTTP. PKCE used std.crypto.sha256. The browser
 launcher passed its URL in process arguments. HTTP remains first-party; there
-is no experimental TLS retry. Callers are in [blood-codex](https://github.com/magimetal/blood-codex/blob/87fb981b723a891717b8a4fcbd10102a307f2211/README.md) unless noted.
+is no experimental TLS retry. Callers are in [blood-codex](https://github.com/magimetal/blood-codex/blob/e7a61f89134092bfe3785142904d6dae0eed9646/README.md) unless noted.
 
 | Caller / previous boundary | Destination and private data now | Deadline, retry and proof (scripts/check-https.py) |
 |---|---|---|
