@@ -111,13 +111,14 @@ priv fn isolated_file(cmd: std.sys.Command, cwd: str, name: str, args: str, canc
     let .Ok(offer) = try std.json.decode<Offer>(line) else { return rejected(name, .Restricted, { t => trace(t) }) }
     let .Ok(values) = try std.json.Value.parse(args) else { return rejected(name, .Restricted, { t => trace(t) }) }
     let .Ok(requested) = try text_arg(values, 0, "path") else { return rejected(name, .Restricted, { t => trace(t) }) }
-    let .Ok(summary) = try file_summary(name, values, offer.access == .Create) else { return rejected(name, .Restricted, { t => trace(t) }) }
-    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: std.path.join(cwd, requested), summary, remember: name == "read" }
-    let mutation = name != "read"
     if !accepts_offer(name, cwd, requested, offer) {
         return rejected(name, .Restricted, { t => trace(t) })
     }
-    let rule = env_read_rule(mut proposal, m.controls.rule(offer.access).0)
+    let .Ok(leaf) = try std.path.file_name(offer.path) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let .Ok(summary) = try file_summary(name, values, offer.access == .Create) else { return rejected(name, .Restricted, { t => trace(t) }) }
+    let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: offer.path.clone(), summary, remember: name == "read" }
+    let mutation = name != "read"
+    let rule = env_read_rule(mut proposal, leaf, m.controls.rule(offer.access).0)
     let status: magi.core.Status = if mutation { if rule == .Deny { .Refused } else { .Requested } } else { decide(rule, proposal, cancel, mut m) }
     if status != .Requested { return rejected(name, status, { t => trace(t) }) }
     if trace(.Intent { tool: name.clone(), detail: "isolated workspace file", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }

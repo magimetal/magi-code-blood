@@ -174,12 +174,10 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     (reply, status)
 }
 
-// Apply after the normal access rules, including the application data gate.
-priv fn env_read_rule(mut proposal: magi.core.Proposal, rule: magi.core.Rule) -> magi.core.Rule {
-    if proposal.operation != "read" { return rule }
-    let leaf = std.path.file_name(proposal.target) ?? ""
-    if std.text.ascii_lower_str(leaf) != ".env" { return rule }
-    proposal.summary = "Environment file. It may hold keys. Its contents will be sent to the active model."
+// Apply to the verified leaf after the normal access rules and app data gate.
+priv fn env_read_rule(mut proposal: magi.core.Proposal, leaf: str, rule: magi.core.Rule) -> magi.core.Rule {
+    if proposal.operation != "read" || std.text.ascii_lower_str(leaf) != ".env" { return rule }
+    proposal.summary = "Environment file. It may hold keys. Contents will be sent to the active model and may be saved and sent again in this session."
     proposal.remember = false
     if rule == .Allow { .Ask } else { rule }
 }
@@ -239,7 +237,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         // A direct rewrite of settings, sessions or locks would defeat the authority boundary.
         if sensitive && !(r.action is .Read { .. }) { rule = .Deny }
         let proposal = magi.core.Proposal { id: 0, operation: name.clone(), cwd: cwd.clone(), target: r.path.clone(), summary: r.summary.clone(), remember: !sensitive && r.access == .Read }
-        rule = env_read_rule(mut proposal, rule)
+        if r.target is .Some(t) { rule = env_read_rule(mut proposal, t.leaf, rule) }
         if (name == "write" || name == "edit") && rule != .Deny {
             // Acknowledge one intent before any authorized content access.
             if step(.Intent { tool: name.clone(), detail: detail.clone(), status: .Requested }) == .Refuse { return codemode.Reply.error("Action refused") }

@@ -8,6 +8,7 @@ priv layer EnvReview(grant: str, answer: magi.core.Decision, reviews: std.sync.S
         assert p.operation == "read" && !p.remember && p.change.is_none()
         assert p.summary.contains("Environment file") && p.summary.contains("may hold keys")
         assert p.summary.contains("sent to the active model") && !p.summary.contains(ENV_FIXTURE.trim())
+        assert p.summary.contains("saved and sent again in this session")
         reviews.with_mutex { mut count => count += 1 }
         answer
     }
@@ -57,8 +58,8 @@ test "environment file read asks on every Direct read even with a matching grant
         let reviews = std.sync.Shared.new_mutex(0u64)
         defer std.sync.Shared.release_mutex(move reviews)
         provide { EnvReview("$cwd/.env", .Once, reviews) } {
-            for _ in 0..2 {
-                let r = direct_read(roots, ".env", full_controls(), .Completed)
+            for name in [".env", "$cwd/.env"] {
+                let r = direct_read(roots, name, full_controls(), .Completed)
                 assert r.ok && std.json.decode<str>(r.json)? == ENV_FIXTURE
             }
             assert reviews.with_mutex({ mut count => count }) == 2
@@ -72,6 +73,7 @@ test "environment file read asks on every Direct read even with a matching grant
             denied.session.set_rule(.Read, .Deny)
             assert !direct_read(roots, ".env", denied, .Refused).ok
             assert !direct_read(roots, "app-data/.env", magi.core.Controls {}, .Refused).ok
+            assert !direct_read(roots, "./nested/../.env", full_controls(), .Refused).ok
             assert reviews.with_mutex({ mut count => count }) == 3
         }
         for answer in [magi.core.Decision.Deny, .Remember] {
@@ -129,6 +131,16 @@ test "environment file read asks before Isolated dispatch" {
                 magi.core.Permit.Run
             })
             assert reviewed && completed && r.ok && std.json.decode<str>(r.json)? == ENV_FIXTURE
+
+            // Even a matching worker offer cannot authorize an ambiguous path.
+            cmd.args[3] = std.json.encode(Offer { access: .Read, path: "$cwd/./nested/../nested/.ENV" })
+            let status: Option<magi.core.Status> = .None
+            let r = isolated_file(cmd, cwd, "read", "[\"./nested/../nested/.ENV\"]", source.token(), mut meter, { t =>
+                if t is .Finish { status: result, .. } { status = .Some(result) }
+                magi.core.Permit.Run
+            })
+            assert !r.ok && status == .Some(.Restricted)
+            assert reviews.with_mutex({ mut count => count }) == 1
         }
     }
 }

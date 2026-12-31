@@ -279,8 +279,10 @@ App data adds a second gate. Deny always wins. Direct mutations inside the appli
 Magi asks before each Code Mode read of a file named `.env`, ignoring ASCII case,
 in Direct and Isolated modes. This applies even in Full Access. Denials and app data
 rules still apply. The file may hold keys. If you approve, the script can send its
-contents to the active model. Approval cannot be remembered or skipped by an existing
-grant. Names such as `.env.local` are not covered. An approved shell command can still read the file.
+contents to the active model. Magi can save those contents as a normal tool result
+and send them again with later requests in this session. Approval cannot be remembered
+or skipped by an existing grant. Names such as `.env.local` are not covered. An approved
+shell command can still read the file.
 
 At a review, Up/Down pages through the quoted directory and complete target or command. Newlines show as `\n`. Ctrl-R then Ctrl-Y allows once. Esc denies. Ctrl-C stops. Only an ordinary workspace read can be remembered (Ctrl-R then Ctrl-G, up to 16 exact paths in this session). This lets scripts return future contents of that path. In Permissions, Ctrl-N cycles grants and Ctrl-X revokes all grants. Permission edits invalidate pending approvals. Never approve a command you do not trust. Review outcomes distinguish Denied, Cancelled, Timed out, Session change, Permission invalidated and Interface disconnected.
 

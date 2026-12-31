@@ -34,6 +34,7 @@ check, lint, diff and all three release builds. Guard ran 77 and refused four VM
 In Direct and Isolated modes, Code Mode's `read` asks each time for a file named
 `.env`, ignoring ASCII case. This applies even in Full Access. Denials and app
 data rules still apply. Approval is one time only, even if a grant already exists.
+Magi can save approved contents as a normal tool result and send them with later requests in the same session.
 Names such as `.env.local` are not covered. An approved shell command can still read the file.
 
 Execution overrides share permission epochs, including reset. Session changes invalidate temporary grants. A different window changing relevant authority invalidates pending reviews and stops running turns on the next check (200 ms timer plus synchronous dispatch checks). Other workspaces and unrelated preferences do not. Dispatch already in progress may have effects. The journal records known outcomes, including startup failure, unavailability and restrictions. A lost file-worker answer after dispatch is Unknown.
