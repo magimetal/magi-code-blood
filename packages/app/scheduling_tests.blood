@@ -1,0 +1,377 @@
+namespace magi.app
+
+// Deterministic pseudorandom bytes; the resulting base64 exercises normal wire
+// density without copying an actual reasoning item into the repository.
+priv fn synthetic_ciphertext(step: u64) -> str {
+    let size = [1536u64, 3072u64, 6144u64, 9216u64, 12288u64][step % 5]
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let state = step + 1
+    for _ in 0..size {
+        state = (1664525 * state + 1013904223) % 4294967296
+        bytes.push_byte((state / 16777216).to_u8())
+    }
+    std.enc.base64_str(bytes.view_of(), .Url)
+}
+
+priv fn synthetic_reasoning(step: u64) -> magi.core.Event {
+    let blob = synthetic_ciphertext(step)
+    .Kept { json: "{\"type\":\"reasoning\",\"id\":\"rs_$step\",\"summary\":[],\"encrypted_content\":\"$blob\"}" }
+}
+
+test "scheduling counts only a recognized ciphertext differently and agrees across counts" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let choice = Choice {}
+            let w = window_for(choice.model)
+            let blob = synthetic_ciphertext(4)
+            let prefix = " { \"encrypted_content\" : \""
+            let suffix = "\"  , \"id\":\"rs_test\", \"type\": \"reasoning\", \"summary\":[{\"text\":\"keep this\"}] } "
+            let kept: magi.core.Event = .Kept { json: "$prefix$blob$suffix" }
+            let unknown: magi.core.Event = .Kept { json: "{\"type\":\"future\",\"encrypted_content\":\"$blob\"}" }
+            let request = project(choice, "rules", "test", [kept.clone(), unknown.clone()], "draft")
+            let full = estimate(c, request.clone(), "draft", w)
+            let fast = estimate(c, request.clone(), "draft", w, true)
+            let masked = project(choice, "rules", "test", [.Kept { json: "$prefix$suffix" }, unknown], "draft")
+            let wire = estimate(c, move masked, "draft", w)
+            assert full.pressure == .Some(wire.next - 512 + (blob.len() + 31)/32)
+            assert full.next > scheduling_cost(full)
+            assert full.pressure == fast.pressure && full.next == fast.next && full.bytes == fast.bytes
+            assert full.bytes == request.body().len() && full.opaque == 2 && full.quality == .UnknownEncoding
+            assert request.body().contains("$prefix$blob$suffix")
+
+            for json in [
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"$blob\",}",
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"$blob\"} {}",
+                "{\"type\":\"reasoning\",\"type\":\"reasoning\",\"encrypted_content\":\"$blob\"}",
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"$blob\",\"encrypted_content\":\"$blob\"}",
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"$blob\",\"encrypted_\\u0063ontent\":null}",
+                "{\"type\":\"reasoning\",\"id\":\"one\",\"id\":\"two\",\"encrypted_content\":\"$blob\"}",
+                "{\"type\":\"reasoning\",\"encrypted_content\":42}",
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"not base64!\"}",
+                "{\"type\":\"reasoning\",\"summary\":[{\"encrypted_content\":\"$blob\"}]}",
+                "{\"type\":\"message\",\"encrypted_content\":\"$blob\"}",
+            ] {
+                let r = project(choice, "rules", "test", [.Kept { json: json.clone() }], "")
+                let cost = estimate(c, move r, "", w)
+                assert cost.pressure.is_none() && cost.opaque == 1 && cost.next == cost.ordinary + 784
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "scheduling leaves short wire counts and enforced Local refusal unchanged" {
+    let choice = Choice {}
+    let w = window_for(choice.model)
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            let history: Vec<magi.core.Event> = [.TurnStarted, .Said { role: .User, text: "Read this" }]
+            let short = plan(c, choice, "rules", "test", history, "", false, w)
+            assert short.reason == .Original && short.cost.pressure.is_none()
+            assert short.cost.next == short.cost.ordinary + 272
+            let rows: Vec<str> = []
+            assert context_rows(short.cost, w, mut rows) == "context ? | "
+            history.push(synthetic_reasoning(4))
+            let soft = plan(c, choice, "rules", "test", history, "", false, w)
+            assert soft.reason == .Original && scheduling_cost(soft.cost) < soft.cost.next - 1
+            let local = w.clone()
+            local.mode = .Local
+            local.ceiling = soft.cost.next - 1
+            let blocked = plan(c, choice, "rules", "test", history, "", false, local)
+            assert blocked.reason == .Oversized && blocked.cost.next == soft.cost.next && blocked.cost.pressure.is_none()
+            let controls = magi.core.Controls {}
+            controls.session.set_context(.Mode, 2)
+            controls.session.set_context(.Ceiling, local.ceiling)
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let signals = std.sync.Channel.unbounded<magi.core.Signal>()
+            defer std.sync.Channel.release(move signals)
+            let out = signals.sink()
+            defer std.sync.Sink.release(move out)
+            let client = codex.Client { store: "/not-present/auth.json" }
+            provide { std.sys.Host, Quiet, codex.Secure, codex.Verified("/not-present/ca.pem") } {
+                provide { std.sys.MemFs, Codex(client, choice, "rules", "test", c, engine, .None, controls) } {
+                    assert (try magi.core.Model.reply(history, cancel.token(), out)) is .Err(.Oversized)
+                }
+            }
+            local.ceiling += 1
+            assert plan(c, choice, "rules", "test", history, "", false, local).reason == .Original
+            for mode in [Automatic.Off, Automatic.Verified] {
+                local.mode = mode
+                let result = plan(c, choice, "rules", "test", history, "", false, local)
+                assert result.cost.pressure.is_none() && result.cost.next == soft.cost.next
+            }
+            let mapped = Choice { model: "gpt-5.5" }
+            let mapped_cost = plan(c, mapped, "rules", "test", history, "", false, window_for(mapped.model))
+            assert mapped_cost.reason == .Original && mapped_cost.cost.pressure.is_none() && mapped_cost.cost.opaque == 1
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+priv fn add_pressure_step(mut history: Vec<magi.core.Event>, step: u64) {
+    history.push(synthetic_reasoning(step))
+    let code = "const r = read({path: 'src/fixture.blood', offset: 12, limit: 30}); log(r);\n".repeat(43)
+    let args = "{\"code\":${std.json.encode(code)}}"
+    let output = if step % 4 == 0 { "src/fixture.blood:67 info: synthetic identifier resolved (kind=cache_read).\n".repeat(10) }
+        else { "12: parse_item(node_6) => { pos: 5998, ok: true };\n".repeat(if step >= 120 { 157 } else { 59 }) }
+    history.push(.Called { id: "call_$step", name: "code_mode", args })
+    history.push(.Returned { id: "call_$step", output, ok: true })
+}
+
+priv fn long_pressure_history(choice: Choice) -> (u64, u64, u64, u64, u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let w = window_for(choice.model)
+    let room = pressure_basis(w)
+    let trigger = room*w.trigger/100
+    let target = room*w.target/100
+    let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }]
+    let cut: u64 = 0
+    let cuts: u64 = 0
+    let before: u64 = 0
+    let after: u64 = 0
+    let missed: u64 = 0
+    let deferred: u64 = 0
+    let sol = choice.model == DEFAULT_MODEL
+    let c = Counter.new()
+    defer Counter.release(move c)
+    scope {
+        let worker = fork { c.run() }
+        let end: u64 = if sol { 167 } else { 104 }
+        for i in 0..end {
+            if i <= 40 && i % 8 == 0 {
+                if i > 0 { history.push(.TurnEnded { end: .Done }) }
+                history.push(.TurnStarted)
+                let text = if i == 0 { "Keep this initial technical constraint. ".repeat(1500) } else { "Continue and retain the relevant facts." }
+                history.push(.Said { role: .User, text })
+            }
+            let step = i + 1
+            add_pressure_step(mut history, step)
+            // Each sampled range begins below trigger in this append-only fixture.
+            // Keep the actual retained view across ranges, just as a send would.
+            let boundary = if sol { step == 46 || step == 137 || step == 166 } else { step == 75 || step == 94 }
+            let sampled = if sol { step == 138 || step == 167 } else { step == 76 || step >= 95 }
+            if !boundary && !sampled { continue }
+            let next = plan(c, choice, "Synthetic rules.", "test", history, "", false, w)
+            assert next.reason == .Original || next.reason == .Results
+            let pressure = scheduling_cost(next.before)
+            if boundary {
+                std.sys.Stdio.eprintln("boundary $step pressure=$pressure trigger=$trigger")
+                assert pressure < trigger && next.reason == .Original
+            }
+            if step == 46 { assert next.before.next >= trigger }
+            if next.deferred { deferred += 1 }
+            if next.reason == .Results {
+                assert pressure >= trigger
+                let remaining = scheduling_cost(next.cost)
+                if cut == 0 {
+                    cut = step
+                    before = pressure
+                    after = remaining
+                }
+                cuts += 1
+                if remaining > target {
+                    missed += 1
+                    let gap = trigger - target
+                    let minimum = if pressure >= room { (gap + 3) / 4 } else { gap }
+                    assert pressure - remaining >= minimum
+                }
+                history.push(.Checkpoint { point: saved_view(history, "test", choice.model, next.selected, w) })
+                let saved = retained(history, "test", choice.model, w)
+                assert saved == next.selected
+            }
+        }
+        c.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sys.Stdio.eprintln("${choice.model} trigger=$trigger target=$target first=$cut before=$before after=$after checkpoints=$cuts missed_target=$missed deferred=$deferred")
+    if !sol { assert deferred > 0 }
+    (cut, before, after, cuts, missed)
+}
+
+test "scheduling long Sol history avoids early and repeated checkpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (step, before, after, cuts, missed) = long_pressure_history(Choice {})
+        assert step == 138 && before >= 405381 && before < 406000 && after <= 337818
+        assert cuts == 2 && missed == 0
+    }
+}
+
+test "scheduling long Astra history uses the smaller catalog trigger" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (step, before, after, cuts, missed) = long_pressure_history(Choice { model: "gpt-6.2-astra" })
+        assert step == 76 && before >= 210441 && before < 211000 && after <= 175368
+        assert cuts == 2 && missed == 1
+    }
+}
+
+priv fn unreachable_pressure(c: Counter, over_room: bool) -> (u64, u64) needs { std.sys.Stdio } {
+    let choice = Choice { model: "gpt-6.2-astra" }
+    let w = window_for(choice.model)
+    let room = pressure_basis(w)
+    let trigger = room*w.trigger/100
+    let target = room*w.target/100
+    let gap = trigger - target
+    let filler = " x".repeat(if over_room { 235000 } else { 211000 })
+    let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/repo", at_ms: 1 }, .TurnStarted,
+        .Said { role: .User, text: filler }, synthetic_reasoning(2)]
+    let cuts: u64 = 0
+    let deferred: u64 = 0
+    let saving: u64 = 0
+    for step in 0..17 {
+        history.push(.Called { id: "call_$step", name: "code_mode", args: "{}" })
+        history.push(.Returned { id: "call_$step", output: " check".repeat(1000), ok: true })
+        let next = plan(c, choice, "rules", "test", history, "", false, w)
+        let pressure = scheduling_cost(next.before)
+        assert pressure >= trigger && (pressure >= room) == over_room
+        if step == 1 { assert next.deferred && next.reason == .Original }
+        if next.deferred { deferred += 1 }
+        if next.reason == .Results {
+            cuts += 1
+            let remaining = scheduling_cost(next.cost)
+            saving = pressure - remaining
+            assert remaining > target && saving >= (gap+3)/4 && saving < gap
+            history.push(.Checkpoint { point: saved_view(history, "test", choice.model, next.selected, w) })
+        }
+    }
+    let manual = plan(c, choice, "rules", "test", history, "", true, w)
+    assert manual.reason == .Results && scheduling_cost(manual.cost) > target
+    std.sys.Stdio.eprintln("unreachable over_room=$over_room checkpoints=$cuts deferred=$deferred published_saving=$saving")
+    (cuts, deferred)
+}
+
+test "scheduling defers tiny cuts on both sides of the room with an unreachable target" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { c.run() }
+            assert unreachable_pressure(c, false) == (0, 16)
+            assert unreachable_pressure(c, true) == (1, 15)
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+// Drive exact scheduling counts through the real planner; a coherent live
+// turn gives it just one eligible candidate, and fast=false avoids a recount.
+priv fn exact_pressure_case(c: Counter, choice: Choice, w: Window, history: [magi.core.Event], before: u64, after: u64, defer_cut: bool) needs { std.tasks.Tasks } {
+    scope {
+        let pending = fork { search_plan(c, choice, "rules", "test", history, "", false, w, false, { _ => true }) }
+        assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+        assert c.results.send(Cost { bytes: 900000, next: 440000, pressure: .Some(before), quality: .UnknownEncoding }).is_ok()
+        assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+        assert c.results.send(Cost { bytes: 800000, next: 360000, pressure: .Some(after), quality: .UnknownEncoding }).is_ok()
+        let result = std.tasks.Task.join_ok(move pending)
+        assert result.deferred == defer_cut
+        if defer_cut {
+            assert result.reason == .Original && scheduling_cost(result.cost) == before && result.selected.batches.is_empty()
+        } else {
+            assert result.reason == .Results && scheduling_cost(result.cost) == after && result.selected.batches.len() == 1
+        }
+    }
+}
+
+test "scheduling includes exact target room and minimum saving boundaries" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let choice = Choice {}
+    let w = window_for(choice.model)
+    let room = pressure_basis(w)
+    let trigger = room*w.trigger/100
+    let target = room*w.target/100
+    let gap = trigger - target
+    let quarter = (gap + 3)/4
+    let history: Vec<magi.core.Event> = [.TurnStarted,
+        .Called { id: "first", name: "code_mode", args: "{}" },
+        .Returned { id: "first", output: " result".repeat(400), ok: true },
+        .Called { id: "second", name: "code_mode", args: "{}" },
+        .Returned { id: "second", output: "done", ok: true }]
+    provide { std.tasks.PoolTasks } {
+        exact_pressure_case(c, choice, w, history, trigger, target, false)
+        exact_pressure_case(c, choice, w, history, room-1, room-1-gap, false)
+        exact_pressure_case(c, choice, w, history, room-1, room-gap, true)
+        exact_pressure_case(c, choice, w, history, room-1, room-1-quarter, true)
+        exact_pressure_case(c, choice, w, history, room, room-quarter+1, true)
+        exact_pressure_case(c, choice, w, history, room, room-quarter, false)
+        c.close()
+    }
+}
+
+priv fn read_context_rows(signals: std.sync.Channel<magi.core.Signal>) -> Vec<str> {
+    while signals.try_recv() is .Ok(signal) {
+        if signal is .Context { rows, .. } { return rows.clone() }
+    }
+    []
+}
+
+priv fn read_count_jobs(marks: std.sync.Channel<(Pulse, u64)>) -> u64 {
+    let jobs: u64 = 0
+    while marks.try_recv() is .Ok((point, _)) { if point is .Job { jobs += 1 } }
+    jobs
+}
+
+test "scheduling warm context edits match full plans and replan at the trigger" {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let signals = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move signals)
+    let out = signals.sink()
+    defer std.sync.Sink.release(move out)
+    let marks = std.sync.Channel.unbounded<(Pulse, u64)>()
+    defer std.sync.Channel.release(move marks)
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks, PumpTrace(marks) } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let setup = Setup { home: "/state", cwd: "/repo", client: codex.Client { store: "/state/auth.json" } }
+        let controls = magi.core.Controls { identity: workspace_id(setup.cwd) }
+        assert !controls.identity.is_empty()
+        let settings = context_settings(setup)?
+        let choice = Choice { model: "gpt-6.2-astra" }
+        let w = policy(choice.model, controls)
+        let rules = instructions(setup.cwd, setup.user_home, settings, controls)
+        let trigger = pressure_basis(w)*w.trigger/100
+        let desk = Desk { id: "test", cwd: "/repo", saved: true, choice: choice.clone(), history: [
+            .Opened { id: "test", cwd: "/repo", at_ms: 1 }, .TurnStarted,
+            .Said { role: .User, text: "previous" }, synthetic_reasoning(4),
+            .Said { role: .Assistant, text: " x" }, .TurnEnded { end: .Done }] }
+        scope {
+            let worker = fork { c.observed() }
+            let draft = " x"
+            let original = plan(c, choice, rules, desk.id, desk.history, draft, false, w)
+            assert original.cost.pressure.is_some()
+            desk.history[4] = .Said { role: .Assistant, text: " x".repeat(trigger - scheduling_cost(original.cost) - 4) }
+            let previous = ""
+            let warm: Option<Warm> = .None
+            let work = Preview { epoch: 1, revision: 1, session: desk.id.clone(), draft, watch: true, manual: false, panel: true }
+            let _ = read_count_jobs(marks)
+            for n in 0..3 {
+                previous = "" // Engine resets the suppression key for each draft notification.
+                work.draft = " x".repeat(1 + n*4)
+                assert show_context(engine, setup, desk, settings, controls, c, work, mut previous, mut warm, out)
+                let rows = read_context_rows(signals)
+                let jobs = read_count_jobs(marks)
+                let full = plan(c, choice, rules, desk.id, desk.history, work.draft, false, w)
+                let _ = read_count_jobs(marks)
+                let pressure = scheduling_cost(full.cost)
+                assert rows.contains("Scheduling pressure ~$pressure; trigger ~$trigger; not a limit")
+                assert rows.contains("Full wire estimate ~${full.cost.next} next; encoding unverified (1 opaque, uncertain)")
+                assert (pressure < trigger) == (n < 2)
+                assert jobs == (if n == 0 { 2 } else if n == 1 { 1 } else { 3 })
+            }
+            c.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}

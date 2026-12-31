@@ -250,7 +250,9 @@ priv fn fits(w: Window, n: u64) -> bool { usable_input(w) == 0 || n <= usable_in
 @derive(Copy, Eq)
 priv enum Reason { Original, Results, Oversized, Invalid, Unavailable, Cancelled, Superseded }
 
-priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason }
+priv struct Plan { selected: View, cost: Cost, before: Cost, reason: Reason, deferred: bool = false }
+
+priv fn planning_cost(c: Cost, manual: bool) -> u64 { if manual { c.next } else { scheduling_cost(c) } }
 
 priv fn saves_enough(before: Cost, after: Cost) -> bool {
     after.quality != .Unavailable && after.bytes < before.bytes && after.next.saturating_add(32) < before.next
@@ -291,7 +293,8 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
     }
     if before.quality == .Unavailable { answer.reason = .Unavailable; return answer }
     let room = pressure_basis(w)
-    if w.preserve || (!manual && (!automatic(w) || before.next < room * w.trigger / 100)) {
+    let trigger = room * w.trigger / 100
+    if w.preserve || (!manual && (!automatic(w) || scheduling_cost(before) < trigger)) {
         if !fits(w, before.next) { answer.reason = .Oversized }
         return answer
     }
@@ -316,11 +319,11 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
             let smaller = projection(choice, rules, session, history, draft, selected)
             let cost = estimate(counter, move smaller, draft, w, fast && !manual)
             if !proceed(selected.cut) { answer.reason = .Superseded; return answer }
-            if !saves_enough(before, cost) || cost.next >= answer.cost.next { continue }
+            if !saves_enough(before, cost) || planning_cost(cost, manual) >= planning_cost(answer.cost, manual) { continue }
             answer.cost = cost
             answer.selected = selected
             answer.reason = .Results
-            if !manual && answer.cost.next <= target { break }
+            if !manual && scheduling_cost(answer.cost) <= target { break }
         }
         // A short result can grow into a longer reference. Before refusing
         // for size, try up to eight preceding cuts without assuming monotonicity.
@@ -330,7 +333,7 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
         if boundary <= current.cut { break }
     }
     // Search earlier closed cuts only if closed turns alone beat target.
-    if !manual && answer.reason == .Results && answer.cost.next <= target &&
+    if !manual && answer.reason == .Results && scheduling_cost(answer.cost) <= target &&
         answer.selected == closed_candidate(history, current, cut, w.minimum) {
         let low = current.cut
         let high = cut
@@ -342,18 +345,29 @@ priv fn search_plan(counter: Counter, choice: Choice, rules: str, session: str, 
             let body = projection(choice, rules, session, history, draft, option)
             let sample = estimate(counter, move body, draft, w, fast)
             if !proceed(mid) { answer.reason = .Superseded; return answer }
-            if saves_enough(before, sample) && sample.next <= target {
+            if saves_enough(before, sample) && scheduling_cost(sample) <= target {
                 answer.cost = sample
                 answer.selected = option
                 high = mid
             } else { low = mid }
         }
     }
+    if !manual && soft_pressure(w) && answer.reason == .Results && scheduling_cost(answer.cost) > target {
+        // Batch small savings. As pressure reaches the scheduling room, let
+        // smaller but still material cuts through; this room is not a limit.
+        let pressure = scheduling_cost(before)
+        let gap = trigger - target
+        let minimum = if pressure >= room { (gap + 3) / 4 } else { gap }
+        if pressure - scheduling_cost(answer.cost) < minimum {
+            return Plan { selected: current, cost: before.clone(), before, reason: .Original, deferred: true }
+        }
+    }
     if fast && !manual && answer.reason == .Results {
         let final = projection(choice, rules, session, history, draft, answer.selected)
         let full = estimate(counter, move final, draft, w)
         if !proceed(answer.selected.cut) { answer.reason = .Superseded; return answer }
-        if full.quality == .Unavailable || full.bytes != answer.cost.bytes || full.next != answer.cost.next {
+        if full.quality == .Unavailable || full.bytes != answer.cost.bytes || full.next != answer.cost.next ||
+            full.pressure != answer.cost.pressure {
             // Without an enforced ceiling dispatch may continue. Never let
             // an unconfirmed search candidate escape as the request view.
             return Plan { selected: current, cost: before.clone(), before, reason: .Unavailable }

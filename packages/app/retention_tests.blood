@@ -584,7 +584,7 @@ test "unavailable final recount never selects an unacknowledged candidate" {
             assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
             assert c.results.send(Cost { bytes: 900000, next: 440000, quality: .UnknownEncoding }).is_ok()
             assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Candidate { .. })
-            assert c.results.send(Cost { bytes: 800000, next: 400000, quality: .UnknownEncoding }).is_ok()
+            assert c.results.send(Cost { bytes: 800000, next: 360000, quality: .UnknownEncoding }).is_ok()
             assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
             c.results.close()
             let result = std.tasks.Task.join_ok(move task)

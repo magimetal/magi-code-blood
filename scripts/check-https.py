@@ -2954,7 +2954,12 @@ class HTTPS(unittest.TestCase):
             opened = path.read_bytes()
             panel = check(actor, 'context', '[')
             if mode is None:
-                self.assertIn('Estimated pressure', panel)
+                trigger = {'gpt-6.2-sol': 405381, 'gpt-6.3-astra': 210441}[model]
+                estimate = re.search(r'Local estimate ~(\d+) next', panel)
+                self.assertIsNotNone(estimate, panel)
+                pressure = int(estimate[1])  # This fixture has no opaque reasoning.
+                self.assertGreater(pressure, 0)
+                self.assertIn(f'Scheduling pressure ~{pressure}; trigger ~{trigger}; not a limit', panel)
                 self.assertIn('Preview only', panel)
                 self.assertNotIn('Applied •', panel)
             else:
