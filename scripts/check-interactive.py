@@ -2666,7 +2666,8 @@ def compatible_trial(root, server, trap, mode, case):
                 require([m['tool_call_id'] for m in msgs if m['role'] == 'tool'] == calls, 'compatible tool result mapping')
                 require('passed-check' in msgs[-1]['content'], 'compatible test result missing')
             if healthy:
-                require(any(e.get('Said') == dict(role='Assistant', text='M17 ✓') for e in events), 'split UTF-8 reply')
+                require(any(e.get('Said') == dict(role='Assistant', text='M17 ✓')
+                            for e in events if isinstance(e, dict)), 'split UTF-8 reply')
                 require(any('UsageMissing' in e for e in events), 'absent usage was not recorded')
         require(len(server.seen) == expected and not server.failed, 'unexpected retry')
         print(mode, case, 'passed', flush=True)

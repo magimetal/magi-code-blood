@@ -58,10 +58,14 @@ test "compatible dial Stop closes a socket held in connect" {
 
 test "compatible dial distinguishes connection refusal before headers" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let unlistening = std.sys.Net.socket(.V4, .Stream)?
-        defer std.sys.Net.close_quiet(move unlistening)
-        std.sys.Net.bind(unlistening, loopback_addr(0))?
-        let port = std.sys.Net.local_port(unlistening)?
+        // macOS can leave a dial pending while the port is bound but not listening.
+        // Close first to get ECONNREFUSED, accepting the small port-reuse race.
+        let port = {
+            let reserved = std.sys.Net.socket(.V4, .Stream)?
+            defer std.sys.Net.close_quiet(move reserved)
+            std.sys.Net.bind(reserved, loopback_addr(0))?
+            std.sys.Net.local_port(reserved)?
+        }
         assert port > 1024 && port != 1455
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
