@@ -1,6 +1,6 @@
 namespace magi.app
 
-bundle Machine = { Observer, std.os.Libc, Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+bundle Machine = { Observer, std.os.Libc, std.sys.ProcSys, Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
 
 /// Newest sessions in the list.
 const LISTED: u64 = 50
@@ -422,14 +422,14 @@ pub shareable service SessionTask {
     fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool;
 }
 
-pub layer LiveSession: SessionTask needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub layer LiveSession: SessionTask needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         engine.serve_live(setup, out)
     }
 }
 
 /// Install the verified provider with fixed system roots on the engine task.
-pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let live = setup.clone()
     live.client = codex.Client { store: setup.client.store.clone() }
     provide { Quiet, codex.Verified(codex.SYSTEM_CA) } { e.serve(live, out) }
@@ -471,6 +471,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     } }
     e.gate.with_mutex { mut g => g.provider = settings.provider.active }
     let controls = resolve(setup, settings, setup.cwd, 1)
+    claude_sweep(setup.home)
     let base = starting(settings)
     let initial = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) { claude_fixture_choice(admitted) } else { base }
     let desk = Desk.fresh(setup.cwd, initial)

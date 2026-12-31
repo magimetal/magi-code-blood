@@ -9,7 +9,7 @@ priv const CLAUDE_TOOL: str = "mcp__magi__code_mode"
 @derive(Copy, Eq, Show)
 priv enum ClaudeFailure {
     History, Oversized, BadRequest, AdmissionUsed, NoAdmission, BadStream, Refusal, Finish, Tool,
-    MissingCli, IncompatibleCli, SignedOut, Billing, Account, Process, Local, Transport, Trust,
+    MissingCli, IncompatibleCli, SignedOut, Billing, Account, Process, Local, StorageFull, Transport, Trust,
     Http { status: u16 }, Startup, Idle, Grace, Deadline, Cancelled,
 }
 

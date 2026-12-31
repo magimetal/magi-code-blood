@@ -363,6 +363,20 @@ For example, to find file reads across saved sessions:
 grep -F '"ToolStep"' ~/.magi-code-blood/sessions/*.jsonl | grep -F '"tool":"read"'
 ```
 
+### Claude fixture scratch files
+
+The Claude subscription route is not available in release builds. Its fixtures
+use `~/.magi-code-blood/claude-inputs-v1/`, or
+`$MAGI_CODE_BLOOD_HOME/claude-inputs-v1/` if you set a different state home.
+A forced app exit can leave private host instructions and MCP configuration
+there. Magi removes a stale slot only when it can lock the slot and prove the
+registered process group is gone. It leaves uncertain entries in place. At 32
+occupied slots it refuses the request without evicting a slot or changing the
+billing route.
+
+After a reboot, before starting any Magi instance, you can remove that exact
+scratch directory. Do not remove the state home or any session files.
+
 ## Remove the gap above the blood
 
 A terminal can keep empty space around its text. In Ghostty, this setting lets the blood reach the top of the window:

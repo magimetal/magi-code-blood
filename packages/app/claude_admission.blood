@@ -101,6 +101,23 @@ priv fn claude_reminder(block: std.json.Value) -> bool {
 }
 
 /// One literal prompt, plus the original CLI's system messages and reminders.
+priv fn claude_expand_system(source: std.json.Value, system: str) -> str fails { ClaudeFailure } {
+    if source.as_str() == .Some(CLAUDE_SYSTEM_BOOTSTRAP) { return claude_quote(system) }
+    let .List { items } = source else { fail ClaudeFailure.BadRequest }
+    let blocks: Vec<str> = []
+    let found = false
+    for i in 0..items.len() {
+        let block = items[i]
+        if claude_text(block, "type") == "text" && claude_text(block, "text") == CLAUDE_SYSTEM_BOOTSTRAP {
+            if found { fail ClaudeFailure.BadRequest }
+            found = true
+            blocks.push(claude_put(block, "text", claude_quote(system))?)
+        } else { blocks.push(block.encode()) }
+    }
+    if !found { fail ClaudeFailure.BadRequest }
+    "[${std.text.join(blocks, ",")}]"
+}
+
 priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { ClaudeFailure } {
     if body.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
     let source = claude_json(body)?
@@ -161,6 +178,10 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
     let restored = anthropic_messages.messages_body(messages)
     if systems.len() != 0 { restored = "${restored[0..restored.len() - 1]},${std.text.join(systems, ",")}]" }
     let result = claude_put(source, "messages", restored)?
+    if projection.system.len() > CLAUDE_INPUT_BYTES {
+        let expanded = claude_expand_system(claude_field(source, "system"), projection.system)?
+        result = claude_put(claude_json(result)?, "system", expanded)?
+    }
     if result.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
     result
 }

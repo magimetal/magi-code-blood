@@ -504,7 +504,7 @@ priv fn stamp(tag: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln("@m:$tag:0:${std.sys.Clock.now()};")
 }
 
-priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<bool>): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<bool>): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.ProcSys, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         if setup.open_browser || !valid(setup.client, origin) { return false }
         // For the early edit case, the engine cannot publish any startup signal
@@ -522,7 +522,7 @@ priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<b
 
 // Withhold one synthetic key lookup to make the worker's timeout deterministic.
 priv fn serve_key_fixture(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool
-    needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, magi.app.Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.ProcSys, magi.app.Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move signals)
     let sink = signals.sink()

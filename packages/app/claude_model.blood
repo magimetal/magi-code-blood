@@ -26,7 +26,7 @@ priv const CLAUDE_AUTHORITY_LOST: str = "Claude account changed or could not be 
 
 /// The same check is required at approval, not just when the model begins.
 priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, estimated_input: u64, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model
-    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
         if !claude_fixture_authority(admitted, gate, cancel) {
             if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
@@ -43,7 +43,7 @@ priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, esti
             fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
         }
         let stopped = cancel.is_cancelled() || result.failure == .Some(.Cancelled)
-        let message = "Claude did not return a usable reply. No tool was released."
+        let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else { "Claude did not return a usable reply. No tool was released." }
         if !result.partial.is_empty() {
             fail magi.core.ModelError.Partial { text: result.partial.clone(), message: if stopped { .None } else { .Some(message) } }
         }
@@ -86,7 +86,7 @@ pub struct ClaudeFixtureConfig {
 }
 
 pub fn Engine.serve_claude_fixture(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, f: ClaudeFixtureConfig) -> bool
-    needs { Machine, std.sys.Env } {
+    needs { Machine, std.sys.Env, std.sys.ProcSys } {
     if !setup.client.allow_loopback || !f.cli.starts_with("/") || !f.cli.ends_with("/m16-fake-cli") ||
         !f.launcher.starts_with("/") || f.model.is_empty() || f.effort.is_empty() || f.ca.is_empty() || f.port < 49152 {
         tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
@@ -106,7 +106,7 @@ pub fn Engine.serve_claude_fixture(e: Engine, setup: Setup, out: std.sync.Sink<m
     provide { ClaudeFixtureHttps(f.port, f.ca), Quiet } { serve_composed(e, setup, out, .Some(activation)) }
 }
 
-pub fn claude_fixture_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Fs } {
+pub fn claude_fixture_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
     if std.sys.Env.arg(0) == .Some(CLAUDE_EXEC_ARG) {
         let cli = std.sys.Env.arg(1) ?? ""
         if !cli.starts_with("/") || !cli.ends_with("/m16-fake-cli") { return .Some(125) }
