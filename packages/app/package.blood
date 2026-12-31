@@ -16,7 +16,10 @@ Package {
         // Only the text editor of the prompt. It draws nothing here.
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "skillmd", caps: [.Fs] }
+        Dep { name: "skillmd", source: .Git {
+            url: "https://github.com/magimetal/blood-skillmd.git"
+            rev: "20ffa0f4430fb82e1da2828c93417fa0a98c4d46"
+        }, caps: [.Fs] }
         Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", tag: "blood-v0.2.0", path: "blood" } }
     ]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]

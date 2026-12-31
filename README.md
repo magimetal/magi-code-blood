@@ -113,7 +113,7 @@ These libraries work without either app. Each linked README includes a manifest 
 | [`codex`](packages/codex/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Requires OpenSSL and explicit FFI approval. |
 | [`gore`](packages/gore/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
 | [`proctail`](packages/proctail/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |
-| [`skillmd`](packages/skillmd/README.md) | Finds skills across directories and parses `SKILL.md` metadata. |
+| [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/README.md) | Finds skills across directories and parses `SKILL.md` metadata. |
 
 ## Development
 
@@ -125,7 +125,9 @@ Copyright (C) 2026 magimetal and contributors.
 
 | Part | License |
 | --- | --- |
-| [`codemode`](packages/codemode/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](packages/gore/LICENSE) | `Apache-2.0` |
+| [`codemode`](packages/codemode/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](packages/gore/LICENSE), [standalone `skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/LICENSE) | `Apache-2.0` |
 | [`vendor/psychoscript`](vendor/psychoscript/LICENSE) | `MIT` |
-| [`proctail`](packages/proctail/LICENSE), [`skillmd`](packages/skillmd/LICENSE) | `AGPL-3.0-or-later` |
+| [`proctail`](packages/proctail/LICENSE) | `AGPL-3.0-or-later` |
 | Everything else, including both apps | [`AGPL-3.0-or-later`](LICENSE) |
+
+Previously published in-tree copies of `skillmd` remain AGPL-3.0-or-later.
