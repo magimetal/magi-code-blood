@@ -15,8 +15,9 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | Package | Job | Reusable |
 | --- | --- | --- |
 | `packages/core` | Events, state, agent loop, sessions | No |
-| [`codex`](https://github.com/magimetal/blood-codex/blob/87fb981b723a891717b8a4fcbd10102a307f2211/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
+| [`codex`](https://github.com/magimetal/blood-codex/blob/e7a61f89134092bfe3785142904d6dae0eed9646/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
 | [`codemode`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
+| [`openai_compat`](../packages/openai_compat/README.md) | Streaming Chat Completions request and reply types, with caller-owned transport | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
 | [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
@@ -61,6 +62,8 @@ Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Ma
 The app pins `codemode` and resolves its PsychoScript sibling (`ps`) from the same blood-codemode Git commit. The workspace grants only `.Clock` to `ps` through `codemode`. The engine takes `regex` from the Blood release. See [the vendor notes](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/vendor/psychoscript/VENDOR.md) for the upstream revision, patches and update instructions.
 
 ### Verified Codex transport
+
+The in-tree `openai_compat` package encodes and decodes the streaming Chat Completions subset. It has no transport, credential, UI or Magi dependency. `magi.app` projects session events, validates calls and owns the separate route and its settings.
 
 Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_live resets endpoint options and installs codex.Verified(codex.SYSTEM_CA) over Blood HTTP. Only the trusted parent handles credentials. Launch Services opens the authorization page. TLS stays inside the process, with no experimental fallback. See [decision and route table](secure-transport.md).
 

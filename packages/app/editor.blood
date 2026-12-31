@@ -1,9 +1,9 @@
 namespace magi.app
 
 @derive(Copy, Eq, Show)
-pub enum Section { Skills, Permissions, Budgets, Execution, Context }
+pub enum Section { Skills, Permissions, Budgets, Execution, Context, Provider }
 
-fn sections_list() -> Vec<Section> { [.Skills, .Permissions, .Budgets, .Execution, .Context] }
+fn sections_list() -> Vec<Section> { [.Skills, .Permissions, .Budgets, .Execution, .Context, .Provider] }
 
 /// Buttons and keys share this vocabulary. Pointer messages also carry the displayed button generation.
 @derive(Copy, Eq, Show)
@@ -70,6 +70,7 @@ priv fn SettingsPanel.visit(mut p: SettingsPanel, section: Section, profile: str
     p.number = .None
     p.set_profile(profile)
     if section == .Skills { p.reset() }
+    if section == .Provider { p.provider_reset() }
 }
 
 /// Refresh current section and scope, never replay original slash command.
@@ -125,6 +126,7 @@ fn SettingsPanel.type_number(mut p: SettingsPanel, text: str) {
 }
 
 fn SettingsPanel.edited(p: SettingsPanel) -> bool {
+    if p.section == .Provider { return p.provider_edited() }
     if p.section == .Skills { return p.dirs_conflict || p.input.text() != std.text.join(p.dirs ?? [], "\n") }
     p.number.is_some() || (p.preview != p.active && (p.selection == "custom" || p.selection.is_empty()))
 }
@@ -141,6 +143,7 @@ priv fn SettingsPanel.submit(mut p: SettingsPanel, engine: Engine) {
 
 fn SettingsPanel.act(mut p: SettingsPanel, engine: Engine, action: Control) {
     if p.saving { return }
+    if p.section == .Provider && !(action == .Tab || action is .Visit { .. }) { p.provider_act(engine, action); return }
     p.epoch += 1
     p.scroll = .None
     if action == .Project || action == .Session {

@@ -85,3 +85,16 @@ test "desktop restart preserves variable heading viewport at unchanged geometry"
     assert d.from == a && d.to == b
     assert d.stage.scene.book.rows[d.from] == first && d.stage.scene.book.rows[d.to-1] == last
 }
+
+
+test "desktop startup defers paint evidence until layout matches the frame" {
+    let stage = magi.app.Stage.new(1, 0, "draft")
+    stage.hear(.Signal { signal: .Switched { events: [.Opened { id: "fixture", cwd: "/", at_ms: 1 }] } })
+    stage.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible", destination: "https://example.test/v1" } } })
+    stage.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls { identity: "here" }, ack: false, error: "" } })
+    stage.scene.book.lay(stage.scene.state, 80, false)
+    let n = stage.scene.book.rows.len()
+    assert startup_frame_visibility(stage, false, 0, n) is .NotNeeded
+    assert startup_frame_visibility(stage, true, 0, n) is .Complete
+    assert startup_frame_visibility(stage, true, 0, 0) is .Incomplete
+}

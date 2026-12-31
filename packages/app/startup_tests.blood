@@ -172,3 +172,57 @@ test "launch prompt rejection keeps newer typing and restores a slash literally"
         assert engine.commands.try_recv() is .Ok(.SignOut { .. })
     }
 }
+
+
+test "compatible startup recognizes a fully rendered wrapped destination" {
+    let s = Stage.new(1, 0, "startup draft")
+    s.hear(opening())
+    s.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible",
+        destination: "https://server.example/a/long/path/to/a/compatible/provider/with/a/version/v1" } } })
+    s.scene.book.lay(s.scene.state, 22, false)
+    assert s.scene.book.rows.len() > 1
+    s.hear(permissions())
+    assert s.destination_visibility(0, s.scene.book.rows.len()) is .Complete
+    assert s.destination_visibility(0, s.scene.book.rows.len() - 1) is .Incomplete
+}
+
+
+test "compatible startup keeps the draft when a narrow or short frame cannot reveal the destination" {
+    provide { Quiet } {
+        for height in [0u64, 1] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let s = Stage.new(1, 0, "startup draft")
+            s.hear(opening())
+            s.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible",
+                destination: "https://server.example/a/long/path/to/a/compatible/provider/v1" } } })
+            s.hear(permissions())
+            s.scene.book.lay(s.scene.state, 22, false)
+            let paint = s.destination_visibility(0, height)
+            assert paint is .Incomplete
+            assert s.note_destination_painted(paint)
+            s.schedule(engine)
+            while engine.commands.try_recv() is .Ok(command) { assert command is .Preview { .. } }
+            assert s.input.text() == "startup draft" && s.scene.whisper().contains("Enter sends.")
+            assert s.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+            assert engine.commands.try_recv() is .Ok(.Send { text: "startup draft", .. })
+        }
+    }
+}
+
+test "compatible blocked startup explains the refusal before any destination paint" {
+    provide { Quiet } {
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let s = Stage.new(1, 0, "startup draft")
+        s.hear(opening())
+        s.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible",
+            destination: "https://server.example/v1", blocked: "Key lookup unavailable." } } })
+        s.hear(permissions())
+        assert s.destination_visibility(0, 0) is .NotNeeded
+        s.schedule(engine)
+        assert s.scene.whisper().contains("Prompt not sent. Key lookup unavailable.")
+        assert engine.commands.try_recv() is .Ok(.KeepOrigin { .. })
+        while engine.commands.try_recv() is .Ok(command) { assert command is .Preview { .. } }
+    }
+}

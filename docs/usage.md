@@ -34,7 +34,7 @@ Run either command from the project directory. These examples assume the binarie
 ./dist/magi-code-blood-desktop --prompt "Review this project"
 ```
 
-The app starts a fresh session and fills the editor. Once the session, sign-in and execution settings are ready, the app sends the task once. You don't need to press Enter. The selected model and normal permissions apply. Review changes, press Esc to stop or type a follow-up in the same window.
+The app starts a fresh session and fills the editor. Once the session, sign-in and execution settings are ready, the app sends the task once. You don't need to press Enter unless the compatible destination does not fit in the window. In that case the draft stays in the editor; press Enter to send it. The selected model and normal permissions apply. Review changes, press Esc to stop or type a follow-up in the same window.
 
 Quote the task as one shell argument. It can contain Unicode, embedded quotes, newlines or a leading dash. The editor handles it like pasted text and trims outer whitespace on submission. A leading slash stays literal: `--prompt "/quit"` sends the text to the model rather than closing the app. A repeated option or a value that's missing or blank after paste cleanup prints usage without the text and exits with status 2.
 
@@ -154,6 +154,42 @@ If another window changed only the starting default, magi-code rejects your firs
 
 If settings contain an empty model name, correct the name or remove the `model` field before opening a legacy session. If the session saved but the default didn't, the footer shows the session choice. `/save` retries journal storage only.
 
+### Use an OpenAI-compatible endpoint
+
+Open **Provider** settings with `/provider` in either app. Select OpenAI-compatible and enter the API base (including `/v1` when the server uses it) and the exact served model ID. There is no model discovery. Review the destination, key source, and billing notice before confirming. Saving does not contact the server. Use `/new` to switch routes; the old session stays local. A server's charges are not included in a Codex subscription.
+
+Plain HTTP is supported only at literal IPv4 `127.0.0.1` and cannot carry a key. Use `127.0.0.1` instead of `localhost`. Remote endpoints require HTTPS, a DNS name, global IPv4 addresses, and a valid certificate for that name. Magi does not follow redirects. It does not reuse Codex sign-in or private response data on this route.
+
+#### vLLM setup (documented, not tested here)
+
+With vLLM v0.36.0 and the model already available, use the built-in chat template and Hermes parser documented by vLLM for the Qwen2.5 family:
+
+~~~sh
+vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 8000 --enable-auto-tool-choice --tool-call-parser hermes
+~~~
+
+Use `http://127.0.0.1:8000/v1`, exact model `Qwen/Qwen2.5-7B-Instruct` (unless you set a different served name), and no key. Try a small task that reads a file, proposes an edit, runs a check, and reports the result. The guarded fixture exercised this sequence in both apps. No live vLLM run was performed; model revision, tool interoperability, and observed context limits are unverified.
+
+#### Protocol and limits
+
+Magi posts to `/chat/completions`. It sends system, user, and assistant text and pairs tool results with their assistant call by ID. It requests one streamed choice and exposes one tool, `code_mode`. A text reply must end with `stop`; a tool reply must end with `tool_calls` and contain one supported call. Both require `[DONE]`. Unsupported or incomplete replies do not dispatch tools. Missing usage is shown as not reported. The context window and tokenizer are unknown; this route does not estimate or compact context.
+
+Limits: 4 MiB request, 64 KiB headers, 16 MiB reply body, 1 MiB per SSE line, 4 MiB per decoded event, and 64 KiB for assembled tool arguments. Connect, response headers, and idle reads have 10 s, 120 s, and 300 s limits respectively, subject to Stop and the turn budget. No automatic retries.
+
+The offline harness logs an allowlisted excerpt of the synthetic request: model `Fixture/Case-Sensitive`, `stream: true`, `n: 1`, `parallel_tool_calls: false`, the fixture user message, and the `code_mode` tool name. It omits project-specific instructions and the schema. This is fixture evidence, not a vLLM capture.
+
+### OpenAI-compatible key references
+
+In **Provider** settings (`/provider`), enter the optional **key variable name**, not its value. Leave it blank if the server does not need a key. Magi saves only the name. It sends a key only to the configured verified HTTPS endpoint, never to Codex or plain HTTP on `127.0.0.1`.
+
+Magi checks the process environment, then `.env` in the app home (honoring `MAGI_CODE_BLOOD_HOME`), then `.env` in the session's project directory. The last nonempty value wins. **A project can replace your key.** Check the source shown in the provider review. Magi does not search parent directories. A missing file or an empty value does not override another source. An unreadable or invalid file, or an unset configured name, blocks the request.
+
+The files must be regular files of at most 64 KiB. Use `NAME=value`, optionally preceded by `export `. Blank lines, comments, single quotes and double quotes are supported; no variable expansion or command execution. Magi reads only the named variable. These files cannot change the endpoint, model or any other setting, and their contents are not exported. If the key or its source changes, use `/new`. A lookup error on a session with a pinned key also requires `/new`. Keys and their hashes are not saved to sessions; after restarting, use a new session for a keyed route.
+
+For keys of at least 16 bytes, Magi checks replies for an exact key echo and discards the reply if it finds one. It briefly holds back the end of streamed text to catch echoes split across chunks. Shorter keys, including placeholders such as `EMPTY`, are not checked.
+
+Keep `.env` out of Git and set the app home file to mode 600. File tools ask for approval before each `.env` read. Approved content can be saved in the session and sent again. An approved Direct shell command can still read `.env` files and inherits environment variables.
+
 ## Choose Codex speed
 
 F4 Execution shows the global preference and the current model's route. Changing execution scope doesn't change speed. Use the commands below at the prompt.
@@ -240,7 +276,7 @@ Open `/settings` to edit **Additional skill directories**. Enter adds a line. En
 
 ### Navigate and review
 
-Use F1 Skills, F2 Permissions, F3 Budgets, F4 Execution or F5 Context. Tab moves to the next section. You can also click a section, scope, row or action. Up/Down selects a row. Right edits, Left removes one override and Ctrl-R previews a section reset. Use Page Up/Down or the wheel if the page doesn't fit. For scoped controls, **Save** opens a review and **Confirm** applies it. Holding Save won't confirm. Opening Settings cancels any pending history-sharing question. Press Ctrl-P again outside Settings to ask for sharing. A submitted save waits for the worker. Ctrl-K discards pending edits and keeps Settings open.
+Use F1 Skills, F2 Permissions, F3 Budgets, F4 Execution, F5 Context or F6 Provider. Tab moves to the next section. You can also click a section, scope, row or action. Up/Down selects a row. Right edits, Left removes one override and Ctrl-R previews a section reset. Use Page Up/Down or the wheel if the page doesn't fit. For scoped controls, **Save** opens a review and **Confirm** applies it. Holding Save won't confirm. Opening Settings cancels any pending history-sharing question. Press Ctrl-P again outside Settings to ask for sharing. A submitted save waits for the worker. Ctrl-K discards pending edits and keeps Settings open.
 
 **Active** and **Source** describe the current value. **Pending** shows what you want to set. When you remove an override, the arrow points to the value and source that would take over. A masked value is stored at the selected scope but a higher-priority rule wins. For example, removing a project restriction may allow shell commands without approval after restart even while This session still asks. Check the warning beside Confirm. Ctrl-L cycles **This session → This project → Global**, in order of priority. **Default** is built in. Save or discard manual changes before changing section or scope. A named preset can be previewed at another scope before saving.
 

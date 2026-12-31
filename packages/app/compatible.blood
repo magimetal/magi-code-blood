@@ -1,0 +1,365 @@
+namespace magi.app
+
+// The transport only receives validated destinations.  No ambient credentials.
+priv struct CompatibleEndpoint {
+    priv url: str
+    priv fixture: bool = false
+    priv port: u16
+    priv local: bool
+}
+
+priv fn compatible_endpoint(base: str, allow_fixture: bool = false) -> Result<CompatibleEndpoint, str> {
+    let invalid = "Enter an API base URL such as http://127.0.0.1:8000/v1 or https://server.example/v1."
+    if base.starts_with("https://[") { return .Err("HTTPS requires a DNS name, not an IP literal.") }
+    if base.len() > 2048 || base.contains("?") || base.contains("#") || base.contains("@") { return .Err(invalid) }
+    // No encoded separators, dot-segments, controls or non-ASCII host aliases.
+    for c in base.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_' || c == '~' || c == ':' || c == '/') { return .Err(invalid) }
+    }
+    let local = base.starts_with("http://")
+    if !local && !base.starts_with("https://") { return .Err(invalid) }
+    let rest = base[if local { 7 } else { 8 }..]
+    let split = rest.find("/") ?? rest.len()
+    let authority = rest[..split]
+    let name_end = authority.find(":") ?? authority.len()
+    let host = std.text.ascii_lower_str(authority[..name_end].clone())
+    // Only the injected test Client enables this; serve_live rebuilds Client with defaults.
+    let fixture = allow_fixture && !local && host == "localhost" && name_end < authority.len()
+    if !fixture && (host == "localhost" || host == "localhost.") { return .Err("Use 127.0.0.1 instead of localhost for a local endpoint.") }
+    if host == "chatgpt.com" || host == "auth.openai.com" { return .Err("Codex destinations are reserved for the Codex route.") }
+    if local && host != "127.0.0.1" { return .Err("Plain HTTP is allowed only at literal 127.0.0.1.") }
+    if !local && !fixture {
+        let dns = "HTTPS requires a DNS name, without IP literals, underscores or a trailing root dot."
+        if host.len() > 253 || host.ends_with(".") || !host.contains(".") || host.contains("_") { return .Err(dns) }
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .Err(invalid) }
+            for c in label.chars() { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return .Err(invalid) } }
+        }
+        let labels = host.split(".")
+        let last = labels.pop() ?? ""
+        let hex = last.starts_with("0x")
+        let start = if hex { 2u64 } else { 0u64 }
+        let numeric = for i in start..last.len() {
+            let b = last.byte(i)
+            if !(if hex { std.text.is_ascii_hexdigit(b) } else { std.text.is_ascii_digit(b) }) { break false }
+        } else { true }
+        if numeric { return .Err(dns) }
+    }
+    let port = if local { 80u64 } else { 443u64 }
+    if name_end < authority.len() {
+        let spelling = authority[name_end + 1..]
+        if spelling.is_empty() || spelling.len() > 5 { return .Err(invalid) }
+        for c in spelling.chars() { if c < '0' || c > '9' { return .Err(invalid) } }
+        port = std.num.parse_u64(spelling) ?? 0
+        if port == 0 || port > 65_535 { return .Err(invalid) }
+    }
+    let path = rest[split..].clone()
+    for segment in path.split("/") {
+        if segment == "." || segment == ".." || segment.contains(":") { return .Err(invalid) }
+    }
+    if path.contains("//") { return .Err(invalid) }
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let scheme = if local { "http" } else { "https" }
+    let suffix = if (local && port == 80) || (!local && !fixture && port == 443) { "" } else { ":$port" }
+    .Ok(CompatibleEndpoint { url: "$scheme://$host$suffix${path[..end]}", port: port.to_u16(), local, fixture })
+}
+
+@derive(Copy)
+priv enum CompatibleDial { Cancelled, Deadline }
+
+priv fn connect_left(until: u64, cancel: std.tasks.CancelToken) -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { CompatibleDial } {
+    if cancel.is_cancelled() { fail CompatibleDial.Cancelled }
+    let left = until.saturating_sub(std.sys.Clock.now())
+    if left == 0 { fail CompatibleDial.Deadline }
+    left
+}
+
+priv fn plain_ready(fd: std.os.Fd, until: u64, cancel: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, CompatibleDial } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    defer { let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow()) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let slice = std.num.min(connect_left(until, cancel)?, 40_000_000u64)
+        if std.sys.Poll.wait(mut poll, mut events, .Some(slice))? > 0 { break }
+    }
+    let _ = connect_left(until, cancel)?
+    std.sys.Net.connect_finish(fd)?
+}
+
+priv fn loopback_addr(port: u16) -> std.sys.SocketAddr {
+    // Ipv4Addr stores the octets in a host-order u32. Only the port comes from settings.
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+}
+
+priv fn plain_connect(port: u16, deadline: Option<u64>, cancel: std.tasks.CancelToken) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, CompatibleDial } {
+    let until = std.num.min(std.sys.Clock.now().saturating_add(10_000_000_000), deadline ?? std.u64.MAX)
+    let _ = connect_left(until, cancel)?
+    let started = std.sys.Net.connect_start(loopback_addr(port))?
+    finish_plain_connect(move started, until, cancel)?
+}
+
+priv fn finish_plain_connect(move started: std.os.TcpConnectStart, until: u64, cancel: std.tasks.CancelToken) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, CompatibleDial } {
+    match move started {
+        .Connected { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            let _ = connect_left(until, cancel)?
+            move fd
+        }
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            plain_ready(fd, until, cancel)?
+            let _ = connect_left(until, cancel)?
+            move fd
+        }
+    }
+}
+
+priv fn compatible_readiness(endpoint: CompatibleEndpoint) -> str needs { codex.Secure } {
+    if !endpoint.local && !endpoint.fixture && !codex.live_ready() { return "Verified HTTPS is unavailable. Check OpenSSL and system roots. No request sent." }
+    ""
+}
+
+priv fn compatible_connect_failure(err: codex.Failure, cancelled: bool) -> magi.core.ModelError {
+    if cancelled { return .Cancelled }
+    // The connector can report Cancelled or Timeout while acquiring local transport.
+    // Only our token establishes that the turn was cancelled.
+    .Failed { message: match err {
+        .Cancelled | .Unavailable => "Verified HTTPS is unavailable before headers.",
+        .Timeout => "Verified HTTPS connection timed out before headers.",
+        .Destination => "HTTPS destination refused. Use a DNS name that resolves only to global IPv4 addresses.",
+        .Trust { .. } => "HTTPS certificate or hostname verification failed. No HTTP request sent.",
+        _ => "Could not establish verified HTTPS (before headers)."
+    } }
+}
+
+priv fn compatible_open(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken, key: Option<CompatibleKey>) -> http.HttpStream
+    needs { codex.Web } fails { magi.core.ModelError } {
+    let blocked = compatible_readiness(endpoint)
+    if !blocked.is_empty() { fail magi.core.ModelError.Failed { message: blocked } }
+    if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+    if endpoint.local && key.is_some() { fail magi.core.ModelError.Failed { message: "Keys are allowed only on verified HTTPS endpoints." } }
+    let req = http.ClientRequest.post("${endpoint.url}/chat/completions").with_header("accept", "text/event-stream") catch {
+        _ => fail magi.core.ModelError.Failed { message: "Invalid compatible HTTP request." }
+    }
+    let connect_ms = 10_000u64
+    if deadline is .Some(until) {
+        let remaining = until.saturating_sub(std.sys.Clock.now())
+        if remaining < 1_000_000 { fail magi.core.ModelError.Failed { message: "Compatible connection timed out before headers." } }
+        connect_ms = std.num.min(connect_ms, remaining / 1_000_000)
+    }
+    let request = req.with_json_body(body).with_timeout(http.ClientTimeout { connect_ms, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
+    let config = http.StreamConfig { max_head_bytes: 65_536, max_body_bytes: .Some(16_777_216) }
+    if !endpoint.local {
+        let tls = (if endpoint.fixture { codex.connect_https(mut request, cancel, true)? }
+            else { codex.connect_https(mut request, cancel)? }) catch { e => fail compatible_connect_failure(e, cancel.is_cancelled()) }
+        if cancel.is_cancelled() {
+            http.Tls.close(move tls)
+            fail magi.core.ModelError.Cancelled
+        }
+        // The connector and HTTP stream use the same validated request URL. The
+        // connector never sends HTTP; add the bearer only to this verified stream.
+        if key is .Some(secret) {
+            request = http.ClientRequest.with_bearer(move request, secret.value) catch {
+                _ => { http.Tls.close(move tls); fail magi.core.ModelError.Failed { message: "Invalid compatible authorization header." } }
+            }
+        }
+        return http.HttpStream.open_tls_with_cancel(move tls, request, config, cancel) catch {
+            _ => {
+                if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+                fail magi.core.ModelError.Failed { message: "Compatible connection failed before response headers." }
+            }
+        }
+    }
+    let fd = plain_connect(endpoint.port, deadline, cancel) catch {
+        CompatibleDial.Cancelled => fail magi.core.ModelError.Cancelled
+        CompatibleDial.Deadline => fail magi.core.ModelError.Failed { message: "Compatible connection timed out before headers." }
+        std.sys.IoError { .. } => {
+            if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+            fail magi.core.ModelError.Failed { message: "Could not connect to the compatible endpoint (before headers)." }
+        }
+    }
+    http.HttpStream.open_fd_with_cancel(move fd, request, config, cancel) catch {
+        _ => {
+            if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+            fail magi.core.ModelError.Failed { message: "Compatible connection failed before response headers." }
+        }
+    }
+}
+
+priv fn compatible_arguments(args: str) -> bool {
+    let .Ok(.Object { keys, values }) = try std.json.Value.parse(args) else { return false }
+    keys.len() == 1 && keys[0] == "code" && values[0].is_str()
+}
+
+priv fn compatible_request(model: str, rules: str, history: [magi.core.Event]) -> openai_compat.Request fails { magi.core.ModelError } {
+    let invalid = magi.core.ModelError.Failed { message: "Incomplete or incompatible tool history. Use /new; nothing sent." }
+    let facts = magi.core.analyze(history)
+    if facts.issue.is_some() || facts.pending { fail invalid }
+    let messages: Vec<openai_compat.Message> = [.System { text: rules.clone() }]
+    let pending = ""
+    let prose = ""
+    for i in 0..history.len() {
+        match history[i] {
+            .Said { role: .User, text } => {
+                let after = i + 1
+                while after < history.len() && history[after] is .Checkpoint { .. } { after += 1 }
+                if after < history.len() && history[after] is .TurnEnded { end } && end != .Done { continue }
+                messages.push(.User { text: text.clone() })
+            }
+            .Said { role: .Assistant, text } => {
+                if !prose.is_empty() { messages.push(.Assistant { text: std.mem.take(mut prose), call: .None }) }
+                prose = text.clone()
+            }
+            .Called { name, id, args } => {
+                if !pending.is_empty() || name != magi.tools.TOOL_NAME || !compatible_arguments(args) { fail invalid }
+                pending = id.clone()
+                messages.push(.Assistant { text: std.mem.take(mut prose), call: .Some(openai_compat.Call { id: id.clone(), name: name.clone(), arguments: args.clone() }) })
+            }
+            .Returned { id, output, .. } => {
+                if pending != id { fail invalid }
+                pending.clear()
+                messages.push(.Tool { id: id.clone(), text: output.clone() })
+            }
+            .TurnEnded { .. } => {
+                if !prose.is_empty() { messages.push(.Assistant { text: std.mem.take(mut prose), call: .None }) }
+            }
+            // No provider-private items, credentials, checkpoints or local status.
+            _ => {}
+        }
+    }
+    if !pending.is_empty() || !prose.is_empty() { fail invalid }
+    let schema = std.json.Value.parse(magi.tools.TOOL_SCHEMA) catch { _ => fail invalid }
+    openai_compat.Request { model: model.clone(), messages, tool: openai_compat.Function { name: magi.tools.TOOL_NAME, description: magi.tools.TOOL_DESCRIPTION, parameters: schema } }
+}
+
+priv const ECHO_MIN_BYTES: u64 = 16
+priv const CREDENTIAL_ECHO: str = "Compatible reply contained the configured credential and was discarded."
+
+priv fn compatible_text_delta(mut held: str, text: str, secret: str) -> str fails { magi.core.ModelError } {
+    if secret.len() < ECHO_MIN_BYTES { return text.clone() }
+    held.push(text)
+    if held.contains(secret) { fail magi.core.ModelError.Failed { message: CREDENTIAL_ECHO.clone() } }
+    let end = held.len().saturating_sub(secret.len() - 1)
+    // Round down to a UTF-8 boundary, keeping any incomplete boundary character.
+    while end > 0 && (held.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    if end == 0 { return "" }
+    let ready = held[..end].clone()
+    held = held[end..].clone()
+    move ready
+}
+
+priv fn compatible_echo(answer: openai_compat.Answer, secret: str) -> bool {
+    if secret.len() < ECHO_MIN_BYTES { return false }
+    if answer.text.contains(secret) { return true }
+    if answer.call is .Some(call) {
+        if call.id.contains(secret) || call.name.contains(secret) || call.arguments.contains(secret) { return true }
+        if (try std.json.Value.parse(call.arguments)) is .Ok(args) && args.get_view("code") is .Some(code) && code.as_str() is .Some(text) {
+            return text.contains(secret)
+        }
+    }
+    false
+}
+
+priv fn compatible_failure(err: openai_compat.Failure) -> magi.core.ModelError {
+    if err == .RequestTooLarge { return .Oversized }
+    .Failed { message: match err {
+        .Interrupted => "Compatible reply ended before completion. No tool dispatched for this reply."
+        .UnsupportedTool => "Unsupported tool call. This route accepts one code_mode call per reply."
+        .OutputLimit => "The server stopped at its output limit. Reply incomplete."
+        .Filtered => "The server filtered or refused the reply."
+        .Limit => "Compatible reply exceeded its byte limit."
+        .UnknownFinish => "The server reported an unsupported finish reason."
+        .ServerError => "The compatible server reported a streaming error."
+        _ => "Malformed compatible request or reply."
+    } }
+}
+
+priv fn compatible_refused(status: u16) -> str {
+    match status {
+        401 | 403 => "Compatible endpoint rejected authorization ($status).",
+        404 => "Compatible model or endpoint is unavailable (404). Check the exact model ID and API base.",
+        429 | 503 => "Compatible endpoint is busy ($status). No automatic retry.",
+        n if n >= 300 && n < 400 => "Compatible endpoint requested a redirect. It was not followed.",
+        _ => "Compatible endpoint refused the request ($status)."
+    }
+}
+
+priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken, key: Option<CompatibleKey>,
+    out: std.sync.Sink<magi.core.Signal>) -> (openai_compat.Answer, str) needs { Machine } fails { magi.core.ModelError } {
+    let stream = compatible_open(endpoint, body, deadline, cancel, key)?
+    defer http.HttpStream.close(move stream)
+    // Fixed categories only. No error bodies, including ones that reflect credentials.
+    if !stream.is_ok() { fail magi.core.ModelError.Failed { message: compatible_refused(stream.status()) } }
+    let content_type = std.text.ascii_lower_str(stream.header("content-type") ?? "")
+    let suffix = content_type.find(";") ?? content_type.len()
+    if content_type[..suffix].trim() != "text/event-stream" {
+        fail magi.core.ModelError.Failed { message: "The compatible endpoint did not return a Chat Completions event stream." }
+    }
+    let parser = http.SseParser.new()
+    let reply = openai_compat.Stream.new(magi.tools.TOOL_NAME)
+    let held = ""
+    let secret = if key is .Some(value) { value.value.clone() } else { "" }
+    while !reply.completed() {
+        let event = http.HttpStream.next_sse_with_cancel(mut stream, mut parser, cancel) catch {
+            _ => {
+                if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+                fail magi.core.ModelError.Failed { message: "Compatible stream interrupted, malformed or over the byte limit." }
+            }
+        }
+        if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+        let .Some(part) = event else { fail compatible_failure(.Interrupted) }
+        let delta = openai_compat.Stream.push(mut reply, part.data) catch { e => fail compatible_failure(e) }
+        if delta is .Some(text) {
+            let safe = compatible_text_delta(mut held, text, secret)?
+            if !safe.is_empty() { tell(out, .Stream { flow: .Text { delta: move safe } }) }
+        }
+    }
+    let answer = openai_compat.Stream.answer(move reply) catch { e => fail compatible_failure(e) }
+    (move answer, move held)
+}
+
+priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls: magi.core.Controls, rules: str, deadline: Option<u64>, key: Option<CompatibleKey>, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model needs { Machine } {
+    fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
+        let blocked = compatible_problem(settings.provider, choice, controls, setup.client.allow_loopback)
+        if !blocked.is_empty() { fail magi.core.ModelError.Failed { message: blocked } }
+        let .Some(config) = settings.provider.compatible else { fail magi.core.ModelError.Cancelled }
+        let .Ok(endpoint) = compatible_endpoint(config.base, setup.client.allow_loopback) else { fail magi.core.ModelError.Cancelled }
+        let request = compatible_request(choice.model, rules, history)?
+        let body = request.body() catch { e => fail compatible_failure(e) }
+        if !key_current(setup, setup.cwd, settings, key) {
+            let _ = invalidated_key(gate)
+            fail magi.core.ModelError.Cancelled
+        }
+        if cancel.is_cancelled() || !authority_current(setup, setup.cwd, settings, controls) { fail magi.core.ModelError.Cancelled }
+        let (answer, held) = compatible_stream(endpoint, body, deadline, cancel, key, out) catch {
+            e => { tell(out, .Stream { flow: .Restart }); fail e }
+        }
+        if !key_current(setup, setup.cwd, settings, key) { let _ = invalidated_key(gate) }
+        if cancel.is_cancelled() || !authority_current(setup, setup.cwd, settings, controls) {
+            tell(out, .Stream { flow: .Restart })
+            fail magi.core.ModelError.Cancelled
+        }
+        if answer.call is .Some(c) && !compatible_arguments(c.arguments) {
+            tell(out, .Stream { flow: .Restart })
+            fail compatible_failure(.UnsupportedTool)
+        }
+        // Check the full reply and decoded arguments before releasing the tail,
+        // journaling, or dispatching a tool call.
+        if key is .Some(secret) && compatible_echo(answer, secret.value) {
+            tell(out, .Stream { flow: .Restart })
+            fail magi.core.ModelError.Failed { message: CREDENTIAL_ECHO.clone() }
+        }
+        if !held.is_empty() { tell(out, .Stream { flow: .Text { delta: move held } }) }
+        let events: Vec<magi.core.Event> = []
+        if !answer.text.is_empty() { events.push(.Said { role: .Assistant, text: answer.text.clone() }) }
+        if answer.call is .Some(c) { events.push(.Called { id: c.id.clone(), name: c.name.clone(), args: c.arguments.clone() }) }
+        if answer.usage is .Some(usage) { events.push(.Used { input: usage.input, output: usage.output, cached: 0 }) }
+        else { events.push(.UsageMissing) }
+        magi.core.Reply { events }
+    }
+}

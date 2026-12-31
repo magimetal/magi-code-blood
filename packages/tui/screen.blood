@@ -4,6 +4,7 @@ priv struct Screen {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
     priv awaiting_frame: bool = false
+    priv destination_visible: magi.app.StartupPaint = .NotNeeded
     priv approvals: Vec<(magi.app.Control, ui.tokens.Area)> = []
     priv pressed: Option<(magi.app.Control, u64)> = .None
     priv columns: u64 = 0
@@ -112,7 +113,7 @@ priv fn gap(sheet: magi.app.Sheet, height: u64, i: u64) -> bool {
 // width method and retain just the visible approval rectangles.
 fn draw_screen(mut s: Screen, mut v: tui.View<magi.app.Beat>) needs { magi.app.Observer } {
     resize_screen(mut s, v.width().to_u64(), v.height().to_u64())
-    draw(mut s.stage, mut s.blood, mut v)
+    s.destination_visible = draw(mut s.stage, mut s.blood, mut v)
     s.approvals.clear()
     if s.stage.review_id() == 0 { return }
     let layout = tui.engine.Laid.new(v.decl.kind.len())
@@ -174,7 +175,7 @@ priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut stage: magi.app.Stage,
             let first = row.cells[0]
             if first.tone == .Paths {
                 stage.settings.input.sync_scroll(cells.saturating_sub(4).to_u16(), sheet.paths.to_u16())
-                tui.text_input(mut v, "skill-dirs", mut stage.settings.input, "No extra directories", tui.TextInputOptions {
+                tui.text_input(mut v, "skill-dirs", mut stage.settings.input, stage.settings.input_hint(), tui.TextInputOptions {
                     foreground: ink(magi.app.BONE), background: ink(magi.app.CLOT), placeholder_color: ink(magi.app.ASH),
                     border: .Rounded, border_color: ink(magi.app.SCAB), padding: .x(1),
                     height: .Fixed { cells: (sheet.paths + 2).to_u16() },
@@ -230,7 +231,7 @@ priv fn draw_slash(mut v: tui.View<magi.app.Beat>, picker: magi.app.SlashPicker,
     }
 }
 
-priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) needs { magi.app.Observer } {
+priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) -> magi.app.StartupPaint needs { magi.app.Observer } {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     s.scene.lay_context(std.num.max(1u64, (width * 96 / 100).saturating_sub(6)))
@@ -244,11 +245,13 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
     let room = available - slash_rows
     s.input.sync_scroll(width.saturating_sub(4).to_u16(), input_rows.to_u16())
 
+    let destination: magi.app.StartupPaint = .NotNeeded
     v.col(tui.Box { width: .Fill, height: .Fill, background: ink(magi.app.NIGHT) }) { mut v =>
         draw_blood(mut v, mut blood, s.scene.pool, width, blood_rows)
         v.col(tui.Box { width: .Fill, height: .Fixed { cells: room.to_u16() }, clip: true }) { mut v =>
             magi.app.Observer.mark(.Layout, s.scene.state.live_text.len() + s.scene.state.live_thought.len())
             let (from, to) = s.scene.window(width, room)
+            if s.scene.picking == .Nothing && !s.reviewing() { destination = s.destination_visibility(from, to) }
             magi.app.Observer.mark(.Laid, s.scene.book.rows.len())
             if to == 0 { draw_welcome(mut v, s.scene, width) }
             for i in from..to {
@@ -307,6 +310,7 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
         } else if s.scene.picking == .Settings { draw_settings(mut v, mut s, width, height) }
         else if s.scene.picking != .Nothing { draw_list(mut v, s.scene, height) }
     }
+    destination
 }
 
 priv fn on_event(mut s: magi.app.Stage, engine: magi.app.Engine, event: terminal.Event, raw: [u8]) -> tui.Action needs { magi.app.Observer } {
@@ -654,7 +658,7 @@ test "M15 terminal details require the displayed line on release" {
             s.stage.scene.state.apply(.Returned { id: "x", ok: true, output: "yes" })
             let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
             let rt = tui.Runtime.new<magi.app.Beat>(s.columns.to_u16(), s.rows.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
-            let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+            let _ = rt.render(0) { mut v => let _ = draw(mut s.stage, mut s.blood, mut v) }
             let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 1, mods: 0 }
             let .Some(idx) = rt.route_event(event) else { assert false; return }
             let .Some(.Click { action, id }) = rt.msg_at(idx) else { assert false; return }
@@ -680,13 +684,13 @@ test "PR99 terminal anchors expansion and collapse on the clicked failure" {
             let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
             let rt = tui.Runtime.new<magi.app.Beat>(s.columns.to_u16(), s.rows.to_u16(), ui.tokens.Theme.Dark, caps, tui.RunConfig {})
             for opened in [true, false] {
-                let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+                let _ = rt.render(0) { mut v => let _ = draw(mut s.stage, mut s.blood, mut v) }
                 let event = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 1, mods: 0 }
                 let .Some(idx) = rt.route_event(event) else { assert false; return }
                 let .Some(.Click { action, id }) = rt.msg_at(idx) else { assert false; return }
                 assert action is .Details { .. } && release_inside(s, action, 5, 1) && !release_inside(s, action, 5, 2)
                 s.stage.click(engine, action, id)
-                let _ = rt.render(0) { mut v => draw(mut s.stage, mut s.blood, mut v) }
+                let _ = rt.render(0) { mut v => let _ = draw(mut s.stage, mut s.blood, mut v) }
                 let (first, last) = s.stage.scene.window(width, 8)
                 assert s.stage.scene.opened == opened && first == 0
                 if opened { assert last > 5 && s.stage.scene.book.rows[5].text.contains("short failure") }

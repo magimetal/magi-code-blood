@@ -1,0 +1,99 @@
+namespace magi.app
+
+priv struct ProfileDraft {
+    priv active: str = "codex"
+    priv base: str = ""
+    priv model: str = ""
+    priv key_name: str = ""
+    priv key_source: str = ""
+    priv expected: u64 = 0
+}
+
+fn SettingsPanel.provider_reset(mut p: SettingsPanel) {
+    p.profile_draft = ProfileDraft { active: p.provider.active.clone(), base: p.provider.compatible_base.clone(),
+        model: p.provider.compatible_model.clone(), key_name: p.provider.compatible_key_name.clone(), expected: p.provider.version }
+    p.confirm = false
+    p.error = ""
+    p.index = 0
+    p.input.clear()
+}
+
+fn SettingsPanel.provider_typing(p: SettingsPanel) -> bool {
+    !p.saving && !p.confirm && p.profile_draft.active == "compatible" && p.index != 0
+}
+
+fn SettingsPanel.provider_values(p: SettingsPanel) -> ProfileDraft {
+    let draft = p.profile_draft.clone()
+    if p.index == 1 { draft.base = p.input.text().clone() }
+    if p.index == 2 { draft.model = p.input.text().clone() }
+    if p.index == 3 { draft.key_name = p.input.text().clone() }
+    move draft
+}
+
+fn SettingsPanel.provider_edited(p: SettingsPanel) -> bool {
+    let d = p.provider_values()
+    d.active != p.provider.active || (d.active == "compatible" && (d.base != p.provider.compatible_base || d.model != p.provider.compatible_model || d.key_name != p.provider.compatible_key_name))
+}
+
+priv fn SettingsPanel.provider_focus(mut p: SettingsPanel, i: u64) {
+    p.profile_draft = p.provider_values()
+    p.index = if p.profile_draft.active == "compatible" { std.num.min(3u64, i) } else { 0u64 }
+    p.input.set_text(if p.index == 1 { p.profile_draft.base.clone() } else if p.index == 2 { p.profile_draft.model.clone() } else if p.index == 3 { p.profile_draft.key_name.clone() } else { "" })
+}
+
+fn SettingsPanel.provider_act(mut p: SettingsPanel, engine: Engine, action: Control) {
+    p.epoch += 1
+    p.scroll = .None
+    if action == .Discard { p.provider_reset(); return }
+    if action == .Confirm {
+        if !p.confirm { return }
+        let d = p.provider_values()
+        p.confirm = false
+        p.saving = engine.admit_idle(.SaveProvider { active: d.active.clone(), base: d.base.clone(), model: d.model.clone(), expected: d.expected, key_name: d.key_name.clone(), key_source: d.key_source.clone() })
+        if !p.saving { p.error = "Wait for the current work to finish, then review again." }
+        return
+    }
+    if action == .Apply && p.confirm { return }
+    p.confirm = false
+    p.error = ""
+    if action == .Apply {
+        let d = p.provider_values()
+        if d.expected != p.provider.version { p.error = "Saved provider changed. Discard and make a new choice."; return }
+        if d.active == "compatible" {
+            let endpoint = match compatible_endpoint(d.base) {
+                .Ok(value) => value,
+                .Err(reason) => { p.error = reason.clone(); return }
+            }
+            if !valid_compatible_model(d.model) { p.error = "Enter the exact, nonempty model ID."; return }
+            if !valid_key_name(d.key_name) { p.error = "Enter a variable name, not a key value."; return }
+            if endpoint.local && !d.key_name.is_empty() { p.error = "Keys are allowed only on verified HTTPS endpoints."; return }
+            p.profile_draft = d.clone()
+            p.profile_draft.base = endpoint.url.clone()
+            p.index = 0
+            p.input.clear()
+        }
+        if d.active == "compatible" && !d.key_name.is_empty() {
+            p.saving = engine.admit_idle(.ReviewProviderKey { name: d.key_name.clone() })
+            if !p.saving { p.error = "Wait for the current work to finish, then review again." }
+        } else { p.confirm = true }
+        return
+    }
+    match action {
+        .Change if p.index == 0 => {
+            p.profile_draft.active = if p.profile_draft.active == "codex" { "compatible" } else { "codex" }
+        }
+        .Field { row } => p.provider_focus(row)
+        .Previous => p.provider_focus(p.index.saturating_sub(1))
+        .Next => p.provider_focus(p.index + 1)
+        _ => {}
+    }
+}
+
+fn provider_label(active: str) -> str {
+    if active == "compatible" { "OpenAI-compatible" } else { "Codex" }
+}
+
+pub fn SettingsPanel.input_hint(p: SettingsPanel) -> str {
+    if p.section != .Provider { return "No extra directories" }
+    if p.index == 1 { "API base URL" } else if p.index == 2 { "Exact model ID" } else { "Optional key variable name (not its value)" }
+}

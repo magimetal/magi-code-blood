@@ -56,7 +56,7 @@ priv fn Traffic.note(mut t: Traffic, point: magi.app.Pulse, n: u64, now: u64) ->
     (point is .Forward && t.inbox.count == 66) || (point is .Decode && t.signals.count == 83)
 }
 
-priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phases: bool, quiet: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
+priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phases: bool, quiet: bool, hold_destination: bool, root: str, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     fn painted(rows: [magi.app.Row], prompt: [str]) {
         if !trace { return }
         let flags = 0u64
@@ -75,9 +75,10 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phas
         std.sys.Stdio.eprintln("@paint:$flags;")
     }
     fn mark(point: magi.app.Pulse, value: u64) {
+        if point is .StartupDestination && !root.is_empty() { let _ = try std.sys.write_text("$root/compatible-destination-painted", "painted") }
         if quiet { return }
-        // First return from New. Hold only the pump, never the UI thread.
-        if point is .Destination && value == 2 {
+        // Delay the second destination only in the journeys that exercise the hold.
+        if hold_destination && point is .Destination && value == 2 {
             std.sys.Stdio.eprintln("ack-held")
             if release.recv_timeout(3_000_000_000).is_ok() { std.sys.Stdio.eprintln("ack-released") }
         }
@@ -200,6 +201,18 @@ test "PR99 recovery requires summary, local guidance and the requested detail st
 
 // The test pipe carries only enum names, scalar counts and booleans.
 // Nothing from prompts, stored sessions or provider responses is printed.
+priv fn compatible_category(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("key lookup unavailable") { return "key-lookup-unavailable" }
+    if lower.contains("key now available") { return "key-now-available" }
+    if lower.contains("key or source changed") || lower.contains("key or its source changed") { return "key-or-source-changed" }
+    if lower.contains("route changed") || lower.contains("different route") { return "route-changed" }
+    if lower.contains("session busy") { return "session-busy" }
+    if lower.contains("settings changed") || lower.contains("cannot read settings") { return "settings-conflict" }
+    if lower.contains("before headers") || lower.contains("before response headers") || lower.contains("verification failed") { return "connection-failure" }
+    "other"
+}
+
 priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, release: std.sync.Channel<bool>) needs { std.sys.Stdio } {
     turns += 1
     let id = s.review_id()
@@ -283,6 +296,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         if panel.title == "APPLYING CONTEXT" { row.push(" result:applying") }
         if panel.title == "CONTEXT RESULT" { row.push(" result:finished") }
         for line in panel.rows {
+            if line.contains("tokenizer are unknown") { row.push(" compatible-context:unknown") }
             if line.starts_with("Preview only • saves ~") { row.push(" result:preview") }
             if line.starts_with("Applied • last reduction saved ~") { row.push(" result:applied") }
             if line.starts_with("Applied • tool batch [") { row.push(" result:batch") }
@@ -359,6 +373,52 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     if s.scene.picked == 1 && row.contains(" result:applying") && !(last.contains(" result:applying") && last.contains(" selected:1 ")) {
         let _ = release.try_send(true)
     }
+    // Keep the legacy observation fields in order for the journey assertions.
+    if s.scene.state.live_text.starts_with("Fixture live text") { row.push(" compatible-live:true") }
+    let retired = false
+    let consent = false
+    let compatible_end = false
+    let shared = false
+    let blocked = false
+    let last_notice = "none"
+    for block in s.scene.state.blocks {
+        if block is .Notice { text } {
+            last_notice = compatible_category(text)
+            if text.contains("compatible key or its source changed") || text.contains("no in-memory key pin") { retired = true }
+            if text.starts_with("Share prior messages and tool output") { consent = true }
+            if text.starts_with("History sharing enabled for this session and endpoint") { shared = true }
+            if text.contains("Prompt stayed here.") { blocked = true }
+            if text == "Turn stopped." || text.starts_with("HTTPS certificate or hostname verification failed.") ||
+                text.contains("before response headers") || text.starts_with("Compatible model or endpoint is unavailable") ||
+                text.starts_with("Compatible endpoint rejected authorization") || text.starts_with("Compatible endpoint is busy") ||
+                text.starts_with("Compatible reply ended before completion") { compatible_end = true }
+            if text.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only:true") }
+        }
+        if block is .Assistant { text: "Refreshed keyed session completed" } && !s.scene.state.running && s.scene.waiting == 0 {
+            row.push(" compatible-refresh:done")
+        }
+        if block is .Assistant { text } && (text.starts_with("Fixture live text") || text == "Keyed session completed" || text == "M17 ✓" || text == "M17 A only reply") {
+            compatible_end = true
+        }
+    }
+    if compatible_end && !s.scene.state.running && s.scene.waiting == 0 { row.push(" compatible-settled:true") }
+    if whisper.starts_with("Compatible · https://localhost:") { row.push(" compatible-ready:true") }
+    if whisper.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only-view:true") }
+    row.push(" compatible-status:")
+    row.push(compatible_category(whisper))
+    row.push(" compatible-notice:$last_notice")
+    if retired { row.push(" compatible-retired:true") }
+    if s.scene.picking == .Settings && s.settings.section == .Provider {
+        let field = s.settings.input.text()
+        row.push(if field.starts_with("http://127.0.0.1:") { " compatible-field:loopback" } else if field.is_empty() { " compatible-field:empty" }
+            else if field == "Fixture/Case-Sensitive" { " compatible-field:model" }
+            else if field == "K" { " compatible-field:key-name" } else { " compatible-field:other" })
+        if s.settings.confirm { row.push(" compatible-proposal:true") }
+    }
+    if consent { row.push(" compatible-consent:true") }
+    if shared { row.push(" compatible-shared:true") }
+    if blocked { row.push(" compatible-blocked:true") }
+    if s.input.text() == "M17 must stay local" { row.push(" compatible-restored:true") }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
     if s.input.text() == "from-B" || s.input.text() == "鍵" { let _ = release.try_send(true) }
 }
@@ -370,15 +430,15 @@ priv fn valid(c: codex.Client, origin: str) -> bool {
 
 // Never log credentials, bearer headers or the requested URL. Count actual
 // socket attempts before delegation; deny all but the configured IPv4 origin.
-priv layer Connections(allowed: std.sys.SocketAddr, phases: bool): std.sys.Net needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+priv layer Connections(allowed: std.sys.SocketAddr, second: Option<std.sys.SocketAddr>, phases: bool): std.sys.Net needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
-        if addr != allowed { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
+        if addr != allowed && second != .Some(addr) { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
         if phases { stamp("Dial") }
         std.sys.Stdio.eprintln("fixture-connect")
         std.sys.Net.connect_start(addr)?
     }
     fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        if addr != allowed { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
+        if addr != allowed && second != .Some(addr) { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
         std.sys.Stdio.eprintln("fixture-connect")
         std.sys.Net.connect(addr, timeout)?
     }
@@ -453,9 +513,36 @@ priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<b
             if !release.recv_timeout(5_000_000_000).is_ok() { return false }
         }
         provide { codex.Verified(ca) } {
+            if std.sys.Fs.exists("${setup.home}/fixture-key-relay") ?? false { return serve_key_fixture(engine, setup, out) }
             if phases { provide { Timing } { engine.serve(setup, out) } }
             else { engine.serve(setup, out) }
         }
+    }
+}
+
+// Withhold one synthetic key lookup to make the worker's timeout deterministic.
+priv fn serve_key_fixture(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool
+    needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, magi.app.Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(16)
+    defer std.sync.Channel.release(move signals)
+    let sink = signals.sink()
+    defer std.sync.Sink.release(move sink)
+    scope {
+        let worker = fork { engine.serve(setup, sink) }
+        let relay = fork {
+            let withheld = false
+            while (try signals.recv()) is .Ok(signal) {
+                if !withheld && signal is .ProviderKeyLookup { .. } &&
+                    (std.sys.Fs.exists("${setup.home}/fixture-key-timeout") ?? false) {
+                    withheld = true
+                    std.sys.Stdio.eprintln("fixture-key-lookup-withheld")
+                } else if out.send(move signal).is_err() { break }
+            }
+        }
+        let saved = std.tasks.Task.join_ok(move worker)
+        signals.close()
+        std.tasks.Task.join_ok(move relay)
+        saved
     }
 }
 
@@ -512,12 +599,13 @@ priv fn pump_input(host: u64, handles: std.sync.Channel<u64>) -> bool needs { st
                     }
                     continue
                 }
-                let kind = if b >= 32 { ui.engine.EV_TEXT } else { ui.engine.EV_KEY }
+                let text = b >= 32 && b != 127
+                let kind = if text { ui.engine.EV_TEXT } else { ui.engine.EV_KEY }
                 // Tab and Ctrl-comma use distinct host key events.
                 // Reserve 28 for Ctrl-D (4 exits the feeder); keep Ctrl-O for details.
-                let ctrl = b == 28 || b == 29 || (b < 27 && b != 9 && b != 13 && b != 14)
-                let key = if b == 9 { ui.engine.HOST_KEY_TAB.to_i64() } else if b == 29 { 44 } else if b == 28 { 100 } else if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if b == 31 { ui.engine.HOST_KEY_RIGHT.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
-                if magi.desktop.adapter.WakeSys.post_event(host, kind.to_u64(), if ctrl { 8 } else { 0 }, if b >= 32 { 0 } else { key }, if b >= 32 { b.to_i64() } else { 0 }) != 1 { return false }
+                let ctrl = b == 28 || b == 29 || (b < 27 && b != 8 && b != 9 && b != 13 && b != 14)
+                let key = if b == 8 { ui.engine.HOST_KEY_BACKSPACE.to_i64() } else if b == 9 { ui.engine.HOST_KEY_TAB.to_i64() } else if b == 29 { 44 } else if b == 28 { 100 } else if b == 14 { ui.engine.HOST_KEY_DOWN.to_i64() } else if b == 31 { ui.engine.HOST_KEY_RIGHT.to_i64() } else if ctrl { (b+96u32).to_i64() } else if b == 13 { ui.engine.HOST_KEY_ENTER.to_i64() } else { ui.engine.HOST_KEY_ESCAPE.to_i64() }
+                if magi.desktop.adapter.WakeSys.post_event(host, kind.to_u64(), if ctrl { 8 } else { 0 }, if text { 0 } else { key }, if text { b.to_i64() } else { 0 }) != 1 { return false }
             }
         }
     }
@@ -544,6 +632,13 @@ pub fn main() -> u8 {
             authorize_url: "", token_url: "$origin/token", models_url: "$origin/models", responses_url: "$origin/reply" }
         if !valid(setup.client, origin) { return 64 }
         let .Ok(allowed) = try std.sys.SocketAddr.parse("127.0.0.1:$port") else { return 64 }
+        let second: Option<std.sys.SocketAddr> = .None
+        if std.sys.Env.var("MAGI_FIXTURE_SECOND_PORT") is .Some(other) {
+            let p = std.num.parse_u64(other) ?? 0
+            if p < 1024 || p > 65535 || p == 1455 || p == n || other != "$p" { return 64 }
+            let .Ok(addr) = try std.sys.SocketAddr.parse("127.0.0.1:$other") else { return 64 }
+            second = .Some(addr)
+        }
         let release: std.sync.Channel<bool> = std.sync.Channel.new(1)
         defer std.sync.Channel.release(move release)
         let traffic = std.sync.Shared.new_mutex(Traffic {})
@@ -552,6 +647,7 @@ pub fn main() -> u8 {
         let quiet = std.sys.Fs.exists("$root/quiet") ?? false
         let phases = std.sys.Fs.exists("$root/phases") ?? false
         let slow = std.sys.Fs.exists("$root/slow") ?? false
+        let hold_destination = std.sys.Env.var("MAGI_FIXTURE_HOLD_DESTINATION") == .Some("1")
         defer {
             if trace && !quiet && !phases {
                 let result = traffic.with_mutex { mut t => t.clone() }
@@ -560,7 +656,7 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("@received:${result.received}:${result.first};")
             }
         }
-        provide { Events(release, trace, slow, phases, quiet, traffic), Connections(allowed, phases), Local(origin, "$root/fixture-ca.pem", phases, release) } {
+        provide { Events(release, trace, slow, phases, quiet, hold_destination, root, traffic), Connections(allowed, second, phases), Local(origin, "$root/fixture-ca.pem", phases, release) } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }
@@ -623,7 +719,7 @@ test "stream observer accounts five handoffs without allocating per delta" {
         defer std.sync.Channel.release(move release)
         let traffic = std.sync.Shared.new_mutex(Traffic {})
         defer std.sync.Shared.release_mutex(move traffic)
-        provide { Events(release, true, false, false, false, traffic) } {
+        provide { Events(release, true, false, false, false, false, "", traffic) } {
             let start = std.sys.Clock.now()
             let allocs = std.perf.heap_allocs()
             let bytes = std.perf.heap_bytes()

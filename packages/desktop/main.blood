@@ -52,6 +52,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     // type into the field selected before the click. Nothing crosses turns.
     let deferred: Vec<Msg> = []
     let cancelled: Option<magi.app.CancelledRoute> = .None
+    let destination: magi.app.StartupPaint = .NotNeeded
     let alive = r.next(
         mut d,
         { _, mut sh =>
@@ -63,13 +64,15 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { _, s, mut v =>
             // The new size is known only here. The wake makes the next turn lay out for it.
-            if v.width() != s.width || v.height() != s.height { let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) }
+            let layout_matches = v.width() == s.width && v.height() == s.height
+            if !layout_matches { let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) }
             magi.app.Observer.mark(.BeginDraw, 0)
             draw(s, mut v)
             if s.stage.scene.picking == .Nothing && !s.stage.reviewing() {
                 let first = (s.prompt.row + 1).saturating_sub(shown_prompt_rows(s))
                 let last = std.num.min(first + shown_prompt_rows(s), s.prompt.rows.len())
                 magi.app.Observer.painted(s.stage.scene.book.rows[s.from..s.to], s.prompt.rows[first..last])
+                destination = startup_frame_visibility(s.stage, layout_matches, s.from, s.to)
             }
             if s.stage.review_id() != 0 { magi.app.Observer.mark(.ReviewDraw, s.stage.review_id()) }
             magi.app.Observer.mark(.Draw, s.stage.wraps())
@@ -104,7 +107,13 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         let _ = WakeSys.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0, d.review_fence.to_i64(), 0)
     }
     d.displayed = d.stage.review_id()
+    if d.stage.note_destination_painted(destination) { r.invalidate(ui.app.MAIN); r.wake_now() }
     alive
+}
+
+priv fn startup_frame_visibility(stage: magi.app.Stage, layout_matches: bool, from: u64, to: u64) -> magi.app.StartupPaint {
+    if !layout_matches { return .NotNeeded }
+    stage.destination_visibility(from, to)
 }
 
 priv fn use_clipboard(mut d: Desk, host: u64) needs { ui.WindowHost } {
@@ -136,7 +145,7 @@ priv fn open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
 
 /// Shows the window until the user closes it. Returns the process exit status.
 pub fn run(setup: magi.app.Setup, prompt: str, mut r: ui.app.Runner<ui.app.Main, Msg>, ready: |u64| -> (), presented: |magi.app.Stage| -> ()) -> u8 needs {
-    magi.app.SessionTask, magi.app.Observer, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, WakeSys
+    magi.app.SessionTask, magi.app.Observer, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, WakeSys
 } {
     let inbox: std.sync.Channel<magi.app.Beat> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move inbox)
@@ -164,7 +173,8 @@ pub fn run(setup: magi.app.Setup, prompt: str, mut r: ui.app.Runner<ui.app.Main,
         loop {
             while (inbox.try_recv()) is .Ok(beat) {
                 magi.app.observe_receive(beat)
-                desk.stage.hear(beat)
+                if beat is .Signal { signal: .ProviderKeyLookup { id, name } } { engine.answer_key_lookup(id, name) }
+                else { desk.stage.hear(beat) }
                 if beat is .Tick { desk.blood.step(magi.app.TICK_MS, desk.stage.scene.pool.pace()) }
                 r.invalidate(ui.app.MAIN)
             }

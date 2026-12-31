@@ -29,6 +29,8 @@ pub enum Command {
     SignOut { generation: u64 },
     /// Asks the server which models it offers.
     ListModels,
+    SaveProvider { active: str, base: str, model: str, expected: u64, key_name: str = "", key_source: str = "" },
+    ReviewProviderKey { name: str },
     /// Changes the model when the server offers it.
     Use { model: str, effort: str },
     /// Changes only the effort of the engine's current model.
@@ -86,6 +88,7 @@ pub fn slash_commands() -> Vec<Help> {
         Help { name: "/ultrafast", about: "toggle Ultrafast or on | off | status" },
         Help { name: "/effort", about: "choose a reasoning level for this model" },
         Help { name: "/settings", about: "skills, permissions, budgets, execution" },
+        Help { name: "/provider", about: "choose a provider and review its destination" },
         Help { name: "/execution", about: "status direct isolated reset" },
         Help { name: "/permissions", about: "readonly supervised workspace full custom reset" },
         Help { name: "/budgets", about: "turn and script limits" },
@@ -117,6 +120,7 @@ pub fn read_entry(line: str, literal: bool = false) -> Entry {
         "/logout" => .Run { command: .SignOut { generation: 0 } }
         "/quit" => .Quit
         "/skills" => if words.len() == 1 { .ShowSkills } else { .Wrong { text: "Use /skills to choose which skills the agent sees." } }
+        "/provider" => if words.len() == 1 { .Controls { section: .Provider, profile: "" } } else { .Wrong { text: "Use /provider to open provider settings." } }
         "/settings" => if words.len() == 1 { .ShowSettings } else { .Wrong { text: "Use /settings to open settings." } }
         "/budgets" => if words.len() == 1 { .Controls { section: .Budgets, profile: "" } } else { .Wrong { text: "Use /budgets" } }
         "/execution" => {

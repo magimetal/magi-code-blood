@@ -43,6 +43,7 @@ priv struct Settings {
     priv model: str = DEFAULT_MODEL
     priv effort: str = ""
     priv speed: codex.Speed = .Standard
+    priv provider: ProviderSettings = ProviderSettings {}
     priv skill_dirs: Vec<str> = []
     priv skill_policy: SkillPolicy = SkillPolicy {}
     priv global: magi.core.Overrides = magi.core.Overrides {}
@@ -70,6 +71,7 @@ priv fn checked_settings(setup: Setup) -> Settings needs { std.sys.Fs } fails { 
     let text = raw.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
     let settings = std.json.decode<Settings>(text) catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path) }
     if settings.model.is_empty() || !settings.global.valid() { fail std.sys.io(.Invalid, path) }
+    if !valid_provider(settings.provider, setup.client.allow_loopback) { fail std.sys.io(.Invalid, path) }
     let seen: Vec<str> = []
     for w in settings.workspaces {
         if !w.overrides.valid() || w.identity.is_empty() || seen.contains(w.identity) { fail std.sys.io(.Invalid, path) }
@@ -165,7 +167,7 @@ priv fn configure(setup: Setup, cwd: str, mut settings: Settings, mut c: magi.co
         .Permissions => values.permissions = draft.permissions.clone()
         .Budgets => values.budgets = draft.budgets.clone()
         .Context => values.context = draft.context.clone()
-        .Skills => return CONFLICT.clone()
+        .Skills | .Provider => return CONFLICT.clone()
     }
     if section == .Context {
         let candidate = c.clone()

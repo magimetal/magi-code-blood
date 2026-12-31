@@ -1,0 +1,98 @@
+namespace magi.app
+
+// Hold a connected descriptor at the EINPROGRESS handoff. This makes the Stop
+// ordering deterministic even if a real loopback connect completes immediately.
+priv layer StopWhilePolling(gate: std.sync.Shared<std.sync.Mutex<Gate>>): std.sys.Poll needs { std.sys.Poll, std.tasks.Tasks } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        gate.with_mutex { mut g => g.source.cancel() }
+        0
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+    fn batch_capacity() -> u64 { std.sys.Poll.batch_capacity() }
+}
+
+test "compatible dial Stop closes a socket held in connect" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(loopback_addr(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port > 1024 && port != 1455
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let source = engine.gate.with_mutex { mut g => g.source.share() }
+        defer std.tasks.CancelSource.close(move source)
+        let fd = plain_connect(port, .None, source.token())?
+        let cancelled = provide { StopWhilePolling(engine.gate) } {
+            try {
+                let leaked = finish_plain_connect(.InProgress { fd: move fd }, std.sys.Clock.now().saturating_add(10_000_000_000), source.token())?
+                std.sys.Net.close_quiet(move leaked)
+                false
+            } catch {
+                CompatibleDial.Cancelled => true
+                err => fail err
+            }
+        }
+        assert cancelled
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(peer, true)?
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        std.sys.Poll.register_fd(mut poll, peer.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        defer { let _ = try std.sys.Poll.deregister_fd(mut poll, peer.borrow()) }
+        let events: Vec<std.sys.PollEvent> = []
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))?
+        assert ready > 0
+        let data = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut data, 1)? == 0
+    }
+}
+
+test "compatible dial distinguishes connection refusal before headers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // macOS can leave a dial pending while the port is bound but not listening.
+        // Close first to get ECONNREFUSED, accepting the small port-reuse race.
+        let port = {
+            let reserved = std.sys.Net.socket(.V4, .Stream)?
+            defer std.sys.Net.close_quiet(move reserved)
+            std.sys.Net.bind(reserved, loopback_addr(0))?
+            std.sys.Net.local_port(reserved)?
+        }
+        assert port > 1024 && port != 1455
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let refused = try {
+            let fd = plain_connect(port, .None, source.token())?
+            std.sys.Net.close_quiet(move fd)
+            false
+        } catch {
+            std.sys.IoError { kind } => kind == .Other { code: std.os.ECONNREFUSED }
+            err => fail err
+        }
+        assert refused
+    }
+}
+
+test "compatible dial refuses an expired deadline before opening a socket" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let expired = try {
+            let fd = plain_connect(0, .Some(std.sys.Clock.now()), source.token())?
+            std.sys.Net.close_quiet(move fd)
+            false
+        } catch {
+            CompatibleDial.Deadline => true
+            err => fail err
+        }
+        assert expired
+    }
+}

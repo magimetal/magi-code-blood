@@ -1,6 +1,7 @@
 namespace magi.tui.adapter
 
-priv fn receive_beat(mut s: Screen, beat: magi.app.Beat, engine: magi.app.Engine) needs { magi.app.Observer } {
+priv fn receive_beat(mut s: Screen, beat: magi.app.Beat, engine: magi.app.Engine) needs { magi.app.Observer, std.sys.Env } {
+    if beat is .Signal { signal: .ProviderKeyLookup { id, name } } { engine.answer_key_lookup(id, name); return }
     magi.app.observe_receive(beat)
     if beat is .Click { action, id } {
         if s.stage.wait_for_release(action) { s.pressed = .Some((action, id)) }
@@ -54,7 +55,10 @@ pub fn run(setup: magi.app.Setup, prompt: str, presented: |magi.app.Stage| -> ()
                 magi.app.Observer.mark(.Draw, s.stage.wraps())
                 s.displayed = s.stage.review_id()
                 presented(s.stage)
-                if post_first_frame(mut s, inbox) { let _ = waker.wake() }
+                let first = post_first_frame(mut s, inbox)
+                let destination = s.stage.note_destination_painted(s.destination_visible)
+                if destination && !first { let _ = inbox.try_send(.FirstFrame) }
+                if first || destination { let _ = waker.wake() }
             },
             { mut s, move beat =>
                 receive_beat(mut s, beat, engine)

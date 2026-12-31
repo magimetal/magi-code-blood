@@ -11,7 +11,7 @@ Package {
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codex", source: .Git {
             url: "https://github.com/magimetal/blood-codex.git"
-            rev: "87fb981b723a891717b8a4fcbd10102a307f2211"
+            rev: "e7a61f89134092bfe3785142904d6dae0eed9646"
         }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "gore", source: .Git {
             url: "https://github.com/magimetal/blood-gore.git"
@@ -21,6 +21,7 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         // Only the text editor of the prompt. It draws nothing here.
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "openai_compat" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "skillmd", source: .Git {
             url: "https://github.com/magimetal/blood-skillmd.git"

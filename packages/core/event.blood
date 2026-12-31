@@ -72,6 +72,8 @@ pub enum Event {
     Opened { id: str, cwd: str, at_ms: u64 },
     /// Local routing preference, never a provider item or a sharing grant.
     Selected { model: str, effort: str },
+    /// Local session binding. Missing means legacy Codex. Never part of a request.
+    Route { profile: str },
     TurnStarted,
     Said { role: Role, text: str },
     /// Readable summary of the model's reasoning. Shown, never sent back.
@@ -84,6 +86,8 @@ pub enum Event {
     ToolOutcome { call_id: str, ordinal: u64, status: Status, elapsed_ms: u64 },
     Returned { id: str, output: str, ok: bool },
     Used { input: u64, cached: u64, output: u64 },
+    /// The route did not report a complete usage pair for this accepted reply.
+    UsageMissing,
     TurnEnded { end: TurnEnd },
     Checkpoint { point: Checkpoint },
 }
@@ -117,6 +121,23 @@ pub struct SkillStatus { pub name: str, pub enabled: Option<bool> }
 @derive(Eq, Show)
 pub struct SkillCatalog { pub enabled_by_default: bool, pub list: Vec<SkillStatus> }
 
+/// Readiness and destination are local status, not account or history consent.
+@derive(Eq, Show)
+pub struct ProviderView {
+    pub active: str = "codex"
+    pub model: str = ""
+    pub destination: str = ""
+    pub billing: str = ""
+    pub blocked: str = ""
+    pub generation: u64 = 0
+    pub version: u64 = 0
+    pub compatible_model: str = ""
+    pub compatible_base: str = ""
+    pub compatible_key_name: str = ""
+    pub compatible_key_source: str = ""
+    pub compatible_read_only: bool = false
+}
+
 /// What the agent sends to a front end.
 @derive(Eq)
 pub enum Signal {
@@ -146,6 +167,9 @@ pub enum Signal {
     /// The models that the provider offers.
     Models { list: Vec<Offer> },
     Using { model: str, effort: str },
+    Provider { view: ProviderView, error: str = "", ack: bool = false },
+    ProviderKeyLookup { id: u64, name: str },
+    ProviderKeyReview { name: str, source: str, error: str },
     /// Local-only speed summary. Never part of a journal or model input.
     Speed { label: str, detail: str },
     SkillDirs { dirs: Vec<str>, saved: bool },

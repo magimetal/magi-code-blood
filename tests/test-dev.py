@@ -80,7 +80,8 @@ class Feedback(unittest.TestCase):
         server = Mock(seen=[], connections=2)
         dispatch = ui['dispatch']
         with patch.dict(dispatch.__globals__, refusal=calls.refuse, journey=calls.journey,
-                        idle_login=calls.login), redirect_stdout(io.StringIO()):
+                        idle_login=calls.login, compatible_trial=calls.compatible,
+                        compatible_https_trial=calls.https), redirect_stdout(io.StringIO()):
             dispatch(Path('.'), server, None, ui['parse_args'](args))
         self.assertEqual([c.args[-1] for c in calls.refuse.call_args_list], ['factory', 'missing', 'port', 'browser'])
         return [(name, *args[3:], *kwargs.values()) for name, args, kwargs in calls.mock_calls[4:]]
@@ -350,6 +351,13 @@ class Feedback(unittest.TestCase):
     def test_default_order(self):
         expected = []
         for mode in ('terminal', 'desktop'):
+            https = ('https-key https-untrusted https-wrong-name https-stop-connect https-stop-reply '
+                     'https-change-value-turn https-change-source-turn https-change-value-approval '
+                     'https-change-source-approval https-child-env https-restart https-refresh')
+            compatible = ('compatible compatible-before-headers compatible-model compatible-auth '
+                          'compatible-busy compatible-partial compatible-stop compatible-task compatible-tool-stop compatible-switch')
+            expected.extend(('https', mode, case) for case in https.split())
+            expected.extend(('compatible', mode, case) for case in compatible.split())
             cases = 'prompt prompt-stop prompt-edit prompt-signed-out prompt-blocked prompt-new prompt-open prompt-fork prompt-restart wrong-ca library restore grant '
             if mode == 'desktop':
                 cases += 'unicode quit pending eof invalid partial '

@@ -15,7 +15,7 @@ priv fn feed(mut h: tui.TestApp<magi.app.Beat>, mut stage: magi.app.Stage, engin
 }
 
 test "prequeued readiness paints the settled launch prompt before a single submission" {
-    provide { magi.app.Quiet } {
+    provide { magi.app.Quiet, std.sys.SystemEnv } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let h = tui.TestApp.new<magi.app.Beat>(100, 30)
@@ -104,7 +104,7 @@ test "decoded Unicode paste and slash completion survive repeated status and hei
     for cols in [67u16, 68u16, 69u16, 119u16] {
         for rows in [13u16, 14u16, 23u16, 24u16] {
             h.resize(cols, rows)
-            provide { magi.app.Quiet } { let _ = h.draw({ mut v => draw(mut stage, mut canvas, mut v) }) }
+            provide { magi.app.Quiet } { let _ = h.draw({ mut v => let _ = draw(mut stage, mut canvas, mut v) }) }
             assert h.text().contains("draft")
         }
     }
@@ -115,4 +115,27 @@ test "decoded Unicode paste and slash completion survive repeated status and hei
     assert stage.scene.picking == .Nothing
     feed(mut h, mut stage, engine, "\r")
     assert stage.scene.picking == .Model
+}
+
+
+test "small terminal paints the manual startup action first" {
+    provide { magi.app.Quiet } {
+        let stage = magi.app.Stage.new(73, 0, "draft")
+        stage.hear(.Signal { signal: .Switched { events: [.Opened { id: "fixture", cwd: "/", at_ms: 1 }] } })
+        stage.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible", model: "model-012345678901234567890123456789012", destination: "https://example.test/long/path/api/v1" } } })
+        stage.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls { identity: "here" }, ack: false, error: "" } })
+        let canvas = gore.Canvas.new()
+        let h = tui.TestApp.new<magi.app.Beat>(24, 4)
+        let paint: magi.app.StartupPaint = .NotNeeded
+        let _ = h.draw({ mut v => paint = draw(mut stage, mut canvas, mut v) })
+        assert paint is .Incomplete
+        assert stage.note_destination_painted(paint)
+        let _ = h.draw({ mut v => let _ = draw(mut stage, mut canvas, mut v) })
+        assert h.text().contains("Enter sends.")
+        assert h.text().contains("draft")
+        h.resize(80, 4)
+        let _ = h.draw({ mut v => let _ = draw(mut stage, mut canvas, mut v) })
+        assert h.text().contains("Enter sends. Destination hidden.")
+        assert !h.text().contains("model-012345")
+    }
 }

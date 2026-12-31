@@ -1,0 +1,154 @@
+namespace magi.app
+
+test "compatible destination accepts only literal plaintext loopback" {
+    let .Ok(local) = compatible_endpoint("http://127.0.0.1:8000/v1/") else { assert false; return }
+    assert local.local && local.port == 8000 && local.url == "http://127.0.0.1:8000/v1"
+    let .Err(hint) = compatible_endpoint("http://localhost:8000/v1") else { assert false; return }
+    assert hint.contains("Use 127.0.0.1")
+    for invalid in ["http://127.0.0.2/v1", "http://[::1]/v1", "http://0.0.0.0/v1", "http://192.168.1.1/v1", "http://2130706433/v1",
+        "https://chatgpt.com/v1", "https://auth.openai.com/v1", "https://host.example/v1?key=x", "https://host.example/../v1",
+        "https://user@host.example/v1", "https://host.example:65536/v1", "https://192.168.1.1/v1"] {
+        assert compatible_endpoint(invalid).is_err()
+    }
+    let .Ok(remote) = compatible_endpoint("https://HOST.example:443/proxy/v1") else { assert false; return }
+    assert !remote.local && remote.url == "https://host.example/proxy/v1"
+    assert compatible_endpoint("https://server.0xAbCD/v1").is_err()
+    assert compatible_endpoint("https://with_under.example/v1").is_err()
+    assert compatible_endpoint("https://server.example./v1").is_err()
+    let setup = Setup { home: "/fixture/state", cwd: "/fixture/work", client: codex.Client { store: "/fixture/state/auth.json" } }
+    assert !setup.client.allow_loopback
+    let profile = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+        base: "https://localhost:8000/v1", model: "Fixture", profile: "compatible:fixture"
+    }) }
+    assert !valid_provider(profile, setup.client.allow_loopback)
+    assert compatible_endpoint("https://localhost:8000/v1", setup.client.allow_loopback).is_err()
+    assert compatible_endpoint("https://localhost:8000/v1", true) is .Ok(endpoint) && endpoint.fixture
+    assert compatible_endpoint("https://localhost/v1", true).is_err()
+    assert compatible_endpoint("http://localhost:8000/v1", true).is_err()
+}
+
+test "compatible projection excludes private state and couples a tool result to its call" {
+    let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/tmp", at_ms: 0 }, .Selected { model: "Test/Exact", effort: "" },
+        .Route { profile: "compatible:LOCAL-ONLY" }, .TurnStarted, .Said { role: .User, text: "read" },
+        .Kept { json: "CODEX-PRIVATE" }, .Thought { text: "PRIVATE-REASONING" },
+        .Said { role: .Assistant, text: "checking" }, .Called { id: "c1", name: "code_mode", args: "{\"code\":\"return 1\"}" },
+        .Returned { id: "c1", output: "one", ok: true }, .UsageMissing]
+    let request = compatible_request("Test/Exact", "rules", history)?
+    let body = request.body()?
+    assert !body.contains("PRIVATE") && !body.contains("LOCAL-ONLY")
+    assert body.contains("\"model\":\"Test/Exact\"")
+    assert body.contains("\"content\":\"checking\",\"tool_calls\":")
+    assert body.contains("{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"one\"}")
+    assert !compatible_arguments("{\"code\":\"x\",\"code\":\"y\"}")
+    assert !compatible_arguments("{\"code\":12}")
+}
+
+test "session identity binds exact compatible model and endpoint rather than a Codex model name" {
+    let changed = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings { base: "http://127.0.0.1:8720/v1", model: "gpt-6.3-astra", profile: "compatible:test" }) }
+    let pinned = Choice { model: "gpt-6.3-astra", profile: active_profile(changed) }
+    assert route_matches(pinned, changed)
+    assert !route_matches(Choice { model: "gpt-6.3-astra" }, changed)
+    assert !route_matches(pinned, ProviderSettings {})
+    let .Some(config) = changed.compatible else { assert false; return }
+    let next = config.clone()
+    next.base = "http://127.0.0.1:8721/v1"
+    changed.compatible = .Some(move next)
+    assert !route_matches(pinned, changed)
+}
+
+
+test "compatible transport classification uses the caller's cancellation state" {
+    assert compatible_connect_failure(.Cancelled, false) is .Failed { .. }
+    assert compatible_connect_failure(.Timeout, false) is .Failed { .. }
+    assert compatible_connect_failure(.Unavailable, false) is .Failed { .. }
+    assert compatible_connect_failure(.Unavailable, true) is .Cancelled
+}
+
+test "compatible keyed response rejects echoes in text and decoded tool arguments" {
+    let key = "FIXTURE-key-12345"
+    let text = openai_compat.Answer { text: "echo: FIXTURE-key-12345", call: .None, usage: .None }
+    assert compatible_echo(text, key)
+    let tool = openai_compat.Answer { text: "", call: .Some(openai_compat.Call {
+        id: "fixture", name: "code_mode", arguments: "{\"code\":\"FIXTURE\\u002dkey-12345\"}"
+    }), usage: .None }
+    assert compatible_echo(tool, key)
+    assert !compatible_echo(text, "different")
+}
+
+
+test "compatible keyed text streams a UTF-8 prefix and catches a split echo" {
+    let secret = "FIXTURE-key-12345"
+    let tail = ""
+    let safe = compatible_text_delta(mut tail, "Before the end: ✓0123456789abcd", secret)?
+    assert safe == "Before the end: " && tail == "✓0123456789abcd"
+    let prefix = compatible_text_delta(mut tail, " FIXTURE-", secret)?
+    assert !prefix.contains("FIXTURE-")
+    assert (try compatible_text_delta(mut tail, "key-12345", secret)) is .Err(.Failed { .. })
+}
+
+test "compatible placeholder key does not suppress ordinary EMPTY text" {
+    let tail = ""
+    assert compatible_text_delta(mut tail, "EMPTY is a normal word.", "EMPTY")? == "EMPTY is a normal word."
+    assert tail.is_empty()
+    let answer = openai_compat.Answer { text: "EMPTY is a normal word.", call: .None, usage: .None }
+    assert !compatible_echo(answer, "EMPTY")
+}
+
+
+test "provider commands distinguish damaged settings from a saved route change" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/fixture/state", cwd: "/fixture/work", client: codex.Client { store: "/fixture/state/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        let codex = Settings {}
+        let desk = Choice {}
+        let other = Settings { provider: ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+            base: "http://127.0.0.1:8720/v1", model: "example", profile: "compatible:test"
+        }) } }
+        let ops = [ProviderCommand.Speed, .SignOut, .SignIn, .ListModels, .Use, .SetEffort, .Continue]
+        std.sys.write_text(setup.settings(), "{")?
+        for operation in ops {
+            let message = provider_command_problem(setup, codex, desk, false, operation)
+            if operation == .SignOut || operation == .SignIn { assert message.is_empty() }
+            else { assert message == CONFLICT }
+            let compatible_desk = Choice { model: "example", profile: active_profile(other.provider) }
+            assert !provider_command_problem(setup, other, compatible_desk, false, operation).is_empty()
+        }
+        assert std.sys.Fs.read_text(setup.settings())? == "{"
+        std.sys.write_text(setup.settings(), std.json.encode(other))?
+        let refused = ["Provider changed. Review the destination before setting speed.",
+            "Codex sign-in is separate. Review /provider.", "Codex sign-in is separate. Review /provider.",
+            "Enter the exact model in /provider. This route does not discover models.",
+            "Use /provider for the exact compatible model. Effort is only available on Codex.",
+            "Use /provider for the exact compatible model. Effort is only available on Codex.",
+            "This session belongs to a different route. Use /new."]
+        for i in 0..ops.len() { assert provider_command_problem(setup, codex, desk, false, ops[i]) == refused[i] }
+        std.sys.write_text(setup.settings(), std.json.encode(codex))?
+        for operation in ops { assert provider_command_problem(setup, codex, desk, false, operation).is_empty() }
+    }
+}
+
+
+test "adopting an unchanged compatible route refreshes readiness after token budget removal" {
+    provide { codex.Secure } {
+        let p = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+            base: "http://127.0.0.1:8720/v1", model: "fixture", profile: "compatible:test"
+        }) }
+        let choice = Choice { model: "fixture", profile: active_profile(p) }
+        let blocked = magi.core.Controls { global: magi.core.Overrides { budgets: [magi.core.Budget { key: .Input, value: 100 }] } }
+        assert compatible_problem(p, choice, blocked).contains("cannot enforce token limits")
+        assert should_refresh_provider(p, p)
+        assert compatible_problem(p, choice, magi.core.Controls {}).is_empty()
+        assert !should_refresh_provider(ProviderSettings {}, ProviderSettings {})
+    }
+}
+
+test "opened history notice uses the adopted provider for the same desk" {
+    let p = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+        base: "https://provider.example/v1", model: "fixture", profile: "compatible:test", key_name: "FIXTURE_KEY"
+    }) }
+    let desk = Choice { model: "fixture", profile: active_profile(p) }
+    assert opened_history_notice(desk, p).contains("read-only")
+    assert opened_history_notice(desk, ProviderSettings {}).contains("Use /new to send on the current route")
+    assert !opened_history_notice(desk, ProviderSettings {}).contains("/continue")
+    assert opened_history_notice(Choice {}, ProviderSettings {}).contains("/continue")
+}

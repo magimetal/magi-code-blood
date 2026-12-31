@@ -73,6 +73,14 @@ pub struct Book {
     priv live: LiveLines = LiveLines {}
 }
 
+fn Book.block_visible(b: Book, index: u64, from: u64, to: u64) -> bool {
+    if index >= b.ends.len() { return false }
+    let start = if index == 0 { 0u64 } else { b.ends[index - 1] }
+    let end = b.ends[index]
+    let first = if start < end && b.rows[start].ink == .Blank { start + 1 } else { start }
+    first < end && from <= first && end <= to
+}
+
 /// Makes the next layout start from nothing.
 pub fn Book.reset(mut b: Book) {
     b.rows.clear()

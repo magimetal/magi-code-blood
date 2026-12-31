@@ -61,6 +61,7 @@ pub fn Stage.update_context(mut s: Stage, e: Engine) {
 pub fn Stage.schedule(mut s: Stage, e: Engine) needs { Observer } {
     if s.startup.armed {
         if !s.startup.account || !s.startup.controls || s.scene.state.id.is_empty() { return }
+        if s.startup.problem.is_empty() && !s.startup.compatible_destination.is_empty() && !s.startup.destination_painted { return }
         submit_startup(mut s, e)
     }
     s.admit(e, { revision => Observer.mark(.Enqueue, revision) })
@@ -184,6 +185,12 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
         if previous == "!settings" { return true }
         previous = "!settings"; warm = .None
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
+    }
+    if desk.route_retired || settings.provider.active != .Codex || !desk.choice.profile.is_empty() {
+        warm = .None
+        if previous == "!compatible" { return true }
+        previous = "!compatible"
+        return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Compatible context window and tokenizer are unknown. Estimates and reduction are unavailable."], ticket: "" })
     }
     let choice = e.selection(desk.choice, settings.speed)
     e.speed_status(choice, settings.speed, out)
