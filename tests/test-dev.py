@@ -481,7 +481,7 @@ exec "$real_git" "$@"
     def patch_defaults(self, policy):
         # Both the source checkout and the disposable clone see these defaults.
         return patch.dict(self.env, GIT_CONFIG_COUNT='7', GIT_CONFIG_KEY_5='diff.context', GIT_CONFIG_VALUE_5='0',
-                          GIT_CONFIG_KEY_6='apply.whitespace', GIT_CONFIG_VALUE_6=policy)
+                          GIT_CONFIG_KEY_6='apply.whitespace', GIT_CONFIG_VALUE_6=policy, GIT_DIFF_OPTS='-u0')
 
     @staticmethod
     def put(repo, filename, text):
@@ -539,6 +539,13 @@ exec "$real_git" "$@"
         self.git(self.sibling, 'remote', 'remove', 'origin')
         self.assertIn('missing or wrong origin', self.packages(sibling=True, code=None))
 
+    def test_checkout_uses_origin_even_with_a_different_clone_default(self):
+        with patch.dict(self.env, GIT_CONFIG_COUNT='6', GIT_CONFIG_KEY_5='clone.defaultRemoteName',
+                        GIT_CONFIG_VALUE_5='upstream'):
+            self.assertIn(self.candidate, self.packages('checkout', 'codemode', sibling=True))
+        self.assertEqual(self.git(self.sibling, 'remote'), 'origin')
+        self.assertEqual(self.git(self.sibling, 'config', '--get', 'remote.origin.url'), self.url)
+
     def test_empty_sibling_reports_other_rows_and_empty_clone_is_not_published(self):
         self.sibling.mkdir()
         self.git(self.sibling, 'init', '-q')
@@ -555,7 +562,8 @@ exec "$real_git" "$@"
         empty = self.tmp / 'empty-upstream'
         with patch.dict(self.env, GIT_CONFIG_KEY_0=f'url.{empty.as_uri()}.insteadOf'):
             output = self.packages('checkout', 'codemode', sibling=True, code=1)
-        self.assertIn('no commit at HEAD', output)
+        self.assertIn(f'{self.sibling}: no commit at HEAD', output)
+        self.assertNotIn('.dev-checkout-', output)
         self.assertNotIn('fatal:', output)
         self.assertFalse(self.sibling.exists())
 
@@ -585,25 +593,29 @@ exec "$real_git" "$@"
         self.packages('checkout', 'codemode', sibling=True)
         marker = self.tmp / 'clean-ran'
         command = f'touch {shlex.quote(str(marker))}; cat'
-        self.git(self.sibling, 'config', 'filter.Marker.required', 'true')
-        self.put(self.sibling, '.git/info/attributes', 'lib/value.blood filter=Marker\n')
         path = self.sibling / 'lib/value.blood'
         content = path.read_bytes()
         path.write_bytes(content.replace(b'namespace', b'Namespace', 1))  # same size: Git compares content
         os.utime(path, (1, 1))
-        for mode in ('clean', 'process'):
-            with self.subTest(mode=mode):
-                # A process filter need only leave the inert marker before exiting.
-                self.git(self.sibling, 'config', f'filter.Marker.{mode}',
-                         command if mode == 'clean' else command.split(';')[0])
-                with patch.dict(self.env, GIT_ALLOW_PROTOCOL=''):
-                    self.assertIn('dirty', self.packages(sibling=True))
-                self.assertFalse(marker.exists())
-                # Positive control: Git attempts to run the configured filter.
-                self.call(self.sibling, 'git', 'status', '--porcelain', code=0 if mode == 'clean' else None)
-                self.assertTrue(marker.exists())
-                self.git(self.sibling, 'config', '--unset', f'filter.Marker.{mode}')
-                marker.unlink()
+        for driver in ('Mixed.Case', 'a=b'):
+            self.git(self.sibling, 'config', f'filter.{driver}.required', 'true')
+            self.put(self.sibling, '.git/info/attributes', f'lib/value.blood filter={driver}\n')
+            for mode in ('clean', 'process'):
+                with self.subTest(driver=driver, mode=mode):
+                    key = f'filter.{driver}.{mode}'
+                    # A process filter need only leave the inert marker before exiting.
+                    self.git(self.sibling, 'config', key, command if mode == 'clean' else command.split(';')[0])
+                    try:
+                        # Positive control: Git attempts to run the configured filter.
+                        self.call(self.sibling, 'git', 'status', '--porcelain', code=0 if mode == 'clean' else None)
+                        self.assertTrue(marker.exists())
+                        marker.unlink()
+                        with patch.dict(self.env, GIT_ALLOW_PROTOCOL=''):
+                            self.assertIn('dirty', self.packages(sibling=True))
+                        self.assertFalse(marker.exists())
+                    finally:
+                        self.git(self.sibling, 'config', '--unset', key)
+                        marker.unlink(missing_ok=True)
 
     def test_status_does_not_enter_submodule_worktrees(self):
         self.packages('checkout', 'codemode', sibling=True)
@@ -751,9 +763,15 @@ fi
     def test_candidate_overlay_preserves_bytes_under_git_defaults(self):
         self.packages('checkout', 'codemode', sibling=True)
         original = self.pins()
+        # Keep context after the edited line: Git can apply some zero-context
+        # hunks at EOF even without --unidiff-zero.
+        trailer = '// unchanged after the edited test\n'
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 1) + trailer)
+        self.commit(self.app)
         for frontend in ('tui', 'desktop'):
             self.put(self.app, f'packages/{frontend}/main_tests.blood',
-                     self.expect_result(frontend, 2).rstrip() + '  \n')
+                     self.expect_result(frontend, 2).rstrip() + '  \n' + trailer)
         path = 'packages/tui/main_tests.blood'
         original_test = (self.app / path).read_bytes()
         with self.blood_wrapper(f'''if [ "$1" = check ]; then
