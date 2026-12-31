@@ -220,6 +220,8 @@ class Capture(http.server.BaseHTTPRequestHandler):
     def compatible(self, request, body):
         server = self.server
         require(request == ('POST', '/v1/chat/completions'), 'compatible request path')
+        if getattr(server, 'startup_painted', None) is not None:
+            require(server.startup_painted.exists(), 'compatible startup requested before destination paint')
         if getattr(server, 'compatible_https', False):
             require(self.headers.get_all('Authorization') == ['Bearer '+server.key], 'missing or duplicate bearer')
             require(self.headers.get_all('Host') == [f'localhost:{server.server_address[1]}'], 'wrong HTTPS host')
@@ -276,11 +278,12 @@ def identify(root):
             and not check.stdout, 'wrong fixture executable')
 
 
-def restriction(port):
+def restriction(port, second=None):
     return ('(version 1)(allow default)(deny network*)'
             '(deny file-read* file-write* (subpath "/Users"))'
             '(deny process-exec (literal "/usr/bin/open"))'
-            f'(allow network-outbound (remote tcp4 "localhost:{port}"))')
+            f'(allow network-outbound (remote tcp4 "localhost:{port}"))'
+            + (f'(allow network-outbound (remote tcp4 "localhost:{second}"))' if second is not None else ''))
 
 
 def capability(root, port):
@@ -407,16 +410,23 @@ def shutdown_fixture(proc, foreground, approvals):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None, fixture_key=None, hold_destination=False):
+def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None, fixture_key=None, hold_destination=False, secondary=None):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
-    profile = restriction(port)
+    second = None if secondary is None else secondary.server_address[1]
+    if secondary is not None:
+        require(secondary.server_address == (HOST, second) and second >= 1024 and second not in (port, 1455), 'invalid second origin')
+    profile = restriction(port, second)
+    def connects():
+        return server.connections - 1 + (secondary.connections if secondary is not None else 0)
     env = dict(PATH='/usr/bin:/bin', HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     if fixture_key is not None:
         env['M17_FIXTURE_KEY'] = fixture_key
     if hold_destination:
         env['MAGI_FIXTURE_HOLD_DESTINATION'] = '1'
+    if second is not None:
+        env['MAGI_FIXTURE_SECOND_PORT'] = str(second)
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
     if target is not None or prompt is not None:
@@ -493,8 +503,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                         break
                     for fd in ready:
                         collect(fd)
-                require(attempts == server.connections-1,
-                        f'connection observer: {attempts} vs {server.connections-1}')
+                require(attempts == connects(),
+                        f'connection observer: {attempts} vs {connects()}')
 
             def exited():
                 # As in measure-controls: reap only this guarded process. Keep
@@ -545,8 +555,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
             # Capture, observer delivery and PTY shutdown are independent.
             # Drain the final connection marker before sending exit keys;
             # collect() handles split markers and the exit check stays exact.
-            if mode != 'window' and attempts < server.connections - 1:
-                wait('connection observer before shutdown', lambda: attempts == server.connections - 1)
+            if mode != 'window' and attempts < connects():
+                wait('connection observer before shutdown', lambda: attempts == connects())
             if mode == 'window':
                 require(proc.wait(5) == 0, 'window exit')
                 return
@@ -2610,7 +2620,163 @@ def compatible_wire(*chunks, done=True):
     return (wire + ('data: [DONE]\n\n' if done else '')).encode()
 
 
+def compatible_switch_trial(root, server, trap, mode):
+    settings = root/'state/settings.json'
+    old = settings.read_bytes() if settings.exists() else None
+    home_env = root/'state/.env'
+    require(not home_env.exists() and not (root/'work/.env').exists(), 'occupied synthetic dotenv paths')
+    previous = set((root/'state/sessions').glob('*.jsonl'))
+    base_a = f'https://localhost:{server.server_address[1]}/v1'
+    key = os.urandom(16).hex()
+    private = 'M17-A-provider-private'
+    home_env.write_text('K='+key+'\n')
+    settings.write_text(json.dumps({'provider': {'active': 'Compatible', 'version': 1, 'compatible': {
+        'base': base_a, 'model': 'Fixture/Case-Sensitive', 'profile': 'compatible:switch-a', 'key_name': 'K'}}}))
+    server.connections, server.seen, server.failed, server.rejected_tls = 0, [], False, 0
+    server.compatible_https, server.hold_handshake, server.key = True, False, key
+    a_text, a_prompt, stopped_prompt, b_prompt = ('M17 A only reply', 'M17 A only prompt', 'M17 not delivered', 'M17 B fresh prompt')
+    server.replies = [(200, compatible_wire(dict(choices=[dict(index=0,
+        delta=dict(content=a_text, reasoning_content=private), finish_reason='stop')])))]
+
+    def journals():
+        rows = []
+        for path in set((root/'state/sessions').glob('*.jsonl')) - previous:
+            raw = path.read_bytes()
+            require(key.encode() not in raw, 'credential in route-switch journal')
+            rows.append([json.loads(line) for line in raw[:raw.rfind(b'\n')+1].splitlines()])
+        return rows
+
+    def finished(count):
+        return sum(any(isinstance(e, dict) and 'TurnEnded' in e for e in rows) for rows in journals()) == count
+
+    try:
+        with Listener((HOST, 0), Capture) as b:
+            port_b = b.server_address[1]
+            require(port_b >= 1024 and port_b not in (1455, server.server_address[1]), 'invalid B fixture port')
+            base_b = f'http://127.0.0.1:{port_b}/v1'
+            b.connections, b.seen, b.failed, b.daily_receipts = 0, [], False, None
+            b.compatible_plain = True
+            b.replies = [(200, compatible_wire(dict(choices=[dict(index=0, delta=dict(content='M17 ✓'), finish_reason='stop')])))]
+            worker = threading.Thread(target=b.serve_forever)
+            worker.start()
+            try:
+                with launch(root, server, trap, mode, prompt=a_prompt, secondary=b) as (wait, buf, _, __):
+                    wait('A turn rendered', lambda: finished(1) and b'compatible-settled:true' in buf, keep=True)
+                    require(len(server.seen) == 1 and not b.seen, 'A did not receive exactly one request')
+                    wait('A context unknown', lambda: b'compatible-context:unknown' in buf, b'/context \r')
+                    wait('leave A context panel', lambda: b'pick:none ' in buf, b'\x1b')
+                    wait('provider settings', lambda: b'pick:settings ' in buf, b'/provider \r')
+                    down = b'\x1b[B' if mode == 'terminal' else b'\x0e'
+                    erase = b'\x7f' if mode == 'terminal' else b'\x08'
+                    wait('endpoint B entered', lambda: b'compatible-field:loopback' in buf,
+                         down + erase*len(base_a) + base_b.encode())
+                    wait('model field selected', lambda: b'compatible-field:model' in buf, down)
+                    wait('key reference selected', lambda: b'compatible-field:key-name' in buf, down)
+                    wait('key reference cleared', lambda: b'compatible-field:empty' in buf, erase*len('K'))
+                    wait('B proposal shown', lambda: b'compatible-proposal:true' in buf, b'\x13')
+                    wait('new provider saved', lambda: b'pick:none ' in buf and base_b == json.loads(settings.read_bytes())['provider']['compatible']['base'], b'\x19')
+                    require(len(server.seen) == 1 and not b.seen, 'settings review sent a request')
+                    wait('old desk consent review', lambda: b'compatible-consent:true' in buf, b'/continue \r')
+                    wait('A cannot continue after endpoint switch', lambda: b'compatible-notice:route-changed' in buf, b'\x19')
+                    wait('old desk rejects Send', lambda: b'compatible-blocked:true' in buf, stopped_prompt.encode()+b'\r')
+                    require(len(server.seen) == 1 and not b.seen, 'an old desk sent after the switch')
+                    wait('new B desk', lambda: b'history:false' in buf, b'/new \r')
+                    wait('B context unknown', lambda: b'compatible-context:unknown' in buf, b'/context \r')
+                    wait('leave B context panel', lambda: b'pick:none ' in buf, b'\x1b')
+                    require(len(server.seen) == 1 and not b.seen, 'rejected draft auto-sent')
+                    wait('B turn rendered', lambda: finished(2) and b'compatible-settled:true' in buf, b_prompt.encode()+b'\r')
+                    require(len(b.seen) == 1 and not b.replies and len(server.seen) == 1, 'endpoint switch request count')
+                    raw = b.seen[0][1]
+                    require(not any(value.encode() in raw for value in (key, private, a_prompt, a_text, stopped_prompt)), 'A material crossed routes')
+                    msgs = json.loads(raw)['messages']
+                    require([m for m in msgs if m['role'] != 'system'] == [dict(role='user', content=b_prompt)], 'B received old history')
+                    routes = [e['Route']['profile'] for rows in journals() for e in rows if 'Route' in e]
+                    require(len(routes) == 2 and len(set(routes)) == 2, 'same session route reused')
+                    wait('B context remains unknown', lambda: b'compatible-context:unknown' in buf, b'/context \r')
+                    wait('leave context before shutdown', lambda: b'pick:none ' in buf, b'\x1b')
+                require(not server.failed and not b.failed, 'route switch fixture failed')
+            finally:
+                b.shutdown()
+                worker.join()
+        print(mode, 'compatible-switch passed', flush=True)
+    finally:
+        server.compatible_https = False
+        home_env.unlink(missing_ok=True)
+        if old is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(old)
+
+
+def compatible_tool_stop_trial(root, server, trap, mode):
+    settings = root/'state/settings.json'
+    old = settings.read_bytes() if settings.exists() else None
+    previous = set((root/'state/sessions').glob('*.jsonl'))
+    pidfile, late, second = (root/'work'/name for name in ('m17-shell-pid', 'm17-late', 'm17-extra'))
+    require(not any(p.exists() for p in (pidfile, late, second)), 'occupied tool fixture markers')
+    require(server.server_address[1] != 1455, 'reserved callback port')
+    settings.write_text(json.dumps({'provider': {'active': 'Compatible', 'version': 1, 'compatible': {
+        'base': f'http://127.0.0.1:{server.server_address[1]}/v1', 'model': 'Fixture/Case-Sensitive',
+        'profile': 'compatible:fixture'}}}))
+    code = "bash('echo $$ > m17-shell-pid; sleep 8; touch m17-late'); return bash('touch m17-extra')"
+    tool = dict(index=0, id='active-shell', type='function', function=dict(name='code_mode', arguments=json.dumps(dict(code=code))))
+    first = dict(choices=[dict(index=0, delta=dict(tool_calls=[tool]), finish_reason='tool_calls')])
+    reply = dict(choices=[dict(index=0, delta=dict(content='M17 ✓'), finish_reason='stop')])
+    server.connections, server.failed, server.seen = 0, False, []
+    server.replies = [(200, compatible_wire(first)), (200, compatible_wire(reply))]
+    server.compatible_plain = True
+
+    def events():
+        paths = set((root/'state/sessions').glob('*.jsonl')) - previous
+        if len(paths) != 1:
+            return []
+        raw = next(iter(paths)).read_bytes()
+        return [json.loads(line) for line in raw[:raw.rfind(b'\n')+1].splitlines()]
+
+    def ends():
+        return [e['TurnEnded']['end'] for e in events() if isinstance(e, dict) and 'TurnEnded' in e]
+
+    try:
+        with launch(root, server, trap, mode, prompt='M17 active tool') as (wait, buf, proc, _):
+            wait('approved tool review', lambda: b'review:1 ' in buf, keep=True)
+            require(not pidfile.exists(), 'tool ran before approval')
+            wait('compatible tool is executing', lambda: pidfile.exists() and pidfile.stat().st_size > 0, b'\x12\x19')
+            shell = int(pidfile.read_text())
+            os.kill(shell, 0)
+            wait('compatible active tool stopped', lambda: ends() == ['Cancelled'] and b'compatible-settled:true' in buf, b'\x03')
+            try:
+                os.kill(shell, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError('approved shell still alive after Stop')
+            require(not late.exists() and not second.exists(), 'stopped script dispatched more work')
+            require(len(server.seen) == 1 and len(server.replies) == 1, 'unexpected compatible follow-up after Stop')
+            stopped = events()
+            require([e['Called']['id'] for e in stopped if 'Called' in e] == ['active-shell'], 'duplicate accepted call')
+            require([e['ToolStep']['tool'] for e in stopped if 'ToolStep' in e] == ['bash'], 'duplicate host dispatch')
+            require([e['ToolOutcome']['status'] for e in stopped if 'ToolOutcome' in e] == ['Cancelled'], 'wrong tool outcome')
+            wait('next compatible prompt completes', lambda: ends() == ['Cancelled', 'Done'] and b'compatible-settled:true' in buf,
+                 b'M17 healthy after Stop\r')
+            require(len(server.seen) == 2 and not server.replies and not server.failed, 'unexpected retry or follow-up')
+            require(json.loads(server.seen[-1][1])['messages'][-1] == dict(role='user', content='M17 healthy after Stop'),
+                    'wrong prompt after Stop')
+            require([e['Called']['id'] for e in events() if 'Called' in e] == ['active-shell'], 'tool dispatched again')
+        print(mode, 'compatible-tool-stop passed', flush=True)
+    finally:
+        server.compatible_plain = False
+        pidfile.unlink(missing_ok=True)
+        if old is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(old)
+
+
 def compatible_trial(root, server, trap, mode, case):
+    if case == 'compatible-switch':
+        return compatible_switch_trial(root, server, trap, mode)
+    if case == 'compatible-tool-stop':
+        return compatible_tool_stop_trial(root, server, trap, mode)
     settings = root/'state/settings.json'
     old = settings.read_bytes() if settings.exists() else None
     previous = set((root/'state/sessions').glob('*.jsonl'))
@@ -2659,6 +2825,9 @@ def compatible_trial(root, server, trap, mode, case):
         return any('TurnEnded' in event for event in journal_events())
 
     server.compatible_plain = True
+    painted = root/'compatible-destination-painted'
+    painted.unlink(missing_ok=True)
+    server.startup_painted = painted
     try:
         with launch(root, server, trap, mode, prompt=prompt) as (wait, buf, proc, slave):
             if task:
@@ -2712,10 +2881,13 @@ def compatible_trial(root, server, trap, mode, case):
                 require(any(e.get('Said') == dict(role='Assistant', text='M17 ✓')
                             for e in events if isinstance(e, dict)), 'split UTF-8 reply')
                 require(any('UsageMissing' in e for e in events), 'absent usage was not recorded')
+            wait('plain compatible completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)
         require(len(server.seen) == expected and not server.failed, 'unexpected retry')
         print(mode, case, 'passed', flush=True)
     finally:
         server.compatible_plain = False
+        server.startup_painted = None
+        painted.unlink(missing_ok=True)
         if old is None:
             settings.unlink()
         else:
@@ -2867,8 +3039,8 @@ def compatible_https_trial(root, server, trap, mode, case):
             with launch(root, server, trap, mode, target=before.stem, capture=capture) as (wait, buf, _, __):
                 wait('restore keyed session picker', lambda: picker_target(buf) == (0, 0), b'/sessions \r', keep=True)
                 wait('restore keyed session', lambda: b'history:true' in buf and b'pick:none' in buf, b'\r')
-                wait('keyed history consent', lambda: b'compatible-consent:true' in buf, b'/continue \r', keep=True)
-                wait('keyed history consent confirmed', lambda: b'compatible-shared:true' in buf, b'\x19')
+                wait('reopened keyed history is read-only', lambda: b'compatible-read-only:true' in buf, b'/continue \r')
+                require(b'compatible-consent:true' not in buf, 'read-only session offered sharing')
                 wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')
                 require(not server.seen and end(before) == 'Done', 'request on old keyed session')
                 wait('fresh keyed desk displayed', lambda: b'history:false' in buf, b'/new \r')
@@ -2906,7 +3078,7 @@ GROUPS = (
             'https-change-value-turn', 'https-change-source-turn', 'https-change-value-approval',
             'https-change-source-approval', 'https-child-env', 'https-restart')),
     (BOTH, ('compatible', 'compatible-before-headers', 'compatible-model', 'compatible-auth',
-            'compatible-busy', 'compatible-partial', 'compatible-stop', 'compatible-task')),
+            'compatible-busy', 'compatible-partial', 'compatible-stop', 'compatible-task', 'compatible-tool-stop', 'compatible-switch')),
     (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',
             'prompt-new', 'prompt-open', 'prompt-fork', 'prompt-restart')),
     (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),

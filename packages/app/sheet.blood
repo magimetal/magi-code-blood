@@ -383,10 +383,14 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
             sheet.note("Applies from the next turn. Timeout never approves.")
         }
         if p.section == .Context {
+            if p.provider.active == "compatible" {
+                sheet.note("Context window and tokenizer unknown on this route. No estimate or compaction.", .Text)
+            } else {
             let w = policy(p.model, p.preview)
             sheet.note("${p.model}   ·   ${planning_label(w)}", .Text)
             sheet.fields(p, target, ["Auto compaction", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"])
             sheet.note(context_help(p))
+            }
         }
         if !p.confirm {
             sheet.tools([Button { action: .Change, label: "→ Edit" }, Button { action: .Inherit, label: "← Remove override" }, Button { action: .Reset, label: "Ctrl-R Reset section" }])
@@ -457,10 +461,13 @@ priv fn Sheet.provider_rows(mut sheet: Sheet, p: SettingsPanel) {
     }
     if p.confirm {
         if d.active == "compatible" {
+            sheet.note("Proposed URL: ${d.base}/chat/completions", .Pending)
+            sheet.note("Billing: Server-controlled; cost unknown (not Codex)", .Pending)
             if !d.key_name.is_empty() { sheet.note("Key: ${d.key_name} · ${d.key_source}", .Pending) }
             sheet.note("Sends prompts, project rules, and accepted tool results to this endpoint on submission.", .Pending)
             sheet.note("Transport: ${if d.base.starts_with("https://") { "verified HTTPS" } else { "plain IPv4 loopback" }}. No connection check on save.")
         }
+        else { sheet.note("Proposed destination and billing: ChatGPT subscription.", .Pending) }
         sheet.note("Route change requires /new. Nothing is sent by saving.", .Pending)
     } else {
         if p.index == 0 { sheet.tools([Button { action: .Change, label: "→ Choose provider" }]) }

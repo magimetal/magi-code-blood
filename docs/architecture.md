@@ -62,6 +62,8 @@ The app pins `codemode` and resolves its PsychoScript sibling (`ps`) from the sa
 
 ### Verified Codex transport
 
+The in-tree `openai_compat` package encodes and decodes the streaming Chat Completions subset. It has no transport, credential, UI or Magi dependency. `magi.app` projects session events, validates calls and owns the separate route and its settings.
+
 Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_live resets endpoint options and installs codex.Verified(codex.SYSTEM_CA) over Blood HTTP. Only the trusted parent handles credentials. Launch Services opens the authorization page. TLS stays inside the process, with no experimental fallback. See [decision and route table](secure-transport.md).
 
 ### Command output

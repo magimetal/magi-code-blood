@@ -82,11 +82,12 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
         view.destination = view.compatible_base.clone()
         view.model = view.compatible_model.clone()
         view.billing = "Server-controlled; cost unknown (not Codex)"
+        view.compatible_read_only = !view.compatible_key_name.is_empty() && desk.key.is_none() && shareable_history(desk.history)
     } else {
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"
     }
-    view.blocked = if retired { "Route changed. Use /new or deliberately reopen matching local history." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
+    view.blocked = if retired { "Route changed. Use /new; the old history stays local." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
     tell(out, .Provider { view, error: error.clone(), ack })
 }
 

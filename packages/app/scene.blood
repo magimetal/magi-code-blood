@@ -293,6 +293,10 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
     match read_entry(line, literal) {
         .Continue => {
             if s.requested == s.acknowledged && !s.confirm && !s.unsaved {
+                if s.provider.compatible_read_only {
+                    s.state.receive(.Problem { text: "Reopened keyed sessions are read-only. Use /new before sending." })
+                    return .Stay
+                }
                 s.sharing = .Some(.Continue { session: s.state.id.clone(), generation: s.generation })
                 let target = if s.provider.active == "compatible" { s.provider.destination.clone() } else { "this sign-in" }
                 s.state.receive(.Problem { text: "Share prior messages and tool output with $target on future sends? Ctrl-Y to continue, Esc to cancel, /new for a fresh session." })

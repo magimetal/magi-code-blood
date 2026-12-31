@@ -92,11 +92,16 @@ is no experimental TLS retry. Callers are in [blood-codex](https://github.com/ma
 | app.ask_offers -> models | GET https://chatgpt.com/backend-api/codex/models?client_version=0.177.3 with bearer and account ID. | Standard budget, one 401 recovery. test_models, test_stop_models, test_model_limits. |
 | app.Codex -> respond | POST https://chatgpt.com/backend-api/codex/responses with bearer, account, thread, model, instructions, history and tool results. | Streaming budget and application retries below. test_delta, test_mixed_retries, test_replay, test_privacy. |
 
-The live method, path, host, version and client ID are fixed. Reject all service
+The live Codex method, path, host, version and client ID are fixed. Reject all service
 3xx responses before following Location. No proxy discovery, environment proxy,
 cookie jar, persistent response cache, ambient HTTP authentication or automatic
 request replay. Project files, settings, skills and model output cannot choose
-trust or endpoints. Direct shell execution is still privileged: a hostile host
+Codex trust or endpoints. The separate OpenAI-compatible route uses a user-set
+API base and exact model. Remote bases require a DNS name, global IPv4 answers
+and a certificate verified against the system roots for that name. The only
+plaintext destination is literal 127.0.0.1, without a key. An optional key is
+resolved by name and attached only after verified HTTPS connects. Neither route
+uses project files or model output to select a destination. Direct shell execution is still privileged: a hostile host
 or Direct command can modify local dependencies or state. Isolation is separate.
 
 ## Trust and ownership

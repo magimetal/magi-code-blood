@@ -12,7 +12,7 @@ test "compatible key lookup uses only the named value, deepest nonempty source f
         assert file_key(.None).is_err()
         let .Ok(.Some(env)) = file_key(.Some("synthetic-env")) else { assert false; return }
         assert env.source == .Environment && env.value == "synthetic-env"
-        std.sys.write_text("/fixture/home/.env", "# note\nexport M17_FIXTURE_KEY = \"synthetic-home\" # note\n")?
+        std.sys.write_text("/fixture/home/.env", "# note\nexport\tM17_FIXTURE_KEY = \"synthetic-home\" # note\n")?
         let .Ok(.Some(home)) = file_key(.Some("synthetic-env")) else { assert false; return }
         assert home.source == .AppHome && home.value == "synthetic-home"
         std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY_SUFFIX='ignored\nENDPOINT=https://wrong.example/v1\nMODEL=wrong\nM17_FIXTURE_KEY='synthetic-project'\n")?

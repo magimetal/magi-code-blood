@@ -70,7 +70,23 @@ priv struct Startup {
     priv armed: bool = false
     priv account: bool = false
     priv controls: bool = false
+    priv compatible_destination: str = ""
+    priv destination_painted: bool = false
     priv problem: str = ""
+}
+
+pub fn Stage.destination_visible(s: Stage, rows: [Row]) -> bool {
+    if !s.startup.armed || s.startup.destination_painted || s.startup.compatible_destination.is_empty() { return false }
+    for row in rows { if row.text.starts_with("Startup destination: ") { return true } }
+    false
+}
+
+/// Called by the adapters after rendering; the terminal schedules on its next beat.
+pub fn Stage.note_destination_painted(mut s: Stage) -> bool needs { Observer } {
+    if !s.startup.armed || s.startup.destination_painted || s.startup.compatible_destination.is_empty() { return false }
+    s.startup.destination_painted = true
+    Observer.mark(.StartupDestination, 0)
+    true
 }
 
 /// A user action (including IME preedit) takes ownership of the draft.
@@ -84,6 +100,8 @@ priv fn Startup.observe(mut p: Startup, signal: magi.core.Signal, scene: Scene) 
             p.account = true
         }
         .Provider { view, .. } if view.active == "compatible" => {
+            if p.compatible_destination != view.destination { p.destination_painted = false }
+            p.compatible_destination = view.destination.clone()
             if p.account && scene.generation != view.generation { p.problem = "Route changed." }
             if !view.blocked.is_empty() { p.problem = view.blocked.clone() }
             p.account = true
@@ -194,6 +212,9 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
                 else if !error.is_empty() && !open { s.scene.state.receive(.Problem { text: error.clone() }) }
             } else if open && !keep { s.settings.provider_reset() }
             s.scene.hear(beat)
+            if s.startup.armed && view.active == "compatible" && !view.destination.is_empty() {
+                s.scene.state.receive(.Problem { text: "Startup destination: ${view.destination}" })
+            }
         }
         .Signal { signal: .Using { model, .. } } => { s.settings.model = model.clone(); s.scene.hear(beat) }
         .Signal { signal: .Review { proposal } } => {

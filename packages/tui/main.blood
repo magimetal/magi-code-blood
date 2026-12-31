@@ -55,7 +55,10 @@ pub fn run(setup: magi.app.Setup, prompt: str, presented: |magi.app.Stage| -> ()
                 magi.app.Observer.mark(.Draw, s.stage.wraps())
                 s.displayed = s.stage.review_id()
                 presented(s.stage)
-                if post_first_frame(mut s, inbox) { let _ = waker.wake() }
+                let first = post_first_frame(mut s, inbox)
+                let destination = s.destination_visible && s.stage.note_destination_painted()
+                if destination && !first { let _ = inbox.try_send(.FirstFrame) }
+                if first || destination { let _ = waker.wake() }
             },
             { mut s, move beat =>
                 receive_beat(mut s, beat, engine)

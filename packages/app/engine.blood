@@ -549,6 +549,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     "No matching saved history. Review the current session."
                 } else if desk.route_retired || !route_matches(desk.choice, settings.provider) || !current_provider(setup, settings) {
                     "This session belongs to a different route. Use /new."
+                } else if settings.provider.active == .Compatible && settings.provider.compatible is .Some(config) &&
+                    !config.key_name.is_empty() && desk.key.is_none() {
+                    "Reopened keyed sessions are read-only. Use /new before sending."
                 } else if settings.provider.active == .Compatible {
                     let blocked = compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback)
                     if !blocked.is_empty() { blocked }
@@ -591,12 +594,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 // Refresh between turns only. Do not silently dispatch a prompt under new authority.
                 let current: Option<Settings> = try checked_settings(setup)
                 let ready = false
+                let provider_switched = false
                 if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
                     let next = refreshed_controls(setup, desk.cwd, settings, latest, controls)
                     let backend_changed = next.backend != controls.backend
                     ready = !backend_changed && same_authority(settings, latest, controls)
-                    let switched = settings.provider != latest.provider
-                    if switched {
+                    provider_switched = settings.provider != latest.provider
+                    if provider_switched {
                         ready = false
                         desk.authorized = 0
                         desk.route_retired = true
@@ -606,7 +610,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     if latest != settings || backend_changed {
                         controls = move next
                         settings = latest.clone()
-                        if switched { provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired) }
+                        if provider_switched { provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired) }
                         if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
@@ -620,14 +624,15 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        "Provider or execution settings changed in another window. Review the destination and permissions, then /restore before sending."
+                        if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
+                        else { "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending." }
                     } else { CONFLICT.clone() }
                     tell(out, .Problem { text: message })
                     continue
                 }
                 let local = settings.provider.active == .Compatible
                 let route = if local { desk.choice.clone() } else { e.selection(desk.choice, settings.speed) }
-                let blocked = if desk.route_retired { "Route changed. Use /new or deliberately reopen matching local history." }
+                let blocked = if desk.route_retired { "Route changed. Use /new; the old history stays local." }
                     else if local && route_matches(desk.choice, settings.provider) {
                         let problem = pin_key(e, setup, settings, mut desk, out)
                         if !problem.is_empty() {
@@ -735,14 +740,15 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     } else { tell(out, .Problem { text: CONFLICT.clone() }) }
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                     controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
+                    provider_changed(e, setup, settings.provider, mut desk, controls, out)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
                 } else if changed {
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
+                    provider_changed(e, setup, settings.provider, mut desk, controls, out)
                     if command is .Open { .. } { tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false }) }
                 }
-                if changed { provider_changed(e, setup, settings.provider, mut desk, controls, out) }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))
                 } else { release_lease(move candidate) }

@@ -135,6 +135,7 @@ pub struct ProviderView {
     pub compatible_base: str = ""
     pub compatible_key_name: str = ""
     pub compatible_key_source: str = ""
+    pub compatible_read_only: bool = false
 }
 
 /// What the agent sends to a front end.
