@@ -44,6 +44,13 @@ Lock {
       path: "pkg/fuzzy"
     }
     LockedDep {
+      name: "gore"
+      url: "https://github.com/magimetal/blood-gore.git"
+      version: "0.1.0"
+      commit: "56a07988deede505c7186e177ccb229163569bdc"
+      hash: "blake3:15c51da102e6e5abb7135fa7a39b5d377235c6f131c029ab51ca58eeac260598"
+    }
+    LockedDep {
       name: "gpu"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
