@@ -3038,7 +3038,8 @@ def compatible_https_trial(root, server, trap, mode, case):
             reset([(200, text_reply())])
             with launch(root, server, trap, mode, target=before.stem, capture=capture) as (wait, buf, _, __):
                 wait('restore keyed session picker', lambda: picker_target(buf) == (0, 0), b'/sessions \r', keep=True)
-                wait('restore keyed session', lambda: b'history:true' in buf and b'pick:none' in buf, b'\r')
+                wait('restore keyed session', lambda: b'history:true' in buf and b'pick:none' in buf
+                     and b'compatible-read-only-view:true' in buf, b'\r')
                 wait('reopened keyed history is read-only', lambda: b'compatible-read-only:true' in buf, b'/continue \r')
                 require(b'compatible-consent:true' not in buf, 'read-only session offered sharing')
                 wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')

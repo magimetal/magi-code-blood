@@ -293,6 +293,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     if compatible_end && !s.scene.state.running && s.scene.waiting == 0 { row.push(" compatible-settled:true") }
     let whisper = s.scene.whisper()
     if whisper.starts_with("Compatible · https://localhost:") { row.push(" compatible-ready:true") }
+    if whisper.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only-view:true") }
     row.push(" compatible-status:")
     row.push(compatible_category(whisper))
     row.push(" compatible-notice:$last_notice")
