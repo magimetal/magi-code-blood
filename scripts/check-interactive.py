@@ -2841,6 +2841,9 @@ def compatible_https_trial(root, server, trap, mode, case):
             else:
                 wait('first keyed session completed', lambda: end() == 'Done', keep=True)
                 require_captures(1)
+            # A journal end can be visible before Stage handles it. Do not send
+            # shutdown keys while Stage still interprets Ctrl-C as Stop.
+            wait('fixture completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)
         if case == 'https-restart':
             before, = cases_on_disk()
             reset([(200, text_reply())])
@@ -2854,6 +2857,7 @@ def compatible_https_trial(root, server, trap, mode, case):
                 wait('fresh keyed session', lambda: b'history:false' in buf, b'/new \r')
                 wait('fresh keyed reply', lambda: len(cases_on_disk()) == 2 and end(next(p for p in cases_on_disk() if p != before)) == 'Done', b'fresh after restart\r')
                 require_captures(1)
+                wait('fresh completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)
         require(not server.failed, 'HTTPS fixture failed')
         require(not any(value in settings.read_bytes() for value in secrets), 'credential in provider settings')
         for path in cases_on_disk():
