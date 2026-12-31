@@ -20,6 +20,7 @@ priv struct Gate {
     // Worker-owned login generation, independent of catalog revisions. Logout
     // invalidates the queue synchronously, even if removal later fails.
     priv generation: u64 = 1
+    priv provider: Provider = .Codex
     priv readiness: Option<codex.SignIn> = .None
     priv logouts: Map<u64, codex.Identity> = Map.new()
     priv catalog: Catalog = Catalog {}
@@ -52,7 +53,7 @@ pub fn Engine.new() -> Engine {
 
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
-    if command is .Speed { .. } { let _ = e.admit_idle(command); return }
+    if command is .Speed { .. } || command is .SaveProvider { .. } { let _ = e.admit_idle(command); return }
     if command is .Decide { id, answer } {
         if answer is .Interrupted { .. } { return }
         e.gate.with_mutex { mut g =>
@@ -78,6 +79,7 @@ pub fn Engine.send(e: Engine, command: Command) {
     }
     if command is .SignOut { generation } {
         e.gate.with_mutex { mut g =>
+            if g.provider != .Codex { return }
             // Capture only the presented generation. A stale UI must never
             // authorize deleting a login already discovered by the worker.
             if generation == g.generation && g.catalog.owner is .Some(pin) {
@@ -233,13 +235,21 @@ priv struct Desk {
     priv saved: bool
     /// Never saved: a loaded transcript has no proven recipient.
     priv authorized: u64 = 0
+    priv route_retired: bool = false
     priv included: Option<Inclusion> = .None
     /// A first submit needs a selectable origin. Only Stage tracks unsent text.
     priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
 }
 
-priv fn starting(s: Settings) -> Choice { Choice { model: s.model.clone(), effort: s.effort.clone() } }
+priv fn starting(s: Settings) -> Choice {
+    if s.provider.active == .Compatible && s.provider.compatible is .Some(config) {
+        return Choice { model: config.model.clone(), profile: active_profile(s.provider) }
+    }
+    codex_starting(s)
+}
+
+priv fn codex_starting(s: Settings) -> Choice { Choice { model: s.model.clone(), effort: s.effort.clone() } }
 
 priv fn selection_event(c: Choice) -> magi.core.Event {
     .Selected { model: c.model.clone(), effort: c.effort.clone() }
@@ -248,7 +258,8 @@ priv fn selection_event(c: Choice) -> magi.core.Event {
 priv fn remembered(events: [magi.core.Event]) -> Option<Choice> {
     for back in 1..=events.len() {
         if events[events.len() - back] is .Selected { model, effort } {
-            return .Some(Choice { model: model.clone(), effort: effort.clone() })
+            let profile = if events.len() > 2 && events[2] is .Route { profile } { profile.clone() } else { "" }
+            return .Some(Choice { model: model.clone(), effort: effort.clone(), profile })
         }
     }
     .None
@@ -257,7 +268,7 @@ priv fn remembered(events: [magi.core.Event]) -> Option<Choice> {
 /// Opening and selection alone don't constitute shareable history.
 priv fn Desk.has_history(d: Desk) -> bool {
     for event in d.history {
-        if !(event is .Opened { .. } || event is .Selected { .. }) { return true }
+        if !(event is .Opened { .. } || event is .Selected { .. } || event is .Route { .. }) { return true }
     }
     false
 }
@@ -271,7 +282,9 @@ fn Desk.fresh(cwd: str, choice: Choice = Choice {}) -> Desk needs { std.sys.Cloc
     // Without randomness the time alone still separates sessions of one user.
     let tail = if (try std.sys.Random.bytes(4)) is .Ok(bytes) { std.enc.hex_str(bytes) } else { "0" }
     let id = "$at_ms-$tail"
-    Desk { history: [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }, selection_event(choice)], choice: choice.clone(), id, cwd: cwd.clone(), saved: false }
+    let history: Vec<magi.core.Event> = [.Opened { id: id.clone(), cwd: cwd.clone(), at_ms }, selection_event(choice)]
+    if !choice.profile.is_empty() { history.push(.Route { profile: choice.profile.clone() }) }
+    Desk { history, choice: choice.clone(), id, cwd: cwd.clone(), saved: false }
 }
 
 /// The lock name, unlike the journal inode, survives tail repair. Never unlink it.
@@ -346,7 +359,7 @@ fn Desk.verified(setup: Setup, id: str, version: str) -> (Desk, bool) needs { st
     let choice = remembered(history) ?? {
         // Only a verified, leased Open binds a legacy journal, never inspection.
         let .Ok(settings) = try checked_settings(setup) else { fail LocalError { text: CONFLICT.clone() } }
-        let initial = starting(settings)
+        let initial = codex_starting(settings)
         let event = selection_event(initial)
         provide { magi.core.Journal.File(path) } {
             if (try magi.core.Journal.append(event)).is_err() { fail error.clone() }
@@ -369,7 +382,7 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
     let _ = out.send(signal.clone())
 }
 
-priv fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
+fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
 priv const SHARE: str = "History is local. /continue allows prior messages and tool output to be shared on your next send. /new starts fresh. Otherwise stay local."
 
@@ -430,10 +443,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         tell(out, .Problem { text: CONFLICT.clone() })
         Settings {}
     } }
+    e.gate.with_mutex { mut g => g.provider = settings.provider.active }
     let controls = resolve(setup, settings, setup.cwd, 1)
     let desk = Desk.fresh(setup.cwd, starting(settings))
-    let _ = e.sync_login(setup.client, false, out)
-    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+    if settings.provider.active == .Codex {
+        let _ = e.sync_login(setup.client, false, out)
+        e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+    }
     let lease: Option<std.os.Fd> = .None
     defer release_lease(move lease)
     let serial: u64 = 0
@@ -442,7 +458,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     desk.show_choice(out)
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
-    if !setup.client.allow_loopback {
+    provider_changed(e, settings.provider, desk.choice, controls, out)
+    if settings.provider.active == .Codex && !setup.client.allow_loopback {
         let notice = codex.live_notice()
         if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
     }
@@ -476,7 +493,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             let _ = out.send(move reply)
             continue
         }
-        if e.sync_login(setup.client, false, out) {
+        if settings.provider.active == .Codex && e.sync_login(setup.client, false, out) {
             e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
         }
         // Check retained local material off the render thread, including while idle.
@@ -509,7 +526,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     defer std.tasks.CancelSource.close(move source)
                     defer e.rest()
                     if action is .Include { .. } { Observer.mark(.Include, operation) }
-                    if session != desk.id || lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
+                    if desk.route_retired || settings.provider.active != .Codex || !desk.choice.profile.is_empty() { "Context reduction is unavailable for this route." }
+                    else if session != desk.id || lease.is_none() || !desk.pending.is_empty() { "No saved idle session to compact." }
                     else { compact(e, setup, mut desk, settings, controls, counter, ticket, action, draft, source.token(), out) }
                 } else { "Switching sessions. View unchanged." }
                 tell(out, .ViewResult { session: session.clone(), serial: operation, text })
@@ -519,6 +537,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 defer std.tasks.CancelSource.close(move source)
                 let text = if session != desk.id || !desk.has_history() || !desk.pending.is_empty() {
                     "No matching saved history. Review the current session."
+                } else if desk.route_retired || !route_matches(desk.choice, settings.provider) || !current_provider(setup, settings) {
+                    "This session belongs to a different route. Use /new."
+                } else if settings.provider.active == .Compatible {
+                    let blocked = compatible_problem(settings.provider, desk.choice, controls)
+                    if !blocked.is_empty() { blocked }
+                    else if generation != e.generation() || source.is_cancelled() { "Route changed. Review the destination again." }
+                    else { desk.authorized = generation; "History sharing enabled for this session and endpoint. Nothing sent." }
                 } else if (try e.admission(setup.client, generation, source.token())) is .Err(failure) {
                     failure.text()
                 } else {
@@ -560,10 +585,18 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     let next = refreshed_controls(setup, desk.cwd, settings, latest, controls)
                     let backend_changed = next.backend != controls.backend
                     ready = !backend_changed && same_authority(settings, latest, controls)
+                    let switched = settings.provider != latest.provider
+                    if switched {
+                        ready = false
+                        desk.authorized = 0
+                        desk.route_retired = true
+                        e.retire_provider(latest.provider.active, out)
+                    }
                     if latest != settings || backend_changed {
                         controls = move next
                         settings = latest.clone()
-                        e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+                        if switched { provider_changed(e, settings.provider, desk.choice, controls, out, "", false, desk.route_retired) }
+                        if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     }
@@ -576,18 +609,26 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending."
+                        "Provider or execution settings changed in another window. Review the destination and permissions, then /restore before sending."
                     } else { CONFLICT.clone() }
                     tell(out, .Problem { text: message })
                     continue
                 }
-                let route = e.selection(desk.choice, settings.speed)
-                let reason = match (try e.admission(setup.client, generation, source.token())) {
+                let local = settings.provider.active == .Compatible
+                let route = if local { desk.choice.clone() } else { e.selection(desk.choice, settings.speed) }
+                let blocked = if desk.route_retired { "Route changed. Use /new or deliberately reopen matching local history." }
+                    else { compatible_problem(settings.provider, desk.choice, controls) }
+                let reason = if !blocked.is_empty() { blocked }
+                else if local {
+                    if generation != e.generation() || source.is_cancelled() { "Route changed. Review the destination before sending." }
+                    else if desk.has_history() && desk.authorized != generation { "Review /continue to share this session with the same endpoint, or use /new." }
+                    else { "" }
+                } else { match (try e.admission(setup.client, generation, source.token())) {
                     .Err(.AccountChanged) => "Sign-in changed. $SHARE"
                     .Err(failure) => failure.text()
                     .Ok(_) if desk.has_history() && desk.authorized != generation => SHARE.clone()
                     .Ok(_) => ""
-                }
+                } }
                 if !reason.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
@@ -608,7 +649,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 }
                 desk.authorized = generation
                 e.turn(setup, route, settings, controls, counter, mut desk, text, rules, source.token(), out)
-                if e.sync_login(setup.client, false, out) {
+                if settings.provider.active == .Codex && e.sync_login(setup.client, false, out) {
                     e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                     tell(out, .Problem { text: SHARE.clone() })
                 }
@@ -626,6 +667,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command, desk.choice.model)
+                if settings.provider.active == .Compatible { provider_changed(e, settings.provider, desk.choice, controls, out, "", false, desk.route_retired) }
                 if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
@@ -668,33 +710,54 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
                     if (try checked_settings(setup)) is .Ok(latest) {
                         if latest != settings {
+                            if latest.provider != settings.provider { desk.authorized = 0; e.retire_provider(latest.provider.active, out) }
                             settings = latest.clone()
                             tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         }
                     } else { tell(out, .Problem { text: CONFLICT.clone() }) }
-                    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+                    if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                     controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
                 } else if changed {
-                    e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
+                    if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                     if command is .Open { .. } { tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false }) }
                 }
+                if changed { provider_changed(e, settings.provider, desk.choice, controls, out) }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))
                 } else { release_lease(move candidate) }
             }
+            .SaveProvider { active, base, model, expected } => {
+                let .Some(source) = e.begin(.Global) else { continue }
+                defer std.tasks.CancelSource.close(move source)
+                defer e.rest()
+                let before = settings.provider.clone()
+                let error = if source.is_cancelled() { "Stopped. Route unchanged." }
+                    else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
+                    else { save_provider(setup, mut settings, active, base, model, expected) }
+                if error.is_empty() && before != settings.provider {
+                    desk.authorized = 0
+                    desk.route_retired = true
+                    desk.included = .None
+                    e.retire_provider(settings.provider.active, out)
+                    if settings.provider.active == .Codex { let _ = e.sync_login(setup.client, true, out) }
+                }
+                provider_changed(e, settings.provider, desk.choice, controls, out, error, true, desk.route_retired)
+            }
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let text = e.set_speed(setup, desk.choice, mut settings, speed, toggle, source.token(), out)
+                let text = if !route_matches(desk.choice, settings.provider) || !desk.choice.profile.is_empty() || !current_provider(setup, settings) { "Speed is only available on Codex." }
+                    else { e.set_speed(setup, desk.choice, mut settings, speed, toggle, source.token(), out) }
                 e.rest()
                 tell(out, .Problem { text })
             }
             .SignIn => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
+                if settings.provider.active != .Codex || !current_provider(setup, settings) { e.rest(); tell(out, .Problem { text: "Codex sign-in is separate. Review /provider." }); continue }
                 sign_in(setup, source.token(), out)
                 // Clear the browser URL even when sign-in was cancelled.
                 e.gate.with_mutex { mut g => g.readiness = .None }
@@ -703,6 +766,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.rest()
             }
             .SignOut { generation } => {
+                if settings.provider.active != .Codex || !current_provider(setup, settings) { tell(out, .Problem { text: "Codex sign-in is separate. Review /provider." }); continue }
                 let target = e.gate.with_mutex { mut g => g.logouts.remove(generation) }
                 let result: Result<(), codex.Failure> = if target is .Some(pin) { try setup.client.sign_out_if(pin) }
                     else { match setup.client.sign_in_state() {
@@ -724,6 +788,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
+                if desk.route_retired || !route_matches(desk.choice, settings.provider) || settings.provider.active != .Codex || !current_provider(setup, settings) {
+                    e.rest(); tell(out, .Problem { text: "Enter the exact model in /provider. This route does not discover models." }); continue
+                }
                 let discovery = try e.ask_offers(setup, source.token(), out)
                 let _ = e.sync_login(setup.client, false, out)
                 e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
@@ -768,6 +835,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if wanted.model.is_empty() {
                     tell(out, .Problem { text: "Choose a nonempty model with /model." })
                     continue
+                }
+                if desk.route_retired || !route_matches(desk.choice, settings.provider) || settings.provider.active != .Codex || !current_provider(setup, settings) {
+                    tell(out, .Problem { text: "Use /provider for the exact compatible model. Effort is only available on Codex." }); continue
                 }
                 let unchecked = ""
                 let offered = !source.is_cancelled() && (reset || e.is_offered(setup, wanted, source.token(), out, mut unchecked))
@@ -978,14 +1048,14 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
     defer std.tasks.CancelSource.close(move finished)
     scope {
         let cwd = desk.cwd.clone()
+        let compatible = settings.provider.active == .Compatible
         let timer = fork {
             loop {
                 let left = magi.core.wait_slice(deadline, std.sys.Clock.now(), 200_000_000)
                 if finished.token().wait_timeout(left) { break }
                 if magi.core.due(deadline, std.sys.Clock.now()) { cancel.cancel(); break }
                 if cancel.is_cancelled() { break }
-                let state = login_state(setup.client, choice.owner)
-                if !(state is .Ready || state is .Refreshing) {
+                if !compatible && !live_login(setup.client, choice.owner) {
                     let _ = interrupt(e.gate, .AccountChanged)
                     break
                 }
@@ -1002,9 +1072,16 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
             magi.core.Journal.File(path)
             Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
-            Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone())
         } {
-            provide { ObserveAppend } { desk.execute(e, text, mut meter, cancel, out) }
+            provide { ObserveAppend } {
+                if compatible {
+                    provide { Compatible(choice, snapshot, settings, controls, rules, deadline) } { desk.execute(e, text, mut meter, cancel, out) }
+                } else {
+                    provide { Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone()) } {
+                        desk.execute(e, text, mut meter, cancel, out)
+                    }
+                }
+            }
             Observer.mark(.Finished, 0)
         }
         finished.cancel()

@@ -1,0 +1,114 @@
+namespace magi.app
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum Provider { Codex, Compatible }
+
+@derive(Eq, Show, std.Json)
+priv struct CompatibleSettings {
+    priv base: str
+    priv model: str
+    priv profile: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ProviderSettings {
+    priv active: Provider = .Codex
+    priv version: u64 = 0
+    priv compatible: Option<CompatibleSettings> = .None
+}
+
+priv fn valid_compatible_model(model: str) -> bool {
+    if model.is_empty() || model.len() > 512 || model.trim() != model { return false }
+    for c in model.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn valid_provider(p: ProviderSettings) -> bool {
+    if p.compatible is .Some(value) {
+        if !value.profile.starts_with("compatible:") || !valid_compatible_model(value.model) { return false }
+        return compatible_endpoint(value.base) is .Ok(endpoint) && endpoint.url == value.base
+    }
+    p.active == .Codex
+}
+
+priv fn active_profile(p: ProviderSettings) -> str {
+    if p.active == .Compatible && p.compatible is .Some(value) { return "compatible:${fingerprint(std.json.encode(value))}" }
+    ""
+}
+
+priv fn route_matches(choice: Choice, p: ProviderSettings) -> bool {
+    if choice.profile != active_profile(p) { return false }
+    if p.active == .Codex { return true }
+    p.compatible is .Some(config) && config.model == choice.model
+}
+
+priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.core.Controls) -> str {
+    if !route_matches(choice, p) { return "This session belongs to a different route. Use /new; nothing sent." }
+    if p.active == .Codex { return "" }
+    if controls.limit(.Input).0.is_some() || controls.limit(.Output).0.is_some() || policy(choice.model, controls).mode == .Local {
+        return "This route cannot enforce token limits. Review token budgets and local context settings."
+    }
+    if p.compatible is .Some(config) && compatible_endpoint(config.base) is .Ok(endpoint) {
+        let blocked = compatible_key_problem("")
+        if !blocked.is_empty() { return blocked }
+        return compatible_readiness(endpoint)
+    }
+    "Compatible endpoint is not configured."
+}
+
+priv fn provider_changed(e: Engine, p: ProviderSettings, choice: Choice, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false) {
+    let view = magi.core.ProviderView { generation: e.generation(), version: p.version, model: choice.model.clone() }
+    if p.compatible is .Some(config) {
+        view.compatible_model = config.model.clone()
+        view.compatible_base = config.base.clone()
+    }
+    if p.active == .Compatible {
+        view.active = "compatible"
+        view.destination = view.compatible_base.clone()
+        view.model = view.compatible_model.clone()
+        view.billing = "Server-controlled; cost unknown (not Codex)"
+    } else {
+        view.destination = "ChatGPT subscription"
+        view.billing = "ChatGPT subscription"
+    }
+    view.blocked = if retired { "Route changed. Use /new or deliberately reopen matching local history." } else { compatible_problem(p, choice, controls) }
+    tell(out, .Provider { view, error: error.clone(), ack })
+}
+
+priv fn save_provider(setup: Setup, mut settings: Settings, active: str, input_base: str, model: str, expected: u64) -> str
+    needs { std.sys.Fs, std.sys.Random } {
+    if expected != settings.provider.version { return CONFLICT.clone() }
+    let next = settings.clone()
+    if active == "codex" { next.provider.active = .Codex }
+    else if active == "compatible" {
+        let base = match compatible_endpoint(input_base) { .Ok(endpoint) => endpoint.url.clone(), .Err(text) => return text.clone() }
+        if !valid_compatible_model(model) { return "Enter the exact, nonempty model ID served by this endpoint." }
+        next.provider.active = .Compatible
+        if !(next.provider.compatible is .Some(config) && config.base == base && config.model == model) {
+            let .Ok(bytes) = try std.sys.Random.bytes(16) else { return "Cannot allocate a new route identity. Nothing saved." }
+            next.provider.compatible = .Some(CompatibleSettings { base, model: model.clone(), profile: "compatible:${std.enc.hex_str(bytes)}" })
+        }
+    } else { return "Choose Codex or OpenAI-compatible." }
+    if next.provider == settings.provider { return "" }
+    next.provider.version += 1
+    if (try save_settings(setup, settings, mut next)) is .Err(_) { return CONFLICT.clone() }
+    settings = move next
+    ""
+}
+
+priv fn current_provider(setup: Setup, settings: Settings) -> bool needs { std.sys.Fs } {
+    (try checked_settings(setup)) is .Ok(actual) && actual.provider == settings.provider
+}
+
+fn Engine.retire_provider(e: Engine, active: Provider, out: std.sync.Sink<magi.core.Signal>) {
+    e.gate.with_mutex { mut g =>
+        g.provider = active
+        g.generation += 1
+        g.grants.clear()
+        g.catalog = Catalog { revision: g.catalog.revision + 1 }
+        g.readiness = .None
+    }
+    tell(out, .Grants { list: [] })
+    tell(out, .Models { list: [] })
+    tell(out, .Speed { label: "", detail: "No speed tier on this route." })
+}

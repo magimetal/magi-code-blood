@@ -1,0 +1,45 @@
+namespace magi.app
+
+test "compatible destination accepts only literal plaintext loopback" {
+    let .Ok(local) = compatible_endpoint("http://127.0.0.1:8000/v1/") else { assert false; return }
+    assert local.local && local.port == 8000 && local.url == "http://127.0.0.1:8000/v1"
+    let .Err(hint) = compatible_endpoint("http://localhost:8000/v1") else { assert false; return }
+    assert hint.contains("Use 127.0.0.1")
+    for invalid in ["http://127.0.0.2/v1", "http://[::1]/v1", "http://0.0.0.0/v1", "http://192.168.1.1/v1", "http://2130706433/v1",
+        "https://chatgpt.com/v1", "https://auth.openai.com/v1", "https://host.example/v1?key=x", "https://host.example/../v1",
+        "https://user@host.example/v1", "https://host.example:65536/v1", "https://192.168.1.1/v1"] {
+        assert compatible_endpoint(invalid).is_err()
+    }
+    let .Ok(remote) = compatible_endpoint("https://HOST.example:443/proxy/v1") else { assert false; return }
+    assert !remote.local && remote.url == "https://host.example/proxy/v1"
+    assert compatible_readiness(remote).contains("No request sent")
+}
+
+test "compatible projection excludes private state and couples a tool result to its call" {
+    let history: Vec<magi.core.Event> = [.Opened { id: "test", cwd: "/tmp", at_ms: 0 }, .Selected { model: "Test/Exact", effort: "" },
+        .Route { profile: "compatible:LOCAL-ONLY" }, .TurnStarted, .Said { role: .User, text: "read" },
+        .Kept { json: "CODEX-PRIVATE" }, .Thought { text: "PRIVATE-REASONING" },
+        .Said { role: .Assistant, text: "checking" }, .Called { id: "c1", name: "code_mode", args: "{\"code\":\"return 1\"}" },
+        .Returned { id: "c1", output: "one", ok: true }, .UsageMissing]
+    let request = compatible_request("Test/Exact", "rules", history)?
+    let body = request.body()?
+    assert !body.contains("PRIVATE") && !body.contains("LOCAL-ONLY")
+    assert body.contains("\"model\":\"Test/Exact\"")
+    assert body.contains("\"content\":\"checking\",\"tool_calls\":")
+    assert body.contains("{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"one\"}")
+    assert !compatible_arguments("{\"code\":\"x\",\"code\":\"y\"}")
+    assert !compatible_arguments("{\"code\":12}")
+}
+
+test "session identity binds exact compatible model and endpoint rather than a Codex model name" {
+    let changed = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings { base: "http://127.0.0.1:8720/v1", model: "gpt-6.3-astra", profile: "compatible:test" }) }
+    let pinned = Choice { model: "gpt-6.3-astra", profile: active_profile(changed) }
+    assert route_matches(pinned, changed)
+    assert !route_matches(Choice { model: "gpt-6.3-astra" }, changed)
+    assert !route_matches(pinned, ProviderSettings {})
+    let .Some(config) = changed.compatible else { assert false; return }
+    let next = config.clone()
+    next.base = "http://127.0.0.1:8721/v1"
+    changed.compatible = .Some(move next)
+    assert !route_matches(pinned, changed)
+}

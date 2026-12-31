@@ -185,6 +185,12 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
         previous = "!settings"; warm = .None
         return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Cannot read settings"], ticket: "" })
     }
+    if desk.route_retired || settings.provider.active != .Codex || !desk.choice.profile.is_empty() {
+        warm = .None
+        if previous == "!compatible" { return true }
+        previous = "!compatible"
+        return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Compatible context window and tokenizer are unknown. Estimates and reduction are unavailable."], ticket: "" })
+    }
     let choice = e.selection(desk.choice, settings.speed)
     e.speed_status(choice, settings.speed, out)
     if choice.pending {

@@ -8,6 +8,7 @@ priv fn settings_current(setup: Setup, cwd: str, settings: Settings, controls: m
 }
 
 priv fn same_authority(previous: Settings, actual: Settings, c: magi.core.Controls) -> bool {
+    if previous.provider != actual.provider { return false }
     if previous.global.execution != actual.global.execution || previous.permission_epoch != actual.permission_epoch || previous.global.permissions != actual.global.permissions { return false }
     if workspace_epoch(previous, c.identity) != workspace_epoch(actual, c.identity) { return false }
     for w in actual.workspaces { if w.identity == c.identity { return w.overrides.execution == c.workspace.execution && w.overrides.permissions == c.workspace.permissions } }
@@ -26,6 +27,11 @@ priv fn login_state(client: codex.Client, owner: Option<codex.Identity>) -> code
     let observed = client.observe()
     if owner.is_none() || observed.identity != owner { return .Missing }
     observed.state
+}
+
+priv fn live_login(client: codex.Client, owner: Option<codex.Identity>) -> bool needs { std.sys.Fs } {
+    let state = login_state(client, owner)
+    state is .Ready || state is .Refreshing
 }
 
 priv fn interrupt(gate: std.sync.Shared<std.sync.Mutex<Gate>>, reason: magi.core.Status) -> magi.core.Status {
@@ -47,7 +53,7 @@ priv fn host_check(gate: std.sync.Shared<std.sync.Mutex<Gate>>, setup: Setup, cw
     loop {
         if cancel.is_cancelled() { return .Some(gate.with_mutex({ mut g => g.interrupted })) }
         if magi.core.due(until, std.sys.Clock.now()) { return .Some(.TimedOut) }
-        let state = login_state(setup.client, owner)
+        let state = if settings.provider.active == .Compatible { codex.SignIn.Ready } else { login_state(setup.client, owner) }
         if !authority_current(setup, cwd, settings, controls) { return .Some(interrupt(gate, .Invalidated)) }
         let stopped = gate.with_mutex { mut g =>
             if g.destinations != 0 || g.closing || g.source.is_cancelled() { return Option<magi.core.Status>.Some(g.interrupted) }

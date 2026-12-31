@@ -6,6 +6,7 @@ priv const DEFAULT_MODEL: str = "gpt-6.2-sol"
 @derive(Eq)
 pub struct Choice {
     pub model: str = DEFAULT_MODEL
+    pub profile: str = ""
     pub effort: str = ""
     pub tier: Option<codex.Tier> = .None
     pub owner: Option<codex.Identity> = .None
@@ -54,8 +55,8 @@ priv fn selected_items(history: [magi.core.Event], view_plan: View) -> Vec<codex
                 } else { output.clone() }
                 items.push(.Output { id: id.clone(), text })
             }
-            .Selected { .. } | .Checkpoint { .. } => {}
-            .Opened { .. } | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } => {}
+            .Selected { .. } | .Route { .. } | .Checkpoint { .. } => {}
+            .Opened { .. } | .Thought { .. } | .ToolStep { .. } | .ToolOutcome { .. } | .Used { .. } | .UsageMissing => {}
         }
     }
     items
@@ -107,6 +108,7 @@ pub layer Codex(client: codex.Client, initial: Choice, instructions: str, thread
         // Core has journalled the prompt. Resolve before planning, once per login.
         let choice = initial.clone()
         if source is .Some(snapshot) {
+            if !current_provider(snapshot.0, snapshot.1) { fail magi.core.ModelError.Cancelled }
             let .Some(pin) = initial.owner else { fail magi.core.ModelError.Failed { message: "Not signed in. Type /login." } }
             verify_login(client, pin, cancel)?
             choice = engine.selection(initial, snapshot.1.speed)

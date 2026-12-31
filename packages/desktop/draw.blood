@@ -214,7 +214,8 @@ priv fn draw_paths(mut v: ui.View<Msg>, d: Desk, inner: f32) {
             let style = text_style(mut v, d.faces, magi.app.BONE, false)
             for i in first..std.num.min(first + rows, prompt.rows.len()) {
                 v.row_ix(i, ui.Box {}) { mut v =>
-                    line(mut v, "t", if empty { "No extra directories" } else { prompt.rows[i] }, text_w, if empty { quiet } else { style })
+                    let text = if empty { d.stage.settings.input_hint() } else { prompt.rows[i].clone() }
+                    line(mut v, "t", text, text_w, if empty { quiet } else { style })
                 }
             }
         }

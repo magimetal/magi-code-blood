@@ -17,6 +17,8 @@ pub fn SlashPicker.window(p: SlashPicker, rows: u64) -> (u64, u64) {
 pub struct SettingsPanel {
     pub input: tui.TextInputState
     pub error: str = ""
+    priv provider: magi.core.ProviderView = magi.core.ProviderView {}
+    priv profile_draft: ProfileDraft = ProfileDraft {}
     priv dirs: Option<Vec<str>> = .None
     priv dirs_conflict: bool = false
     priv saving: bool = false
@@ -79,6 +81,11 @@ priv fn Startup.observe(mut p: Startup, signal: magi.core.Signal, scene: Scene) 
         .Account { signed_in, generation, hint, .. } => {
             if generation == 0 || (p.account && generation != scene.generation) { p.problem = "Sign-in changed." }
             if !signed_in { p.problem = if hint.is_empty() { "Sign in with /login." } else { hint.clone() } }
+            p.account = true
+        }
+        .Provider { view, .. } if view.active == "compatible" => {
+            if p.account && scene.generation != view.generation { p.problem = "Route changed." }
+            if !view.blocked.is_empty() { p.problem = view.blocked.clone() }
             p.account = true
         }
         .ControlsChanged { controls, error, .. } => {
@@ -158,11 +165,27 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
         receive_changes(mut s.scene.changes, signal)
         match signal {
-            .Account { .. } | .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
+            .Account { .. } | .Fact { .. } | .Destination { .. } | .Switched { .. } | .Speed { .. } | .Using { .. } | .SkillDirs { .. } | .Skills { .. } | .Provider { .. } | .Rejected { .. } | .ControlsChanged { .. } | .Unsaved { .. } => s.invalidate_context()
             _ => {}
         }
     }
     match beat {
+        .Signal { signal: .Provider { view, error, ack } } => {
+            if s.settings.provider.version != view.version || s.settings.provider.active != view.active ||
+                s.settings.provider.blocked != view.blocked { s.invalidate_context() }
+            let open = s.scene.picking == .Settings && s.settings.section == .Provider
+            let keep = open && s.settings.provider_edited()
+            s.settings.epoch += 1
+            s.settings.provider = view.clone()
+            if ack {
+                s.settings.saving = false
+                s.settings.confirm = false
+                s.settings.error = error.clone()
+                if error.is_empty() && open { s.settings.provider_reset(); s.scene.picking = .Nothing }
+                else if !error.is_empty() && !open { s.scene.state.receive(.Problem { text: error.clone() }) }
+            } else if open && !keep { s.settings.provider_reset() }
+            s.scene.hear(beat)
+        }
         .Signal { signal: .Using { model, .. } } => { s.settings.model = model.clone(); s.scene.hear(beat) }
         .Signal { signal: .Review { proposal } } => {
             s.settings.confirm = false
@@ -266,7 +289,7 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
         s.settings.epoch += 1
         return
     }
-    if code >= ui.tokens.KEY_F1 && code < ui.tokens.KEY_F1 + 5 {
+    if code >= ui.tokens.KEY_F1 && code < ui.tokens.KEY_F1 + 6 {
         let sections = sections_list()
         s.settings.act(engine, .Visit { section: sections[(code-ui.tokens.KEY_F1).to_u64()] })
         return
@@ -274,6 +297,23 @@ fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
     if ctrl && code == 'k' { s.settings.act(engine, .Discard); return }
     if ctrl && code == 'r' { s.settings.act(engine, .Reset); return }
     if code == ui.tokens.KEY_TAB { s.settings.act(engine, .Tab); return }
+    if s.settings.section == .Provider {
+        let action: Option<Control> = match code {
+            ui.tokens.KEY_UP => .Some(.Previous),
+            ui.tokens.KEY_DOWN => .Some(.Next),
+            ui.tokens.KEY_RIGHT | ui.tokens.KEY_ENTER if s.settings.index == 0 => .Some(.Change),
+            's' if ctrl || (mods & ui.tokens.MOD_SUPER) != 0 => .Some(.Apply),
+            'y' if ctrl => .Some(.Confirm),
+            _ => .None
+        }
+        if action is .Some(a) { s.control(engine, a, 0); return }
+        if s.settings.provider_typing() && code != ui.tokens.KEY_ENTER {
+            if s.settings.input.handle_key(tui.KeyEvent { code, mods }) == .Changed {
+                s.settings.confirm = false; s.settings.error = ""; s.settings.epoch += 1
+            }
+        }
+        return
+    }
     if s.settings.section != .Skills {
         let action: Control = match code {
             ui.tokens.KEY_UP => .Previous
@@ -674,6 +714,13 @@ pub fn Stage.write(mut s: Stage, text: str) {
     s.take_over()
     if s.review.is_some() || s.scene.changes.open { return }
     if s.scene.picking == .Settings {
+        if s.settings.section == .Provider {
+            if s.settings.provider_typing() && !text.contains("
+") && !text.contains("") && s.settings.input.paste(text) {
+                s.settings.confirm = false; s.settings.error = ""; s.settings.epoch += 1
+            }
+            return
+        }
         if s.settings.section != .Skills { s.settings.type_number(text); return }
         if !s.settings.saving && s.settings.dirs.is_some() && s.settings.input.paste(text) { s.settings.epoch += 1; s.settings.error = "" }
     } else if s.scene.picking == .Nothing && s.input.paste(text) { s.invalidate_context(); s.refresh_slash() }

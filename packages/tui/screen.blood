@@ -174,7 +174,7 @@ priv fn draw_settings(mut v: tui.View<magi.app.Beat>, mut stage: magi.app.Stage,
             let first = row.cells[0]
             if first.tone == .Paths {
                 stage.settings.input.sync_scroll(cells.saturating_sub(4).to_u16(), sheet.paths.to_u16())
-                tui.text_input(mut v, "skill-dirs", mut stage.settings.input, "No extra directories", tui.TextInputOptions {
+                tui.text_input(mut v, "skill-dirs", mut stage.settings.input, stage.settings.input_hint(), tui.TextInputOptions {
                     foreground: ink(magi.app.BONE), background: ink(magi.app.CLOT), placeholder_color: ink(magi.app.ASH),
                     border: .Rounded, border_color: ink(magi.app.SCAB), padding: .x(1),
                     height: .Fixed { cells: (sheet.paths + 2).to_u16() },

@@ -73,6 +73,7 @@ priv fn section_name(section: Section) -> str {
         .Budgets => "Budgets"
         .Execution => "Execution"
         .Context => "Context"
+        .Provider => "Provider"
     }
 }
 
@@ -89,7 +90,7 @@ priv fn Sheet.navigation(mut sheet: Sheet, p: SettingsPanel) {
         row.add(label, if chosen { .Selected } else { .Key }, n, .Some(.Visit { section }))
     }
     sheet.rows.push(move row)
-    if p.section == .Skills { return }
+    if p.section == .Skills || p.section == .Provider { return }
     let scopes = Strip {}
     for scope in [magi.core.Scope.Session, .Workspace, .Global] {
         let chosen = scope == p.scope
@@ -310,18 +311,19 @@ priv fn Sheet.warning(mut sheet: Sheet, p: SettingsPanel, target: magi.core.Cont
 }
 
 fn SettingsPanel.pending(p: SettingsPanel) -> bool {
+    if p.section == .Provider { return p.provider_edited() }
     p.edited() || (p.section != .Skills && (p.preview != p.active || p.resetting))
 }
 
 fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
     let p = s.settings
     let sheet = Sheet { width: std.num.max(1u64, width), height, epoch: p.epoch }
-    let status = if p.saving { if p.section == .Skills { "Global" } else { location(p.scope) } } else if p.confirm { "Confirm changes" } else if p.resetting { "Reset preview" } else if p.pending() { "Unsaved" } else { "" }
+    let status = if p.saving { if p.section == .Skills || p.section == .Provider { "Global" } else { location(p.scope) } } else if p.confirm { "Confirm changes" } else if p.resetting { "Reset preview" } else if p.pending() { "Unsaved" } else { "" }
     // In short editors the navigation shares the scrollable area with
     // the fields. Reserve the top for the current section and destination.
     let short = height < SETTINGS_NAV_ROWS
     if short {
-        let scope = if p.section == .Skills { "Global" } else { location(p.scope) }
+        let scope = if p.section == .Skills || p.section == .Provider { "Global" } else { location(p.scope) }
         let name = section_name(p.section)
         let title = if p.confirm { "Review: $name · $scope" }
             else if p.saving || status.is_empty() { "$name · $scope" }
@@ -340,6 +342,11 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
         sheet.note(p.hint())
         bottom = sheet.rows.len()
         sheet.note(" ", .Paths)
+    } else if p.section == .Provider {
+        if short { sheet.navigation(p) }
+        sheet.provider_rows(p)
+        bottom = sheet.rows.len()
+        if p.provider_typing() { sheet.note(" ", .Paths) }
     } else {
         let path = p.active.identity.find("/") ?? p.active.identity.len()
         let project = if path < p.active.identity.len() { quoted(p.active.identity[path..]) } else { quoted(s.scene.state.cwd) }
@@ -395,6 +402,9 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
     if p.section == .Skills {
         sheet.paths = std.num.clamp(height.saturating_sub(sheet.rows.len()+1), 1u64, 8u64)
         extra = sheet.paths+1
+    } else if p.section == .Provider && p.provider_typing() {
+        sheet.paths = 1
+        extra = 2
     }
     if sheet.rows.len()+extra > height && bottom > top {
         // Count the actual wrapped warning and action rows, plus the input
@@ -422,4 +432,35 @@ pub fn Stage.lay_settings(mut s: Stage, width: u64, height: u64) {
     if s.scene.picking != .Settings || s.reviewing() { return }
     if s.layout.width != width || s.layout.height != height { s.settings.epoch += 1 }
     if s.layout.epoch != s.settings.epoch { s.layout = s.sheet(width, height) }
+}
+
+priv fn Sheet.provider_rows(mut sheet: Sheet, p: SettingsPanel) {
+    let d = p.provider_values()
+    sheet.note("Active · ${provider_label(p.provider.active)} · Global", .Text)
+    if !p.provider.model.is_empty() { sheet.note("Model: ${p.provider.model}") }
+    if !p.provider.destination.is_empty() { sheet.note("Destination: ${p.provider.destination}") }
+    if !p.provider.billing.is_empty() { sheet.note("Billing: ${p.provider.billing}") }
+    if p.provider.active == "compatible" {
+        sheet.note(if p.provider.blocked.is_empty() { "Ready to submit · no key · not probed" } else { p.provider.blocked.clone() })
+    }
+    let rows = ["Provider: ${provider_label(d.active)} (→ Choose)", "API base: ${d.base}", "Exact model: ${d.model}"]
+    let n = if d.active == "compatible" { 3u64 } else { 1u64 }
+    for i in 0..n {
+        let row = Strip { focus: p.index == i }
+        if p.index == i { sheet.cursor = sheet.rows.len() }
+        row.add(rows[i], if p.index == i { .Selected } else { .Text }, sheet.width, .Some(.Field { row: i }))
+        sheet.rows.push(move row)
+    }
+    if p.confirm {
+        if d.active == "compatible" {
+            sheet.note("Sends prompts, project rules, and accepted tool results to this endpoint on submission.", .Pending)
+            if compatible_endpoint(d.base) is .Ok(endpoint) && !compatible_readiness(endpoint).is_empty() {
+                sheet.note(compatible_readiness(endpoint), .Pending)
+            }
+        }
+        sheet.note("Route change requires /new. Nothing is sent by saving.", .Pending)
+    } else {
+        if p.index == 0 { sheet.tools([Button { action: .Change, label: "→ Choose provider" }]) }
+        if d.active == "compatible" { sheet.note("Select API base or model to type. No discovery. No key configured.") }
+    }
 }

@@ -25,6 +25,7 @@ pub struct Scene {
     priv origin: str = ""
     priv sharing: Option<Command> = .None
     priv generation: u64 = 1
+    priv provider: magi.core.ProviderView = magi.core.ProviderView {}
     priv account_hint: str = ""
     priv revision: u64 = 0
     priv compact: bool = false
@@ -100,6 +101,12 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                 .Account { generation, hint, .. } => {
                     if generation != 0 { s.generation = generation }
                     s.account_hint = hint.clone()
+                }
+                .Provider { view, .. } => {
+                    if s.provider.version != view.version || s.provider.active != view.active { s.sharing = .None }
+                    s.provider = view.clone()
+                    if view.generation != 0 { s.generation = view.generation }
+                    return
                 }
                 .Speed { label, detail } => {
                     s.speed = label.clone()
@@ -287,7 +294,8 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
         .Continue => {
             if s.requested == s.acknowledged && !s.confirm && !s.unsaved {
                 s.sharing = .Some(.Continue { session: s.state.id.clone(), generation: s.generation })
-                s.state.receive(.Problem { text: "Share prior messages and tool output with this sign-in on future sends? Ctrl-Y to continue, Esc to cancel, /new for a fresh session." })
+                let target = if s.provider.active == "compatible" { s.provider.destination.clone() } else { "this sign-in" }
+                s.state.receive(.Problem { text: "Share prior messages and tool output with $target on future sends? Ctrl-Y to continue, Esc to cancel, /new for a fresh session." })
             }
         }
         .SpeedStatus => s.state.receive(.Problem { text: s.speed_detail.clone() })
@@ -333,6 +341,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
             s.picked = 0
         }
         .ShowModels => {
+            if s.provider.active == "compatible" { s.picking = .Settings; s.section = .Provider; s.profile = ""; return .Stay }
             s.picking = .Model
             s.mark_model(s.state.model.clone())
             engine.send(.ListModels)
@@ -573,7 +582,12 @@ pub fn Scene.whisper(s: Scene) -> str {
     if s.requested != s.acknowledged { return "Switch pending. Check destination before sending." }
     if s.confirm { return "Switch failed. Ctrl-S confirms ${t.cwd} or choose another session." }
     if !t.sign_in_url.is_empty() { return "waiting for your mark in the browser" }
-    if !t.running && !s.account_hint.is_empty() { return s.account_hint.clone() }
+    if !t.running && s.provider.active == "compatible" {
+        if !s.provider.blocked.is_empty() { return s.provider.blocked.clone() }
+        if s.finish.is_empty() { return "Compatible · ${s.provider.destination}" }
+    }
+    if !t.running && !s.provider.blocked.is_empty() { return s.provider.blocked.clone() }
+    if !t.running && s.provider.active != "compatible" && !s.account_hint.is_empty() { return s.account_hint.clone() }
     if !t.running && !s.finish.is_empty() { return s.finish.clone() }
     if !t.running { return if t.signed_in { "the altar waits" } else { "no pact yet: type /login" } }
     if t.calls.len() > t.turn_start {
@@ -626,11 +640,25 @@ priv fn cache_ratio(input: u64, cached: u64) -> str {
 /// Both adapters reserve the left side for mode, activity, notices and queue.
 /// Fit whole fields, never a prefix of a count or a fallback label.
 pub fn Scene.status_for(s: Scene, cells: u64) -> str {
+    if s.provider.active == "compatible" { return s.compatible_status(cells) }
+    if !s.provider.blocked.is_empty() { return "" }
     if s.preview_model is .Some(pair) {
         let (model, level) = pair
         return s.format_status(cells, model, level)
     }
     s.format_status(cells, s.state.model, s.state.effort)
+}
+
+priv fn Scene.compatible_status(s: Scene, cells: u64) -> str {
+    let name = s.provider.model
+    let room = cells.saturating_sub(42)
+    let usage = if !s.provider.blocked.is_empty() { "" }
+        else if s.state.usage_reported { "Req ${s.state.input_tokens} in · Reported session ${s.state.output_tokens} out" }
+        else { "Usage not reported" }
+    let status = "$name · $usage"
+    if !usage.is_empty() && std.text.str_width(status) <= room { return status }
+    if std.text.str_width(name) <= room { return name.clone() }
+    ""
 }
 
 priv fn Scene.format_status(s: Scene, cells: u64, model: str, level: str) -> str {
