@@ -1,6 +1,7 @@
 /// `magi.desktop`: magi-code in a window.
 Package {
     name: "magi.desktop"
+    version: "0.1.0"
     entry: "magi.desktop.main"
     deps: [
         Dep { name: "magi.desktop.adapter", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }

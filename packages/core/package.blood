@@ -1,6 +1,7 @@
 /// `magi.core`: events, state, agent loop and sessions shared by every front end.
 Package {
     name: "magi.core"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Scheduler]
     test_caps: [.Clock, .Fs, .Scheduler, .Env]
 }

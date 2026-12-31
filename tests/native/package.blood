@@ -1,5 +1,6 @@
 Package {
     name: "integrity"
+    version: "0.1.0"
     ffi: Ffi {}
     deps: [
         Dep { name: "ui.tokens", source: .Blood }

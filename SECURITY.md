@@ -20,3 +20,12 @@ Local file review can display private working changes. Its comparisons are trans
 - Sessions store prompts, scripts, and tool results in plain text. Treat session files as private.
 
 Run the offline tests in [Quick Start](README.md#quick-start) to try the agent without credentials.
+
+## What automated scanners report
+
+Static scanners flag the features below. They are part of how magi-code works, so expect these findings to stay.
+
+- **Shell and other programs.** The `bash` tool passes the model's command to `/bin/bash -c`. [Permission settings](docs/usage.md#execution-controls) decide whether it asks first. The app also starts its own executable again for the JavaScript child and the isolated workers, and Isolated runs `/usr/bin/sandbox-exec`.
+- **Native code.** The app declares two native functions: `magi_open_authorization` opens the sign-in page, and `blood_ui_post_event` wakes the desktop window. The `codex` library calls OpenSSL. Blood's terminal, window and diff packages also need native access. Blood capabilities do not limit native code.
+- **Direct system calls.** File tools use `std.os.Libc` to open each directory in a path without following links, then work relative to the directory they checked.
+- **BLAKE3 hashes.** These detect changed files and sessions, and identify cached or saved state. They do not protect passwords or keys, and they are not signatures.
