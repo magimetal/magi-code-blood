@@ -110,6 +110,7 @@ def codex_probes():
 
 def blood_checks():
     run('python3', '-B', 'scripts/check-markdown.py')
+    run('python3', '-B', 'scripts/check-package-ownership.py')
     run('python3', '-B', 'tests/test-dev.py')
     run('python3', '-B', 'tests/test-package-distribution.py')
     run('./dev', 'packages', 'verify')

@@ -1,8 +1,0 @@
-/// SKILL.md front matter and ordered metadata discovery.
-Package {
-    name: "skillmd"
-    version: "0.1.0"
-    deps: [Dep { name: "yaml", source: .Blood }]
-    caps: [.Fs]
-    test_caps: [.Env]
-}

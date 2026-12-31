@@ -20,7 +20,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](../packages/gore/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
 | [`proctail`](../packages/proctail/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
-| [`skillmd`](../packages/skillmd/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
+| [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
 | `packages/app` | Everything that both front ends share | No |
 | `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
 | `packages/tui` | Terminal adapter on `tui`, shared with `tests/interactive` | No |
