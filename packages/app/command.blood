@@ -29,7 +29,8 @@ pub enum Command {
     SignOut { generation: u64 },
     /// Asks the server which models it offers.
     ListModels,
-    SaveProvider { active: str, base: str, model: str, expected: u64 },
+    SaveProvider { active: str, base: str, model: str, expected: u64, key_name: str = "", key_source: str = "" },
+    ReviewProviderKey { name: str },
     /// Changes the model when the server offers it.
     Use { model: str, effort: str },
     /// Changes only the effort of the engine's current model.

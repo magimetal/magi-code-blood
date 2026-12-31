@@ -108,11 +108,6 @@ priv fn finish_plain_connect(move started: std.os.TcpConnectStart, until: u64, c
     }
 }
 
-// D42 pending; this single boundary must be replaced once the key policy is agreed.
-priv fn compatible_key_problem(reference: str) -> str {
-    if reference.is_empty() { "" } else { "Key references are not available yet. No request sent." }
-}
-
 priv fn compatible_readiness(endpoint: CompatibleEndpoint) -> str {
     if endpoint.local { "" } else { "Verified HTTPS is not available in this build. No request sent." }
 }
@@ -242,7 +237,7 @@ priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Opt
     openai_compat.Stream.answer(move reply) catch { e => fail compatible_failure(e) }
 }
 
-priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls: magi.core.Controls, rules: str, deadline: Option<u64>): magi.core.Model needs { Machine } {
+priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls: magi.core.Controls, rules: str, deadline: Option<u64>, key: Option<CompatibleKey>, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model needs { Machine } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
         let blocked = compatible_problem(settings.provider, choice, controls)
         if !blocked.is_empty() { fail magi.core.ModelError.Failed { message: blocked } }
@@ -250,10 +245,15 @@ priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls
         let .Ok(endpoint) = compatible_endpoint(config.base) else { fail magi.core.ModelError.Cancelled }
         let request = compatible_request(choice.model, rules, history)?
         let body = request.body() catch { e => fail compatible_failure(e) }
+        if !key_current(setup, setup.cwd, settings, key) {
+            let _ = invalidated_key(gate)
+            fail magi.core.ModelError.Cancelled
+        }
         if cancel.is_cancelled() || !authority_current(setup, setup.cwd, settings, controls) { fail magi.core.ModelError.Cancelled }
         let answer = compatible_stream(endpoint, body, deadline, cancel, out) catch {
             e => { tell(out, .Stream { flow: .Restart }); fail e }
         }
+        if !key_current(setup, setup.cwd, settings, key) { let _ = invalidated_key(gate) }
         if cancel.is_cancelled() || !authority_current(setup, setup.cwd, settings, controls) {
             tell(out, .Stream { flow: .Restart })
             fail magi.core.ModelError.Cancelled

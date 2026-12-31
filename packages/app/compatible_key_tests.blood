@@ -1,0 +1,57 @@
+namespace magi.app
+
+priv fn file_key(env: Option<str>) -> Result<Option<CompatibleKey>, str> needs { std.sys.Fs } {
+    resolve_key_files("/fixture/home", "/fixture/work", "M17_FIXTURE_KEY", env)
+}
+
+test "compatible key lookup uses only the named value, deepest nonempty source first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fixture/home")?
+        std.sys.Fs.make_dir_all("/fixture/work")?
+        std.sys.write_text("/fixture/.env", "M17_FIXTURE_KEY=ignored-parent\n")?
+        assert file_key(.None).is_err()
+        let .Ok(.Some(env)) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert env.source == .Environment && env.value == "synthetic-env"
+        std.sys.write_text("/fixture/home/.env", "# note\nexport M17_FIXTURE_KEY = \"synthetic-home\" # note\n")?
+        let .Ok(.Some(home)) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert home.source == .AppHome && home.value == "synthetic-home"
+        std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY_SUFFIX='ignored\nENDPOINT=https://wrong.example/v1\nMODEL=wrong\nM17_FIXTURE_KEY='synthetic-project'\n")?
+        let .Ok(.Some(project)) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert project.source == .Project && project.value == "synthetic-project"
+        assert project != home
+        std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY=abc#def\n")?
+        let .Ok(.Some(with_hash)) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert with_hash.source == .Project && with_hash.value == "abc#def"
+        std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY=abc # note\n")?
+        let .Ok(.Some(with_comment)) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert with_comment.source == .Project && with_comment.value == "abc"
+        let same_value = CompatibleKey { value: project.value.clone(), source: .AppHome }
+        assert same_value != project
+        std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY=''\n")?
+        assert file_key(.Some("synthetic-env")) == .Ok(.Some(home.clone()))
+        std.sys.write_text("/fixture/home/.env", "M17_FIXTURE_KEY= # blank\n")?
+        assert file_key(.Some("synthetic-env")) == .Ok(.Some(env.clone()))
+        assert file_key(.Some("")).is_err()
+    }
+}
+
+test "compatible key lookup fails closed on invalid project or home files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fixture/home")?
+        std.sys.Fs.make_dir_all("/fixture/work")?
+        std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY='DO-NOT-LEAK\n")?
+        let .Err(project) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert project.contains("project .env") && !project.contains("DO-NOT-LEAK")
+        std.sys.write_text("/fixture/work/.env", "M17_FIXTURE_KEY=synthetic-project\n")?
+        std.sys.Fs.make_dir_all("/fixture/home/.env")?
+        let .Err(home) = file_key(.Some("synthetic-env")) else { assert false; return }
+        assert home.contains("app home .env")
+        assert resolve_key_files("/fixture/home", "/fixture/work", "", .Some("unused")) == .Ok(.None)
+    }
+}
+
+test "compatible key syntax does not expand assignments or execute text" {
+    assert key_line(" M17_FIXTURE_KEY = '$$OTHER' ", "M17_FIXTURE_KEY")? == .Some("$$OTHER")
+    assert key_line("M17_FIXTURE_KEY=$$(touch-no-file)", "M17_FIXTURE_KEY")? == .Some("$$(touch-no-file)")
+    assert !valid_key_name("M17=secret") && !valid_key_name("1KEY") && valid_key_name("M17_FIXTURE_KEY")
+}

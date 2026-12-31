@@ -1,0 +1,190 @@
+namespace magi.app
+
+@derive(Copy, Eq)
+priv enum KeySource { Environment, AppHome, Project }
+
+// Deliberately not printable or serializable.
+@derive(Eq)
+priv struct CompatibleKey {
+    priv value: str
+    priv source: KeySource
+}
+
+priv fn key_source(source: KeySource) -> str {
+    match source { .Environment => "environment", .AppHome => "app home .env", .Project => "project .env" }
+}
+
+priv fn valid_key_name(name: str) -> bool {
+    if name.len() > 128 { return false }
+    let i = 0u64
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || i > 0 && c >= '0' && c <= '9') { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv enum KeySyntax { Invalid }
+
+priv fn key_line(line: str, name: str) -> Option<str> fails { KeySyntax } {
+    let row = line.trim()
+    if row.is_empty() || row.starts_with("#") { return .None }
+    let assignment = if row.starts_with("export ") { row[7..].trim() } else { row }
+    if !assignment.starts_with(name) { return .None }
+    let tail = assignment[name.len()..]
+    // Ignore any different variable, even if its value cannot be parsed.
+    if !tail.is_empty() && tail.byte(0) != '=' && tail.byte(0) != ' ' && tail.byte(0) != '\t' && tail.byte(0) != '#' { return .None }
+    let rhs = tail.trim()
+    if !rhs.starts_with("=") { fail KeySyntax.Invalid }
+    let raw = rhs[1..].trim()
+    let text = if raw.starts_with("'") || raw.starts_with("\"") {
+        let delimiter = if raw.starts_with("'") { "'" } else { "\"" }
+        let end = raw[1..].find(delimiter) ?? fail KeySyntax.Invalid
+        let after = raw[end+2..].trim()
+        if !after.is_empty() && !after.starts_with("#") { fail KeySyntax.Invalid }
+        raw[1..end+1].clone()
+    } else {
+        let end = raw.len()
+        for i in 0..raw.len() {
+            if raw.byte(i) != '#' { continue }
+            if i == 0 { end = i; break }
+            let prev = raw.byte(i - 1)
+            if prev == ' ' || (prev >= 9 && prev <= 13) { end = i; break }
+        }
+        raw[..end].trim().clone()
+    }
+    .Some(move text)
+}
+
+priv fn dotenv_key(path: str, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, KeySyntax } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail e
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len > 65_536 { fail KeySyntax.Invalid }
+    let bytes = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut bytes)
+    let at = 0u64
+    loop {
+        let n = std.sys.Fs.read_at(fd, at, 65_537 - at, mut bytes)?
+        if n == 0 { break }
+        at += n
+        if at > 65_536 { fail KeySyntax.Invalid }
+    }
+    let text = bytes.to_str() catch { _ => fail KeySyntax.Invalid }
+    let found: Option<str> = .None
+    for line in text.split_views("\n") {
+        if key_line(line, name)? is .Some(value) { found = if value.is_empty() { .None } else { .Some(value.clone()) } }
+    }
+    move found
+}
+
+priv fn key_value_valid(value: str) -> bool {
+    if value.len() > 8192 { return false }
+    for i in 0..value.len() { if value.byte(i) < 33 || value.byte(i) > 126 { return false } }
+    true
+}
+
+priv fn resolve_key_files(home: str, cwd: str, name: str, env: Option<str>) -> Result<Option<CompatibleKey>, str> needs { std.sys.Fs } {
+    if name.is_empty() { return .Ok(.None) }
+    if !valid_key_name(name) { return .Err("Enter a variable name, not a key value.") }
+    let app = dotenv_key(std.path.join(home, ".env"), name) catch { _ => return .Err("Cannot read or parse app home .env. No request sent.") }
+    let project = dotenv_key(std.path.join(cwd, ".env"), name) catch { _ => return .Err("Cannot read or parse project .env. No request sent.") }
+    let resolved: CompatibleKey = if project is .Some(value) { CompatibleKey { source: .Project, value: value.clone() } }
+        else if app is .Some(value) { CompatibleKey { source: .AppHome, value: value.clone() } }
+        else if env is .Some(value) && !value.is_empty() { CompatibleKey { source: .Environment, value: value.clone() } }
+        else { return .Err("$name is not set in the environment, app home .env or project .env. No request sent.") }
+    if !key_value_valid(resolved.value) {
+        let source = key_source(resolved.source)
+        return .Err("$name has an invalid bearer value in the $source. No request sent.")
+    }
+    .Ok(.Some(move resolved))
+}
+
+priv fn resolve_key(e: Engine, setup: Setup, cwd: str, name: str, out: std.sync.Sink<magi.core.Signal>) -> Result<Option<CompatibleKey>, str> needs { std.sys.Fs } {
+    if name.is_empty() { return .Ok(.None) }
+    if !valid_key_name(name) { return .Err("Enter a variable name, not a key value.") }
+    let answer: std.sync.Channel<Option<str>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let id = e.gate.with_mutex { mut g =>
+        g.key_request += 1
+        g.key_name = name.clone()
+        let old = std.mem.replace(mut g.key_answer, .Some(answer.sink()))
+        if move old is .Some(sink) { std.sync.Sink.release(move sink) }
+        g.key_request
+    }
+    defer e.release_key_lookup()
+    if out.send(.ProviderKeyLookup { id, name: name.clone() }).is_err() { return .Err("Key lookup unavailable. No request sent.") }
+    let result = answer.recv_timeout(1_000_000_000)
+    let value: Option<str> = match move result {
+        .Ok(value) => move value
+        .Err(_) => return .Err("Key lookup unavailable. No request sent.")
+    }
+    resolve_key_files(setup.home, cwd, name, value)
+}
+
+fn Engine.release_key_lookup(e: Engine) {
+    let saved = e.gate.with_mutex { mut g => g.key_name = ""; std.mem.take(mut g.key_answer) }
+    if move saved is .Some(answer) { std.sync.Sink.release(move answer) }
+}
+
+/// The app's UI thread owns the already-granted, non-shareable Env service.
+/// A reply goes directly to the worker, never through UI state or signals.
+pub fn Engine.answer_key_lookup(e: Engine, id: u64, name: str) needs { std.sys.Env } {
+    if !valid_key_name(name) || name.is_empty() { return }
+    e.gate.with_mutex { mut g =>
+        if g.key_request == id && name == g.key_name && g.key_answer is .Some(answer) {
+            let value: Option<str> = if std.sys.Env.var_bytes(name) is .Some(bytes) {
+                let owned = bytes.clone()
+                defer std.bytes.Bytes.zeroize(mut owned)
+                let text = owned.to_str() catch { std.Malformed { .. } => "\0" }
+                .Some(move text)
+            } else { .None }
+            let _ = answer.try_send(move value)
+        }
+    }
+}
+
+priv fn key_current(setup: Setup, cwd: str, settings: Settings, key: Option<CompatibleKey>) -> bool needs { std.sys.Fs } {
+    if settings.provider.active != .Compatible { return true }
+    let .Some(config) = settings.provider.compatible else { return false }
+    let env: Option<str> = if key is .Some(pinned) && pinned.source == .Environment { .Some(pinned.value.clone()) } else { .None }
+    resolve_key_files(setup.home, cwd, config.key_name, env) is .Ok(now) && now == key
+}
+
+priv fn pin_key(e: Engine, setup: Setup, settings: Settings, mut desk: Desk, out: std.sync.Sink<magi.core.Signal>) -> str needs { std.sys.Fs } {
+    let .Some(config) = settings.provider.compatible else { return "Compatible endpoint is not configured." }
+    if config.key_name.is_empty() { return "" }
+    let fresh = match resolve_key(e, setup, desk.cwd, config.key_name, out) {
+        .Ok(key) => key.clone()
+        .Err(problem) => {
+            if desk.key.is_some() { desk.route_retired = true; desk.authorized = 0; desk.key = .None; desk.included = .None }
+            return problem.clone()
+        }
+    }
+    if desk.key.is_some() && desk.key != fresh || desk.key.is_none() && shareable_history(desk.history) {
+        desk.route_retired = true
+        desk.authorized = 0
+        desk.key = .None
+        desk.included = .None
+        return "Key or source changed, or this session has no in-memory key pin. Use /new; nothing sent."
+    }
+    if desk.key.is_none() {
+        desk.key = move fresh
+        return "Key now available. Review its source in /provider, then submit again."
+    }
+    ""
+}
+
+priv fn review_matches(e: Engine, setup: Setup, cwd: str, name: str, source: str, reviewed: Option<CompatibleKey>, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs } {
+    let .Some(key) = reviewed else { return false }
+    source == key_source(key.source) && resolve_key(e, setup, cwd, name, out) is .Ok(now) && now == reviewed
+}
+
+priv fn invalidated_key(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> magi.core.Status {
+    gate.with_mutex { mut g => g.key_invalidated = true }
+    interrupt(gate, .Invalidated)
+}

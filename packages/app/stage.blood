@@ -170,6 +170,15 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
     }
     match beat {
+        .Signal { signal: .ProviderKeyReview { name, source, error } } => {
+            if s.scene.picking == .Settings && s.settings.section == .Provider && s.settings.profile_draft.key_name == name {
+                s.settings.saving = false
+                s.settings.profile_draft.key_source = source.clone()
+                s.settings.error = error.clone()
+                s.settings.confirm = error.is_empty()
+                s.settings.epoch += 1
+            }
+        }
         .Signal { signal: .Provider { view, error, ack } } => {
             if s.settings.provider.version != view.version || s.settings.provider.active != view.active ||
                 s.settings.provider.blocked != view.blocked { s.invalidate_context() }

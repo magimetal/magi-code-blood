@@ -154,6 +154,16 @@ If another window changed only the starting default, magi-code rejects your firs
 
 If settings contain an empty model name, correct the name or remove the `model` field before opening a legacy session. If the session saved but the default didn't, the footer shows the session choice. `/save` retries journal storage only.
 
+### OpenAI-compatible key references
+
+In **Provider** settings (`/provider`), enter the optional **key variable name**, not its value. Leave it blank if the server does not need a key. Magi saves only the name. It sends a key only to the configured verified HTTPS endpoint, never to Codex or plain HTTP on `127.0.0.1`.
+
+Magi checks the process environment, then `.env` in the app home (honoring `MAGI_CODE_BLOOD_HOME`), then `.env` in the session's project directory. The last nonempty value wins. **A project can replace your key.** Check the source shown in the provider review. Magi does not search parent directories. A missing file or an empty value does not override another source. An unreadable or invalid file, or an unset configured name, blocks the request.
+
+The files must be regular files of at most 64 KiB. Use `NAME=value`, optionally preceded by `export `. Blank lines, comments, single quotes and double quotes are supported; no variable expansion or command execution. Magi reads only the named variable. These files cannot change the endpoint, model or any other setting, and their contents are not exported. If the key or its source changes, use `/new`. Keys and their hashes are not saved to sessions; after restarting, use a new session for a keyed route.
+
+Keep `.env` out of Git and set the app home file to mode 600. File tools ask for approval before each `.env` read. Approved content can be saved in the session and sent again. An approved Direct shell command can still read `.env` files and inherits environment variables.
+
 ## Choose Codex speed
 
 F4 Execution shows the global preference and the current model's route. Changing execution scope doesn't change speed. Use the commands below at the prompt.

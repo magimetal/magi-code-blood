@@ -1,6 +1,7 @@
 namespace magi.tui.adapter
 
-priv fn receive_beat(mut s: Screen, beat: magi.app.Beat, engine: magi.app.Engine) needs { magi.app.Observer } {
+priv fn receive_beat(mut s: Screen, beat: magi.app.Beat, engine: magi.app.Engine) needs { magi.app.Observer, std.sys.Env } {
+    if beat is .Signal { signal: .ProviderKeyLookup { id, name } } { engine.answer_key_lookup(id, name); return }
     magi.app.observe_receive(beat)
     if beat is .Click { action, id } {
         if s.stage.wait_for_release(action) { s.pressed = .Some((action, id)) }

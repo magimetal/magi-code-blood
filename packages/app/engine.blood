@@ -21,6 +21,10 @@ priv struct Gate {
     // invalidates the queue synchronously, even if removal later fails.
     priv generation: u64 = 1
     priv provider: Provider = .Codex
+    priv key_request: u64 = 0
+    priv key_invalidated: bool = false
+    priv key_name: str = ""
+    priv key_answer: Option<std.sync.Sink<Option<str>>> = .None
     priv readiness: Option<codex.SignIn> = .None
     priv logouts: Map<u64, codex.Identity> = Map.new()
     priv catalog: Catalog = Catalog {}
@@ -53,7 +57,7 @@ pub fn Engine.new() -> Engine {
 
 /// Never blocks. `Stop` acts at once. Other commands run in order.
 pub fn Engine.send(e: Engine, command: Command) {
-    if command is .Speed { .. } || command is .SaveProvider { .. } { let _ = e.admit_idle(command); return }
+    if command is .Speed { .. } || command is .SaveProvider { .. } || command is .ReviewProviderKey { .. } { let _ = e.admit_idle(command); return }
     if command is .Decide { id, answer } {
         if answer is .Interrupted { .. } { return }
         e.gate.with_mutex { mut g =>
@@ -139,13 +143,15 @@ pub fn Engine.close(e: Engine) {
         g.unbegun = 0
     }
     e.commands.close()
+    e.release_key_lookup()
 }
 
 pub fn Engine.release(move e: Engine) {
     let Engine { commands, gate } = move e
     std.sync.Channel.release(move commands)
     std.sync.Shared.release_mutex_with(move gate, { move g =>
-        let Gate { source, .. } = move g
+        let Gate { source, key_answer, .. } = move g
+        if move key_answer is .Some(answer) { std.sync.Sink.release(move answer) }
         std.tasks.CancelSource.close(move source)
     })
 }
@@ -235,6 +241,7 @@ priv struct Desk {
     priv saved: bool
     /// Never saved: a loaded transcript has no proven recipient.
     priv authorized: u64 = 0
+    priv key: Option<CompatibleKey> = .None
     priv route_retired: bool = false
     priv included: Option<Inclusion> = .None
     /// A first submit needs a selectable origin. Only Stage tracks unsent text.
@@ -266,8 +273,10 @@ priv fn remembered(events: [magi.core.Event]) -> Option<Choice> {
 }
 
 /// Opening and selection alone don't constitute shareable history.
-priv fn Desk.has_history(d: Desk) -> bool {
-    for event in d.history {
+fn Desk.has_history(d: Desk) -> bool { shareable_history(d.history) }
+
+fn shareable_history(events: [magi.core.Event]) -> bool {
+    for event in events {
         if !(event is .Opened { .. } || event is .Selected { .. } || event is .Route { .. }) { return true }
     }
     false
@@ -455,10 +464,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let serial: u64 = 0
     // A mutation consumes the most recent inspection, even on failure.
     let inspected = ""
+    let reviewed_key: Option<CompatibleKey> = .None
     desk.show_choice(out)
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
-    provider_changed(e, settings.provider, desk.choice, controls, out)
+    provider_changed(e, setup, settings.provider, mut desk, controls, out)
     if settings.provider.active == .Codex && !setup.client.allow_loopback {
         let notice = codex.live_notice()
         if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
@@ -590,12 +600,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         ready = false
                         desk.authorized = 0
                         desk.route_retired = true
+                        desk.key = .None
                         e.retire_provider(latest.provider.active, out)
                     }
                     if latest != settings || backend_changed {
                         controls = move next
                         settings = latest.clone()
-                        if switched { provider_changed(e, settings.provider, desk.choice, controls, out, "", false, desk.route_retired) }
+                        if switched { provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired) }
                         if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
@@ -617,7 +628,14 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let local = settings.provider.active == .Compatible
                 let route = if local { desk.choice.clone() } else { e.selection(desk.choice, settings.speed) }
                 let blocked = if desk.route_retired { "Route changed. Use /new or deliberately reopen matching local history." }
-                    else { compatible_problem(settings.provider, desk.choice, controls) }
+                    else if local && route_matches(desk.choice, settings.provider) {
+                        let problem = pin_key(e, setup, settings, mut desk, out)
+                        if !problem.is_empty() {
+                            if desk.route_retired { e.retire_provider(settings.provider.active, out) }
+                            provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired)
+                            problem
+                        } else { compatible_problem(settings.provider, desk.choice, controls) }
+                    } else { compatible_problem(settings.provider, desk.choice, controls) }
                 let reason = if !blocked.is_empty() { blocked }
                 else if local {
                     if generation != e.generation() || source.is_cancelled() { "Route changed. Review the destination before sending." }
@@ -667,7 +685,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command, desk.choice.model)
-                if settings.provider.active == .Compatible { provider_changed(e, settings.provider, desk.choice, controls, out, "", false, desk.route_retired) }
+                if settings.provider.active == .Compatible { provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired) }
                 if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
@@ -724,27 +742,42 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                     if command is .Open { .. } { tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false }) }
                 }
-                if changed { provider_changed(e, settings.provider, desk.choice, controls, out) }
+                if changed { provider_changed(e, setup, settings.provider, mut desk, controls, out) }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))
                 } else { release_lease(move candidate) }
             }
-            .SaveProvider { active, base, model, expected } => {
+            .ReviewProviderKey { name } => {
+                let .Some(source) = e.begin(.Global) else { continue }
+                defer std.tasks.CancelSource.close(move source)
+                defer e.rest()
+                let resolved = resolve_key(e, setup, desk.cwd, name, out)
+                let reviewed: Option<CompatibleKey> = if resolved is .Ok(key) { key.clone() } else { .None }
+                let label = if reviewed is .Some(key) { key_source(key.source) } else { "" }
+                let error = if resolved is .Err(problem) { problem.clone() } else { "" }
+                reviewed_key = move reviewed
+                tell(out, .ProviderKeyReview { name: name.clone(), source: move label, error: move error })
+            }
+            .SaveProvider { active, base, model, key_name, key_source, expected } => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
                 defer e.rest()
                 let before = settings.provider.clone()
+                let reviewed = std.mem.take(mut reviewed_key)
                 let error = if source.is_cancelled() { "Stopped. Route unchanged." }
                     else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
-                    else { save_provider(setup, mut settings, active, base, model, expected) }
+                    else if active == "compatible" && !key_name.is_empty() &&
+                        !review_matches(e, setup, desk.cwd, key_name, key_source, reviewed, out) { "Key source or value changed. Review again; nothing saved." }
+                    else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
                 if error.is_empty() && before != settings.provider {
                     desk.authorized = 0
                     desk.route_retired = true
+                    desk.key = .None
                     desk.included = .None
                     e.retire_provider(settings.provider.active, out)
                     if settings.provider.active == .Codex { let _ = e.sync_login(setup.client, true, out) }
                 }
-                provider_changed(e, settings.provider, desk.choice, controls, out, error, true, desk.route_retired)
+                provider_changed(e, setup, settings.provider, mut desk, controls, out, error, true, desk.route_retired)
             }
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }
@@ -1042,6 +1075,7 @@ priv layer ObserveAppend: magi.core.Journal needs { Observer, magi.core.Journal 
 }
 
 priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, rules: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+    e.gate.with_mutex { mut g => g.key_invalidated = false }
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
     let finished = std.tasks.CancelSource.new()
@@ -1049,6 +1083,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
     scope {
         let cwd = desk.cwd.clone()
         let compatible = settings.provider.active == .Compatible
+        let key = desk.key.clone()
         let timer = fork {
             loop {
                 let left = magi.core.wait_slice(deadline, std.sys.Clock.now(), 200_000_000)
@@ -1057,6 +1092,10 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 if cancel.is_cancelled() { break }
                 if !compatible && !live_login(setup.client, choice.owner) {
                     let _ = interrupt(e.gate, .AccountChanged)
+                    break
+                }
+                if !key_current(setup, cwd, settings, key) {
+                    invalidated_key(e.gate)
                     break
                 }
                 if !authority_current(setup, cwd, settings, controls) {
@@ -1070,12 +1109,12 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {
             magi.core.Journal.File(path)
-            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline)
+            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline, key)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
         } {
             provide { ObserveAppend } {
                 if compatible {
-                    provide { Compatible(choice, snapshot, settings, controls, rules, deadline) } { desk.execute(e, text, mut meter, cancel, out) }
+                    provide { Compatible(choice, snapshot, settings, controls, rules, deadline, key, e.gate) } { desk.execute(e, text, mut meter, cancel, out) }
                 } else {
                     provide { Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone()) } {
                         desk.execute(e, text, mut meter, cancel, out)
@@ -1086,6 +1125,15 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         }
         finished.cancel()
         std.tasks.Task.join_ok(move timer)
+    }
+    if e.gate.with_mutex({ mut g => g.key_invalidated }) {
+        desk.route_retired = true
+        desk.key = .None
+        desk.authorized = 0
+        desk.included = .None
+        e.retire_provider(settings.provider.active, out)
+        provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, true)
+        tell(out, .Problem { text: "The compatible key or its source changed. Use /new." })
     }
 }
 

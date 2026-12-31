@@ -4,12 +4,14 @@ priv struct ProfileDraft {
     priv active: str = "codex"
     priv base: str = ""
     priv model: str = ""
+    priv key_name: str = ""
+    priv key_source: str = ""
     priv expected: u64 = 0
 }
 
 fn SettingsPanel.provider_reset(mut p: SettingsPanel) {
     p.profile_draft = ProfileDraft { active: p.provider.active.clone(), base: p.provider.compatible_base.clone(),
-        model: p.provider.compatible_model.clone(), expected: p.provider.version }
+        model: p.provider.compatible_model.clone(), key_name: p.provider.compatible_key_name.clone(), expected: p.provider.version }
     p.confirm = false
     p.error = ""
     p.index = 0
@@ -24,18 +26,19 @@ fn SettingsPanel.provider_values(p: SettingsPanel) -> ProfileDraft {
     let draft = p.profile_draft.clone()
     if p.index == 1 { draft.base = p.input.text().clone() }
     if p.index == 2 { draft.model = p.input.text().clone() }
+    if p.index == 3 { draft.key_name = p.input.text().clone() }
     move draft
 }
 
 fn SettingsPanel.provider_edited(p: SettingsPanel) -> bool {
     let d = p.provider_values()
-    d.active != p.provider.active || (d.active == "compatible" && (d.base != p.provider.compatible_base || d.model != p.provider.compatible_model))
+    d.active != p.provider.active || (d.active == "compatible" && (d.base != p.provider.compatible_base || d.model != p.provider.compatible_model || d.key_name != p.provider.compatible_key_name))
 }
 
 priv fn SettingsPanel.provider_focus(mut p: SettingsPanel, i: u64) {
     p.profile_draft = p.provider_values()
-    p.index = if p.profile_draft.active == "compatible" { std.num.min(2u64, i) } else { 0u64 }
-    p.input.set_text(if p.index == 1 { p.profile_draft.base.clone() } else if p.index == 2 { p.profile_draft.model.clone() } else { "" })
+    p.index = if p.profile_draft.active == "compatible" { std.num.min(3u64, i) } else { 0u64 }
+    p.input.set_text(if p.index == 1 { p.profile_draft.base.clone() } else if p.index == 2 { p.profile_draft.model.clone() } else if p.index == 3 { p.profile_draft.key_name.clone() } else { "" })
 }
 
 fn SettingsPanel.provider_act(mut p: SettingsPanel, engine: Engine, action: Control) {
@@ -46,7 +49,7 @@ fn SettingsPanel.provider_act(mut p: SettingsPanel, engine: Engine, action: Cont
         if !p.confirm { return }
         let d = p.provider_values()
         p.confirm = false
-        p.saving = engine.admit_idle(.SaveProvider { active: d.active.clone(), base: d.base.clone(), model: d.model.clone(), expected: d.expected })
+        p.saving = engine.admit_idle(.SaveProvider { active: d.active.clone(), base: d.base.clone(), model: d.model.clone(), expected: d.expected, key_name: d.key_name.clone(), key_source: d.key_source.clone() })
         if !p.saving { p.error = "Wait for the current work to finish, then review again." }
         return
     }
@@ -62,12 +65,17 @@ fn SettingsPanel.provider_act(mut p: SettingsPanel, engine: Engine, action: Cont
                 .Err(reason) => { p.error = reason.clone(); return }
             }
             if !valid_compatible_model(d.model) { p.error = "Enter the exact, nonempty model ID."; return }
+            if !valid_key_name(d.key_name) { p.error = "Enter a variable name, not a key value."; return }
+            if endpoint.local && !d.key_name.is_empty() { p.error = "Keys are allowed only on verified HTTPS endpoints."; return }
             p.profile_draft = d.clone()
             p.profile_draft.base = endpoint.url.clone()
             p.index = 0
             p.input.clear()
         }
-        p.confirm = true
+        if d.active == "compatible" && !d.key_name.is_empty() {
+            p.saving = engine.admit_idle(.ReviewProviderKey { name: d.key_name.clone() })
+            if !p.saving { p.error = "Wait for the current work to finish, then review again." }
+        } else { p.confirm = true }
         return
     }
     match action {
@@ -87,5 +95,5 @@ fn provider_label(active: str) -> str {
 
 pub fn SettingsPanel.input_hint(p: SettingsPanel) -> str {
     if p.section != .Provider { return "No extra directories" }
-    if p.index == 1 { "API base URL" } else { "Exact model ID" }
+    if p.index == 1 { "API base URL" } else if p.index == 2 { "Exact model ID" } else { "Optional key variable name (not its value)" }
 }

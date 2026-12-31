@@ -8,6 +8,7 @@ priv struct CompatibleSettings {
     priv base: str
     priv model: str
     priv profile: str
+    priv key_name: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -25,8 +26,8 @@ priv fn valid_compatible_model(model: str) -> bool {
 
 priv fn valid_provider(p: ProviderSettings) -> bool {
     if p.compatible is .Some(value) {
-        if !value.profile.starts_with("compatible:") || !valid_compatible_model(value.model) { return false }
-        return compatible_endpoint(value.base) is .Ok(endpoint) && endpoint.url == value.base
+        if !value.profile.starts_with("compatible:") || !valid_compatible_model(value.model) || !valid_key_name(value.key_name) { return false }
+        return compatible_endpoint(value.base) is .Ok(endpoint) && endpoint.url == value.base && (!endpoint.local || value.key_name.is_empty())
     }
     p.active == .Codex
 }
@@ -49,18 +50,32 @@ priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.c
         return "This route cannot enforce token limits. Review token budgets and local context settings."
     }
     if p.compatible is .Some(config) && compatible_endpoint(config.base) is .Ok(endpoint) {
-        let blocked = compatible_key_problem("")
-        if !blocked.is_empty() { return blocked }
         return compatible_readiness(endpoint)
     }
     "Compatible endpoint is not configured."
 }
 
-priv fn provider_changed(e: Engine, p: ProviderSettings, choice: Choice, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false) {
+priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false) needs { std.sys.Fs } {
+    let choice = desk.choice
+    let key_problem = ""
     let view = magi.core.ProviderView { generation: e.generation(), version: p.version, model: choice.model.clone() }
     if p.compatible is .Some(config) {
         view.compatible_model = config.model.clone()
         view.compatible_base = config.base.clone()
+        view.compatible_key_name = config.key_name.clone()
+        if p.active == .Compatible {
+            match resolve_key(e, setup, desk.cwd, config.key_name, out) {
+                .Ok(.Some(key)) => {
+                    view.compatible_key_source = key_source(key.source)
+                    if !desk.route_retired && route_matches(choice, p) && desk.key.is_none() && !shareable_history(desk.history) {
+                        // Pin the key we presented, before submission can use it.
+                        desk.key = .Some(key.clone())
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(problem) => key_problem = problem.clone()
+            }
+        }
     }
     if p.active == .Compatible {
         view.active = "compatible"
@@ -71,22 +86,25 @@ priv fn provider_changed(e: Engine, p: ProviderSettings, choice: Choice, control
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"
     }
-    view.blocked = if retired { "Route changed. Use /new or deliberately reopen matching local history." } else { compatible_problem(p, choice, controls) }
+    view.blocked = if retired { "Route changed. Use /new or deliberately reopen matching local history." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls) }
     tell(out, .Provider { view, error: error.clone(), ack })
 }
 
-priv fn save_provider(setup: Setup, mut settings: Settings, active: str, input_base: str, model: str, expected: u64) -> str
+priv fn save_provider(setup: Setup, mut settings: Settings, active: str, input_base: str, model: str, key_name: str, expected: u64) -> str
     needs { std.sys.Fs, std.sys.Random } {
     if expected != settings.provider.version { return CONFLICT.clone() }
     let next = settings.clone()
     if active == "codex" { next.provider.active = .Codex }
     else if active == "compatible" {
-        let base = match compatible_endpoint(input_base) { .Ok(endpoint) => endpoint.url.clone(), .Err(text) => return text.clone() }
+        let endpoint = match compatible_endpoint(input_base) { .Ok(endpoint) => endpoint.clone(), .Err(text) => return text.clone() }
+        let base = endpoint.url.clone()
+        if !valid_key_name(key_name) { return "Enter a variable name, not a key value." }
+        if endpoint.local && !key_name.is_empty() { return "Keys are allowed only on verified HTTPS endpoints." }
         if !valid_compatible_model(model) { return "Enter the exact, nonempty model ID served by this endpoint." }
         next.provider.active = .Compatible
-        if !(next.provider.compatible is .Some(config) && config.base == base && config.model == model) {
+        if !(next.provider.compatible is .Some(config) && config.base == base && config.model == model && config.key_name == key_name) {
             let .Ok(bytes) = try std.sys.Random.bytes(16) else { return "Cannot allocate a new route identity. Nothing saved." }
-            next.provider.compatible = .Some(CompatibleSettings { base, model: model.clone(), profile: "compatible:${std.enc.hex_str(bytes)}" })
+            next.provider.compatible = .Some(CompatibleSettings { base, model: model.clone(), key_name: key_name.clone(), profile: "compatible:${std.enc.hex_str(bytes)}" })
         }
     } else { return "Choose Codex or OpenAI-compatible." }
     if next.provider == settings.provider { return "" }

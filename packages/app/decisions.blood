@@ -48,12 +48,13 @@ priv fn interrupt(gate: std.sync.Shared<std.sync.Mutex<Gate>>, reason: magi.core
 // Reviews and final dispatch require Ready. Repeat the *whole* authority
 // check after a wait, including the gate and the earlier absolute deadline.
 priv fn host_check(gate: std.sync.Shared<std.sync.Mutex<Gate>>, setup: Setup, cwd: str, settings: Settings,
-    controls: magi.core.Controls, owner: Option<codex.Identity>, cancel: std.tasks.CancelToken, until: Option<u64>) -> Option<magi.core.Status>
+    controls: magi.core.Controls, owner: Option<codex.Identity>, cancel: std.tasks.CancelToken, until: Option<u64>, key: Option<CompatibleKey>) -> Option<magi.core.Status>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         if cancel.is_cancelled() { return .Some(gate.with_mutex({ mut g => g.interrupted })) }
         if magi.core.due(until, std.sys.Clock.now()) { return .Some(.TimedOut) }
         let state = if settings.provider.active == .Compatible { codex.SignIn.Ready } else { login_state(setup.client, owner) }
+        if !key_current(setup, cwd, settings, key) { return .Some(invalidated_key(gate)) }
         if !authority_current(setup, cwd, settings, controls) { return .Some(interrupt(gate, .Invalidated)) }
         let stopped = gate.with_mutex { mut g =>
             if g.destinations != 0 || g.closing || g.source.is_cancelled() { return Option<magi.core.Status>.Some(g.interrupted) }
@@ -70,7 +71,7 @@ priv fn host_check(gate: std.sync.Shared<std.sync.Mutex<Gate>>, setup: Setup, cw
     }
 }
 
-priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str, owner: Option<codex.Identity>, deadline: Option<u64>): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.Sink<magi.core.Signal>, setup: Setup, settings: Settings, controls: magi.core.Controls, cwd: str, owner: Option<codex.Identity>, deadline: Option<u64>, key: Option<CompatibleKey>): magi.tools.Approval needs { Observer, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     fn phase(point: magi.tools.ToolPhase) { Observer.mark(.Tool { point }, 0) }
     fn compared() { Observer.mark(.Diff, 0) }
     fn interruption() -> Option<magi.core.Status> {
@@ -78,11 +79,11 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         // during validation takes precedence over a conflicting settings file.
         let source = gate.with_mutex { mut g => g.source.share() }
         defer std.tasks.CancelSource.close(move source)
-        host_check(gate, setup, cwd, settings, controls, owner, source.token(), deadline)
+        host_check(gate, setup, cwd, settings, controls, owner, source.token(), deadline, key)
     }
 
     fn ask(proposal: magi.core.Proposal, until: Option<u64>, cancel: std.tasks.CancelToken, mut committed: Option<u64>) -> magi.core.Decision {
-        if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) { return .Interrupted { status } }
+        if host_check(gate, setup, cwd, settings, controls, owner, cancel, until, key) is .Some(status) { return .Interrupted { status } }
         let grantable = proposal.operation == "read" && proposal.remember
         let id = gate.with_mutex { mut g =>
             if g.destinations != 0 { g.source.cancel() }
@@ -102,7 +103,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         loop {
             if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             Observer.mark(.Poll, 0)
-            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) {
+            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until, key) is .Some(status) {
                 if status == .Invalidated { Observer.mark(.Invalid, id) }
                 return .Interrupted { status }
             }
@@ -112,7 +113,7 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
                 if choice == .Remember && !grantable { return .Deny }
                 if choice == .Deny { return choice }
                 Observer.mark(.Approved, id)
-                if host_check(gate, setup, cwd, settings, controls, owner, cancel, until) is .Some(status) { return .Interrupted { status } }
+                if host_check(gate, setup, cwd, settings, controls, owner, cancel, until, key) is .Some(status) { return .Interrupted { status } }
                 if choice == .Remember {
                     let result: Result<(u64, Vec<str>), magi.core.Status> = gate.with_mutex { mut g =>
                         if g.destinations != 0 || g.closing || g.source.is_cancelled() || cancel.is_cancelled() { return .Err(g.interrupted) }

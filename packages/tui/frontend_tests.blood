@@ -15,7 +15,7 @@ priv fn feed(mut h: tui.TestApp<magi.app.Beat>, mut stage: magi.app.Stage, engin
 }
 
 test "prequeued readiness paints the settled launch prompt before a single submission" {
-    provide { magi.app.Quiet } {
+    provide { magi.app.Quiet, std.sys.SystemEnv } {
         let engine = magi.app.Engine.new()
         defer magi.app.Engine.release(move engine)
         let h = tui.TestApp.new<magi.app.Beat>(100, 30)
