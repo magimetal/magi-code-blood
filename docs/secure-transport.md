@@ -73,7 +73,7 @@ compiler restriction, not a TLS readiness failure.
 |---|---|---|
 | Terminal and desktop | main provides Secure and Browser. Engine.serve_live keeps only the token path, resets Client and installs Verified(SYSTEM_CA). | macOS arm64 release smoke; missing roots show a shared notice, drafts remain usable. No real sign-in. |
 | Native integrity | Same Verified layer; one temporary CA, localhost mapped to 127.0.0.1. Separate plaintext M3 fixture permits literal loopback only. | Offline trust and HTTP tests, not evidence for public DNS or provider availability. |
-| Standalone codex | [README](../packages/codex/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
+| Standalone codex | [README](https://github.com/magimetal/blood-codex/blob/87fb981b723a891717b8a4fcbd10102a307f2211/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
 | Other platforms / prefixes | No live support claim. No backend chooser. | Unsupported builds not tested. Local features do not require successful TLS setup. |
 
 ## Credential routes
@@ -81,7 +81,7 @@ compiler restriction, not a TLS readiness failure.
 Before M4 the live engine selected Blood TLS and DNS. The token, model and
 Responses routes used Blood HTTP. PKCE used std.crypto.sha256. The browser
 launcher passed its URL in process arguments. HTTP remains first-party; there
-is no experimental TLS retry. Callers are in packages/codex unless noted.
+is no experimental TLS retry. Callers are in [blood-codex](https://github.com/magimetal/blood-codex/blob/87fb981b723a891717b8a4fcbd10102a307f2211/README.md) unless noted.
 
 | Caller / previous boundary | Destination and private data now | Deadline, retry and proof (scripts/check-https.py) |
 |---|---|---|
@@ -125,7 +125,9 @@ or Direct command can modify local dependencies or state. Isolation is separate.
   I/O. A successful start transfers close responsibility; no connection reuse.
 - codex grants codex_ssl_* only. HTTP declares Clock, Fs, Net, Process, Random and
   Scheduler; codex starts no child. Consumers grant allow_ffi. The app additionally
-  links CoreFoundation/CoreServices for magi_open_authorization. No wider worker
+  links CoreFoundation/CoreServices for magi_open_authorization. The app declares
+  HTTP directly and retains its source-qualified `.Blood` grants through HTTP:
+  Clock for schedule, Fs for tls, and Fs and Net for tls.io. No wider worker
   filesystem or network grants. See [isolation](isolation.md).
 - PKCE uses OS entropy via std.sys.Random and OpenSSL SHA-256 (RFC 7636 test vector).
   Base64url, JSON, encoding, IP checks, HTTP, SSE, runtime, FFI, storage and this
@@ -267,7 +269,9 @@ remain available. Normal prompts, model text and tool data are not sanitized.
 
 ## Reproduce offline
 
-Follow [development](development.md). Run python3 -B scripts/check-https.py -v
+Follow [development](development.md). `./dev packages verify` runs the native
+OpenSSL probes from the exact Codex commit locked by the app. The app build
+still uses its own [compiler wrapper](../scripts/openssl-cc). Run python3 -B scripts/check-https.py -v
 on the release integrity executable. Python ssl serves disposable certificates
 issued with Homebrew openssl; leave loopback 1455 free. No user trust changes,
 accounts or debug logs. Missing backend, fixture or empty selection fails the lane.

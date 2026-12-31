@@ -15,7 +15,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | Package | Job | Reusable |
 | --- | --- | --- |
 | `packages/core` | Events, state, agent loop, sessions | No |
-| [`codex`](../packages/codex/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
+| [`codex`](https://github.com/magimetal/blood-codex/blob/87fb981b723a891717b8a4fcbd10102a307f2211/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
 | [`codemode`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
@@ -27,7 +27,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/desktop` | Window adapter on `ui` and `ui.app`, shared with `tests/interactive` | No |
 | [`ps`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
 
-The [standalone libraries](../README.md#reusable-blood-packages) expose no `magi.*` types. The client owns transport and login, not conversation policy. The script runner owns the child protocol, not host permissions or output shortening. The painters own the pixel buffers, not a display or timer. Keep those boundaries in [independent consumer checks](development.md#check-packages-before-sharing).
+The [standalone libraries](../README.md#reusable-blood-packages) expose no `magi.*` types. Codex owns transport and the login protocol. Magi owns the account UI, route selection, session state and billing policy. The script runner owns the child protocol, not host permissions or output shortening. The painters own the pixel buffers, not a display or timer. Keep those boundaries in [independent consumer checks](development.md#check-packages-before-sharing).
 
 ## Flow
 

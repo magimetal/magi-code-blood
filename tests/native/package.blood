@@ -11,7 +11,10 @@ Package {
             rev: "88e5e5cdf29a31101f798a279b8729b663b93b08"
             path: "packages/codemode"
         }, caps: [.Process, .Clock, .Scheduler, .Stdio] }
-        Dep { name: "codex", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "codex", source: .Git {
+            url: "https://github.com/magimetal/blood-codex.git"
+            rev: "87fb981b723a891717b8a4fcbd10102a307f2211"
+        }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
