@@ -95,9 +95,7 @@ def openssl():
         ['brew', '--prefix', 'openssl'], text=True).strip()
 
 
-def blood_checks():
-    run('python3', '-B', 'scripts/check-markdown.py')
-    run('python3', '-B', 'tests/test-dev.py')
+def codex_probes():
     with tempfile.TemporaryDirectory() as tmp:
         probe = tmp + '/readiness'
         run('cc', '-std=c11', 'tests/secure-unavailable.c', '-o', probe)
@@ -108,6 +106,18 @@ def blood_checks():
             run('cc', '-std=c11', '-I' + prefix + '/include', f'-DCODEX_SSL_LIBRARY="{lib}"',
                 'tests/secure-readiness.c', '-o', probe)
             run(probe, real)
+
+
+def blood_checks():
+    run('python3', '-B', 'scripts/check-markdown.py')
+    run('python3', '-B', 'tests/test-dev.py')
+    run('python3', '-B', 'tests/test-package-distribution.py')
+    run('./dev', 'packages', 'verify')
+    owners = runpy.run_path('scripts/dev-packages.py')['load_owners'](Path.cwd())
+    if 'member' in owners['codex']:
+        codex_probes()
+    else:
+        print('Codex C probes belong to the pinned package repository CI.', flush=True)
     run('blood', 'test', 'packages')
     run('blood', 'check')
     run('blood', 'lint', 'packages')
@@ -116,8 +126,6 @@ def blood_checks():
     run('blood', 'lint', 'tests/interactive')
     run('git', 'diff', '--exit-code', 'HEAD', '--', 'package.lock')
     run('blood', 'test', 'packages', '--release', '--guard', BLOOD_NO_VERDICT_CACHE='1')
-    run('python3', '-B', 'tests/test-package-distribution.py')
-    run('sh', 'scripts/check-package-distribution.sh', 'HEAD')
 
 
 def native_checks():

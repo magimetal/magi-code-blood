@@ -56,6 +56,22 @@ class Feedback(unittest.TestCase):
                 self.assertEqual(result.exception.code, 2)
             run.assert_not_called()
 
+    def test_blood_worker_hands_off_only_the_source_level_probes(self):
+        run, probes = Mock(), Mock()
+        for owner in ({'member': 'packages/codex'}, {'url': 'https://fixture.invalid/codex.git'}):
+            with self.subTest(owner=owner), patch.dict(dev.__globals__, run=run, codex_probes=probes), \
+                    patch('runpy.run_path', return_value={'load_owners': lambda _: {'codex': owner}}), \
+                    redirect_stdout(io.StringIO()):
+                run.reset_mock()
+                probes.reset_mock()
+                dev('ci', 'blood')
+                self.assertEqual(probes.call_count, int('member' in owner))
+                run.assert_any_call('./dev', 'packages', 'verify')
+                run.assert_any_call('blood', 'test', 'packages')
+                run.assert_any_call('blood', 'test', 'tests/interactive')
+                run.assert_any_call('blood', 'test', 'packages', '--release', '--guard', BLOOD_NO_VERDICT_CACHE='1')
+                self.assertFalse(any(call.args[:2] == ('blood', 'build') for call in run.call_args_list))
+
     def test_stop_at_failed_build(self):
         with patch('subprocess.run', return_value=Mock(returncode=17)) as child, \
                 patch.dict(dev.__globals__, check=Mock()), redirect_stdout(io.StringIO()):
