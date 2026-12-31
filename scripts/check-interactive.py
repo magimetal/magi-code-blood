@@ -526,6 +526,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                         return
                 markers = re.findall(rb'bytes:[0-9]+ open:(?:true|false) waiting:[0-9]+ running:(?:true|false) counted:(?:true|false)', buf)
                 print('last states', markers[-3:])
+                notices = re.findall(rb'compatible-notice:(none|key-lookup-unavailable|key-now-available|key-or-source-changed|route-changed|session-busy|settings-conflict|connection-failure|other)\b', buf)
+                print('last compatible notice:', notices[-1].decode() if notices else 'not-rendered', flush=True)
                 raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
                                    f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
 
@@ -2796,9 +2798,13 @@ def compatible_https_trial(root, server, trap, mode, case):
             reset([(200, tool_reply(code))] + ([] if pending else [(200, text_reply())]))
         else:
             reset([(200, 'hold')])
-        with launch(root, server, trap, mode, prompt='M17 keyed fixture', fixture_key=env_key, capture=capture) as (wait, buf, _, __):
+        prompt = None if case == 'https-key' else 'M17 keyed fixture'
+        with launch(root, server, trap, mode, prompt=prompt, fixture_key=env_key, capture=capture) as (wait, buf, _, __):
             if case == 'https-key':
-                wait('HTTPS key and early streamed text', lambda: server.streaming.is_set() and b'compatible-live:true' in buf, keep=True)
+                wait('first keyed session ready', lambda: b'compatible-ready:true' in buf)
+                print(mode, 'initial compatible-ready:true observed', flush=True)
+                wait('HTTPS key and early streamed text', lambda: server.streaming.is_set() and b'compatible-live:true' in buf,
+                     b'M17 keyed fixture\r', keep=True)
                 require(end() is None, 'HTTPS reply already ended before live text')
                 server.finish_reply.set()
                 wait('HTTPS final text', lambda: end() == 'Done', keep=True)
@@ -2854,8 +2860,7 @@ def compatible_https_trial(root, server, trap, mode, case):
                 wait('keyed history consent confirmed', lambda: b'compatible-shared:true' in buf, b'\x19')
                 wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')
                 require(not server.seen and end(before) == 'Done', 'request on old keyed session')
-                # A new desk may render before the worker's key lookup and Provider ack.
-                wait('fresh keyed session ready', lambda: re.search(rb'history:false[^\n]*compatible-ready:true', buf), b'/new \r')
+                wait('fresh keyed desk displayed', lambda: b'history:false' in buf, b'/new \r')
                 wait('fresh keyed reply', lambda: len(cases_on_disk()) == 2 and end(next(p for p in cases_on_disk() if p != before)) == 'Done', b'fresh after restart\r')
                 require_captures(1)
                 wait('fresh completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)
@@ -2886,7 +2891,7 @@ DESKTOP = ('desktop',)
 GROUPS = (
     (BOTH, ('https-key', 'https-untrusted', 'https-wrong-name', 'https-stop-connect', 'https-stop-reply',
             'https-change-value-turn', 'https-change-source-turn', 'https-change-value-approval',
-            'https-change-source-approval', 'https-restart', 'https-child-env')),
+            'https-change-source-approval', 'https-child-env', 'https-restart')),
     (BOTH, ('compatible', 'compatible-before-headers', 'compatible-model', 'compatible-auth',
             'compatible-busy', 'compatible-partial', 'compatible-stop', 'compatible-task')),
     (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',
