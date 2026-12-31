@@ -26,6 +26,6 @@ Run the offline tests in [Quick Start](README.md#quick-start) to try the agent w
 Static scanners flag the features below. They are part of how magi-code works, so expect these findings to stay.
 
 - **Shell and other programs.** The `bash` tool passes the model's command to `/bin/bash -c`. [Permission settings](docs/usage.md#execution-controls) decide whether it asks first. The app also starts its own executable again for the JavaScript child and the isolated workers, and Isolated runs `/usr/bin/sandbox-exec`.
-- **Native code.** The app declares two native functions: `magi_open_authorization` opens the sign-in page, and `blood_ui_post_event` wakes the desktop window. The `codex` library calls OpenSSL. Blood's terminal, window and diff packages also need native access. Blood capabilities do not limit native code.
-- **Direct system calls.** File tools use `std.os.Libc` to open each directory in a path without following links, then work relative to the directory they checked.
+- **Native code.** The app declares two native functions: `magi_open_authorization` opens the sign-in page, and `blood_ui_post_event` wakes the desktop window. The `codex` library calls OpenSSL and the macOS DNS service. Blood's terminal, window and diff packages also need native access. Blood capabilities do not limit native code.
+- **Direct system calls.** File tools use `std.os.Libc` to open directories one at a time without following links, starting at `/` or, in Isolated, at the workspace. They open files relative to the directory they checked. Some metadata checks use the full path.
 - **BLAKE3 hashes.** These detect changed files and sessions, and identify cached or saved state. They do not protect passwords or keys, and they are not signatures.
