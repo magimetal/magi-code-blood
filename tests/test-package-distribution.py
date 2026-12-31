@@ -46,6 +46,41 @@ def check_cli(repo, rev):
                           cwd=repo, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
+def demo_readme(name, url, path, example, caps='[]', grants=''):
+    fence = chr(96) * 3
+    source_path = f'        path: "{path}"\n' if path else ''
+    return (f'## Install\n\n{fence}blood\nPackage {{\n'
+            '    name: "demo"\n    entry: "demo.main"\n    toolchain: "0.0.27"\n'
+            f'    caps: {caps}\n'
+            f'    deps: [Dep {{ name: "{name}", source: .Git {{\n'
+            f'        url: "{url}"\n        rev: "FULL_COMMIT_SHA"\n{source_path}'
+            f'    }}, caps: {caps} }}]\n{grants}}}\n{fence}\n\n'
+            f'## Example\n\n{fence}blood\nnamespace demo;\npub fn main() -> u8 {{ {example} }}\n{fence}\n')
+
+
+def gore_fixture(repo, path='packages/gore', url=distribution['APP_URL']):
+    put(repo, Path(path) / 'package.blood', 'Package { name: "gore" }\n')
+    put(repo, Path(path) / 'value.blood', 'namespace gore;\npub fn value() -> u8 { 0 }\n')
+    put(repo, Path(path) / 'LICENSE', 'Fixture license\n')
+    put(repo, Path(path) / 'README.md', demo_readme(
+        'gore', url, path, 'if gore.value() == 0 { 0 } else { 1 }'))
+
+
+def fixture_env(base, remotes):
+    # Both the checker and Blood fetch real Git objects; locks retain HTTPS.
+    wrapper = base / 'git'
+    real_git = shlex.quote(shutil.which('git'))
+    rules = shlex.join([arg for repo, url in remotes for arg in ('-c', f'url.{repo.as_uri()}.insteadOf={url}')])
+    wrapper.write_text(f'#!/bin/sh\nset -eu\n'
+                       f'test "${{GIT_CONFIG_GLOBAL:-}}" = /dev/null\n'
+                       f'test "${{GIT_CONFIG_NOSYSTEM:-}}" = 1\nexport GIT_ALLOW_PROTOCOL=file\n'
+                       f'for arg do\n  case "$arg" in --get-url) exec {real_git} "$@" ;; esac\ndone\n'
+                       f'exec {real_git} {rules} "$@"\n')
+    wrapper.chmod(0o755)
+    env = distribution['public_env']()
+    return dict(env, PATH=f'{base}:{env["PATH"]}', BLOOD_GIT=str(wrapper), BLOOD_PKG_CACHE=str(base / 'cache'))
+
+
 class Distribution(unittest.TestCase):
     def test_git_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,7 +108,7 @@ class Distribution(unittest.TestCase):
     def test_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            shutil.copytree('packages/gore', repo / 'packages/gore')
+            gore_fixture(repo)
             root = repo / 'README.md'
             demo = repo / 'packages/gore/README.md'
             heading = '## Reusable Blood packages\n'
@@ -106,9 +141,9 @@ class Distribution(unittest.TestCase):
                 (demo, 'path: "packages/gore"', 'path: "packages/other"', error),
                 (demo, source, source.replace(pin, 'branch: "main"') + ', ' + decoy, error),
                 (demo, source, decoy, error),
-                (demo, '    deps: [' + source + ']', '    name: """\n    deps: [' + source + ']\n"""', error),
+                (demo, '    deps: [' + source + ']', '    description: """\n    deps: [' + source + ']\n"""', error),
                 (demo, '## Example', '## Missing', 'Missing or unclosed'),
-                (demo, 'gore.Wall.new', 'gore.Wall.missing', 'missing'),
+                (demo, 'gore.value()', 'gore.missing()', 'missing'),
             ]:
                 with self.subTest(change=after):
                     text = path.read_text()
@@ -119,6 +154,8 @@ class Distribution(unittest.TestCase):
                     result = check_cli(repo, 'HEAD')
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn(reason, result.stdout)
+                    if '"""' in after:
+                        self.assertIn('unrecognized data', result.stdout)
 
             demo.write_text(original.replace('{ 0 } else { 1 }', '{ 9 } else { 1 }'))
             git(repo, 'commit', '-qam', 'failing example')
@@ -137,7 +174,8 @@ class Distribution(unittest.TestCase):
             package = repo / 'packages/codemode'
             package.mkdir(parents=True)
             (package / 'LICENSE').touch()
-            shutil.copy2('packages/codemode/package.blood', package)
+            put(package, 'package.blood', 'Package { name: "codemode", caps: [.Clock], '
+                'deps: [Dep { name: "ps", caps: [.Clock] }] }')
             put(repo, 'vendor/psychoscript/package.blood', 'Package { name: "ps" }')
             workspace(repo, {'codemode': {'member': 'packages/codemode', 'siblings': {'ps': 'vendor/psychoscript'}}})
             put(repo, 'packages/app/package.blood', 'Package { name: "magi.app", deps: [Dep { name: "codemode" }] }')
@@ -145,9 +183,12 @@ class Distribution(unittest.TestCase):
             (repo / 'README.md').write_text('## Reusable Blood packages\n'
                                             '| [`codemode`](packages/codemode/README.md) | JS |\n')
             demo = package / 'README.md'
-            original = Path('packages/codemode/README.md').read_text()
-            start = original.index('    grants: [')
-            grant = original[start:original.index('\n}', start)]
+            grant = ('    grants: [Grant { via: ["codemode", "ps"], source: .Git {\n'
+                     f'        url: "{distribution["APP_URL"]}"\n'
+                     '        path: "vendor/psychoscript"\n'
+                     '    }, caps: [.Clock] }]')
+            original = demo_readme('codemode', distribution['APP_URL'], 'packages/codemode',
+                                   'codemode.value()', '[.Clock]', grant + '\n')
             wrong = grant.replace('github.com', 'github-com')
             git(repo, 'init', '-q', '-b', 'main')
             for change in [
@@ -156,7 +197,7 @@ class Distribution(unittest.TestCase):
                 grant.replace('source: .Git {', 'source: .Git { rev: "FULL_COMMIT_SHA"'),
                 '    grants: [Grant { via: ["codemode", "ps"], source: .Blood, caps: [.Clock] }]',
                 wrong + '\n// ' + grant.replace('\n', ' '), wrong + '\n' + grant,
-                '    name: """\n' + grant + '\n"""',
+                '    description: """\n' + grant + '\n"""',
             ]:
                 with self.subTest(change=change):
                     demo.write_text(original.replace(grant, change))
@@ -166,6 +207,8 @@ class Distribution(unittest.TestCase):
                     result = check_cli(repo, 'HEAD')
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn('Expected pinned Git source for packages/codemode', result.stdout)
+                    if '"""' in change:
+                        self.assertIn('unrecognized data', result.stdout)
 
 
     def test_public_environment_ignores_local_overrides(self):
@@ -176,6 +219,84 @@ class Distribution(unittest.TestCase):
         self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'https')
         for key in ('GIT_DIR', 'GIT_CONFIG_COUNT', 'BLOOD_PKG_ALLOW_LOCAL', 'BLOOD_GIT', 'BLOOD_CC'):
             self.assertNotIn(key, env)
+
+    def test_shared_workspace_authority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            app, lib, first = (base / name for name in ('app', 'client-upstream', 'first-party'))
+            for repo in (app, lib, first):
+                repo.mkdir()
+                git(repo, 'init', '-q', '-b', 'main')
+            first_url = 'https://github.com/anomalyco/blood.git'
+            lib_url = 'https://fixture.invalid/client.git'
+            http = 'Dep { name: "http", source: .Blood, caps: [.Clock] }'
+            schedule = 'Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }'
+            put(first, 'workspace.blood', 'Workspace { toolchain: "0.0.27", members: ["pkg/*"] }')
+            put(first, 'pkg/http/package.blood', 'Package { name: "http", caps: [.Clock], '
+                'deps: [Dep { name: "schedule", source: .Blood, caps: [.Clock] }] }')
+            put(first, 'pkg/http/value.blood', 'namespace http;\npub fn value() -> u8 { schedule.value() }\n')
+            put(first, 'pkg/schedule/package.blood', 'Package { name: "schedule", caps: [.Clock] }')
+            put(first, 'pkg/schedule/value.blood', 'namespace schedule;\npub fn value() -> u8 { 0 }\n')
+            commit(first)
+            git(first, 'tag', 'v0.0.27')
+            put(lib, 'package.blood', f'Package {{ name: "client", caps: [.Clock], deps: [{http}] }}')
+            put(lib, 'value.blood', 'namespace client;\npub fn value() -> u8 { http.value() }\n')
+            put(lib, 'LICENSE', 'Fixture license\n')
+            put(lib, '.github/workflows/ci.yml', '# Synthetic package CI marker\n')
+            readme_grants = ('    grants: [Grant { via: ["client", "http"], source: .Blood, caps: [.Clock] }, '
+                             + schedule.replace('["http",', '["client", "http",') + ']\n')
+            put(lib, 'README.md', demo_readme('client', lib_url, '', 'client.value()', '[.Clock]', readme_grants))
+            pin = commit(lib)
+            gore_fixture(app)
+            owners = {'client': dict(url=lib_url, checkout='client-upstream'), 'gore': dict(member='packages/gore')}
+            put(app, 'README.md', '## Reusable Blood packages\n| [`gore`](packages/gore/README.md) | Pixels |\n'
+                f'| [`client`]({lib_url[:-4]}/blob/{pin}/README.md) | Shared deps |\n')
+            workspace(app, owners, f'grants: [{schedule}]')
+            dep = 'Dep { name: "client", caps: [.Clock], source: .Git { ' + f'url: "{lib_url}", rev: "{pin}" }} }}'
+            cli, harness = 'packages/app/package.blood', 'tests/native/package.blood'
+            put(app, cli, f'Package {{ name: "magi.app", deps: [{dep}, {http}, Dep {{ name: "gore" }}] }}')
+            put(app, 'packages/app/value.blood', 'namespace magi.app;\npub fn value() -> u8 { client.value() }\n')
+            put(app, harness, f'Package {{ name: "integrity", test_deps: [{dep}] }}')
+            put(app, 'tests/native/value_tests.blood', 'namespace integrity;\n'
+                'test "uses workspace approvals" { assert client.value() == 0 }\n')
+
+            env = fixture_env(base, ((lib, lib_url), (first, first_url)))
+            for args in (('pkg', 'lock'), ('check', '--frozen'), ('test', 'tests/native')):
+                subprocess.run(['blood', *args], cwd=app, env=env, check=True, stdin=subprocess.DEVNULL)
+            check = distribution['check']
+
+            def verify():
+                with patch.dict(check.__globals__, public_env=lambda: env.copy()):
+                    check(app, commit(app))
+
+            verify()
+            wrong_source = 'source: .Git { url: "https://wrong.invalid/shared.git" }'
+            for file, old, new, target in [
+                (cli, f'{http}, ', '', 'http'),
+                (cli, http, http.replace('[.Clock]', '[.Clock, .Fs]'), 'http'),
+                (cli, http, http.replace('source: .Blood', wrong_source), 'http'),
+                (harness, f'[{dep}]', f'[{dep}, {http.replace("[.Clock]", "[]")}]', 'http'),
+                ('workspace.blood', schedule, '', 'schedule'),
+                ('workspace.blood', schedule, schedule.replace('[.Clock]', '[.Clock, .Fs]'), 'schedule'),
+                ('workspace.blood', schedule, schedule.replace('source: .Blood', wrong_source), 'schedule'),
+            ]:
+                with self.subTest(file=file, replacement=new):
+                    path = app / file
+                    before = path.read_text()
+                    self.assertIn(old, before)
+                    path.write_text(before.replace(old, new))
+                    label = 'workspace.blood' if not new else file
+                    try:
+                        with self.assertRaisesRegex(distribution['Problem'],
+                                f'{label}: missing, excessive or mismatched transitive grants for client -> {target}'):
+                            verify()
+                    finally:
+                        path.write_text(before)
+
+            before = (app / cli).read_text()
+            put(app, cli, before.rstrip()[:-1] + f', grants: [{schedule}] }}')
+            with self.assertRaisesRegex(distribution['Problem'], 'grants belong in workspace.blood'):
+                verify()
 
     def test_mixed_and_external(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -199,20 +320,14 @@ class Distribution(unittest.TestCase):
                      f'source: .Git {{ url: "{code_url}", path: "vendor/ps" }} }}')
             source = f'source: .Git {{ url: "{code_url}", path: "lib", rev: "FULL_COMMIT_SHA" }}'
             dep = f'Dep {{ name: "codemode", caps: [.Clock], {source} }}'
-            fence = chr(96) * 3
-            readme = (f'## Install\n\n{fence}blood\nPackage {{ name: "demo", entry: "demo.main", '
-                      f'toolchain: "0.0.27", caps: [.Clock], deps: [{dep}], grants: [{grant}] }}\n{fence}\n'
-                      f'\n## Example\n\n{fence}blood\nnamespace demo;\npub fn main() -> u8 {{ codemode.value() }}\n{fence}\n')
+            readme = demo_readme('codemode', code_url, 'lib', 'codemode.value()', '[.Clock]', f'    grants: [{grant}]\n')
             put(code, 'lib/README.md', readme)
             pin = commit(code)
             put(code, 'vendor/ps/value.blood', 'namespace ps;\npub fn value() -> u8 { 9 }\n')
             newer = commit(code)  # Running the example against HEAD instead of the pin exits 9.
 
-            shutil.copytree('packages/gore', app / 'packages/gore')
-            shutil.copytree('packages/gore', gore, dirs_exist_ok=True)
-            gore_readme = gore / 'README.md'
-            gore_readme.write_text(gore_readme.read_text().replace(distribution['APP_URL'], gore_url)
-                                   .replace('        path: "packages/gore"\n', ''))
+            gore_fixture(app)
+            gore_fixture(gore, '', gore_url)
             gp = commit(gore)
             owners = {'codemode': dict(url=code_url, path='lib', siblings={'ps': 'vendor/ps'}, checkout='blood-codemode'),
                       'gore': dict(member='packages/gore')}
@@ -228,21 +343,8 @@ class Distribution(unittest.TestCase):
             put(app, client, f'Package {{ name: "magi.app", deps: [{pinned_dep}, Dep {{ name: "gore" }}] }}')
             put(app, harness, f'Package {{ name: "integrity", test_deps: [{pinned_dep}] }}')
 
-            # Only the synthetic transport is substituted. Both the checker
-            # and Blood fetch real Git objects; manifests and locks keep HTTPS.
-            wrapper = base / 'git'
-            real_git = shlex.quote(shutil.which('git'))
-            rules = shlex.join([arg for repo, url in ((code, code_url), (gore, gore_url))
-                                for arg in ('-c', f'url.{repo.as_uri()}.insteadOf={url}')])
-            wrapper.write_text(f'#!/bin/sh\nset -eu\n'
-                               f'test "${{GIT_CONFIG_GLOBAL:-}}" = /dev/null\n'
-                               f'test "${{GIT_CONFIG_NOSYSTEM:-}}" = 1\nexport GIT_ALLOW_PROTOCOL=file\n'
-                               f'for arg do\n  case "$arg" in --get-url) exec {real_git} "$@" ;; esac\ndone\n'
-                               f'exec {real_git} {rules} "$@"\n')
-            wrapper.chmod(0o755)
             check = distribution['check']
-            env = distribution['public_env']()
-            env.update(PATH=f'{base}:{env["PATH"]}', BLOOD_GIT=str(wrapper), BLOOD_PKG_CACHE=str(base / 'cache'))
+            env = fixture_env(base, ((code, code_url), (gore, gore_url)))
 
             def lock():
                 subprocess.run(['blood', 'pkg', 'lock'], cwd=app, env=env, check=True, stdin=subprocess.DEVNULL)
@@ -263,7 +365,20 @@ class Distribution(unittest.TestCase):
                            f'name: "gore", source: .Git {{ url: "{gore_url}", rev: "{gp}" }}'))
             print('Fully external fixture: same disposable transport, no libraries in the app tree', flush=True)
             lock()
-            verify()
+            real_run = subprocess.run
+            caches = set()
+
+            def require_cold_cache(args, **kwargs):
+                if args == ['blood', 'pkg', 'lock']:
+                    cache = Path(kwargs['env']['BLOOD_PKG_CACHE'])
+                    self.assertNotIn(cache, caches)
+                    self.assertFalse(cache.exists())
+                    caches.add(cache)
+                return real_run(args, **kwargs)
+
+            with patch('subprocess.run', side_effect=require_cold_cache):
+                verify()
+            self.assertEqual(len(caches), 2)
             put(app, 'packages/codemode/README.md', 'stale local README')
             with self.assertRaisesRegex(distribution['Problem'], 'uncataloged or stale'):
                 verify()
@@ -298,8 +413,30 @@ class Distribution(unittest.TestCase):
                     finally:
                         target.write_text(before)
 
+            def add_app_lock_entry(args, **kwargs):
+                result = real_run(args, **kwargs)
+                if args == ['blood', 'pkg', 'lock']:
+                    lockpath = kwargs['cwd'] / 'package.lock'
+                    text = lockpath.read_text()
+                    entry = f'LockedDep {{ name: "magi.app", url: "{code_url}", commit: "{pin}" }}'
+                    lockpath.write_text(text.replace('deps: [', f'deps: [\n    {entry}', 1))
+                return result
+
+            # Leave the real resolver and README alone. Only the lock guard
+            # should detect this extra app entry in the generated lock.
+            with patch('subprocess.run', side_effect=add_app_lock_entry):
+                with self.assertRaisesRegex(distribution['Problem'], 'standalone example resolved an app-only dependency'):
+                    verify()
+
             lockfile = app / 'package.lock'
             before = lockfile.read_text()
+            head, primary = before.split('name: "codemode"', 1)
+            self.assertIn('caps: [.Clock]', primary)
+            lockfile.write_text(head + 'name: "codemode"' + primary.replace('caps: [.Clock]', 'caps: [.Fs]', 1))
+            with self.assertRaisesRegex(distribution['Problem'], 'package.lock: missing or excessive grants for codemode'):
+                verify()
+            lockfile.write_text(before)
+
             head, sibling = before.split('name: "ps"', 1)
             lockfile.write_text(head + 'name: "ps"' + sibling.replace(pin, newer))
             with self.assertRaisesRegex(distribution['Problem'], 'ps: expected only the locked Git source'):

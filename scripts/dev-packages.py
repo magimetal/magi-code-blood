@@ -156,9 +156,11 @@ def inspect(root):
     locked = unique(load(root, 'package.lock', 'Lock')['deps'], 'package.lock')
     consumers = {}
     for path, manifest in manifests.items():
+        if 'grants' in manifest:
+            raise Problem(f'{path}: grants belong in workspace.blood, not member manifests')
         for name, dep in unique(manifest.get('deps', []) + manifest.get('test_deps', []), path).items():
             consumers.setdefault(name, {})[path] = dep
-    grants = [g for m in [workspace, *manifests.values()] for g in m.get('grants', [])]
+    grants = workspace.get('grants', [])
     sources = [d.get('source') for deps in consumers.values() for d in deps.values()]
     sources += [g.get('source') for g in grants]
     if (any(isinstance(s, Record) and (s.kind == '.Path' or (s.kind == '.Git' and not remote_url(s.get('url', ''))))

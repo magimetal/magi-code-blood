@@ -136,13 +136,13 @@ def demo_manifest(readme, name, group, url, compiler, manifest):
     return text, deps[0], grants
 
 
-def grant_source_is(actual, expected):
+def grant_source_is(actual, expected, rev=None):
     if isinstance(expected, Record):
-        return source_is(actual, expected['url'], expected.get('path', '.'))
+        return source_is(actual, expected['url'], expected.get('path', '.'), rev)
     return actual == expected
 
 
-def app_grants(app, name, url, pin, group, consumers, workspace, example_dep, example_grants):
+def app_grants(name, url, pin, group, consumers, workspace, example_dep, example_grants):
     # Blood resolves the actual graph in packages verify. Check the exact
     # per-consumer approvals as well: a shared lock alone can hide excess caps.
     for pkg, package_path in group.items():
@@ -152,20 +152,34 @@ def app_grants(app, name, url, pin, group, consumers, workspace, example_dep, ex
                 raise Problem(f'{path}: inconsistent pin for {pkg}')
             if authority(dep) != authority(expected):
                 raise Problem(f'{path}: missing or excessive grants for {pkg}')
-    grants = grant_map(workspace.get('grants', []), name)
-    # Workspace grants are global. A manifest may also declare a grant; accept
-    # either location but require a matching set for every direct consumer.
-    for path in consumers[name]:
-        manifest = packages['load'](app, path, 'Package')
-        local = grant_map(manifest.get('grants', []), name)
-        if grants.keys() & local.keys():
-            raise Problem(f'{path}: duplicate workspace and manifest grants for {name}')
-        actual = grants | local
-        if actual.keys() != example_grants.keys() or any(
-                not grant_source_is(actual[via].get('source'), expected['source'])
-                or authority(actual[via]) != authority(expected)
-                for via, expected in example_grants.items()):
-            raise Problem(f'{path}: missing, excessive or mismatched transitive grants for {name}')
+    # Blood resolves authority workspace-wide by target: either one workspace
+    # Grant or a direct Dep, never both. A shared direct Dep may be declared in
+    # a different member. Compare every declaration, including test_deps.
+    grants = {}
+    for grant in workspace.get('grants', []):
+        via = grant.get('via', [])
+        if not via:
+            raise Problem('workspace.blood: grant missing via')
+        target = via[-1]
+        if target in grants:
+            raise Problem(f'duplicate grant for {target}')
+        grants[target] = grant
+    expected_targets = {via[-1] for via in example_grants}
+    for target, grant in grants.items():
+        if grant['via'][0] == name and target not in expected_targets:
+            raise Problem(f'workspace.blood: unexpected transitive grant for {name} -> {target}')
+    for via, expected in example_grants.items():
+        target = via[-1]
+        direct = consumers.get(target, {})
+        grant = grants.get(target)
+        if direct and grant is not None:
+            raise Problem(f'workspace.blood: grant for direct dependency {target}')
+        actual = direct or {'workspace.blood': grant}
+        rev = pin if direct else None
+        for path, approval in actual.items():
+            if (approval is None or not grant_source_is(approval.get('source'), expected['source'], rev)
+                    or authority(approval) != authority(expected)):
+                raise Problem(f'{path}: missing, excessive or mismatched transitive grants for {name} -> {target}')
 
 
 def public_env():
@@ -248,7 +262,7 @@ def check(root, rev):
                 mode = 'local candidate (not a public install)'
             else:
                 env = public_env()
-                env['BLOOD_PKG_CACHE'] = str(scratch / 'public-cache')
+                env['BLOOD_PKG_CACHE'] = str(folder / 'public-cache')
                 canonical = url = owner['url']
                 pin = pins[name]
                 mode = 'public pin (no local remaps)'
@@ -271,7 +285,7 @@ def check(root, rev):
                 raise Problem(f'{name}: wrong package at {group[name]}')
             text, dep, grants = demo_manifest(readme, name, group, canonical, workspace['toolchain'], manifest)
             if not member:
-                app_grants(app, name, url, pin, group, consumers, workspace, dep, grants)
+                app_grants(name, url, pin, group, consumers, workspace, dep, grants)
                 for pkg in group:
                     expected = dep if pkg == name else grants[(name, pkg)]
                     if authority(locked[pkg]) != authority(expected):
