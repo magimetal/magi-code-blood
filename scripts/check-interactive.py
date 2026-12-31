@@ -2844,8 +2844,8 @@ def compatible_https_trial(root, server, trap, mode, case):
         if case == 'https-restart':
             before, = cases_on_disk()
             reset([(200, text_reply())])
-            with launch(root, server, trap, mode, capture=capture) as (wait, buf, _, __):
-                wait('restore keyed session picker', lambda: b'pick:session' in buf, b'/sessions \r', keep=True)
+            with launch(root, server, trap, mode, target=before.stem, capture=capture) as (wait, buf, _, __):
+                wait('restore keyed session picker', lambda: picker_target(buf) == (0, 0), b'/sessions \r', keep=True)
                 wait('restore keyed session', lambda: b'history:true' in buf and b'pick:none' in buf, b'\r')
                 wait('keyed history consent', lambda: b'compatible-consent:true' in buf, b'/continue \r', keep=True)
                 wait('keyed history consent confirmed', lambda: b'compatible-shared:true' in buf, b'\x19')
