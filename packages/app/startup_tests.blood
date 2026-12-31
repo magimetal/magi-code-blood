@@ -203,7 +203,7 @@ test "compatible startup keeps the draft when a narrow or short frame cannot rev
             assert s.note_destination_painted(paint)
             s.schedule(engine)
             while engine.commands.try_recv() is .Ok(command) { assert command is .Preview { .. } }
-            assert s.input.text() == "startup draft" && s.scene.whisper().contains("Enter to send")
+            assert s.input.text() == "startup draft" && s.scene.whisper().contains("Enter sends.")
             assert s.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
             assert engine.commands.try_recv() is .Ok(.Send { text: "startup draft", .. })
         }

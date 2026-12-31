@@ -64,14 +64,15 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         },
         { _, s, mut v =>
             // The new size is known only here. The wake makes the next turn lay out for it.
-            if v.width() != s.width || v.height() != s.height { let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) }
+            let layout_matches = v.width() == s.width && v.height() == s.height
+            if !layout_matches { let _ = WakeSys.post_event(host, WAKE_KIND, 0, 0, 0) }
             magi.app.Observer.mark(.BeginDraw, 0)
             draw(s, mut v)
             if s.stage.scene.picking == .Nothing && !s.stage.reviewing() {
                 let first = (s.prompt.row + 1).saturating_sub(shown_prompt_rows(s))
                 let last = std.num.min(first + shown_prompt_rows(s), s.prompt.rows.len())
                 magi.app.Observer.painted(s.stage.scene.book.rows[s.from..s.to], s.prompt.rows[first..last])
-                destination = s.stage.destination_visibility(s.from, s.to)
+                destination = startup_frame_visibility(s.stage, layout_matches, s.from, s.to)
             }
             if s.stage.review_id() != 0 { magi.app.Observer.mark(.ReviewDraw, s.stage.review_id()) }
             magi.app.Observer.mark(.Draw, s.stage.wraps())
@@ -106,8 +107,13 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         let _ = WakeSys.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0, d.review_fence.to_i64(), 0)
     }
     d.displayed = d.stage.review_id()
-    let _ = d.stage.note_destination_painted(destination)
+    if d.stage.note_destination_painted(destination) { r.invalidate(ui.app.MAIN); r.wake_now() }
     alive
+}
+
+priv fn startup_frame_visibility(stage: magi.app.Stage, layout_matches: bool, from: u64, to: u64) -> magi.app.StartupPaint {
+    if !layout_matches { return .NotNeeded }
+    stage.destination_visibility(from, to)
 }
 
 priv fn use_clipboard(mut d: Desk, host: u64) needs { ui.WindowHost } {

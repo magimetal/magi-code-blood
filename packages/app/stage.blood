@@ -102,7 +102,7 @@ pub fn Stage.note_destination_painted(mut s: Stage, paint: StartupPaint) -> bool
         }
         .Incomplete => {
             s.startup.armed = false
-            let reason = "Prompt kept. Destination did not fit. Enter to send."
+            let reason = "Enter sends. Destination hidden."
             s.scene.startup_hint = reason.clone()
             s.scene.state.receive(.Problem { text: reason })
             true

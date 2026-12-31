@@ -34,7 +34,7 @@ Run either command from the project directory. These examples assume the binarie
 ./dist/magi-code-blood-desktop --prompt "Review this project"
 ```
 
-The app starts a fresh session and fills the editor. Once the session, sign-in and execution settings are ready, the app sends the task once. You don't need to press Enter. The selected model and normal permissions apply. Review changes, press Esc to stop or type a follow-up in the same window.
+The app starts a fresh session and fills the editor. Once the session, sign-in and execution settings are ready, the app sends the task once. You don't need to press Enter unless the compatible destination does not fit in the window. In that case the draft stays in the editor; press Enter to send it. The selected model and normal permissions apply. Review changes, press Esc to stop or type a follow-up in the same window.
 
 Quote the task as one shell argument. It can contain Unicode, embedded quotes, newlines or a leading dash. The editor handles it like pasted text and trims outer whitespace on submission. A leading slash stays literal: `--prompt "/quit"` sends the text to the model rather than closing the app. A repeated option or a value that's missing or blank after paste cleanup prints usage without the text and exits with status 2.
 
