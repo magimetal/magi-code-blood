@@ -18,7 +18,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | [`codex`](../packages/codex/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
 | [`codemode`](../packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
-| [`gore`](../packages/gore/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
+| [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
 | [`proctail`](../packages/proctail/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
 | [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
 | `packages/app` | Everything that both front ends share | No |
@@ -120,4 +120,4 @@ The desktop app draws `gore.Wall` behind the text, over the whole window. `Wall`
 
 The terminal app draws `gore.Pool` with `gore.Canvas` in the top rows. Each cell shows two pixels with a half block.
 
-`Pool.pace` sets the speed of `Wall`. The speed changes gradually when work starts or stops. At rest, neither app repaints the blood.
+The shared scene and adapters own animation scheduling, branding, layout and quiet behavior. The desktop adapter uses `Pool.pace` to set the speed of `Wall`. The speed changes gradually when work starts or stops. At rest, neither app repaints the blood.

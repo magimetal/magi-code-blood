@@ -4,7 +4,10 @@ Package {
     deps: [
         Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
-        Dep { name: "gore" }
+        Dep { name: "gore", source: .Git {
+            url: "https://github.com/magimetal/blood-gore.git"
+            rev: "56a07988deede505c7186e177ccb229163569bdc"
+        } }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
