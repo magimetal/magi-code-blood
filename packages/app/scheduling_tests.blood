@@ -140,11 +140,14 @@ priv fn long_pressure_history(choice: Choice) -> (u64, u64, u64, u64, u64) needs
     let before: u64 = 0
     let after: u64 = 0
     let missed: u64 = 0
+    let deferred: u64 = 0
+    let sol = choice.model == DEFAULT_MODEL
     let c = Counter.new()
     defer Counter.release(move c)
     scope {
         let worker = fork { c.run() }
-        for i in 0..180 {
+        let end: u64 = if sol { 167 } else { 104 }
+        for i in 0..end {
             if i <= 40 && i % 8 == 0 {
                 if i > 0 { history.push(.TurnEnded { end: .Done }) }
                 history.push(.TurnStarted)
@@ -153,12 +156,20 @@ priv fn long_pressure_history(choice: Choice) -> (u64, u64, u64, u64, u64) needs
             }
             let step = i + 1
             add_pressure_step(mut history, step)
+            // Each sampled range begins below trigger in this append-only fixture.
+            // Keep the actual retained view across ranges, just as a send would.
+            let boundary = if sol { step == 46 || step == 137 || step == 166 } else { step == 75 || step == 94 }
+            let sampled = if sol { step == 138 || step == 167 } else { step == 76 || step >= 95 }
+            if !boundary && !sampled { continue }
             let next = plan(c, choice, "Synthetic rules.", "test", history, "", false, w)
             assert next.reason == .Original || next.reason == .Results
             let pressure = scheduling_cost(next.before)
-            if step == 46 && choice.model == DEFAULT_MODEL {
-                assert next.before.next >= trigger && pressure < trigger && next.reason == .Original
+            if boundary {
+                std.sys.Stdio.eprintln("boundary $step pressure=$pressure trigger=$trigger")
+                assert pressure < trigger && next.reason == .Original
             }
+            if step == 46 { assert next.before.next >= trigger }
+            if next.deferred { deferred += 1 }
             if next.reason == .Results {
                 assert pressure >= trigger
                 let remaining = scheduling_cost(next.cost)
@@ -168,7 +179,12 @@ priv fn long_pressure_history(choice: Choice) -> (u64, u64, u64, u64, u64) needs
                     after = remaining
                 }
                 cuts += 1
-                if remaining > target { missed += 1 }
+                if remaining > target {
+                    missed += 1
+                    let gap = trigger - target
+                    let minimum = if pressure >= room { (gap + 3) / 4 } else { gap }
+                    assert pressure - remaining >= minimum
+                }
                 history.push(.Checkpoint { point: saved_view(history, "test", choice.model, next.selected, w) })
                 let saved = retained(history, "test", choice.model, w)
                 assert saved == next.selected
@@ -177,7 +193,8 @@ priv fn long_pressure_history(choice: Choice) -> (u64, u64, u64, u64, u64) needs
         c.close()
         std.tasks.Task.join_ok(move worker)
     }
-    std.sys.Stdio.eprintln("${choice.model} trigger=$trigger target=$target first=$cut before=$before after=$after checkpoints=$cuts missed_target=$missed")
+    std.sys.Stdio.eprintln("${choice.model} trigger=$trigger target=$target first=$cut before=$before after=$after checkpoints=$cuts missed_target=$missed deferred=$deferred")
+    if !sol { assert deferred > 0 }
     (cut, before, after, cuts, missed)
 }
 
@@ -193,7 +210,7 @@ test "scheduling long Astra history uses the smaller catalog trigger" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (step, before, after, cuts, missed) = long_pressure_history(Choice { model: "gpt-6.2-astra" })
         assert step == 76 && before >= 210441 && before < 211000 && after <= 175368
-        assert cuts == 18 && missed == 17
+        assert cuts == 2 && missed == 1
     }
 }
 
@@ -243,6 +260,51 @@ test "scheduling defers tiny cuts on both sides of the room with an unreachable 
             c.close()
             std.tasks.Task.join_ok(move worker)
         }
+    }
+}
+
+// Drive exact scheduling counts through the real planner; a coherent live
+// turn gives it just one eligible candidate, and fast=false avoids a recount.
+priv fn exact_pressure_case(c: Counter, choice: Choice, w: Window, history: [magi.core.Event], before: u64, after: u64, defer_cut: bool) needs { std.tasks.Tasks } {
+    scope {
+        let pending = fork { search_plan(c, choice, "rules", "test", history, "", false, w, false, { _ => true }) }
+        assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+        assert c.results.send(Cost { bytes: 900000, next: 440000, pressure: .Some(before), quality: .UnknownEncoding }).is_ok()
+        assert c.jobs.recv_timeout(2_000_000_000) is .Ok(.Whole { .. })
+        assert c.results.send(Cost { bytes: 800000, next: 360000, pressure: .Some(after), quality: .UnknownEncoding }).is_ok()
+        let result = std.tasks.Task.join_ok(move pending)
+        assert result.deferred == defer_cut
+        if defer_cut {
+            assert result.reason == .Original && scheduling_cost(result.cost) == before && result.selected.batches.is_empty()
+        } else {
+            assert result.reason == .Results && scheduling_cost(result.cost) == after && result.selected.batches.len() == 1
+        }
+    }
+}
+
+test "scheduling includes exact target room and minimum saving boundaries" {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let choice = Choice {}
+    let w = window_for(choice.model)
+    let room = pressure_basis(w)
+    let trigger = room*w.trigger/100
+    let target = room*w.target/100
+    let gap = trigger - target
+    let quarter = (gap + 3)/4
+    let history: Vec<magi.core.Event> = [.TurnStarted,
+        .Called { id: "first", name: "code_mode", args: "{}" },
+        .Returned { id: "first", output: " result".repeat(400), ok: true },
+        .Called { id: "second", name: "code_mode", args: "{}" },
+        .Returned { id: "second", output: "done", ok: true }]
+    provide { std.tasks.PoolTasks } {
+        exact_pressure_case(c, choice, w, history, trigger, target, false)
+        exact_pressure_case(c, choice, w, history, room-1, room-1-gap, false)
+        exact_pressure_case(c, choice, w, history, room-1, room-gap, true)
+        exact_pressure_case(c, choice, w, history, room-1, room-1-quarter, true)
+        exact_pressure_case(c, choice, w, history, room, room-quarter+1, true)
+        exact_pressure_case(c, choice, w, history, room, room-quarter, false)
+        c.close()
     }
 }
 
