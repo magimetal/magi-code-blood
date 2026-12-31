@@ -10,6 +10,7 @@ This package is in-tree, not published. An independent consumer can pin the exac
 Package {
     name: "consumer"
     entry: "consumer.main"
+    toolchain: "0.0.27"
     deps: [Dep { name: "openai_compat", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"
         rev: "FULL_COMMIT_SHA"
