@@ -353,7 +353,7 @@ class Feedback(unittest.TestCase):
         for mode in ('terminal', 'desktop'):
             https = ('https-key https-untrusted https-wrong-name https-stop-connect https-stop-reply '
                      'https-change-value-turn https-change-source-turn https-change-value-approval '
-                     'https-change-source-approval https-child-env https-restart')
+                     'https-change-source-approval https-child-env https-restart https-refresh')
             compatible = ('compatible compatible-before-headers compatible-model compatible-auth '
                           'compatible-busy compatible-partial compatible-stop compatible-task compatible-tool-stop compatible-switch')
             expected.extend(('https', mode, case) for case in https.split())

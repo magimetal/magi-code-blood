@@ -394,6 +394,9 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
                 text.starts_with("Compatible reply ended before completion") { compatible_end = true }
             if text.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only:true") }
         }
+        if block is .Assistant { text: "Refreshed keyed session completed" } && !s.scene.state.running && s.scene.waiting == 0 {
+            row.push(" compatible-refresh:done")
+        }
         if block is .Assistant { text } && (text.starts_with("Fixture live text") || text == "Keyed session completed" || text == "M17 ✓" || text == "M17 A only reply") {
             compatible_end = true
         }
@@ -510,9 +513,36 @@ priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<b
             if !release.recv_timeout(5_000_000_000).is_ok() { return false }
         }
         provide { codex.Verified(ca) } {
+            if std.sys.Fs.exists("${setup.home}/fixture-key-relay") ?? false { return serve_key_fixture(engine, setup, out) }
             if phases { provide { Timing } { engine.serve(setup, out) } }
             else { engine.serve(setup, out) }
         }
+    }
+}
+
+// Withhold one synthetic key lookup to make the worker's timeout deterministic.
+priv fn serve_key_fixture(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool
+    needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, magi.app.Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(16)
+    defer std.sync.Channel.release(move signals)
+    let sink = signals.sink()
+    defer std.sync.Sink.release(move sink)
+    scope {
+        let worker = fork { engine.serve(setup, sink) }
+        let relay = fork {
+            let withheld = false
+            while (try signals.recv()) is .Ok(signal) {
+                if !withheld && signal is .ProviderKeyLookup { .. } &&
+                    (std.sys.Fs.exists("${setup.home}/fixture-key-timeout") ?? false) {
+                    withheld = true
+                    std.sys.Stdio.eprintln("fixture-key-lookup-withheld")
+                } else if out.send(move signal).is_err() { break }
+            }
+        }
+        let saved = std.tasks.Task.join_ok(move worker)
+        signals.close()
+        std.tasks.Task.join_ok(move relay)
+        saved
     }
 }
 

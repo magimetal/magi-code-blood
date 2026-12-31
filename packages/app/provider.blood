@@ -79,7 +79,7 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
                     }
                 }
                 .Ok(.None) => {}
-                .Err(problem) => key_problem = problem.clone()
+                .Err(problem) => if !refresh_only { key_problem = problem.clone() }
             }
         }
     }

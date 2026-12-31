@@ -2937,6 +2937,9 @@ def compatible_https_trial(root, server, trap, mode, case):
     key = os.urandom(16).hex()
     replacement = os.urandom(16).hex()
     env_key = key if case == 'https-key' else None
+    relay, drop = root/'state/fixture-key-relay', root/'state/fixture-key-timeout'
+    if case == 'https-refresh':
+        relay.touch()
     if env_key is None:
         home_env.write_text('M17_FIXTURE_KEY='+key+'\n')
     settings.write_text(json.dumps({'provider': {'active': 'Compatible', 'version': 1, 'compatible': {
@@ -2995,8 +2998,11 @@ def compatible_https_trial(root, server, trap, mode, case):
     try:
         if case == 'https-key':
             reset([(200, 'stream-live')])
-        elif case == 'https-restart':
+        elif case in ('https-refresh', 'https-restart'):
             reset([(200, text_reply())])
+            if case == 'https-refresh':
+                server.replies.append((200, compatible_wire(dict(choices=[dict(index=0,
+                    delta=dict(content='Refreshed keyed session completed'), finish_reason='stop')]))))
         elif bad or server.hold_handshake:
             reset([])
         elif pending or case == 'https-child-env':
@@ -3022,7 +3028,15 @@ def compatible_https_trial(root, server, trap, mode, case):
                 observed = end()
                 require(isinstance(observed, dict) and 'verification failed' in observed['Failed']['message'],
                         'wrong failed-verification result')
-                require(server.rejected_tls == 1 and server.connections == 2, 'expected one rejected TLS handshake')
+                counts = lambda: f'rejections={server.rejected_tls}, connections={server.connections}'
+                try:
+                    wait('server counts rejected TLS handshake',
+                         lambda: server.rejected_tls > 0 or server.connections > 2 or server.failed,
+                         timeout=3, keep=True)
+                except RuntimeError as error:
+                    raise RuntimeError(f'expected one rejected TLS handshake ({counts()})') from error
+                require(server.rejected_tls == 1 and server.connections == 2,
+                        f'expected one rejected TLS handshake ({counts()})')
                 require_captures(0)
             elif server.hold_handshake:
                 wait('client begins HTTPS handshake', server.connecting.is_set, keep=True)
@@ -3046,6 +3060,22 @@ def compatible_https_trial(root, server, trap, mode, case):
                 wait('retired session keeps prompt', lambda: b'compatible-restored:true' in buf, b'/restore \r')
                 require_captures(1)
                 require(not (root/'work/m17-stale-approval').exists(), 'tool ran after key invalidation')
+            elif case == 'https-refresh':
+                wait('first keyed reply', lambda: end() == 'Done' and b'prompt:done' in buf)
+                updated = json.loads(settings.read_bytes())
+                updated['global'] = {'budgets': [{'key': 'Input', 'value': 100}]}
+                settings.write_text(json.dumps(updated))
+                wait('added token budget blocks dispatch', lambda: b'compatible-blocked:true' in buf, b'budget must block\r')
+                require(len(server.seen) == 1, 'token budget sent a request')
+                updated['global']['budgets'] = []
+                settings.write_text(json.dumps(updated))
+                drop.touch()
+                wait('refresh lookup withheld then second lookup sends',
+                     lambda: len(server.seen) == 2 and b'fixture-key-lookup-withheld' in buf and b'compatible-refresh:done' in buf,
+                     b'send after removing budget\r', keep=True)
+                require_captures(2)
+                require(b'compatible-status:key-lookup-unavailable' not in buf, 'failed refresh left a false blocked status')
+                require(b'compatible-consent:true' not in buf, 'refresh reopened consent')
             elif case == 'https-child-env':
                 wait('fixture child approval', lambda: b'review:1 ' in buf, keep=True)
                 wait('fixture child finished', lambda: end() == 'Done', b'\x12\x19', keep=True)
@@ -3084,7 +3114,7 @@ def compatible_https_trial(root, server, trap, mode, case):
         server.finish_reply.set()
         server.compatible_https = False
         server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
-        for path in (home_env, project_env):
+        for path in (home_env, project_env, relay, drop):
             path.unlink(missing_ok=True)
         # Restore the harness's session directory; the synthetic journals were checked above.
         shutil.rmtree(sessions)
@@ -3102,7 +3132,7 @@ DESKTOP = ('desktop',)
 GROUPS = (
     (BOTH, ('https-key', 'https-untrusted', 'https-wrong-name', 'https-stop-connect', 'https-stop-reply',
             'https-change-value-turn', 'https-change-source-turn', 'https-change-value-approval',
-            'https-change-source-approval', 'https-child-env', 'https-restart')),
+            'https-change-source-approval', 'https-child-env', 'https-restart', 'https-refresh')),
     (BOTH, ('compatible', 'compatible-before-headers', 'compatible-model', 'compatible-auth',
             'compatible-busy', 'compatible-partial', 'compatible-stop', 'compatible-task', 'compatible-tool-stop', 'compatible-switch')),
     (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',

@@ -122,7 +122,7 @@ test "small terminal paints the manual startup action first" {
     provide { magi.app.Quiet } {
         let stage = magi.app.Stage.new(73, 0, "draft")
         stage.hear(.Signal { signal: .Switched { events: [.Opened { id: "fixture", cwd: "/", at_ms: 1 }] } })
-        stage.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible", destination: "https://example.test/long/path/api/v1" } } })
+        stage.hear(.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible", model: "model-012345678901234567890123456789012", destination: "https://example.test/long/path/api/v1" } } })
         stage.hear(.Signal { signal: .ControlsChanged { controls: magi.core.Controls { identity: "here" }, ack: false, error: "" } })
         let canvas = gore.Canvas.new()
         let h = tui.TestApp.new<magi.app.Beat>(24, 4)
@@ -133,5 +133,9 @@ test "small terminal paints the manual startup action first" {
         let _ = h.draw({ mut v => let _ = draw(mut stage, mut canvas, mut v) })
         assert h.text().contains("Enter sends.")
         assert h.text().contains("draft")
+        h.resize(80, 4)
+        let _ = h.draw({ mut v => let _ = draw(mut stage, mut canvas, mut v) })
+        assert h.text().contains("Enter sends. Destination hidden.")
+        assert !h.text().contains("model-012345")
     }
 }

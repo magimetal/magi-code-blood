@@ -616,6 +616,7 @@ pub fn Scene.whisper(s: Scene) -> str {
 // A narrow status bar can give up part of the usual 48-cell activity
 // reserve before it gives up the model. Never abbreviate tier evidence.
 pub fn Scene.footer(s: Scene, cells: u64) -> str {
+    if s.startup_hint.starts_with("Enter sends.") { return "" }
     let regular = s.status_for(cells)
     if cells < 40 || cells >= 96 || (!regular.is_empty() && regular != s.speed.trim()) { return regular }
     let (name, effort) = s.preview_model.clone() ?? (s.state.model.clone(), s.state.effort.clone())
@@ -632,6 +633,7 @@ pub fn Scene.footer(s: Scene, cells: u64) -> str {
 }
 
 pub fn Scene.activity_line(s: Scene, cells: u64) -> str {
+    if s.startup_hint.starts_with("Enter sends.") { return s.whisper() }
     if cells < 48 { return s.whisper() }
     if cells < 80 { return "${s.whisper()} · ${s.mode}" }
     "[${s.mode}] ${s.whisper()}"
