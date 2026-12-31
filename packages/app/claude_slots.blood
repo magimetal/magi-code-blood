@@ -201,8 +201,7 @@ priv fn claude_sweep(parent: str) needs { ClaudeSlotHost } {
     for i in 0..CLAUDE_SLOT_COUNT { claude_sweep_one(root, "slot-$i", uid) }
 }
 
-/// The registry serializes exposure of new leases and all sweeps. A failed
-/// enrollment stays occupied rather than risking deletion of an ambiguous slot.
+/// The registry serializes exposure of new leases and all sweeps.
 priv fn claude_slot_name(index: u64) -> str fails { ClaudeFailure } {
     if index >= CLAUDE_SLOT_COUNT { fail ClaudeFailure.StorageFull }
     "slot-$index"
@@ -218,13 +217,40 @@ priv fn claude_reserve(root: std.os.DirFd, uid: u32, stop: std.tasks.CancelToken
             std.os.Errno { code } if code == std.os.EEXIST => continue
             _ => fail ClaudeFailure.Local
         }
-        let dir = root.open_dir_at_nofollow(name) catch { _ => fail ClaudeFailure.Local }
-        errdefer std.os.DirFd.close_quiet(move dir)
-        if !claude_owner(dir, uid) { fail ClaudeFailure.Local }
-        let lease = claude_lock_fd(dir, SLOT_LEASE, uid, true, true)?
+        // Only the successful mkdir reaches rollback. AT_REMOVEDIR cannot
+        // remove an occupied directory and never follows a symlink.
+        let enrolled = try claude_prepare_slot(root, name, uid)
+        let (dir, lease) = move claude_enrollment(move enrolled, { => let _ = try root.unlink_at(name, std.os.AT_REMOVEDIR) })?
         return (name, move dir, move lease)
     }
     fail ClaudeFailure.StorageFull
+}
+
+/// Finish only work whose creation was proved. Callers register rollback
+/// after successful mkdir or an O_EXCL open, never on EEXIST.
+priv fn claude_enrollment<T: ?Discard>(move result: Result<T, ClaudeFailure>, rollback: || -> ()) -> T fails { ClaudeFailure } {
+    match move result {
+        .Ok(value) => move value
+        .Err(problem) => { rollback(); fail problem }
+    }
+}
+
+priv fn claude_prepare_slot(root: std.os.DirFd, name: str, uid: u32) -> (std.os.DirFd, std.os.Fd)
+    needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let dir = root.open_dir_at_nofollow(name) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if !claude_owner(dir, uid) { fail ClaudeFailure.Local }
+    let created = claude_slot_fd(dir, SLOT_LEASE, true, true) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.sys.Fs.close_quiet(move created)
+    let validated = try claude_validate_new_lease(created, uid)
+    claude_enrollment(move validated, { => let _ = try dir.unlink_at(SLOT_LEASE, 0) })?
+    (move dir, move created)
+}
+
+priv fn claude_validate_new_lease(fd: std.os.Fd, uid: u32) needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let st = fd.fstat() catch { _ => fail ClaudeFailure.Local }
+    if !claude_regular(st, uid) { fail ClaudeFailure.Local }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail ClaudeFailure.Local }
 }
 
 /// The trusted exec wrapper writes its own group ID before the CLI can read

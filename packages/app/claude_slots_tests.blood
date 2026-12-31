@@ -68,3 +68,22 @@ test "Claude private inputs enforce 1 MiB independently of relay bodies" {
     assert (try claude_input_size(CLAUDE_INPUT_BYTES + 1)) is .Err(.InputTooLarge)
     assert CLAUDE_INPUT_TOO_LARGE.contains("exceeds 1 MiB")
 }
+
+test "Claude failed enrollment rolls back the lease before the slot" {
+    let actions: Vec<str> = []
+    let invalid: Result<(), ClaudeFailure> = .Err(.Local)
+    let lease = try claude_enrollment(move invalid, { => actions.push("lease") })
+    let slot = try claude_enrollment(move lease, { => actions.push("slot") })
+    assert slot is .Err(.Local)
+    assert actions == ["lease", "slot"]
+
+    actions.clear()
+    let unopened: Result<(), ClaudeFailure> = .Err(.Local)
+    assert (try claude_enrollment(move unopened, { => actions.push("slot") })) is .Err(.Local)
+    assert actions == ["slot"]
+
+    actions.clear()
+    let valid: Result<u64, ClaudeFailure> = .Ok(7)
+    assert claude_enrollment(move valid, { => actions.push("slot") })? == 7
+    assert actions.is_empty()
+}
