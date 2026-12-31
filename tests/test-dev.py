@@ -365,6 +365,7 @@ class Feedback(unittest.TestCase):
 
 class Packages(unittest.TestCase):
     url = 'https://fixture.invalid/codemode.git'
+    git_env = staticmethod(runpy.run_path('scripts/dev-packages.py')['git_env'])
     counter = 'namespace ps;\npub fn value() -> u8 { NUMBERu8 }\n'
 
     def setUp(self):
@@ -375,11 +376,12 @@ class Packages(unittest.TestCase):
         self.app = self.parent / 'fixture app'
         self.upstream = self.tmp / 'upstream with spaces'
         self.sibling = self.parent / 'blood-codemode'
-        self.env = {**os.environ, 'TMPDIR': str(self.tmp), 'GIT_ALLOW_PROTOCOL': 'file',
-                    'GIT_CONFIG_COUNT': '3', 'GIT_CONFIG_KEY_0': f'url.{self.upstream.as_uri()}.insteadOf',
+        self.env = {**self.git_env(os.environ), 'TMPDIR': str(self.tmp), 'GIT_ALLOW_PROTOCOL': 'file',
+                    'GIT_CONFIG_COUNT': '5', 'GIT_CONFIG_KEY_0': f'url.{self.upstream.as_uri()}.insteadOf',
                     'GIT_CONFIG_VALUE_0': self.url, 'GIT_CONFIG_KEY_1': 'core.hooksPath',
                     'GIT_CONFIG_VALUE_1': '/dev/null', 'GIT_CONFIG_KEY_2': 'credential.helper',
-                    'GIT_CONFIG_VALUE_2': '', 'BLOOD_DB': '', 'BLOOD_TOOLCHAIN_AUTO': '0',
+                    'GIT_CONFIG_VALUE_2': '', 'GIT_CONFIG_KEY_3': 'diff.noprefix', 'GIT_CONFIG_VALUE_3': 'true',
+                    'GIT_CONFIG_KEY_4': 'color.ui', 'GIT_CONFIG_VALUE_4': 'always', 'BLOOD_TOOLCHAIN_AUTO': '0',
                     'GIT_TERMINAL_PROMPT': '0', 'BLOOD_PKG_CACHE': str(self.tmp / 'cache')}
         # Blood intentionally strips ambient Git transport configuration. Its
         # supported executable override lets the fixture redirect only the
@@ -462,8 +464,8 @@ exec "$real_git" "$@"
     def expect_result(frontend, value):
         return f'namespace magi.{frontend};\ntest "fixture app sees {value}" {{ assert main() == {value}u8 }}\n'
 
-    def call(self, repo, *args, code=0):
-        result = subprocess.run(args, cwd=repo, env=self.env, text=True, stdin=subprocess.DEVNULL,
+    def call(self, repo, *args, code=0, env=None):
+        result = subprocess.run(args, cwd=repo, env=self.env if env is None else env, text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
         if code is None:
             self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -472,7 +474,7 @@ exec "$real_git" "$@"
         return result.stdout
 
     def git(self, repo, *args):
-        return self.call(repo, 'git', *args).strip()
+        return self.call(repo, 'git', *args, env=self.git_env(self.env)).strip()
 
     def commit(self, repo):
         self.git(repo, 'add', '--all')
@@ -508,6 +510,81 @@ exec "$real_git" "$@"
         self.git(self.sibling, 'remote', 'remove', 'origin')
         self.assertIn('missing or wrong origin', self.packages(sibling=True, code=None))
 
+    def test_inherited_git_context_cannot_select_the_decoy(self):
+        decoy = self.tmp / 'decoy checkout'
+        decoy.mkdir()
+        self.git(decoy, 'init', '-q')
+        self.git(decoy, 'config', 'user.name', 'Fixture decoy')
+        self.git(decoy, 'config', 'user.email', 'decoy@example.invalid')
+        self.put(decoy, 'marker', 'decoy\n')
+        self.commit(decoy)
+        gitdir = decoy / '.git'
+        poison = dict(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(decoy), GIT_INDEX_FILE=str(gitdir / 'index'),
+                      GIT_COMMON_DIR=str(gitdir), GIT_OBJECT_DIRECTORY=str(gitdir / 'objects'),
+                      GIT_ALTERNATE_OBJECT_DIRECTORIES=str(gitdir / 'objects'), GIT_NAMESPACE='decoy',
+                      GIT_PREFIX='decoy/', GIT_CONFIG=str(gitdir / 'config'))
+
+        def snapshot():
+            return {p.relative_to(decoy): p.read_bytes() for p in decoy.rglob('*') if p.is_file()}
+
+        original = snapshot()
+        head = self.git(self.app, 'rev-parse', 'HEAD')
+        with patch.dict(self.env, poison):
+            output = self.packages('verify')
+            self.assertIn(f'Verifying committed app pins and grants at {head}', output)
+            self.assertIn('independent fixture dispatch', output)
+            self.put(self.app, 'marker', 'still in the fixture app\n')
+            self.assertNotEqual(self.commit(self.app), head)
+        self.assertEqual(snapshot(), original)
+        self.assertEqual(self.git(self.app, 'status', '--porcelain'), '')
+
+    def test_verify_reports_lock_drift(self):
+        wrapper = self.tmp / 'blood'
+        wrapper.write_text(f'''#!/bin/sh
+set -eu
+{shlex.quote(shutil.which('blood'))} "$@"
+if [ "$1" = pkg ] && [ "$2" = fetch ]; then
+    echo '// fixture lock drift' >> package.lock
+fi
+''')
+        wrapper.chmod(0o755)
+        original = self.pins()
+        with patch.dict(self.env, PATH=f'{self.tmp}:{self.env["PATH"]}'):
+            output = self.packages('verify', code=1)
+        self.assertIn('package.lock changed while verifying committed pins', output)
+        self.assertNotIn('independent fixture dispatch', output)
+        self.assertEqual(self.pins(), original)
+
+    def test_candidate_may_drop_a_transitive_dependency(self):
+        workspace = self.upstream / 'workspace.blood'
+        workspace.write_text(workspace.read_text().replace('"vendor/ps"', '"vendor/ps", "vendor/extras"'))
+        self.put(self.upstream, 'vendor/extras/package.blood', 'Package { name: "extras", version: "0.1.0", caps: [] }\n')
+        self.put(self.upstream, 'vendor/extras/extra.blood', 'namespace extras;\npub fn extra() -> u8 { 0u8 }\n')
+        manifest = self.upstream / 'lib/package.blood'
+        without_extras = manifest.read_text()
+        manifest.write_text(without_extras.replace('deps: [', 'deps: [Dep { name: "extras" }, '))
+        with_extras = self.commit(self.upstream)
+        for path in self.pin_files[1:]:
+            path = self.app / path
+            path.write_text(path.read_text().replace(f'rev: "{self.pinned}"', f'rev: "{with_extras}"'))
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 2))
+        self.call(self.app, 'blood', 'pkg', 'lock')
+        self.commit(self.app)
+        original = self.pins()
+        self.assertIn(b'name: "extras"', original[0])
+
+        manifest.write_text(without_extras)
+        without_extras_rev = self.commit(self.upstream)
+        self.assertIn('unrelated lock entries would change: extras',
+                      self.packages('update', 'codemode', without_extras_rev, '--apply', code=1))
+        self.assertEqual(self.pins(), original)
+        self.packages('checkout', 'codemode', sibling=True)
+        output = self.packages('test', 'codemode', sibling=True)
+        self.assertIn('Candidate lock removed: extras', output)
+        self.assertEqual(output.count('blood build magi.'), 2)
+        self.assertEqual(self.pins(), original)
+
     def test_candidate_reaches_both_apps_but_does_not_change_the_pins(self):
         original = self.pins()
         self.result(1)
@@ -530,7 +607,7 @@ exec "$real_git" "$@"
         output = self.packages('test', 'codemode', '--dirty', sibling=True)
         self.assertIn(f'{self.candidate}; uncommitted changes included: yes; disposable commit:', output)
         self.assertEqual(self.git(self.sibling, 'rev-parse', 'HEAD'), self.candidate)
-        self.assertIn('?? vendor/ps/extra.blood', self.git(self.sibling, 'status', '--short'))
+        self.assertIn('?? vendor/ps/extra.blood', self.git(self.sibling, 'status', '--porcelain'))
         self.assertEqual(self.pins(), original)
         self.result(1)
 
@@ -588,7 +665,7 @@ exec "$real_git" "$@"
         self.assertIn('.Fs', output)
         self.assertNotIn('Applied to', output)
         self.assertEqual(self.pins(), original)
-        self.assertEqual(self.git(self.app, 'status', '--short'), '')
+        self.assertEqual(self.git(self.app, 'status', '--porcelain'), '')
 
     def test_workspace_candidate_can_include_new_files_without_remapping(self):
         original = self.pins()
@@ -600,13 +677,17 @@ exec "$real_git" "$@"
         self.assertIn('picked=3', output)
         self.assertNotIn('blood pkg lock', output)
         self.assertEqual(self.pins(), original)
-        self.assertIn(f'?? {name}', self.git(self.app, 'status', '--short'))
+        self.assertIn(f'?? {name}', self.git(self.app, 'status', '--porcelain'))
 
     def test_refuses_inconsistent_duplicate_and_dirty_pin_inputs(self):
         path = self.app / self.pin_files[1]
         good = path.read_text()
         path.write_text(good.replace(f'rev: "{self.pinned}"', f'rev: "{self.candidate}"'))
         self.assertIn('inconsistent pin', self.packages(code=None))
+        path.write_text(good.replace(f'rev: "{self.pinned}"', f'rev: {self.pinned}'))
+        output = self.packages('update', 'codemode', self.candidate, code=1)
+        self.assertIn('expected a quoted rev for codemode', output)
+        self.assertNotIn('Traceback', output)
         path.write_text(good + '// unrelated staged change\n')
         self.git(self.app, 'add', '--', self.pin_files[1])
         before = self.pins()

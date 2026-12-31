@@ -14,6 +14,16 @@ from urllib.parse import urlsplit
 OWNERS = Path('scripts/package-owners.json')
 APP_OWNER = 'magimetal/magi-code-blood'
 SHA = re.compile(r'[0-9a-f]{40}')
+# A hook or alias can export checkout-specific Git state. Keep transport
+# configuration, but do not let a child command inherit the caller's checkout.
+GIT_CONTEXT = (
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_IMPLICIT_WORK_TREE', 'GIT_CONFIG',
+    'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_QUARANTINE_PATH', 'GIT_REPLACE_REF_BASE',
+)
+PATCH_DIFF = ('diff', '--binary', '--no-ext-diff', '--no-textconv',
+              '--no-color', '--src-prefix=a/', '--dst-prefix=b/')
 TOKEN = re.compile(r'\s+|//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\\n]|\\.)*"|[\w.-]+|[{}\[\]:,]')
 
 
@@ -184,6 +194,8 @@ def inspect(root):
                         or source.get('url') != url or (source.get('path') or '.') != path
                         or source.get('rev') != pin or 'tag' in source or 'branch' in source):
                     raise Problem(f'{manifest}: inconsistent pin for {pkg}, expected {url} {path} at {pin}')
+                if not isinstance(source['rev'], Literal):
+                    raise Problem(f'{manifest}: expected a quoted rev for {pkg}')
         for grant in grants:
             via = grant.get('via', [])
             if via and via[-1] in owner.get('siblings', {}):
@@ -195,11 +207,15 @@ def inspect(root):
     return owners, pins, locked, consumers, workspace
 
 
+def git_env(env):
+    return {key: value for key, value in env.items() if key not in GIT_CONTEXT}
+
+
 def git(repo, *args, check=True, input=None):
     # Local inspection must not refresh the index or lazily fetch objects.
     return subprocess.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false',
                            '-c', 'core.hooksPath=/dev/null', '-C', str(repo), *args],
-                          env={**os.environ, 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0'},
+                          env={**git_env(os.environ), 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0'},
                           check=check, capture_output=True, input=input)
 
 
@@ -272,7 +288,7 @@ def clone(repo, destination, rev):
 
 
 def overlay(source, dest, rev, paths=(), *, untracked=False):
-    patch = git(source, 'diff', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv', rev, '--', *paths).stdout
+    patch = git(source, *PATCH_DIFF, '--no-renames', rev, '--', *paths).stdout
     if patch:
         git(dest, 'apply', '--binary', '-', input=patch)
     extra = copy_untracked(source, dest, paths) if untracked else False
@@ -293,7 +309,7 @@ def copy_untracked(source, dest, paths):
 
 
 def run(root, *args, local=False, app=None):
-    env = os.environ.copy()
+    env = git_env(os.environ)
     for key in ('BLOOD_PKG_ALLOW_LOCAL', 'BLOOD_TOOLCHAIN', 'BLOOD_DB'):
         env.pop(key, None)
     home = root.parent / 'magi-home'
@@ -335,8 +351,11 @@ def remap_candidate(app, name, owner, consumers, workspace, before, candidate, r
         dep = locked.get(pkg, {})
         if dep.get('commit') != rev or dep.get('url') != url or (dep.get('path') or '.') != path:
             raise Problem(f'{pkg}: candidate lock did not resolve {path} at {rev}')
-    if any(locked.get(pkg) != old for pkg, old in before.items() if pkg not in group):
+    if any(locked[pkg] != before[pkg] for pkg in (locked.keys() & before.keys()) - group.keys()):
         raise Problem('candidate lock changed an existing pin outside the selected package and its siblings')
+    removed = sorted(before.keys() - locked.keys())
+    if removed:
+        print(f'Candidate lock removed: {", ".join(removed)}', flush=True)
 
 
 def test(root, parent, name, owner, args, targets):
@@ -444,7 +463,7 @@ def update(root, name, owner, pin, locked, consumers, args):
                 old, new = locked[pkg].get(field, default), after[pkg].get(field, default)
                 print(f'{pkg}: {field}: {old} -> {new}' if old != new else f'{pkg}: {field} unchanged: {new}', flush=True)
         run(app, 'blood', 'check', '--frozen')
-        patch = git(app, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--', *files).stdout
+        patch = git(app, *PATCH_DIFF, 'HEAD', '--', *files).stdout
         print(patch.decode(), end='', flush=True)
         if args.apply:
             if revision(root) != head or changes(root, *files) or not inputs_match():
@@ -484,7 +503,10 @@ def main(root, invocation, argv, targets):
             print(f'Verifying committed app pins and grants at {rev}', flush=True)
             run(app, 'blood', 'pkg', 'fetch')
             run(app, 'blood', 'check', '--frozen')
-            git(app, 'diff', '--exit-code', 'HEAD', '--', 'package.lock')
+            lock_diff = git(app, 'diff', '--quiet', 'HEAD', '--', 'package.lock', check=False)
+            if lock_diff.returncode == 1:
+                raise Problem('package.lock changed while verifying committed pins in the disposable copy')
+            lock_diff.check_returncode()
             run(app, 'sh', 'scripts/check-package-distribution.sh', rev)
         return
     owners, pins, locked, consumers, _ = inspect(root)
