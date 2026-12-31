@@ -6,9 +6,7 @@ priv layer EnvReview(grant: str, answer: magi.core.Decision, reviews: std.sync.S
     fn ask(p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision {
         if p.operation == "read" && p.remember && p.target == grant { return .Once }
         assert p.operation == "read" && !p.remember && p.change.is_none()
-        assert p.summary.contains("Environment file") && p.summary.contains("may hold keys")
-        assert p.summary.contains("sent to the active model") && !p.summary.contains(ENV_FIXTURE.trim())
-        assert p.summary.contains("saved and sent again in this session")
+        assert p.summary == "Environment file: may hold keys. Can be sent to the model and saved."
         reviews.with_mutex { mut count => count += 1 }
         answer
     }
@@ -19,9 +17,9 @@ priv layer EnvReview(grant: str, answer: magi.core.Decision, reviews: std.sync.S
 
 priv const ENV_FIXTURE: str = "D44_SYNTHETIC=example\n"
 
-priv fn full_controls() -> magi.core.Controls {
+priv fn profile_controls(profile: str) -> magi.core.Controls {
     let c = magi.core.Controls {}
-    for access in magi.core.accesses() { c.session.set_rule(access, magi.core.preset("full", access)) }
+    for access in magi.core.accesses() { c.session.set_rule(access, magi.core.preset(profile, access)) }
     c
 }
 
@@ -59,7 +57,7 @@ test "environment file read asks on every Direct read even with a matching grant
         defer std.sync.Shared.release_mutex(move reviews)
         provide { EnvReview("$cwd/.env", .Once, reviews) } {
             for name in [".env", "$cwd/.env"] {
-                let r = direct_read(roots, name, full_controls(), .Completed)
+                let r = direct_read(roots, name, profile_controls("full"), .Completed)
                 assert r.ok && std.json.decode<str>(r.json)? == ENV_FIXTURE
             }
             assert reviews.with_mutex({ mut count => count }) == 2
@@ -69,25 +67,71 @@ test "environment file read asks on every Direct read even with a matching grant
             for name in ["ordinary", "nested/.env.local"] {
                 assert direct_read(roots, name, magi.core.Controls {}, .Completed).ok
             }
-            let denied = full_controls()
+            let denied = profile_controls("full")
             denied.session.set_rule(.Read, .Deny)
             assert !direct_read(roots, ".env", denied, .Refused).ok
             assert !direct_read(roots, "app-data/.env", magi.core.Controls {}, .Refused).ok
-            assert !direct_read(roots, "./nested/../.env", full_controls(), .Refused).ok
+            assert !direct_read(roots, "./nested/../.env", profile_controls("full"), .Refused).ok
             assert reviews.with_mutex({ mut count => count }) == 3
+            for (profile, count) in [("readonly", 4u64), ("workspace", 5u64)] {
+                assert direct_read(roots, ".env", profile_controls(profile), .Completed).ok
+                assert reviews.with_mutex({ mut total => total }) == count
+            }
         }
         for answer in [magi.core.Decision.Deny, .Remember] {
             provide { EnvReview("$cwd/.env", answer, reviews) } {
-                let r = direct_read(roots, ".env", full_controls(), .Denied)
+                let r = direct_read(roots, ".env", profile_controls("full"), .Denied)
                 assert !r.ok && !r.json.contains(ENV_FIXTURE.trim())
             }
         }
         provide { EnvReview("$cwd/ordinary", .Deny, reviews) } {
-            let ask = full_controls()
+            let ask = profile_controls("full")
             ask.session.set_rule(.Read, .Ask)
             assert direct_read(roots, "ordinary", ask, .Completed).ok
         }
-        assert reviews.with_mutex({ mut count => count }) == 5
+        assert reviews.with_mutex({ mut count => count }) == 7
+    }
+}
+
+priv layer CountReviews(reviews: std.sync.Shared<std.sync.Mutex<u64>>): Approval {
+    fn ask(_p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision {
+        reviews.with_mutex { mut count => count += 1 }
+        .Deny
+    }
+    fn phase(_point: ToolPhase) {}
+    fn compared() {}
+    fn interruption() -> Option<magi.core.Status> { .None }
+}
+
+test "Full Access environment file write and edit complete without reviews" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("magi-env-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let home = "$cwd/app-data"
+        std.sys.Fs.make_dir_all(home)?
+        let roots = Roots { cwd: cwd.clone(), home }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let meter = magi.core.Meter.start(profile_controls("full"), std.sys.Clock.now())
+        let reviews = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move reviews)
+        provide { CountReviews(reviews) } {
+            let initial: Vec<str> = [".env", ENV_FIXTURE.clone()]
+            for (op, args, value) in [
+                ("write", std.json.encode(initial), "null"),
+                ("edit", "[\".env\",\"example\",\"updated\"]", "1"),
+            ] {
+                let status: Option<magi.core.Status> = .None
+                let reply = route(roots, op, args, source.token(), mut meter, { t =>
+                    if t is .Finish { status: result, .. } { status = .Some(result) }
+                    magi.core.Permit.Run
+                })
+                assert reviews.with_mutex({ mut count => count }) == 0
+                assert status == .Some(.Completed) && reply.ok && reply.json == value
+            }
+        }
+        assert std.sys.Fs.read_text("$cwd/.env")? == "D44_SYNTHETIC=updated\n"
     }
 }
 
@@ -114,7 +158,7 @@ test "environment file read asks before Isolated dispatch" {
             "printf '%s\\n' \"$3\"",
         ], "\n")
         cmd.args = ["-c", script, "file-fixture", offer, ENV_FIXTURE.trim().clone(), answer]
-        let c = full_controls()
+        let c = profile_controls("full")
         c.session.execution = .Some(.Isolated)
         c.backend = .Seatbelt
         let meter = magi.core.Meter.start(c, std.sys.Clock.now())

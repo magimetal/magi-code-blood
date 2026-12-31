@@ -177,7 +177,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
 // Apply to the verified leaf after the normal access rules and app data gate.
 priv fn env_read_rule(mut proposal: magi.core.Proposal, leaf: str, rule: magi.core.Rule) -> magi.core.Rule {
     if proposal.operation != "read" || std.text.ascii_lower_str(leaf) != ".env" { return rule }
-    proposal.summary = "Environment file. It may hold keys. Contents will be sent to the active model and may be saved and sent again in this session."
+    proposal.summary = "Environment file: may hold keys. Can be sent to the model and saved."
     proposal.remember = false
     if rule == .Allow { .Ask } else { rule }
 }
