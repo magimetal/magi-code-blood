@@ -1,155 +1,60 @@
 namespace magi.app
 
-priv struct ClaudeBlock {
-    pub kind: str,
-    pub text: str = "",
-    pub signature: str = "",
-    pub opaque: str = "",
-    pub id: str = "",
-    pub args: str = "",
-    pub initial: str = "",
-}
-
 priv struct ClaudeStream {
     pub scope: ClaudeScope,
-    pub message_id: str = "",
-    pub next: u64 = 0,
-    pub block: Option<ClaudeBlock> = .None,
-    pub stop: str = "",
+    pub wire: anthropic_messages.Stream,
     pub stopped: bool = false,
-    pub input: u64 = 0,
-    pub cached: u64 = 0,
-    pub output: u64 = 0,
     pub has_tool: bool = false,
     pub partial: str = "",
     pub events: Vec<magi.core.Event> = [],
 }
 
-priv fn claude_amount(doc: std.json.Value, key: str) -> u64 fails { ClaudeFailure } {
-    claude_field(doc, key).as_u64() ?? fail ClaudeFailure.BadStream
+priv fn claude_wire_failure(err: anthropic_messages.Failure) -> ClaudeFailure {
+    match err {
+        .BadStream => .BadStream
+        .Tool => .Tool
+        .Oversized => .Oversized
+        .Refusal => .Refusal
+        .Finish => .Finish
+    }
 }
 
-/// Return true only for meaningful progress, not for pings or empty deltas.
-priv fn ClaudeStream.accept(mut s: ClaudeStream, doc: std.json.Value) -> bool fails { ClaudeFailure } {
-    if !claude_unique(doc, 0) || s.stopped { fail ClaudeFailure.BadStream }
-    let kind = claude_text(doc, "type")
-    if kind == "ping" { return false }
-    if kind == "error" { fail ClaudeFailure.BadStream }
-    if kind == "message_start" {
-        if !s.message_id.is_empty() { fail ClaudeFailure.BadStream }
-        let message = claude_field(doc, "message")
-        s.message_id = claude_text(message, "id")
-        let content = claude_field(message, "content")
-        if s.message_id.is_empty() || !content.is_array() || content.len() != 0 || claude_text(message, "role") != "assistant" { fail ClaudeFailure.BadStream }
-        let usage = claude_field(message, "usage")
-        s.cached = claude_field(usage, "cache_read_input_tokens").as_u64() ?? 0
-        let uncached = claude_amount(usage, "input_tokens")?
-        let written = claude_field(usage, "cache_creation_input_tokens").as_u64() ?? 0
-        s.input = uncached.saturating_add(written).saturating_add(s.cached)
-        return false
-    }
-    if s.message_id.is_empty() { fail ClaudeFailure.BadStream }
-    match kind {
-        "content_block_start" => {
-            if s.block.is_some() || !s.stop.is_empty() || claude_amount(doc, "index")? != s.next { fail ClaudeFailure.BadStream }
-            let v = claude_field(doc, "content_block")
-            let ty = claude_text(v, "type")
-            let block = ClaudeBlock { kind: ty.clone() }
-            match ty {
-                "text" => {
-                    block.text = claude_field(v, "text").as_str() ?? fail ClaudeFailure.BadStream
-                    if !s.has_tool { s.partial.push(block.text) }
-                }
-                "thinking" => {
-                    block.text = claude_field(v, "thinking").as_str() ?? fail ClaudeFailure.BadStream
-                    block.signature = claude_text(v, "signature")
-                }
-                "redacted_thinking" => { block.opaque = claude_text(v, "data") }
-                "tool_use" => {
-                    if s.has_tool || claude_text(v, "name") != CLAUDE_TOOL { fail ClaudeFailure.Tool }
-                    block.id = claude_text(v, "id")
-                    let initial = claude_field(v, "input")
-                    if block.id.is_empty() || !initial.is_object() { fail ClaudeFailure.Tool }
-                    if initial.len() != 0 { block.initial = initial.encode() }
-                    s.has_tool = true
-                }
-                _ => fail ClaudeFailure.BadStream
-            }
-            let progress = !block.text.is_empty() || !block.opaque.is_empty() || !block.id.is_empty()
-            s.block = .Some(block)
-            progress
+priv fn claude_accept(mut s: ClaudeStream, data: str, event: str) -> bool fails { ClaudeFailure } {
+    let step = s.wire.push(data, event) catch { e => fail claude_wire_failure(e) }
+    match step {
+        .Quiet => false
+        .Progress => true
+        .TextDelta { text } => {
+            if !s.has_tool { s.partial.push(text) }
+            true
         }
-        "content_block_delta" => {
-            if claude_amount(doc, "index")? != s.next { fail ClaudeFailure.BadStream }
-            let .Some(block) = std.mem.take(mut s.block) else { fail ClaudeFailure.BadStream }
-            let delta = claude_field(doc, "delta")
-            let ty = claude_text(delta, "type")
-            let text = ""
-            match (block.kind, ty) {
-                ("text", "text_delta") => {
-                    text = claude_field(delta, "text").as_str() ?? fail ClaudeFailure.BadStream
-                    block.text.push(text)
-                    if !s.has_tool { s.partial.push(text) }
-                }
-                ("thinking", "thinking_delta") => {
-                    if !block.signature.is_empty() { fail ClaudeFailure.BadStream }
-                    text = claude_field(delta, "thinking").as_str() ?? fail ClaudeFailure.BadStream
-                    block.text.push(text)
-                }
-                ("thinking", "signature_delta") => {
-                    text = claude_field(delta, "signature").as_str() ?? fail ClaudeFailure.BadStream
-                    block.signature.push(text)
-                }
-                ("tool_use", "input_json_delta") => {
-                    if !block.initial.is_empty() { fail ClaudeFailure.Tool }
-                    text = claude_field(delta, "partial_json").as_str() ?? fail ClaudeFailure.BadStream
-                    block.args.push(text)
-                    if block.args.len() > CLAUDE_LINE_BYTES { fail ClaudeFailure.Oversized }
-                }
-                _ => fail ClaudeFailure.BadStream
-            }
-            s.block = .Some(block)
-            !text.is_empty()
+        .ToolStart { name } => {
+            if s.has_tool || name != CLAUDE_TOOL { fail ClaudeFailure.Tool }
+            s.has_tool = true
+            true
         }
-        "content_block_stop" => {
-            if claude_amount(doc, "index")? != s.next { fail ClaudeFailure.BadStream }
-            let .Some(block) = std.mem.take(mut s.block) else { fail ClaudeFailure.BadStream }
-            s.next += 1
-            match block.kind {
-                "text" => {
-                    if !block.text.is_empty() { s.events.push(.Said { role: .Assistant, text: block.text.clone() }) }
-                }
-                "thinking" | "redacted_thinking" => {
-                    let record = if block.kind == "thinking" {
-                        "{\"type\":\"thinking\",\"thinking\":${claude_quote(block.text)},\"signature\":${claude_quote(block.signature)}}"
-                    } else { "{\"type\":\"redacted_thinking\",\"data\":${claude_quote(block.opaque)}}" }
-                    if claude_thinking(claude_json(record)?) { s.events.push(claude_kept(s.scope, record)) }
-                }
-                "tool_use" => {
-                    let args = if block.initial.is_empty() { block.args.clone() } else { block.initial.clone() }
-                    let .Ok(v) = try claude_json(args) else { fail ClaudeFailure.Tool }
-                    if !claude_args(v) { fail ClaudeFailure.Tool }
-                    s.events.push(.Called { id: block.id.clone(), name: magi.tools.TOOL_NAME, args })
-                }
-                _ => fail ClaudeFailure.BadStream
+        .TextBlock { text } => {
+            s.events.push(.Said { role: .Assistant, text: text.clone() })
+            false
+        }
+        .PrivateBlock { json } => {
+            let block = claude_json(json) catch { _ => fail ClaudeFailure.BadStream }
+            if claude_text(block, "type") != "thinking" || !claude_text(block, "thinking").contains("<redacted") {
+                s.events.push(claude_kept(s.scope, json))
             }
             false
         }
-        "message_delta" => {
-            if s.block.is_some() || !s.stop.is_empty() { fail ClaudeFailure.BadStream }
-            let reason = claude_text(claude_field(doc, "delta"), "stop_reason")
-            if reason == "refusal" { fail ClaudeFailure.Refusal }
-            if s.has_tool && reason != "tool_use" || !s.has_tool && reason != "end_turn" && reason != "stop_sequence" { fail ClaudeFailure.Finish }
-            s.output = claude_amount(claude_field(doc, "usage"), "output_tokens")?
-            s.stop = reason
+        .ToolBlock { id, name, input } => {
+            let .Ok(args) = try claude_json(input) else { fail ClaudeFailure.Tool }
+            if name != CLAUDE_TOOL || !claude_args(args) { fail ClaudeFailure.Tool }
+            s.events.push(.Called { id: id.clone(), name: magi.tools.TOOL_NAME, args: input.clone() })
             false
         }
-        "message_stop" => {
-            if s.stop.is_empty() || s.block.is_some() || s.next == 0 || s.events.len() == 0 { fail ClaudeFailure.Finish }
+        .Done => {
+            if s.events.len() == 0 { fail ClaudeFailure.Finish }
             s.stopped = true
             false
         }
-        _ => fail ClaudeFailure.BadStream
     }
 }
 
@@ -165,7 +70,7 @@ priv struct ClaudeSse {
 }
 
 priv fn claude_sse(scope: ClaudeScope) -> ClaudeSse {
-    ClaudeSse { parser: http.SseParser.new(), stream: ClaudeStream { scope: scope.clone() } }
+    ClaudeSse { parser: http.SseParser.new(), stream: ClaudeStream { scope: scope.clone(), wire: anthropic_messages.Stream.new() } }
 }
 
 priv fn claude_feed(mut s: ClaudeSse, bytes: [u8]) -> bool fails { ClaudeFailure } {
@@ -191,10 +96,7 @@ priv fn claude_feed(mut s: ClaudeSse, bytes: [u8]) -> bool fails { ClaudeFailure
     let progress = false
     while at < bytes.len() {
         if (s.parser.step(bytes, mut at) catch { _ => fail ClaudeFailure.BadStream }) is .Some(event) {
-            if event.data.is_empty() { continue }
-            let doc = claude_json(event.data) catch { _ => fail ClaudeFailure.BadStream }
-            if event.event != "message" && event.event != claude_text(doc, "type") { fail ClaudeFailure.BadStream }
-            let advanced = s.stream.accept(doc)?
+            let advanced = claude_accept(mut s.stream, event.data, event.event)?
             progress = progress || advanced
         }
     }
@@ -237,11 +139,12 @@ priv fn claude_native_record(mut n: ClaudeNative, line: str) fails { ClaudeFailu
 }
 
 priv fn claude_finish(s: ClaudeSse, n: ClaudeNative, exit_code: u64) -> magi.core.Reply fails { ClaudeFailure } {
-    if !s.stream.stopped || s.frame_bytes != 0 || n.assistant != s.stream.message_id || !n.stopped { fail ClaudeFailure.Finish }
+    let summary = s.stream.wire.summary() catch { e => fail claude_wire_failure(e) }
+    if !s.stream.stopped || s.frame_bytes != 0 || n.assistant != summary.id || !n.stopped { fail ClaudeFailure.Finish }
     if !(exit_code == 0 && n.result == "success" && !n.error || exit_code == 1 && n.result == "error_max_turns" && s.stream.has_tool) {
         fail ClaudeFailure.Finish
     }
     let events = s.stream.events.clone()
-    events.push(.Used { input: s.stream.input, cached: s.stream.cached, output: s.stream.output })
+    events.push(.Used { input: summary.usage.input, cached: summary.usage.cached, output: summary.usage.output })
     magi.core.Reply { events }
 }

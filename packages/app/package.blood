@@ -12,6 +12,7 @@ Package {
     deps: [
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "anthropic_messages" }
         Dep { name: "codex", source: .Git {
             url: "https://github.com/magimetal/blood-codex.git"
             rev: "74f73162b362146715ce7af8f88f9c3d1b73743f"

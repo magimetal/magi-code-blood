@@ -183,15 +183,28 @@ test "Claude fixture keeps ordered signed thinking only for its live scope" {
     for event in reply.events { history.push(event.clone()) }
     history.push(.Returned { id: "tool_1", output: "fixture result", ok: true })
     let p = claude_project(history, scope, "rules", 100)?
-    let wire = claude_messages(p.messages)
+    let wire = anthropic_messages.messages_body(p.messages)
     assert (wire.find("c2ln") ?? 1000) < (wire.find("ZGF0YQ==") ?? 0)
     assert (wire.find("ZGF0YQ==") ?? 1000) < (wire.find("tool_use") ?? 0)
     assert !wire.contains("damaged")
     for other in [ClaudeScope { model: scope.model.clone(), epoch: "new-epoch" }, ClaudeScope { model: "claude-sonnet-5", epoch: scope.epoch.clone() }] {
         let scratch = claude_project(history, other, "rules", 100)?
-        assert !claude_messages(scratch.messages).contains("c2ln")
-        assert !claude_messages(scratch.messages).contains("ZGF0YQ==")
+        assert !anthropic_messages.messages_body(scratch.messages).contains("c2ln")
+        assert !anthropic_messages.messages_body(scratch.messages).contains("ZGF0YQ==")
     }
+}
+
+test "Claude fixture drops the app redaction marker without changing wire validation" {
+    let scope = claude_fixture_scope()
+    let block = r#"{"type":"thinking","thinking":"<redacted fixture>","signature":"c2ln"}"#
+    assert anthropic_messages.thinking_valid(claude_json(block)?)
+    let .Kept { json } = claude_kept(scope, block) else { assert false; return }
+    assert claude_replay(scope, json).is_none()
+    let s = claude_sse(scope)
+    let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
+    let _ = claude_fixture_feed(mut s, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}")?
+    let _ = claude_fixture_feed(mut s, r#"{"type":"content_block_stop","index":0}"#)?
+    assert s.stream.events.len() == 0 && s.stream.partial.is_empty()
 }
 
 test "Claude fixture handles split UTF-8 and leaves only a partial on refusal" {
@@ -230,4 +243,46 @@ test "Claude fixture separates billing, environment and inert tool authority" {
     assert response.contains("\"isError\":true")
     assert (try claude_project(claude_fixture_history(), claude_fixture_scope(), "rules", 1_000_001)) is .Err(.Oversized)
     assert claude_input_ceiling("opus[1m]") == 202_000
+}
+
+priv fn claude_fixture_tool(mut s: ClaudeSse, index: u64, name: str, input: str) -> bool fails { ClaudeFailure } {
+    claude_fixture_feed(mut s, "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_$index\",\"name\":\"$name\",\"input\":$input}}")?
+}
+
+test "Claude fixture refuses an unexpected tool name at its start" {
+    let s = claude_sse(claude_fixture_scope())
+    let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
+    assert (try claude_fixture_tool(mut s, 0, "other_tool", "{}")) is .Err(.Tool)
+    assert s.stream.events.len() == 0
+    assert (try claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)) is .Err(.Finish)
+}
+
+test "Claude fixture refuses code_mode with invalid arguments" {
+    let s = claude_sse(claude_fixture_scope())
+    let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
+    let _ = claude_fixture_tool(mut s, 0, CLAUDE_TOOL, r#"{"code":7}"#)?
+    assert (try claude_fixture_feed(mut s, r#"{"type":"content_block_stop","index":0}"#)) is .Err(.Tool)
+    assert s.stream.events.len() == 0
+    assert (try claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)) is .Err(.Finish)
+}
+
+test "Claude fixture refuses a second tool and does not publish the suffix" {
+    let s = claude_sse(claude_fixture_scope())
+    let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
+    for row in [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"safe prefix"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#
+    ] { let _ = claude_fixture_feed(mut s, row)? }
+    let _ = claude_fixture_tool(mut s, 1, CLAUDE_TOOL, r#"{"code":"1"}"#)?
+    for row in [
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"held"}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":" suffix"}}"#,
+        r#"{"type":"content_block_stop","index":2}"#
+    ] { let _ = claude_fixture_feed(mut s, row)? }
+    assert s.stream.partial == "safe prefix"
+    assert s.stream.events[2] is .Said { text: "held suffix", .. }
+    assert (try claude_fixture_tool(mut s, 3, CLAUDE_TOOL, r#"{"code":"2"}"#)) is .Err(.Tool)
+    assert s.stream.events.len() == 3
+    assert (try claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)) is .Err(.Finish)
 }

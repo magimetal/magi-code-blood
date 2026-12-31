@@ -49,17 +49,9 @@ priv fn claude_field(v: std.json.Value, key: str) -> std.json.Value { v.get(key)
 priv fn claude_text(v: std.json.Value, key: str) -> str { claude_field(v, key).as_str() ?? "" }
 priv fn claude_quote(s: str) -> str { std.json.encode(s) }
 
-priv fn claude_opaque(value: str) -> bool {
-    !value.is_empty() && (try std.enc.base64_decode_vec(std.bytes.of_str(value), .Standard)) is .Ok(_)
-}
-
 priv fn claude_thinking(block: std.json.Value) -> bool {
-    if !claude_unique(block, 0) { return false }
-    match claude_text(block, "type") {
-        "thinking" => claude_field(block, "thinking").is_str() && !claude_text(block, "thinking").contains("<redacted") && claude_opaque(claude_text(block, "signature")),
-        "redacted_thinking" => claude_opaque(claude_text(block, "data")),
-        _ => false
-    }
+    anthropic_messages.thinking_valid(block) &&
+        (claude_text(block, "type") != "thinking" || !claude_text(block, "thinking").contains("<redacted"))
 }
 
 priv fn claude_kept(scope: ClaudeScope, block: str) -> magi.core.Event {
@@ -73,27 +65,17 @@ priv fn claude_replay(scope: ClaudeScope, json: str) -> Option<str> {
     if claude_thinking(block) { .Some(item.block) } else { .None }
 }
 
-priv struct ClaudeMessage { pub role: str, pub blocks: Vec<str> = [] }
 priv struct ClaudeProjection {
-    pub messages: Vec<ClaudeMessage>,
+    pub messages: Vec<anthropic_messages.Message>,
     pub system: str,
     pub tools: str,
     pub inventory: str,
     pub wire_model: str,
 }
 
-priv fn claude_messages(messages: [ClaudeMessage]) -> str {
-    let rows: Vec<str> = []
-    for m in messages {
-        let joined = std.text.join(m.blocks, ",")
-        rows.push("{\"role\":${claude_quote(m.role)},\"content\":[$joined]}")
-    }
-    "[${std.text.join(rows, ",")}]"
-}
-
-priv fn claude_block(mut messages: Vec<ClaudeMessage>, role: str, move block: str) {
+priv fn claude_block(mut messages: Vec<anthropic_messages.Message>, role: anthropic_messages.Role, move block: str) {
     if messages.len() == 0 || messages[messages.len() - 1].role != role {
-        messages.push(ClaudeMessage { role: role.clone() })
+        messages.push(anthropic_messages.Message { role })
     }
     messages[messages.len() - 1].blocks.push(move block)
 }
@@ -117,7 +99,7 @@ priv fn claude_wire_model(model: str) -> str {
 priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: str, estimated_input: u64) -> ClaudeProjection fails { ClaudeFailure } {
     if estimated_input > claude_input_ceiling(scope.model) { fail ClaudeFailure.Oversized }
     if scope.model.is_empty() || scope.epoch.is_empty() { fail ClaudeFailure.History }
-    let messages: Vec<ClaudeMessage> = []
+    let messages: Vec<anthropic_messages.Message> = []
     let awaiting = ""
     let ids: Map<str, bool> = Map.new()
     let bytes = rules.len()
@@ -136,15 +118,15 @@ priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: st
                 }
                 if !text.is_empty() {
                     bytes = bytes.saturating_add(text.len())
-                    let name = if role == .User { "user" } else { "assistant" }
-                    claude_block(mut messages, name, "{\"type\":\"text\",\"text\":${claude_quote(text)}}")
+                    let name: anthropic_messages.Role = if role == .User { .User } else { .Assistant }
+                    claude_block(mut messages, name, anthropic_messages.text_block(text))
                 }
             }
             .Kept { json } => {
                 if claude_replay(scope, json) is .Some(block) {
                     if !awaiting.is_empty() { fail ClaudeFailure.History }
                     bytes = bytes.saturating_add(block.len())
-                    claude_block(mut messages, "assistant", move block)
+                    claude_block(mut messages, .Assistant, move block)
                 }
             }
             .Called { id, name, args } => {
@@ -155,26 +137,25 @@ priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: st
                 awaiting = id.clone()
                 ids.insert(id.clone(), true)
                 bytes = bytes.saturating_add(id.len()).saturating_add(args.len())
-                claude_block(mut messages, "assistant", "{\"type\":\"tool_use\",\"id\":${claude_quote(id)},\"name\":\"$CLAUDE_TOOL\",\"input\":$args}")
+                claude_block(mut messages, .Assistant, anthropic_messages.tool_use_block(id, CLAUDE_TOOL, args))
             }
             .Returned { id, output, ok } => {
                 if id.is_empty() || id != awaiting { fail ClaudeFailure.History }
                 awaiting = ""
                 bytes = bytes.saturating_add(id.len()).saturating_add(output.len())
-                let error = if ok { "false" } else { "true" }
-                claude_block(mut messages, "user", "{\"type\":\"tool_result\",\"tool_use_id\":${claude_quote(id)},\"content\":${claude_quote(output)},\"is_error\":$error}")
+                claude_block(mut messages, .User, anthropic_messages.tool_result_block(id, output, ok))
             }
             _ => {}
         }
         if bytes > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
     }
-    if !awaiting.is_empty() || messages.len() == 0 || messages[0].role != "user" || messages[messages.len() - 1].role != "user" { fail ClaudeFailure.History }
+    if !awaiting.is_empty() || messages.len() == 0 || messages[0].role != .User || messages[messages.len() - 1].role != .User { fail ClaudeFailure.History }
     let system = "$rules\n\n<Critical-Rules>\nYou must ONLY use tools prefixed with mcp__magi__.\n</Critical-Rules>"
     let description = claude_quote(magi.tools.TOOL_DESCRIPTION)
     let schema = magi.tools.TOOL_SCHEMA
     let name = magi.tools.TOOL_NAME
     let tools = "[{\"name\":\"$CLAUDE_TOOL\",\"description\":$description,\"input_schema\":$schema}]"
     let inventory = "[{\"name\":\"$name\",\"description\":$description,\"inputSchema\":$schema}]"
-    if claude_messages(messages).len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    if anthropic_messages.messages_body(messages).len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
     ClaudeProjection { messages, system, tools, inventory, wire_model: claude_wire_model(scope.model) }
 }

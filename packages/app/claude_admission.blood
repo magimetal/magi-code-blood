@@ -158,7 +158,7 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
     }
     for b in messages[0].blocks { reminders.push(b.clone()) }
     messages[0].blocks = move reminders
-    let restored = claude_messages(messages)
+    let restored = anthropic_messages.messages_body(messages)
     if systems.len() != 0 { restored = "${restored[0..restored.len() - 1]},${std.text.join(systems, ",")}]" }
     let result = claude_put(source, "messages", restored)?
     if result.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }

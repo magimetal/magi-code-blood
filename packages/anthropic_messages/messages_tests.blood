@@ -1,0 +1,47 @@
+namespace anthropic_messages
+
+priv const START: str = r#"{"type":"message_start","message":{"id":"sample","role":"assistant","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":4,"cache_creation_input_tokens":6}}}"#
+priv const END: str = r#"{"type":"message_stop"}"#
+
+test "Messages encodes ordered blocks without normalizing opaque fragments" {
+    let text = text_block("hello\n界")
+    let args = r#"{ "query": "someone" }"#
+    let private_block = r#"{"type":"thinking","thinking":"<redacted is ordinary provider text>","signature":"c2ln"}"#
+    let rows: Vec<Message> = [Message { role: .User, blocks: [text] },
+        Message { role: .Assistant, blocks: [private_block.clone(), tool_use_block("one", "lookup", args)] },
+        Message { role: .User, blocks: [tool_result_block("one", "not found", false)] }]
+    assert messages_body(rows) == r#"[{"role":"user","content":[{"type":"text","text":"hello\n界"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"<redacted is ordinary provider text>","signature":"c2ln"},{"type":"tool_use","id":"one","name":"lookup","input":{ "query": "someone" }}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":"not found","is_error":true}]}]"#
+    assert thinking_valid(std.json.Value.parse(private_block)?)
+    assert !thinking_valid(std.json.Value.parse(private_block.replace("c2ln", "invalid!"))?)
+}
+
+test "Messages decodes private data and arbitrary tool names in order" {
+    let s = Stream.new()
+    assert s.push(START, "message_start")? is .Quiet
+    assert s.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"ZGF0YQ=="}}"#)? is .Progress
+    assert s.push(r#"{"type":"content_block_stop","index":0}"#)? is .PrivateBlock { json: r#"{"type":"redacted_thinking","data":"ZGF0YQ=="}"# }
+    assert s.push(r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"damaged","signature":"bad!"}}"#)? is .Progress
+    assert s.push(r#"{"type":"content_block_stop","index":1}"#)? is .Quiet
+    assert s.push(r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","name":"lookup","id":"one","input":{}}}"#)? is .ToolStart { name: "lookup" }
+    assert s.push(r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{ \"q\":"}}"#)? is .Progress
+    assert s.push(r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":" 1 }"}}"#)? is .Progress
+    assert s.push(r#"{"type":"content_block_stop","index":2}"#)? is .ToolBlock { id: "one", name: "lookup", input: r#"{ "q": 1 }"# }
+    assert s.push(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#)? is .Quiet
+    assert (try s.summary()) is .Err(.Finish)
+    assert s.push(END, "message_stop")? is .Done
+    let done = s.summary()?
+    assert done.id == "sample" && done.stop == "tool_use"
+    assert done.usage.input == 12 && done.usage.cached == 4 && done.usage.output == 3
+    assert (try s.push(END)) is .Err(.BadStream)
+}
+
+test "Messages rejects oversized, mismatched and incomplete events" {
+    let s = Stream.new()
+    assert (try s.push(" ".repeat(4 * 1024 * 1024 + 1))) is .Err(.Oversized)
+    assert (try s.push(START, "ping")) is .Err(.BadStream)
+    assert (try s.push(r#"{"type":"ping","type":"message_stop"}"#)) is .Err(.BadStream)
+    assert (try s.push(END)) is .Err(.BadStream)
+    assert s.push(START)? is .Quiet
+    assert (try s.push(r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"out of order"}}"#)) is .Err(.BadStream)
+    assert (try s.summary()) is .Err(.Finish)
+}
