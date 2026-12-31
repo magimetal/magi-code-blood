@@ -6,6 +6,14 @@ priv struct Launch {
     priv prompt: Option<str>
 }
 
+/// The shipped apps do not accept an environment override to the disabled route.
+pub fn blocked_launch_environment() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let route = std.sys.Env.var("MAGI_CODE_BLOOD_PROVIDER") ?? ""
+    if !claude_route_name(route) { return false }
+    std.sys.Stdio.eprintln(CLAUDE_SUBSCRIPTION_BLOCKED)
+    true
+}
+
 /// The interactive arguments only, after private worker or harness dispatch.
 /// Never report cli.Usage: a diagnostic can contain the offending argument.
 pub fn launch_prompt(args: Vec<str>) -> str needs { std.sys.Stdio } fails { std.Malformed } {

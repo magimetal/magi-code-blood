@@ -14,7 +14,11 @@ priv struct ClaudeRun {
 /// environment handling is opaque and does not use the token as identity.
 priv fn claude_readiness(run: ClaudeRun, stop: std.tasks.CancelToken) -> ClaudeAccount
     needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
-    let present = claude_has_setup_token(std.sys.Env.vars_bytes())
+    claude_readiness_present(run, claude_has_setup_token(std.sys.Env.vars_bytes()), stop)?
+}
+
+priv fn claude_readiness_present(run: ClaudeRun, present: bool, stop: std.tasks.CancelToken) -> ClaudeAccount
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let cmd = claude_command(run.launcher, run.cli, run.cwd, "", ["auth", "status", "--json"])?
     claude_probe(cmd, present, stop)?
 }

@@ -90,7 +90,9 @@ fn SettingsPanel.provider_act(mut p: SettingsPanel, engine: Engine, action: Cont
 }
 
 fn provider_label(active: str) -> str {
-    if active == "compatible" { "OpenAI-compatible" } else { "Codex" }
+    if active == "compatible" { "OpenAI-compatible" }
+    else if claude_route_name(active) { "Claude subscription (unavailable)" }
+    else { "Codex" }
 }
 
 pub fn SettingsPanel.input_hint(p: SettingsPanel) -> str {

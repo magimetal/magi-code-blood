@@ -23,6 +23,7 @@ priv struct Gate {
     priv provider: Provider = .Codex
     priv key_request: u64 = 0
     priv key_invalidated: bool = false
+    priv claude_retired: bool = false
     priv key_name: str = ""
     priv key_answer: Option<std.sync.Sink<Option<str>>> = .None
     priv readiness: Option<codex.SignIn> = .None
@@ -250,6 +251,7 @@ priv struct Desk {
 }
 
 priv fn starting(s: Settings) -> Choice {
+    if s.provider.active == .ClaudeSubscription { return Choice { model: "", profile: CLAUDE_SUBSCRIPTION_ROUTE } }
     if s.provider.active == .Compatible && s.provider.compatible is .Some(config) {
         return Choice { model: config.model.clone(), profile: active_profile(s.provider) }
     }
@@ -394,6 +396,7 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
 priv fn opened_history_notice(choice: Choice, provider: ProviderSettings) -> str {
+    if claude_route_blocked(provider, choice) { return CLAUDE_SUBSCRIPTION_BLOCKED }
     if !route_matches(choice, provider) { return "History is local. Use /new to send on the current route." }
     if provider.active == .Compatible && provider.compatible is .Some(config) && !config.key_name.is_empty() {
         return "Reopened keyed sessions are read-only. Use /new before sending."
@@ -434,11 +437,17 @@ pub fn Engine.serve_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.S
 
 /// Runs commands until `close`. It holds the task that calls it.
 pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool needs { Machine } {
+    provide { UnavailableClaudeUpstream } { serve_composed(e, setup, out, .None) }
+}
+
+/// The shipping graph supplies no activation. Only an explicit fixture can pass one.
+priv fn serve_composed(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, activation: Option<ClaudeFixtureAdmission>)
+    -> bool needs { Machine, ClaudeUpstream } {
     let counter = Counter.new()
     defer Counter.release(move counter)
     scope {
         let actor = fork { counter.observed() }
-        let saved = e.work(setup, out, counter)
+        let saved = e.work(setup, out, counter, activation)
         counter.close()
         std.tasks.Task.join_ok(move actor)
         saved
@@ -452,7 +461,7 @@ priv fn prepare_home(setup: Setup) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.make_dir_all(setup.sessions())?
 }
 
-priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, counter: Counter) -> bool needs { Machine } {
+priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, counter: Counter, activation: Option<ClaudeFixtureAdmission>) -> bool needs { Machine, ClaudeUpstream } {
     if (try prepare_home(setup)) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
     }
@@ -462,7 +471,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     } }
     e.gate.with_mutex { mut g => g.provider = settings.provider.active }
     let controls = resolve(setup, settings, setup.cwd, 1)
-    let desk = Desk.fresh(setup.cwd, starting(settings))
+    let base = starting(settings)
+    let initial = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) { claude_fixture_choice(admitted) } else { base }
+    let desk = Desk.fresh(setup.cwd, initial)
     if settings.provider.active == .Codex {
         let _ = e.sync_login(setup.client, false, out)
         e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
@@ -476,7 +487,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     desk.show_choice(out)
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
-    provider_changed(e, setup, settings.provider, mut desk, controls, out)
+    if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) && claude_fixture_matches(admitted, desk.choice) {
+        tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
+            model: desk.choice.model.clone(), generation: e.generation(), version: settings.provider.version,
+            destination: claude_account_label(admitted.account), billing: "Fixture only; no provider billing" }, error: "", ack: false })
+    } else { provider_changed(e, setup, settings.provider, mut desk, controls, out) }
     if settings.provider.active == .Codex && !setup.client.allow_loopback {
         let notice = codex.live_notice()
         if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
@@ -636,15 +651,24 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
+                        if claude_route_blocked(settings.provider, desk.choice) { CLAUDE_SUBSCRIPTION_BLOCKED }
+                        else if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
                         else { "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending." }
                     } else { CONFLICT.clone() }
                     tell(out, .Problem { text: message })
                     continue
                 }
+                let fixture: Option<ClaudeFixtureAdmission> = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) &&
+                    claude_fixture_matches(admitted, desk.choice) && !desk.route_retired { .Some(admitted.clone()) } else { .None }
+                if fixture.is_none() && claude_route_blocked(settings.provider, desk.choice) {
+                    e.rest()
+                    tell(out, .Rejected { prompt: text.clone() })
+                    tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
+                    continue
+                }
                 let local = settings.provider.active == .Compatible
-                let route = if local { desk.choice.clone() } else { e.selection(desk.choice, settings.speed) }
-                let blocked = if desk.route_retired { "Route changed. Use /new; the old history stays local." }
+                let route = if local || fixture.is_some() { desk.choice.clone() } else { e.selection(desk.choice, settings.speed) }
+                let blocked = if fixture.is_some() { "" } else if desk.route_retired { "Route changed. Use /new; the old history stays local." }
                     else if local && route_matches(desk.choice, settings.provider) {
                         let problem = pin_key(e, setup, settings, mut desk, out)
                         if !problem.is_empty() {
@@ -654,6 +678,19 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
                     } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
                 let reason = if !blocked.is_empty() { blocked }
+                else if fixture is .Some(admitted) {
+                    if generation != e.generation() || !claude_fixture_authority(admitted, e.gate, source.token()) {
+                        if claude_fixture_retired(e.gate) {
+                            desk.authorized = 0
+                            desk.route_retired = true
+                            desk.included = .None
+                            e.retire_provider(settings.provider.active, out)
+                        }
+                        CLAUDE_AUTHORITY_LOST
+                    }
+                    else if desk.has_history() && desk.authorized != generation { "Use /new before sending fixture history under a different authority." }
+                    else { "" }
+                }
                 else if local {
                     if generation != e.generation() || source.is_cancelled() { "Route changed. Review the destination before sending." }
                     else if desk.has_history() && desk.authorized != generation { "Review /continue to share this session with the same endpoint, or use /new." }
@@ -683,7 +720,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     route.keep = .Some(pin.event)
                 }
                 desk.authorized = generation
-                e.turn(setup, route, settings, controls, counter, mut desk, text, rules, source.token(), out)
+                e.turn(setup, route, settings, controls, counter, mut desk, text, rules, source.token(), out, fixture)
                 if settings.provider.active == .Codex && e.sync_login(setup.client, false, out) {
                     e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
                     tell(out, .Problem { text: SHARE.clone() })
@@ -1097,7 +1134,12 @@ priv layer ObserveAppend: magi.core.Journal needs { Observer, magi.core.Journal 
     }
 }
 
-priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, rules: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { Machine } {
+priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, rules: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>, fixture: Option<ClaudeFixtureAdmission>) needs { Machine, ClaudeUpstream } {
+    if fixture.is_none() && claude_route_blocked(settings.provider, choice) {
+        tell(out, .Rejected { prompt: text.clone() })
+        tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
+        return
+    }
     e.gate.with_mutex { mut g => g.key_invalidated = false }
     let meter = magi.core.Meter.start(controls, std.sys.Clock.now())
     let deadline = meter.deadline
@@ -1113,7 +1155,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 if finished.token().wait_timeout(left) { break }
                 if magi.core.due(deadline, std.sys.Clock.now()) { cancel.cancel(); break }
                 if cancel.is_cancelled() { break }
-                if !compatible && !live_login(setup.client, choice.owner) {
+                if fixture.is_none() && !compatible && !live_login(setup.client, choice.owner) {
                     let _ = interrupt(e.gate, .AccountChanged)
                     break
                 }
@@ -1132,11 +1174,17 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         let path = magi.core.session_path(setup.sessions(), desk.id)
         provide {
             magi.core.Journal.File(path)
-            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline, key)
+            Decisions(e.gate, out, setup, settings, controls, desk.cwd, choice.owner, deadline, key, fixture)
             magi.tools.CodeMode(desk.cwd.clone(), setup.program.clone(), setup.home.clone())
         } {
             provide { ObserveAppend } {
-                if compatible {
+                if fixture is .Some(admitted) {
+                    let current = admitted.clone()
+                    current.run.deadline = deadline ?? 0
+                    provide { ClaudeFixtureModel(current, rules, claude_fixture_input(desk.history, text, rules), e.gate) } {
+                        desk.execute(e, text, mut meter, cancel, out)
+                    }
+                } else if compatible {
                     provide { Compatible(choice, snapshot, settings, controls, rules, deadline, key, e.gate) } { desk.execute(e, text, mut meter, cancel, out) }
                 } else {
                     provide { Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone()) } {

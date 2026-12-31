@@ -1,0 +1,54 @@
+namespace magi.app
+
+priv fn claude_release_fixture_setup() -> Setup {
+    Setup { home: "/guard-fixture", cwd: "/project", client: codex.Client { store: "/guard-fixture/auth.json" } }
+}
+
+test "shipped Claude worker arguments exit before interpreting their payload" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc, std.sys.ProcSys, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Process.Test } {
+        for arg in [CLAUDE_EXEC_ARG, CLAUDE_INERT_ARG] {
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg(arg)
+            assert worker() == .Some(125)
+        }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.lines().len() == 2 && text.contains(CLAUDE_SUBSCRIPTION_BLOCKED)
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "shipped Claude environment request is blocked before prompt handling" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert !blocked_launch_environment()
+        std.sys.Env.Test.set("MAGI_CODE_BLOOD_PROVIDER", CLAUDE_SUBSCRIPTION_ROUTE)
+        assert blocked_launch_environment()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(CLAUDE_SUBSCRIPTION_BLOCKED)
+    }
+}
+
+test "stored Claude route is recognized and cannot default to Codex" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, codex.Secure } {
+        let setup = claude_release_fixture_setup()
+        std.sys.Fs.create_dir(setup.home)?
+        for name in ["ClaudeSubscription", "claude-subscription"] {
+            let body = "{\"provider\":{\"active\":\"$name\",\"version\":9}}"
+            std.sys.write_text(setup.settings(), body)?
+            let settings = checked_settings(setup)?
+            assert settings.provider.active == .ClaudeSubscription && settings.provider.version == 9
+            let choice = starting(settings)
+            assert choice.profile == CLAUDE_SUBSCRIPTION_ROUTE
+            assert compatible_problem(settings.provider, choice, magi.core.Controls {}) == CLAUDE_SUBSCRIPTION_BLOCKED
+            assert provider_command_problem(setup, settings, choice, false, .Continue) == CLAUDE_SUBSCRIPTION_BLOCKED
+            assert save_provider(setup, mut settings, CLAUDE_SUBSCRIPTION_ROUTE, "", "", "", 8) == CLAUDE_SUBSCRIPTION_BLOCKED
+            assert std.sys.Fs.read_text(setup.settings())? == body
+        }
+    }
+}
+
+test "Claude desk restore stays local regardless of the saved M17 route" {
+    let choice = Choice { model: "fixture", profile: "claude-subscription:fixture" }
+    for provider in [ProviderSettings {}, ProviderSettings { active: .Compatible }] {
+        assert opened_history_notice(choice, provider) == CLAUDE_SUBSCRIPTION_BLOCKED
+        assert !route_matches(choice, provider)
+    }
+}
