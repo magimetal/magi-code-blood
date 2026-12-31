@@ -17,6 +17,16 @@ Lock {
       path: "pkg/ansi"
     }
     LockedDep {
+      name: "codemode"
+      url: "https://github.com/magimetal/blood-codemode.git"
+      version: "0.1.0"
+      commit: "88e5e5cdf29a31101f798a279b8729b663b93b08"
+      hash: "blake3:0ba1ea154101bb813b7994ae244d64bcc5260e3148dd74aebd3530baca09cf5c"
+      path: "packages/codemode"
+      deps: ["ps"]
+      caps: [.Clock, .Process, .Scheduler, .Stdio]
+    }
+    LockedDep {
       name: "color"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -101,6 +111,16 @@ Lock {
       commit: "3ec664323f84b09ec4939a17c59f292236fed0b4"
       hash: "blake3:8b5f5e2c0ad912c8d1162716f651e70b331d4cb45d963866befb94f4b42e8df4"
       caps: [.Clock, .Process, .Scheduler]
+    }
+    LockedDep {
+      name: "ps"
+      url: "https://github.com/magimetal/blood-codemode.git"
+      version: "0.1.0"
+      commit: "88e5e5cdf29a31101f798a279b8729b663b93b08"
+      hash: "blake3:63164da2795a932180d1576eadca43c8ffd81bd3a0a5d7fd0802b948ef25452a"
+      path: "vendor/psychoscript"
+      deps: ["regex"]
+      caps: [.Clock]
     }
     LockedDep {
       name: "regex"

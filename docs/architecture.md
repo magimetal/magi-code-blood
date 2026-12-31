@@ -16,7 +16,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | --- | --- | --- |
 | `packages/core` | Events, state, agent loop, sessions | No |
 | [`codex`](../packages/codex/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
-| [`codemode`](../packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
+| [`codemode`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
 | [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
@@ -25,7 +25,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
 | `packages/tui` | Terminal adapter on `tui`, shared with `tests/interactive` | No |
 | `packages/desktop` | Window adapter on `ui` and `ui.app`, shared with `tests/interactive` | No |
-| [`ps`](../vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
+| [`ps`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
 
 The [standalone libraries](../README.md#reusable-blood-packages) expose no `magi.*` types. The client owns transport and login, not conversation policy. The script runner owns the child protocol, not host permissions or output shortening. The painters own the pixel buffers, not a display or timer. Keep those boundaries in [independent consumer checks](development.md#check-packages-before-sharing).
 
@@ -56,9 +56,9 @@ The time limit counts only the time that a script computes. Time in a tool call 
 
 Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Magi uses `magi.app.worker()` first. On Darwin it replaces the trusted bootstrap with the same executable, keeping only standard I/O and no inherited environment. The interpreter starts in / for Isolated jobs. This removes inherited handles, not host system call authority. Neither app needs a privileged service.
 
-### PsychoScript is vendored
+### PsychoScript ships with Code Mode
 
-`codemode` fetches the vendored engine from the same Git revision. The vendored package is named `ps` to match its public namespace, and it takes `regex` from the Blood release. See [the vendor notes](../vendor/psychoscript/VENDOR.md) for local changes. Drop the copy when upstream can be fetched directly.
+The app pins `codemode` and resolves its PsychoScript sibling (`ps`) from the same blood-codemode Git commit. The workspace grants only `.Clock` to `ps` through `codemode`. The engine takes `regex` from the Blood release. See [the vendor notes](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/vendor/psychoscript/VENDOR.md) for the upstream revision, patches and update instructions.
 
 ### Verified Codex transport
 

@@ -348,7 +348,8 @@ class Distribution(unittest.TestCase):
             source = f'source: .Git {{ url: "{code_url}", path: "lib", rev: "FULL_COMMIT_SHA" }}'
             dep = f'Dep {{ name: "codemode", caps: [.Clock], {source} }}'
             readme = demo_readme('codemode', code_url, 'lib', 'codemode.value()', '[.Clock]', f'    grants: [{grant}]\n')
-            put(code, 'lib/README.md', readme)
+            put(code, 'lib/README.md', '# codemode\n\nSee the [repository README](../README.md).\n')
+            put(code, 'README.md', readme)
             pin = commit(code)
             put(code, 'vendor/ps/value.blood', 'namespace ps;\npub fn value() -> u8 { 9 }\n')
             newer = commit(code)  # Running the example against HEAD instead of the pin exits 9.
@@ -490,7 +491,7 @@ class Distribution(unittest.TestCase):
             # Break the documented example by reaching for an app package;
             # the consumer has neither app files nor an app dependency.
             bad_example = readme.replace('codemode.value()', 'magi.app.value()')
-            put(code, 'lib/README.md', bad_example)
+            put(code, 'README.md', bad_example)
             broken = commit(code)
             repin(no_ci, broken)
             with self.assertRaises(subprocess.CalledProcessError) as failure:

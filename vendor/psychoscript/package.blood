@@ -1,7 +1,0 @@
-/// Vendored PsychoScript ECMAScript engine. The package name matches its public namespace.
-Package {
-    name: "ps"
-    src: "src"
-    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
-    caps: [.Clock]
-}

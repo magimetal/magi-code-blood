@@ -109,7 +109,7 @@ These libraries work without either app. Each linked README includes a manifest 
 
 | Package | What it does |
 | --- | --- |
-| [`codemode`](packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. |
+| [`codemode`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. See the [install and example](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/README.md). |
 | [`codex`](packages/codex/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Requires OpenSSL and explicit FFI approval. |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
 | [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |
@@ -125,8 +125,8 @@ Copyright (C) 2026 magimetal and contributors.
 
 | Part | License |
 | --- | --- |
-| [`codemode`](packages/codemode/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/LICENSE), [standalone `proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/LICENSE), [standalone `skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/LICENSE) | `Apache-2.0` |
-| [`vendor/psychoscript`](vendor/psychoscript/LICENSE) | `MIT` |
+| [`codemode`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/LICENSE), [`codex`](packages/codex/LICENSE), [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/LICENSE), [standalone `proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/LICENSE), [standalone `skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/LICENSE) | `Apache-2.0` |
+| [PsychoScript](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/vendor/psychoscript/LICENSE) ([vendor notes](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/vendor/psychoscript/VENDOR.md)) | `MIT` |
 | Everything else, including both apps | [`AGPL-3.0-or-later`](LICENSE) |
 
 Previously published in-tree copies of `skillmd` and `proctail` remain AGPL-3.0-or-later.
