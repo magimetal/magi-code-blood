@@ -106,6 +106,53 @@ class Distribution(unittest.TestCase):
                     readme = distribution['package_readme'](source, path, member=False)
                     self.assertEqual(readme, local if headings else root)
 
+    def test_codex_probes_use_pinned_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            app, codex = base / 'app', base / 'codex'
+            for repo in (app, codex):
+                repo.mkdir()
+                git(repo, 'init', '-q', '-b', 'main')
+            url = 'https://fixture.invalid/blood-codex.git'
+            put(codex, 'package.blood', 'Package { name: "codex" }\n')
+            put(codex, 'value.blood', 'namespace codex;\npub fn value() -> u8 { 0 }\n')
+            put(codex, 'LICENSE', 'Fixture license\n')
+            put(codex, 'README.md', demo_readme('codex', url, '', 'codex.value()'))
+            put(codex, '.github/workflows/ci.yml', '# Fixture workflow\n')
+            runner = distribution['CODEX_PROBE_RUNNER']
+            wrapper = 'scripts/openssl-cc'
+            put(codex, wrapper, '#!/bin/sh\nexec /usr/bin/clang "$@"\n')
+            (codex / wrapper).chmod(0o755)
+            for file in distribution['CODEX_CHECK_FILES']:
+                if file not in (runner, wrapper):
+                    put(codex, file, '# Fixture file\n')
+            missing = commit(codex)
+            marker = base / 'probe-ran'
+            put(codex, runner, 'from pathlib import Path\n'
+                'assert Path("package.blood").is_file()\n'
+                f'Path({str(marker)!r}).touch()\n')
+            pin = commit(codex)
+            put(codex, runner, 'raise AssertionError("unreviewed revision")\n')
+            commit(codex)
+            workspace(app, {'codex': dict(url=url, checkout='blood-codex')})
+            env = fixture_env(base, ((codex, url),))
+            check = distribution['check']
+
+            def app_pin(rev):
+                put(app, 'README.md', '## Reusable Blood packages\n'
+                    f'| [`codex`]({url[:-4]}/blob/{rev}/README.md) | Fixture |\n')
+                put(app, 'packages/app/package.blood', 'Package { name: "magi.app", deps: ['
+                    f'Dep {{ name: "codex", source: .Git {{ url: "{url}", rev: "{rev}" }} }}] }}\n')
+                subprocess.run(['blood', 'pkg', 'lock'], cwd=app, env=env, check=True)
+                return commit(app)
+
+            with patch.dict(check.__globals__, public_env=lambda: dict(env)):
+                with self.assertRaisesRegex(distribution['Problem'], 'missing package CI handoff file ' + runner):
+                    check(app, app_pin(missing))
+                self.assertFalse(marker.exists())
+                check(app, app_pin(pin))
+                self.assertTrue(marker.is_file())
+
     def test_git_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             caller, fixture = (Path(tmp).resolve() / name for name in ('caller', 'fixture'))

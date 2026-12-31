@@ -25,7 +25,6 @@ import runpy
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
 
 
@@ -95,30 +94,12 @@ def openssl():
         ['brew', '--prefix', 'openssl'], text=True).strip()
 
 
-def codex_probes():
-    with tempfile.TemporaryDirectory() as tmp:
-        probe = tmp + '/readiness'
-        run('cc', '-std=c11', 'tests/secure-unavailable.c', '-o', probe)
-        run(probe)
-        prefix = openssl()
-        real = prefix + '/lib/libssl.dylib'
-        for lib in (real, tmp + '/missing.dylib', '/usr/lib/libSystem.B.dylib'):
-            run('cc', '-std=c11', '-I' + prefix + '/include', f'-DCODEX_SSL_LIBRARY="{lib}"',
-                'tests/secure-readiness.c', '-o', probe)
-            run(probe, real)
-
-
 def blood_checks():
     run('python3', '-B', 'scripts/check-markdown.py')
     run('python3', '-B', 'scripts/check-package-ownership.py')
     run('python3', '-B', 'tests/test-dev.py')
     run('python3', '-B', 'tests/test-package-distribution.py')
     run('./dev', 'packages', 'verify')
-    owners = runpy.run_path('scripts/dev-packages.py')['load_owners'](Path.cwd())
-    if 'member' in owners['codex']:
-        codex_probes()
-    else:
-        print('Codex C probes belong to the pinned package repository CI.', flush=True)
     run('blood', 'test', 'packages')
     run('blood', 'check')
     run('blood', 'lint', 'packages')

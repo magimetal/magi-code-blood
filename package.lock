@@ -27,6 +27,16 @@ Lock {
       caps: [.Clock, .Process, .Scheduler, .Stdio]
     }
     LockedDep {
+      name: "codex"
+      url: "https://github.com/magimetal/blood-codex.git"
+      version: "0.1.0"
+      commit: "87fb981b723a891717b8a4fcbd10102a307f2211"
+      hash: "blake3:2cd6c09b1fa7bfe36747fdd06611105a927c3ec5584f0174162247519692c47c"
+      deps: ["http"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "color"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

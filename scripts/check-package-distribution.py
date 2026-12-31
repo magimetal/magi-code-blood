@@ -14,7 +14,9 @@ packages = runpy.run_path(str(TOOLS / 'dev-packages.py'))
 Problem, Record, Literal = (packages[key] for key in ('Problem', 'Record', 'Literal'))
 APP_URL = f'https://github.com/{packages["APP_OWNER"]}.git'
 PLACEHOLDER = 'FULL_COMMIT_SHA'
-CODEX_PROBES = ('tests/secure-unavailable.c', 'tests/secure-readiness.c')
+CODEX_PROBE_RUNNER = 'scripts/check-openssl.py'
+CODEX_CHECK_FILES = ('scripts/openssl-cc', CODEX_PROBE_RUNNER, 'tests/secure-unavailable.c',
+                     'tests/secure-readiness.c', 'tests/secure-verified.c')
 ROW = re.compile(r'\| \[`([a-z][a-z0-9_]*)`\]\(([^)]+)\) \| .+ \|')
 
 
@@ -282,8 +284,7 @@ def check(root, rev):
                 source = fetch_source(folder, url, pin, env)
                 required = ['.github/workflows/ci.yml']
                 if name == 'codex':
-                    required.extend(CODEX_PROBES)
-                    required.append('scripts/openssl-cc')
+                    required.extend(CODEX_CHECK_FILES)
                     env['BLOOD_CC'] = str(source / 'scripts/openssl-cc')
                 for path in required:
                     if not (source / path).is_file():
@@ -306,6 +307,10 @@ def check(root, rev):
             print(f'Checking {name} at {pin} from a separate project: {mode}', flush=True)
             standalone(folder / 'consumer', env, group, text, dep, grants, block(readme, 'Example'),
                        url, pin, member=member)
+            if name == 'codex' and not member:
+                print(f'Checking Codex OpenSSL probes against the app pin {pin}', flush=True)
+                subprocess.run([sys.executable, '-B', CODEX_PROBE_RUNNER], cwd=source, env=env,
+                               check=True, stdin=subprocess.DEVNULL)
 
 
 def main():
