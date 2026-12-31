@@ -2675,7 +2675,14 @@ def compatible_trial(root, server, trap, mode, case):
             expected = 4 if task else 1
             require(len(server.seen) == expected and not server.replies, 'compatible request count')
             _, body = server.seen[0]
-            require(json.loads(body)['messages'][-1] == dict(role='user', content=prompt), 'startup prompt mapping')
+            payload = json.loads(body)
+            require(payload['messages'][-1] == dict(role='user', content=prompt), 'startup prompt mapping')
+            if case == 'compatible':
+                # Only fields restricted by the fixture assertions; never log instructions or raw headers.
+                excerpt = {k: payload[k] for k in ('model', 'stream', 'n', 'parallel_tool_calls')}
+                excerpt['user'] = payload['messages'][-1]['content']
+                excerpt['tools'] = [t['function']['name'] for t in payload['tools']]
+                print(mode, 'synthetic compatible request excerpt:', json.dumps(excerpt), flush=True)
             events = journal_events()
             require(any('Route' in event for event in events), 'missing session route')
             calls = [event['Called']['id'] for event in events if 'Called' in event]

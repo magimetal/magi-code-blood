@@ -154,6 +154,30 @@ If another window changed only the starting default, magi-code rejects your firs
 
 If settings contain an empty model name, correct the name or remove the `model` field before opening a legacy session. If the session saved but the default didn't, the footer shows the session choice. `/save` retries journal storage only.
 
+### Use an OpenAI-compatible endpoint
+
+Open **Provider** settings with `/provider` in either app. Select OpenAI-compatible and enter the API base (including `/v1` when the server uses it) and the exact served model ID. There is no model discovery. Review the destination, key source, and billing notice before confirming. Saving does not contact the server. Use `/new` to switch routes; the old session stays local. A server's charges are not included in a Codex subscription.
+
+Plain HTTP is supported only at literal IPv4 `127.0.0.1` and cannot carry a key. Use `127.0.0.1` instead of `localhost`. Remote endpoints require HTTPS, a DNS name, global IPv4 addresses, and a valid certificate for that name. Magi does not follow redirects. It does not reuse Codex sign-in or private response data on this route.
+
+#### vLLM setup (documented, not tested here)
+
+With vLLM v0.36.0 and the model already available, use the built-in chat template and Hermes parser documented by vLLM for the Qwen2.5 family:
+
+~~~sh
+vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 8000 --enable-auto-tool-choice --tool-call-parser hermes
+~~~
+
+Use `http://127.0.0.1:8000/v1`, exact model `Qwen/Qwen2.5-7B-Instruct` (unless you set a different served name), and no key. Try a small task that reads a file, proposes an edit, runs a check, and reports the result. The guarded fixture exercised this sequence in both apps. No live vLLM run was performed; model revision, tool interoperability, and observed context limits are unverified.
+
+#### Protocol and limits
+
+Magi posts to `/chat/completions`. It sends system, user, and assistant text and pairs tool results with their assistant call by ID. It requests one streamed choice and exposes one tool, `code_mode`. A text reply must end with `stop`; a tool reply must end with `tool_calls` and contain one supported call. Both require `[DONE]`. Unsupported or incomplete replies do not dispatch tools. Missing usage is shown as not reported. The context window and tokenizer are unknown; this route does not estimate or compact context.
+
+Limits: 4 MiB request, 64 KiB headers, 16 MiB reply body, 4 MiB per decoded event, and 64 KiB for assembled tool arguments. Connect, response headers, and idle reads have 10 s, 120 s, and 300 s limits respectively, subject to Stop and the turn budget. No automatic retries.
+
+The offline harness logs an allowlisted excerpt of the synthetic request: model `Fixture/Case-Sensitive`, `stream: true`, `n: 1`, `parallel_tool_calls: false`, the fixture user message, and the `code_mode` tool name. It omits project-specific instructions and the schema. This is fixture evidence, not a vLLM capture.
+
 ### OpenAI-compatible key references
 
 In **Provider** settings (`/provider`), enter the optional **key variable name**, not its value. Leave it blank if the server does not need a key. Magi saves only the name. It sends a key only to the configured verified HTTPS endpoint, never to Codex or plain HTTP on `127.0.0.1`.
