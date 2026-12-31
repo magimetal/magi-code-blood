@@ -113,7 +113,7 @@ pub fn Stream.push(mut s: Stream, data: str) -> Option<str> fails { Failure } {
 pub fn Stream.answer(move s: Stream) -> Answer fails { Failure } {
     if !s.completed() { fail Failure.Interrupted }
     let call: Option<Call> = if s.saw_call { .Some(Call { id: s.id.clone(), name: s.name.clone(), arguments: s.arguments.clone() }) } else { .None }
-    Answer { text: s.text.clone(), call, usage: s.usage.clone() }
+    Answer { text: s.text.clone(), call, usage: s.usage }
 }
 
 priv fn opt_text(v: std.json.Value, key: str) -> Option<str> fails { Failure } {
