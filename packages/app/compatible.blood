@@ -3,11 +3,12 @@ namespace magi.app
 // The transport only receives validated destinations.  No ambient credentials.
 priv struct CompatibleEndpoint {
     priv url: str
+    priv fixture: bool = false
     priv port: u16
     priv local: bool
 }
 
-priv fn compatible_endpoint(base: str) -> Result<CompatibleEndpoint, str> {
+priv fn compatible_endpoint(base: str, allow_fixture: bool = false) -> Result<CompatibleEndpoint, str> {
     let invalid = "Enter an API base URL such as http://127.0.0.1:8000/v1 or https://server.example/v1."
     if base.starts_with("https://[") { return .Err("HTTPS requires a DNS name, not an IP literal.") }
     if base.len() > 2048 || base.contains("?") || base.contains("#") || base.contains("@") { return .Err(invalid) }
@@ -22,10 +23,12 @@ priv fn compatible_endpoint(base: str) -> Result<CompatibleEndpoint, str> {
     let authority = rest[..split]
     let name_end = authority.find(":") ?? authority.len()
     let host = std.text.ascii_lower_str(authority[..name_end].clone())
-    if host == "localhost" || host == "localhost." { return .Err("Use 127.0.0.1 instead of localhost for a local endpoint.") }
+    // Only the injected test Client enables this; serve_live rebuilds Client with defaults.
+    let fixture = allow_fixture && !local && host == "localhost" && name_end < authority.len()
+    if !fixture && (host == "localhost" || host == "localhost.") { return .Err("Use 127.0.0.1 instead of localhost for a local endpoint.") }
     if host == "chatgpt.com" || host == "auth.openai.com" { return .Err("Codex destinations are reserved for the Codex route.") }
     if local && host != "127.0.0.1" { return .Err("Plain HTTP is allowed only at literal 127.0.0.1.") }
-    if !local {
+    if !local && !fixture {
         let dns = "HTTPS requires a DNS name, without IP literals, underscores or a trailing root dot."
         if host.len() > 253 || host.ends_with(".") || !host.contains(".") || host.contains("_") { return .Err(dns) }
         for label in host.split(".") {
@@ -57,8 +60,8 @@ priv fn compatible_endpoint(base: str) -> Result<CompatibleEndpoint, str> {
     if path.contains("//") { return .Err(invalid) }
     let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
     let scheme = if local { "http" } else { "https" }
-    let suffix = if (local && port == 80) || (!local && port == 443) { "" } else { ":$port" }
-    .Ok(CompatibleEndpoint { url: "$scheme://$host$suffix${path[..end]}", port: port.to_u16(), local })
+    let suffix = if (local && port == 80) || (!local && !fixture && port == 443) { "" } else { ":$port" }
+    .Ok(CompatibleEndpoint { url: "$scheme://$host$suffix${path[..end]}", port: port.to_u16(), local, fixture })
 }
 
 @derive(Copy)
@@ -117,7 +120,7 @@ priv fn finish_plain_connect(move started: std.os.TcpConnectStart, until: u64, c
 }
 
 priv fn compatible_readiness(endpoint: CompatibleEndpoint) -> str needs { codex.Secure } {
-    if !endpoint.local && !codex.live_ready() { return "Verified HTTPS is unavailable. Check OpenSSL and system roots. No request sent." }
+    if !endpoint.local && !endpoint.fixture && !codex.live_ready() { return "Verified HTTPS is unavailable. Check OpenSSL and system roots. No request sent." }
     ""
 }
 
@@ -152,7 +155,8 @@ priv fn compatible_open(endpoint: CompatibleEndpoint, body: str, deadline: Optio
     let request = req.with_json_body(body).with_timeout(http.ClientTimeout { connect_ms, headers_ms: 120_000, total_ms: 0, idle_ms: 300_000 })
     let config = http.StreamConfig { max_head_bytes: 65_536, max_body_bytes: .Some(16_777_216) }
     if !endpoint.local {
-        let tls = codex.connect_https(mut request, cancel) catch { e => fail compatible_connect_failure(e, cancel.is_cancelled()) }
+        let tls = (if endpoint.fixture { codex.connect_https(mut request, cancel, true)? }
+            else { codex.connect_https(mut request, cancel)? }) catch { e => fail compatible_connect_failure(e, cancel.is_cancelled()) }
         if cancel.is_cancelled() {
             http.Tls.close(move tls)
             fail magi.core.ModelError.Cancelled
@@ -321,10 +325,10 @@ priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Opt
 
 priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls: magi.core.Controls, rules: str, deadline: Option<u64>, key: Option<CompatibleKey>, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model needs { Machine } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
-        let blocked = compatible_problem(settings.provider, choice, controls)
+        let blocked = compatible_problem(settings.provider, choice, controls, setup.client.allow_loopback)
         if !blocked.is_empty() { fail magi.core.ModelError.Failed { message: blocked } }
         let .Some(config) = settings.provider.compatible else { fail magi.core.ModelError.Cancelled }
-        let .Ok(endpoint) = compatible_endpoint(config.base) else { fail magi.core.ModelError.Cancelled }
+        let .Ok(endpoint) = compatible_endpoint(config.base, setup.client.allow_loopback) else { fail magi.core.ModelError.Cancelled }
         let request = compatible_request(choice.model, rules, history)?
         let body = request.body() catch { e => fail compatible_failure(e) }
         if !key_current(setup, setup.cwd, settings, key) {

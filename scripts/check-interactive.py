@@ -139,9 +139,25 @@ class Listener(http.server.ThreadingHTTPServer):
         self.connections += 1
         if getattr(self, "compatible_plain", False):
             return sock, addr
+        if getattr(self, 'compatible_https', False) and self.hold_handshake and self.connections == 2:
+            try:
+                first = sock.recv(8192)
+                require(first.startswith(b'\x16'), 'missing TLS ClientHello')
+                self.connecting.set()
+                while first:
+                    require(self.key.encode() not in first, 'credential sent before TLS')
+                    first = sock.recv(8192)
+                self.disconnected.set()
+            except Exception:
+                self.failed = True
+            finally:
+                sock.close()
+            raise OSError('fixture interrupted handshake')
         try:
             return self.ctx.wrap_socket(sock, server_side=True), addr
         except OSError:
+            if getattr(self, 'compatible_https', False) and self.connections > 1:
+                self.rejected_tls += 1
             sock.close()
             raise
 
@@ -159,7 +175,7 @@ class Capture(http.server.BaseHTTPRequestHandler):
         if server.daily_receipts is not None:
             server.daily_receipts.append((time.monotonic(), body))
         request = (self.command, self.path)
-        if getattr(server, "compatible_plain", False):
+        if getattr(server, "compatible_plain", False) or getattr(server, 'compatible_https', False):
             self.compatible(request, body)
             return
         if request == ('POST', '/token'):
@@ -204,8 +220,15 @@ class Capture(http.server.BaseHTTPRequestHandler):
     def compatible(self, request, body):
         server = self.server
         require(request == ('POST', '/v1/chat/completions'), 'compatible request path')
-        require('Authorization' not in self.headers and 'chatgpt-account-id' not in self.headers,
-                'credential on plain compatible transport')
+        if getattr(server, 'compatible_https', False):
+            require(self.headers.get_all('Authorization') == ['Bearer '+server.key], 'missing or duplicate bearer')
+            require(self.headers.get_all('Host') == [f'localhost:{server.server_address[1]}'], 'wrong HTTPS host')
+            require(server.key.encode() not in body, 'credential outside Authorization')
+            require(all(server.key not in value for name, value in self.headers.items() if name.lower() != 'authorization'),
+                    'credential in another header')
+        else:
+            require('Authorization' not in self.headers, 'credential on plain compatible transport')
+        require('chatgpt-account-id' not in self.headers, 'Codex credential on compatible transport')
         payload = json.loads(body)
         require(payload['model'] == 'Fixture/Case-Sensitive', 'exact compatible model')
         require(payload['stream'] and payload['n'] == 1 and not payload['parallel_tool_calls'], 'compatible stream options')
@@ -214,13 +237,17 @@ class Capture(http.server.BaseHTTPRequestHandler):
         require(server.replies, 'extra compatible request')
         status, wire = server.replies.pop(0)
         server.seen.append((request, body))
-        if wire == 'hold':
+        if wire in ('hold', 'stream-live'):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
-            self.wfile.write(compatible_wire(dict(choices=[dict(index=0, delta=dict(content='unaccepted'))]), done=False))
+            prefix = 'Fixture live text before DONE; keep the final bytes.'
+            self.wfile.write(compatible_wire(dict(choices=[dict(index=0, delta=dict(content=prefix))]), done=False))
             server.streaming.set()
-            if self.connection.recv(1) == b'':
+            if wire == 'stream-live':
+                require(server.finish_reply.wait(8), 'did not observe live compatible text')
+                self.wfile.write(compatible_wire(dict(choices=[dict(index=0, delta=dict(content=' completion'), finish_reason='stop')])))
+            elif self.connection.recv(1) == b'':
                 server.stopped.set()
             return
         if not status:  # Close without headers.
@@ -380,12 +407,14 @@ def shutdown_fixture(proc, foreground, approvals):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None):
+def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None, fixture_key=None):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = restriction(port)
     env = dict(PATH='/usr/bin:/bin', HOME=str(root/'home'), MAGI_CODE_BLOOD_HOME=str(root/'state'),
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
+    if fixture_key is not None:
+        env['M17_FIXTURE_KEY'] = fixture_key
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
     if target is not None or prompt is not None:
@@ -2680,10 +2709,179 @@ def compatible_trial(root, server, trap, mode, case):
             settings.write_bytes(old)
 
 
+def compatible_https_trial(root, server, trap, mode, case):
+    settings = root/'state/settings.json'
+    old = settings.read_bytes() if settings.exists() else None
+    home_env = root/'state/.env'
+    project_env = root/'work/.env'
+    require(not home_env.exists() and not project_env.exists(), 'fixture env paths already occupied')
+    sessions = root/'state/sessions'
+    parked = root/'tmp/m17-parked-sessions'
+    require(not parked.exists(), 'unexpected parked sessions')
+    # A restarted fixture must pick its own journal, not an older case's journal.
+    if sessions.exists():
+        sessions.rename(parked)
+    sessions.mkdir()
+    port = server.server_address[1]
+    require(port > 1024 and port != 1455, 'invalid fixture port')
+    key = os.urandom(16).hex()
+    replacement = os.urandom(16).hex()
+    env_key = key if case == 'https-key' else None
+    if env_key is None:
+        home_env.write_text('M17_FIXTURE_KEY='+key+'\n')
+    settings.write_text(json.dumps({'provider': {'active': 'Compatible', 'version': 1, 'compatible': {
+        'base': f'https://localhost:{port}/v1', 'model': 'Fixture/Case-Sensitive',
+        'profile': 'compatible:https-fixture', 'key_name': 'M17_FIXTURE_KEY'}}}))
+    server.compatible_https = True
+    server.hold_handshake = case == 'https-stop-connect'
+    server.key = key
+    server.failed = False
+    server.rejected_tls = 0
+    server.streaming, server.stopped, server.finish_reply = (threading.Event() for _ in range(3))
+    server.connecting, server.disconnected = threading.Event(), threading.Event()
+    secrets = [key.encode(), replacement.encode()]
+    tails = {}
+
+    def capture(observer, chunk):
+        joined = tails.get(observer, b'') + chunk
+        require(not any(value in joined for value in secrets), 'credential in fixture process output')
+        tails[observer] = joined[-31:]
+
+    def cases_on_disk():
+        return sorted(sessions.glob('*.jsonl'))
+
+    def events(path=None):
+        paths = cases_on_disk() if path is None else [path]
+        if not paths:
+            return []
+        raw = paths[-1].read_bytes()
+        require(not any(value in raw for value in secrets), 'credential in journal')
+        return [json.loads(row) for row in raw[:raw.rfind(b'\n')+1].splitlines()]
+
+    def end(path=None):
+        return next((e['TurnEnded']['end'] for e in reversed(events(path))
+                     if isinstance(e, dict) and 'TurnEnded' in e), None)
+
+    def text_reply():
+        return compatible_wire(dict(choices=[dict(index=0, delta=dict(content='Keyed session completed'), finish_reason='stop')]))
+
+    def tool_reply(code):
+        return compatible_wire(dict(choices=[dict(index=0, delta=dict(tool_calls=[dict(index=0, id='keyed-call',
+            type='function', function=dict(name='code_mode', arguments=json.dumps(dict(code=code))))]), finish_reason='tool_calls')]))
+
+    def reset(replies):
+        server.connections, server.seen = 0, []
+        server.replies = replies
+        tails.clear()
+
+    def require_captures(n):
+        require(len(server.seen) == n and not server.replies and not server.failed, 'HTTPS capture count/order')
+
+    bad = case in ('https-untrusted', 'https-wrong-name')
+    pending = case.endswith('-approval')
+    changing = case.startswith('https-change-')
+    kind = 'unknown' if case == 'https-untrusted' else 'wrong' if case == 'https-wrong-name' else 'trusted'
+    server.ctx.load_cert_chain(root/(kind+'.pem'), root/'server.key')
+    try:
+        if case == 'https-key':
+            reset([(200, 'stream-live')])
+        elif case == 'https-restart':
+            reset([(200, text_reply())])
+        elif bad or server.hold_handshake:
+            reset([])
+        elif pending or case == 'https-child-env':
+            # The value comes from a file; the child must not inherit an export of it.
+            shell = "return bash('test -z \"$M17_FIXTURE_KEY\" && printf m17-env-absent')"
+            code = "return bash('touch m17-stale-approval')" if pending else shell
+            reset([(200, tool_reply(code))] + ([] if pending else [(200, text_reply())]))
+        else:
+            reset([(200, 'hold')])
+        with launch(root, server, trap, mode, prompt='M17 keyed fixture', fixture_key=env_key, capture=capture) as (wait, buf, _, __):
+            if case == 'https-key':
+                wait('HTTPS key and early streamed text', lambda: server.streaming.is_set() and b'compatible-live:true' in buf, keep=True)
+                require(end() is None, 'HTTPS reply already ended before live text')
+                server.finish_reply.set()
+                wait('HTTPS final text', lambda: end() == 'Done', keep=True)
+                require_captures(1)
+            elif bad:
+                wait('HTTPS rejects certificate or host', lambda: end() is not None, keep=True)
+                observed = end()
+                require(isinstance(observed, dict) and 'verification failed' in observed['Failed']['message'],
+                        'wrong failed-verification result')
+                require(server.rejected_tls == 1 and server.connections == 2, 'expected one rejected TLS handshake')
+                require_captures(0)
+            elif server.hold_handshake:
+                wait('client begins HTTPS handshake', server.connecting.is_set, keep=True)
+                wait('Stop during HTTPS connect', lambda: end() == 'Cancelled' and server.disconnected.is_set(), b'\x03')
+                require_captures(0)
+            elif case == 'https-stop-reply':
+                wait('live HTTPS reply', lambda: server.streaming.is_set() and b'compatible-live:true' in buf, keep=True)
+                wait('Stop during HTTPS reply', lambda: end() == 'Cancelled' and server.stopped.is_set(), b'\x03')
+                require_captures(1)
+            elif changing:
+                if pending:
+                    wait('pending HTTPS tool approval', lambda: b'review:1 ' in buf, keep=True)
+                else:
+                    wait('HTTPS turn streaming', server.streaming.is_set, keep=True)
+                if '-source-' in case:
+                    project_env.write_text('M17_FIXTURE_KEY='+key+'\n')  # same value, new source
+                else:
+                    home_env.write_text('M17_FIXTURE_KEY='+replacement+'\n')
+                wait('key change retires route', lambda: end() == 'Cancelled' and b'compatible-retired:true' in buf, keep=True)
+                wait('retired session rejects another send', lambda: b'compatible-blocked:true' in buf, b'M17 must stay local\r')
+                wait('retired session keeps prompt', lambda: b'compatible-restored:true' in buf, b'/restore \r')
+                require_captures(1)
+                require(not (root/'work/m17-stale-approval').exists(), 'tool ran after key invalidation')
+            elif case == 'https-child-env':
+                wait('fixture child approval', lambda: b'review:1 ' in buf, keep=True)
+                wait('fixture child finished', lambda: end() == 'Done', b'\x12\x19', keep=True)
+                require_captures(2)
+                msgs = json.loads(server.seen[-1][1])['messages']
+                require(msgs[-1]['role'] == 'tool' and 'm17-env-absent' in msgs[-1]['content'], 'file key escaped to child')
+            else:
+                wait('first keyed session completed', lambda: end() == 'Done', keep=True)
+                require_captures(1)
+        if case == 'https-restart':
+            before, = cases_on_disk()
+            reset([(200, text_reply())])
+            with launch(root, server, trap, mode, capture=capture) as (wait, buf, _, __):
+                wait('restore keyed session picker', lambda: b'pick:session' in buf, b'/sessions \r', keep=True)
+                wait('restore keyed session', lambda: b'history:true' in buf and b'pick:none' in buf, b'\r')
+                wait('keyed history consent', lambda: b'compatible-consent:true' in buf, b'/continue \r', keep=True)
+                wait('keyed history consent confirmed', lambda: b'compatible-shared:true' in buf, b'\x19')
+                wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')
+                require(not server.seen and end(before) == 'Done', 'request on old keyed session')
+                wait('fresh keyed session', lambda: b'history:false' in buf, b'/new \r')
+                wait('fresh keyed reply', lambda: len(cases_on_disk()) == 2 and end(next(p for p in cases_on_disk() if p != before)) == 'Done', b'fresh after restart\r')
+                require_captures(1)
+        require(not server.failed, 'HTTPS fixture failed')
+        require(not any(value in settings.read_bytes() for value in secrets), 'credential in provider settings')
+        for path in cases_on_disk():
+            events(path)
+        print(mode, case, 'passed', flush=True)
+    finally:
+        server.finish_reply.set()
+        server.compatible_https = False
+        server.ctx.load_cert_chain(root/'trusted.pem', root/'server.key')
+        for path in (home_env, project_env):
+            path.unlink(missing_ok=True)
+        # Restore the harness's session directory; the synthetic journals were checked above.
+        shutil.rmtree(sessions)
+        if parked.exists():
+            parked.rename(sessions)
+        if old is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(old)
+
+
 BOTH = ('terminal', 'desktop')
 DESKTOP = ('desktop',)
 # A group's first case names it. Keep settings-dependent restarts together.
 GROUPS = (
+    (BOTH, ('https-key', 'https-untrusted', 'https-wrong-name', 'https-stop-connect', 'https-stop-reply',
+            'https-change-value-turn', 'https-change-source-turn', 'https-change-value-approval',
+            'https-change-source-approval', 'https-restart', 'https-child-env')),
     (BOTH, ('compatible', 'compatible-before-headers', 'compatible-model', 'compatible-auth',
             'compatible-busy', 'compatible-partial', 'compatible-stop', 'compatible-task')),
     (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',
@@ -2767,7 +2965,9 @@ def dispatch(root, server, trap, options):
             if mode not in modes:
                 continue
             for case in cases:
-                if case.startswith('compatible'):
+                if case.startswith('https-'):
+                    compatible_https_trial(root, server, trap, mode, case)
+                elif case.startswith('compatible'):
                     compatible_trial(root, server, trap, mode, case)
                 elif case == 'wrong-ca':
                     server.ctx.load_cert_chain(root/'unknown.pem', root/'server.key')

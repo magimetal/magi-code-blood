@@ -24,10 +24,10 @@ priv fn valid_compatible_model(model: str) -> bool {
     true
 }
 
-priv fn valid_provider(p: ProviderSettings) -> bool {
+priv fn valid_provider(p: ProviderSettings, allow_fixture: bool = false) -> bool {
     if p.compatible is .Some(value) {
         if !value.profile.starts_with("compatible:") || !valid_compatible_model(value.model) || !valid_key_name(value.key_name) { return false }
-        return compatible_endpoint(value.base) is .Ok(endpoint) && endpoint.url == value.base && (!endpoint.local || value.key_name.is_empty())
+        return compatible_endpoint(value.base, allow_fixture) is .Ok(endpoint) && endpoint.url == value.base && (!endpoint.local || value.key_name.is_empty())
     }
     p.active == .Codex
 }
@@ -43,13 +43,13 @@ priv fn route_matches(choice: Choice, p: ProviderSettings) -> bool {
     p.compatible is .Some(config) && config.model == choice.model
 }
 
-priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.core.Controls) -> str needs { codex.Secure } {
+priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.core.Controls, allow_fixture: bool = false) -> str needs { codex.Secure } {
     if !route_matches(choice, p) { return "This session belongs to a different route. Use /new; nothing sent." }
     if p.active == .Codex { return "" }
     if controls.limit(.Input).0.is_some() || controls.limit(.Output).0.is_some() || policy(choice.model, controls).mode == .Local {
         return "This route cannot enforce token limits. Review token budgets and local context settings."
     }
-    if p.compatible is .Some(config) && compatible_endpoint(config.base) is .Ok(endpoint) {
+    if p.compatible is .Some(config) && compatible_endpoint(config.base, allow_fixture) is .Ok(endpoint) {
         return compatible_readiness(endpoint)
     }
     "Compatible endpoint is not configured."
@@ -86,7 +86,7 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"
     }
-    view.blocked = if retired { "Route changed. Use /new or deliberately reopen matching local history." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls) }
+    view.blocked = if retired { "Route changed. Use /new or deliberately reopen matching local history." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
     tell(out, .Provider { view, error: error.clone(), ack })
 }
 

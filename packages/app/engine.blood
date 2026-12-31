@@ -550,7 +550,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 } else if desk.route_retired || !route_matches(desk.choice, settings.provider) || !current_provider(setup, settings) {
                     "This session belongs to a different route. Use /new."
                 } else if settings.provider.active == .Compatible {
-                    let blocked = compatible_problem(settings.provider, desk.choice, controls)
+                    let blocked = compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback)
                     if !blocked.is_empty() { blocked }
                     else if generation != e.generation() || source.is_cancelled() { "Route changed. Review the destination again." }
                     else { desk.authorized = generation; "History sharing enabled for this session and endpoint. Nothing sent." }
@@ -634,8 +634,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                             if desk.route_retired { e.retire_provider(settings.provider.active, out) }
                             provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired)
                             problem
-                        } else { compatible_problem(settings.provider, desk.choice, controls) }
-                    } else { compatible_problem(settings.provider, desk.choice, controls) }
+                        } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
+                    } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
                 let reason = if !blocked.is_empty() { blocked }
                 else if local {
                     if generation != e.generation() || source.is_cancelled() { "Route changed. Review the destination before sending." }

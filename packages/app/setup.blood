@@ -71,7 +71,7 @@ priv fn checked_settings(setup: Setup) -> Settings needs { std.sys.Fs } fails { 
     let text = raw.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
     let settings = std.json.decode<Settings>(text) catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path) }
     if settings.model.is_empty() || !settings.global.valid() { fail std.sys.io(.Invalid, path) }
-    if !valid_provider(settings.provider) { fail std.sys.io(.Invalid, path) }
+    if !valid_provider(settings.provider, setup.client.allow_loopback) { fail std.sys.io(.Invalid, path) }
     let seen: Vec<str> = []
     for w in settings.workspaces {
         if !w.overrides.valid() || w.identity.is_empty() || seen.contains(w.identity) { fail std.sys.io(.Invalid, path) }

@@ -15,7 +15,16 @@ test "compatible destination accepts only literal plaintext loopback" {
     assert compatible_endpoint("https://server.0xAbCD/v1").is_err()
     assert compatible_endpoint("https://with_under.example/v1").is_err()
     assert compatible_endpoint("https://server.example./v1").is_err()
-    assert compatible_endpoint("https://localhost/v1").is_err()
+    let setup = Setup { home: "/fixture/state", cwd: "/fixture/work", client: codex.Client { store: "/fixture/state/auth.json" } }
+    assert !setup.client.allow_loopback
+    let profile = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+        base: "https://localhost:8000/v1", model: "Fixture", profile: "compatible:fixture"
+    }) }
+    assert !valid_provider(profile, setup.client.allow_loopback)
+    assert compatible_endpoint("https://localhost:8000/v1", setup.client.allow_loopback).is_err()
+    assert compatible_endpoint("https://localhost:8000/v1", true) is .Ok(endpoint) && endpoint.fixture
+    assert compatible_endpoint("https://localhost/v1", true).is_err()
+    assert compatible_endpoint("http://localhost:8000/v1", true).is_err()
 }
 
 test "compatible projection excludes private state and couples a tool result to its call" {
