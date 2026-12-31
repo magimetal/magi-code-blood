@@ -2629,8 +2629,9 @@ def compatible_trial(root, server, trap, mode, case):
             if task:
                 wait('review compatible edit', lambda: b'review:1 ' in buf, timeout=12, keep=True)
                 require((root/'work/m17-task').read_text() == 'old', 'premature compatible edit')
-                wait('allow compatible edit', lambda: b'review:2 ' in buf, b'\x19', timeout=12)
-                wait('allow compatible test', ended, b'\x19', timeout=12, keep=True)
+                # Guarded approvals require Ctrl-R before Ctrl-Y for each proposal.
+                wait('allow compatible edit', lambda: b'review:2 ' in buf, b'\x12\x19', timeout=12)
+                wait('allow compatible test', ended, b'\x12\x19', timeout=12, keep=True)
             elif stop:
                 wait('compatible stream open', server.streaming.is_set, keep=True)
                 wait('compatible Stop', lambda: ended() and server.stopped.is_set(), b'\x03', timeout=12, keep=True)
