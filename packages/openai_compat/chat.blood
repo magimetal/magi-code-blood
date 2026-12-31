@@ -1,0 +1,222 @@
+namespace openai_compat
+
+pub const REQUEST_BYTES: u64 = 4_194_304
+pub const EVENT_BYTES: u64 = 4_194_304
+pub const ARGUMENT_BYTES: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct Call {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+pub enum Message {
+    System { text: str },
+    User { text: str },
+    Assistant { text: str, call: Option<Call> },
+    Tool { id: str, text: str },
+}
+
+pub struct Function {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+pub struct Request {
+    pub model: str
+    pub messages: Vec<Message>
+    pub tool: Function
+}
+
+@derive(Copy, Eq, Show)
+pub enum Failure { InvalidRequest, RequestTooLarge, Limit, Malformed, Interrupted, UnsupportedTool, OutputLimit, Filtered, UnknownFinish, ServerError }
+
+pub fn Request.body(r: Request) -> str fails { Failure } {
+    if r.model.is_empty() || r.tool.name.is_empty() || !(r.tool.parameters is .Object { .. }) { fail Failure.InvalidRequest }
+    if r.model.len() > REQUEST_BYTES || r.tool.name.len() > REQUEST_BYTES || r.tool.description.len() > REQUEST_BYTES { fail Failure.RequestTooLarge }
+    let s = std.bytes.Bytes.new()
+    s.push_str("{\"model\":${std.json.encode(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"n\":1,\"messages\":[")
+    for i in 0..r.messages.len() {
+        if i > 0 { s.push_byte(',') }
+        match r.messages[i] {
+            .System { text } => append_message(mut s, "system", text)?,
+            .User { text } => append_message(mut s, "user", text)?,
+            .Assistant { text, call } => {
+                if text.len() > REQUEST_BYTES { fail Failure.RequestTooLarge }
+                s.push_str("{\"role\":\"assistant\",\"content\":")
+                s.push_str(if text.is_empty() && call.is_some() { "null" } else { std.json.encode(text) })
+                if call is .Some(c) {
+                    if c.id.is_empty() || c.id.len() > 256 || c.name != r.tool.name || c.arguments.len() > ARGUMENT_BYTES { fail Failure.InvalidRequest }
+                    s.push_str(",\"tool_calls\":[{\"id\":${std.json.encode(c.id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(c.name)},\"arguments\":${std.json.encode(c.arguments)}}}]")
+                }
+                s.push_byte('}')
+            }
+            .Tool { id, text } => {
+                if id.is_empty() || id.len() > 256 { fail Failure.InvalidRequest }
+                if text.len() > REQUEST_BYTES { fail Failure.RequestTooLarge }
+                s.push_str("{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(id)},\"content\":${std.json.encode(text)}}")
+            }
+        }
+        if s.len() > REQUEST_BYTES { fail Failure.RequestTooLarge }
+    }
+    s.push_str("],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(r.tool.name)},\"description\":${std.json.encode(r.tool.description)},\"parameters\":${std.json.encode(r.tool.parameters)}}}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false}")
+    if s.len() > REQUEST_BYTES { fail Failure.RequestTooLarge }
+    s.to_str() catch { std.Malformed { .. } => fail Failure.InvalidRequest }
+}
+
+priv fn append_message(mut s: std.bytes.Bytes, role: str, text: str) fails { Failure } {
+    if text.len() > REQUEST_BYTES { fail Failure.RequestTooLarge }
+    s.push_str("{\"role\":\"$role\",\"content\":${std.json.encode(text)}}")
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage { pub input: u64, pub output: u64 }
+
+pub struct Answer {
+    pub text: str
+    pub call: Option<Call>
+    pub usage: Option<Usage>
+}
+
+@derive(Copy, Eq)
+priv enum Finish { Text, Tool }
+
+/// Owns one attempt. Supply complete SSE data events, never raw network chunks.
+pub struct Stream {
+    priv expected: str
+    priv text: str = ""
+    priv id: str = ""
+    priv name: str = ""
+    priv arguments: str = ""
+    priv saw_call: bool = false
+    priv finish: Option<Finish> = .None
+    priv usage: Option<Usage> = .None
+    priv saw_usage: bool = false
+    priv done: bool = false
+    priv failed: bool = false
+}
+
+pub fn Stream.new(tool_name: str) -> Stream { Stream { expected: tool_name.clone() } }
+pub fn Stream.completed(s: Stream) -> bool { s.done && !s.failed }
+
+/// Returns speculative text. Call and usage are unavailable until completion.
+pub fn Stream.push(mut s: Stream, data: str) -> Option<str> fails { Failure } {
+    if s.failed { fail Failure.Malformed }
+    match (try consume(mut s, data)) {
+        .Ok(delta) => delta.clone()
+        .Err(e) => { s.failed = true; fail e }
+    }
+}
+
+pub fn Stream.answer(move s: Stream) -> Answer fails { Failure } {
+    if !s.completed() { fail Failure.Interrupted }
+    let call: Option<Call> = if s.saw_call { .Some(Call { id: s.id.clone(), name: s.name.clone(), arguments: s.arguments.clone() }) } else { .None }
+    Answer { text: s.text.clone(), call, usage: s.usage.clone() }
+}
+
+priv fn opt_text(v: std.json.Value, key: str) -> Option<str> fails { Failure } {
+    let .Some(value) = v.get_view(key) else { return .None }
+    if value is .Null { return .None }
+    let .Some(text) = value.as_str() else { fail Failure.Malformed }
+    .Some(move text)
+}
+
+priv fn present(v: std.json.Value, key: str) -> bool {
+    let .Some(value) = v.get_view(key) else { return false }
+    !(value is .Null)
+}
+
+priv fn count(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(raw) = v.get_view(key) else { return .None }
+    let .Some(n) = raw.as_u64() else { return .None }
+    if n > 9_007_199_254_740_991 { return .None }
+    .Some(n)
+}
+
+priv fn consume(mut s: Stream, data: str) -> Option<str> fails { Failure } {
+    if s.done { fail Failure.Malformed }
+    if data.len() > EVENT_BYTES { fail Failure.Limit }
+    if data == "[DONE]" {
+        match s.finish {
+            .Some(.Text) if !s.saw_call && !s.text.is_empty() => {}
+            .Some(.Tool) if s.saw_call => {
+                if s.id.is_empty() || s.name != s.expected { fail Failure.UnsupportedTool }
+                let .Ok(.Object { .. }) = try std.json.Value.parse(s.arguments) else { fail Failure.UnsupportedTool }
+            }
+            .None => fail Failure.Interrupted
+            _ => fail Failure.Malformed
+        }
+        s.done = true
+        return .None
+    }
+    let value = std.json.Value.parse(data) catch { std.json.Bad { .. } => fail Failure.Malformed }
+    if present(value, "error") { fail Failure.ServerError }
+    let .Some(choices) = value.get_view("choices") else { fail Failure.Malformed }
+    let .List { items } = choices else { fail Failure.Malformed }
+    if items.len() == 0 {
+        if s.finish.is_none() || s.saw_usage { fail Failure.Malformed }
+        record_usage(mut s, value)
+        s.saw_usage = true
+        return .None
+    }
+    if items.len() != 1 || count(items[0], "index") != .Some(0) || s.finish.is_some() { fail Failure.Malformed }
+    let text: Option<str> = .None
+    if items[0].get_view("delta") is .Some(d) && !(d is .Null) {
+        if !(d is .Object { .. }) { fail Failure.Malformed }
+        if opt_text(d, "role")? is .Some(role) && role != "assistant" { fail Failure.Malformed }
+        if present(d, "function_call") { fail Failure.UnsupportedTool }
+        if present(d, "refusal") { fail Failure.Filtered }
+        if d.get_view("tool_calls") is .Some(calls) && !(calls is .Null) {
+            let .List { items: parts } = calls else { fail Failure.UnsupportedTool }
+            if parts.len() > 1 { fail Failure.UnsupportedTool }
+            if parts.len() == 1 { tool_part(mut s, parts[0])? }
+        }
+        if opt_text(d, "content")? is .Some(part) && !part.is_empty() {
+            if s.text.len() + part.len() > EVENT_BYTES { fail Failure.Limit }
+            s.text.push(part)
+            text = .Some(move part)
+        }
+    }
+    if opt_text(items[0], "finish_reason")? is .Some(reason) {
+        s.finish = .Some(match reason {
+            "stop" => .Text
+            "tool_calls" => .Tool
+            "length" => fail Failure.OutputLimit
+            "content_filter" => fail Failure.Filtered
+            "function_call" => fail Failure.UnsupportedTool
+            _ => fail Failure.UnknownFinish
+        })
+        record_usage(mut s, value)
+    }
+    move text
+}
+
+priv fn record_usage(mut s: Stream, value: std.json.Value) {
+    if value.get_view("usage") is .Some(u) && count(u, "prompt_tokens") is .Some(input) && count(u, "completion_tokens") is .Some(output) {
+        s.saw_usage = true
+        s.usage = .Some(Usage { input, output })
+    }
+}
+
+priv fn tool_part(mut s: Stream, part: std.json.Value) fails { Failure } {
+    if count(part, "index") != .Some(0) { fail Failure.UnsupportedTool }
+    if opt_text(part, "type")? is .Some(kind) && kind != "function" { fail Failure.UnsupportedTool }
+    s.saw_call = true
+    if opt_text(part, "id")? is .Some(id) {
+        if s.id.len() + id.len() > 256 { fail Failure.Limit }
+        s.id.push(id)
+    }
+    if part.get_view("function") is .Some(f) && !(f is .Null) {
+        if !(f is .Object { .. }) { fail Failure.UnsupportedTool }
+        if opt_text(f, "name")? is .Some(name) {
+            if s.name.len() + name.len() > 256 { fail Failure.Limit }
+            s.name.push(name)
+        }
+        if opt_text(f, "arguments")? is .Some(args) {
+            if s.arguments.len() + args.len() > ARGUMENT_BYTES { fail Failure.Limit }
+            s.arguments.push(args)
+        }
+    }
+}
