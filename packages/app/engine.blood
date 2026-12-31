@@ -545,10 +545,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Continue { session, generation } => {
                 let .Some(source) = e.begin() else { continue }
                 defer std.tasks.CancelSource.close(move source)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .Continue)
                 let text = if session != desk.id || !desk.has_history() || !desk.pending.is_empty() {
                     "No matching saved history. Review the current session."
-                } else if desk.route_retired || !route_matches(desk.choice, settings.provider) || !current_provider(setup, settings) {
-                    "This session belongs to a different route. Use /new."
+                } else if !problem.is_empty() {
+                    move problem
                 } else if settings.provider.active == .Compatible && settings.provider.compatible is .Some(config) &&
                     !config.key_name.is_empty() && desk.key.is_none() {
                     "Reopened keyed sessions are read-only. Use /new before sending."
@@ -792,9 +793,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let text = if !route_matches(desk.choice, settings.provider) || !desk.choice.profile.is_empty() { "Speed is only available on Codex." }
-                    else if (try checked_settings(setup)).is_err() { CONFLICT.clone() }
-                    else if !current_provider(setup, settings) { "Provider changed. Review the destination before setting speed." }
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .Speed)
+                let text = if !problem.is_empty() { move problem }
                     else { e.set_speed(setup, desk.choice, mut settings, speed, toggle, source.token(), out) }
                 e.rest()
                 tell(out, .Problem { text })
@@ -802,7 +802,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .SignIn => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                if settings.provider.active != .Codex || !current_provider(setup, settings) { e.rest(); tell(out, .Problem { text: "Codex sign-in is separate. Review /provider." }); continue }
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .SignIn)
+                if !problem.is_empty() { e.rest(); tell(out, .Problem { text: problem.clone() }); continue }
                 sign_in(setup, source.token(), out)
                 // Clear the browser URL even when sign-in was cancelled.
                 e.gate.with_mutex { mut g => g.readiness = .None }
@@ -811,7 +812,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.rest()
             }
             .SignOut { generation } => {
-                if settings.provider.active != .Codex || !current_provider(setup, settings) { tell(out, .Problem { text: "Codex sign-in is separate. Review /provider." }); continue }
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .SignOut)
+                if !problem.is_empty() { tell(out, .Problem { text: problem.clone() }); continue }
                 let target = e.gate.with_mutex { mut g => g.logouts.remove(generation) }
                 let result: Result<(), codex.Failure> = if target is .Some(pin) { try setup.client.sign_out_if(pin) }
                     else { match setup.client.sign_in_state() {
@@ -833,9 +835,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                if desk.route_retired || !route_matches(desk.choice, settings.provider) || settings.provider.active != .Codex || !current_provider(setup, settings) {
-                    e.rest(); tell(out, .Problem { text: "Enter the exact model in /provider. This route does not discover models." }); continue
-                }
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .ListModels)
+                if !problem.is_empty() { e.rest(); tell(out, .Problem { text: problem.clone() }); continue }
                 let discovery = try e.ask_offers(setup, source.token(), out)
                 let _ = e.sync_login(setup.client, false, out)
                 e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out)
@@ -881,9 +882,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .Problem { text: "Choose a nonempty model with /model." })
                     continue
                 }
-                if desk.route_retired || !route_matches(desk.choice, settings.provider) || settings.provider.active != .Codex || !current_provider(setup, settings) {
-                    tell(out, .Problem { text: "Use /provider for the exact compatible model. Effort is only available on Codex." }); continue
-                }
+                let operation: ProviderCommand = if command is .Use { .. } { .Use } else { .SetEffort }
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, operation)
+                if !problem.is_empty() { tell(out, .Problem { text: problem.clone() }); continue }
                 let unchecked = ""
                 let offered = !source.is_cancelled() && (reset || e.is_offered(setup, wanted, source.token(), out, mut unchecked))
                 if e.sync_login(setup.client, false, out) || source.is_cancelled() {

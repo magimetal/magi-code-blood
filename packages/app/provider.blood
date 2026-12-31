@@ -115,6 +115,36 @@ priv fn save_provider(setup: Setup, mut settings: Settings, active: str, input_b
     ""
 }
 
+@derive(Copy, Eq)
+priv enum ProviderCommand { Speed, SignIn, SignOut, ListModels, Use, SetEffort, Continue }
+
+/// Distinguish a known route change from a settings read failure. Only Codex
+/// account commands may proceed without settings, and only on a Codex desk.
+priv fn provider_command_problem(setup: Setup, settings: Settings, choice: Choice, retired: bool,
+    operation: ProviderCommand) -> str needs { std.sys.Fs } {
+    let account = operation == .SignIn || operation == .SignOut
+    let codex = settings.provider.active == .Codex
+    let wrong = match operation {
+        .Speed => "Speed is only available on Codex."
+        .SignIn | .SignOut => "Codex sign-in is separate. Review /provider."
+        .ListModels => "Enter the exact model in /provider. This route does not discover models."
+        .Use | .SetEffort => "Use /provider for the exact compatible model. Effort is only available on Codex."
+        .Continue => "This session belongs to a different route. Use /new."
+    }
+    if account {
+        if !codex { return wrong.clone() }
+    } else if !route_matches(choice, settings.provider) ||
+        (operation != .Speed && retired) || (operation != .Continue && !codex) { return wrong.clone() }
+    match (try checked_settings(setup)) {
+        .Ok(actual) if actual.provider == settings.provider => ""
+        .Ok(_) if operation == .Speed => "Provider changed. Review the destination before setting speed."
+        .Ok(_) => move wrong
+        .Err(_) if account && choice.profile.is_empty() => ""
+        .Err(_) if !account && codex && choice.profile.is_empty() => CONFLICT.clone()
+        .Err(_) => move wrong
+    }
+}
+
 priv fn current_provider(setup: Setup, settings: Settings) -> bool needs { std.sys.Fs } {
     (try checked_settings(setup)) is .Ok(actual) && actual.provider == settings.provider
 }

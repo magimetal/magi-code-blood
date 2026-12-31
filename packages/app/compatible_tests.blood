@@ -93,3 +93,36 @@ test "compatible placeholder key does not suppress ordinary EMPTY text" {
     let answer = openai_compat.Answer { text: "EMPTY is a normal word.", call: .None, usage: .None }
     assert !compatible_echo(answer, "EMPTY")
 }
+
+
+test "provider commands distinguish damaged settings from a saved route change" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/fixture/state", cwd: "/fixture/work", client: codex.Client { store: "/fixture/state/auth.json" } }
+        std.sys.Fs.make_dir_all(setup.home)?
+        let codex = Settings {}
+        let desk = Choice {}
+        let other = Settings { provider: ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+            base: "http://127.0.0.1:8720/v1", model: "example", profile: "compatible:test"
+        }) } }
+        let ops = [ProviderCommand.Speed, .SignOut, .SignIn, .ListModels, .Use, .SetEffort, .Continue]
+        std.sys.write_text(setup.settings(), "{")?
+        for operation in ops {
+            let message = provider_command_problem(setup, codex, desk, false, operation)
+            if operation == .SignOut || operation == .SignIn { assert message.is_empty() }
+            else { assert message == CONFLICT }
+            let compatible_desk = Choice { model: "example", profile: active_profile(other.provider) }
+            assert !provider_command_problem(setup, other, compatible_desk, false, operation).is_empty()
+        }
+        assert std.sys.Fs.read_text(setup.settings())? == "{"
+        std.sys.write_text(setup.settings(), std.json.encode(other))?
+        let refused = ["Provider changed. Review the destination before setting speed.",
+            "Codex sign-in is separate. Review /provider.", "Codex sign-in is separate. Review /provider.",
+            "Enter the exact model in /provider. This route does not discover models.",
+            "Use /provider for the exact compatible model. Effort is only available on Codex.",
+            "Use /provider for the exact compatible model. Effort is only available on Codex.",
+            "This session belongs to a different route. Use /new."]
+        for i in 0..ops.len() { assert provider_command_problem(setup, codex, desk, false, ops[i]) == refused[i] }
+        std.sys.write_text(setup.settings(), std.json.encode(codex))?
+        for operation in ops { assert provider_command_problem(setup, codex, desk, false, operation).is_empty() }
+    }
+}
