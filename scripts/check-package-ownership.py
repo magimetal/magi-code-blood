@@ -18,6 +18,7 @@ def table_locations(text):
     for line in text.splitlines():
         if line.startswith('#'):
             active = line == HEADING
+        line = line.lstrip()
         if not active or not line.startswith('|') or line.startswith(('| Library |', '| --- |')):
             continue
         cells = line.split('|')
