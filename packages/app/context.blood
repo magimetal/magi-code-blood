@@ -17,7 +17,7 @@ priv struct Window {
     capacity: u64
     mapped: bool
     evidence: Evidence = .Unknown
-    revision: u64 = 4
+    revision: u64 = 5
     mode: Automatic = .Estimated
     ceiling: u64 = 0
     reserve: u64 = 16384
@@ -71,6 +71,9 @@ priv fn pressure_basis(w: Window) -> u64 {
     }
     usable_input(w)
 }
+
+// Use the adjusted scheduling count only where there is no enforced input limit.
+priv fn soft_pressure(w: Window) -> bool { w.mode == .Estimated && !w.mapped && w.capacity > 0 }
 
 priv fn automatic(w: Window) -> bool { w.mode != .Off && !w.preserve && pressure_basis(w) > 0 }
 
@@ -143,6 +146,7 @@ priv struct Cost {
     bytes: u64
     ordinary: u64 = 0
     next: u64 = 0
+    pressure: Option<u64> = .None
     rules: u64 = 0
     tools: u64 = 0
     conversation: u64 = 0
@@ -150,7 +154,70 @@ priv struct Cost {
     draft: u64 = 0
 }
 
-// Search compares only bytes and the whole wire count with allowances.
+priv fn scheduling_cost(c: Cost) -> u64 { c.pressure ?? c.next }
+
+priv fn base64_shape(s: [u8]) -> bool {
+    let end = s.len
+    while end > 0 && s[end-1] == '=' { end -= 1 }
+    if end == 0 || end % 4 == 1 || (end != s.len && (s.len % 4 != 0 || s.len - end > 2)) { return false }
+    let standard = false
+    let url = false
+    for b in s[..end] {
+        if b == '+' || b == '/' { standard = true }
+        else if b == '-' || b == '_' { url = true }
+        else if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return false }
+    }
+    !(standard && url)
+}
+
+// Recognize one complete top-level reasoning object. Reject ambiguous keys,
+// including escapes that could spell a duplicate of a plain member name.
+priv fn encrypted_span(json: str) -> Option<(u64, u64)> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(json)
+    let keys: Vec<[u8]> = []
+    let type_key: [u8] = "type"
+    let content_key: [u8] = "encrypted_content"
+    let reasoning_type: [u8] = "reasoning"
+    let reasoning = false
+    let span: Option<(u64, u64)> = .None
+    while cursor.next_field()? is .Some(field) {
+        let key = field.key_raw
+        for b in key { if b == '\\' { return .None } }
+        if keys.len() >= 32 || keys.contains(key) { return .None }
+        keys.push(key)
+        if key == type_key { reasoning = field.value.as_str_raw()? == reasoning_type }
+        if key == content_key {
+            let content = field.value.as_str_raw()?
+            if !base64_shape(content) { return .None }
+            let end = cursor.offset() - 1
+            span = .Some((end - content.len, end))
+        }
+    }
+    if reasoning && cursor.at_end() { span } else { .None }
+}
+
+// Only the counter's owned copy can be edited. Count a second serialization
+// with empty ciphertext strings; keep envelopes, other fields and opaque items.
+priv fn estimate_pressure(mut counts: Counts, t: magi_tokenizer.Tokenizer, move request: codex.Request, w: Window, raw: u64) -> Option<u64> {
+    if !soft_pressure(w) || raw == 0 { return .None }
+    let recognized: u64 = 0
+    let allowance: u64 = 0
+    for i in 0..request.items.len() {
+        if request.items[i] is .Raw { json } {
+            if (try encrypted_span(json)) is .Ok(.Some((start, end))) {
+                let masked = "${json[..start]}${json[end..]}"
+                request.items[i] = .Raw { json: masked }
+                recognized += 1
+                allowance += (end - start + 31) / 32
+            }
+        }
+    }
+    if recognized == 0 { return .None }
+    let n = ordinary(mut counts, t, request.body())
+    .Some(n + 256 + request.items.len()*16 + (raw - recognized)*512 + allowance)
+}
+
+// Candidates retain wire fit and scheduling counts but omit component diagnostics.
 // Always run full diagnostics on the chosen cut before returning it.
 priv fn candidate(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.Request, w: Window) -> Cost {
     let body = request.body()
@@ -219,11 +286,19 @@ priv fn count_with(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>, mark: |P
         mark(.Job)
         let cost = match job {
             .Whole { request, draft, window } => match vocab {
-                .Some(t) => measure(mut counts, t, request, draft, window)
+                .Some(t) => {
+                    let cost = measure(mut counts, t, request, draft, window)
+                    cost.pressure = estimate_pressure(mut counts, t, move request, window, cost.opaque)
+                    cost
+                }
                 .None => Cost { bytes: request.body().len() }
             }
             .Candidate { request, window } => match vocab {
-                .Some(t) => candidate(mut counts, t, request, window)
+                .Some(t) => {
+                    let cost = candidate(mut counts, t, request, window)
+                    cost.pressure = estimate_pressure(mut counts, t, move request, window, cost.opaque)
+                    cost
+                }
                 .None => Cost { bytes: request.body().len() }
             }
             .Tail { draft, trailer } => match vocab {

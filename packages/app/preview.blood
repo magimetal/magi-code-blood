@@ -118,6 +118,7 @@ priv fn context_rows(c: Cost, w: Window, mut rows: Vec<str>) -> str {
     if c.quality == .Unavailable { rows.push("Tokenizer unavailable"); return "estimate unavailable | " }
     let label = "~${c.next} next"
     if c.quality == .UnknownEncoding { label = "Local estimate ~${c.next} next; encoding unverified" }
+    if c.pressure.is_some() { label = "Full wire estimate ~${c.next} next; encoding unverified" }
     if w.mode == .Local { label = "Local ~${c.next} next (wire + allowances)" }
     if c.opaque != 0 { label.push(" (${c.opaque} opaque, uncertain)") }
     rows.push(label)
@@ -142,6 +143,7 @@ priv fn draft_cost(base: Cost, tail: Cost) -> Cost {
     cost.bytes += tail.bytes
     cost.ordinary += tail.ordinary
     cost.next += tail.ordinary
+    if base.pressure is .Some(n) { cost.pressure = .Some(n + tail.ordinary) }
     cost.draft = tail.draft
     cost
 }
@@ -223,7 +225,7 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
         let tail = draft_tail(counter, choice, desk.id, work.draft)
         if !current_preview(e, work) { return true }
         let cost = draft_cost(found.base, tail)
-        if tail.quality != .Unavailable && (pressure_basis(w) == 0 || cost.next < pressure_basis(w) * w.trigger / 100) {
+        if tail.quality != .Unavailable && (pressure_basis(w) == 0 || scheduling_cost(cost) < pressure_basis(w) * w.trigger / 100) {
             if !same_inputs(e, setup, desk, controls, settings, choice, effective.backend, rules) { return false }
             choice.keep = found.keep
             return show_cost(e, work, choice, cost, w, found.applied, found.usage, [], "", out)
@@ -258,7 +260,9 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
         if preview.reason == .Results { changes.push("Preview only • saves ~${preview.selected.saved} tokens") }
         changes.push(explain(preview))
         if preview.reason == .Results { range_rows(desk.history, preview.selected, "Preview", mut changes) }
-    } else if automatic(w) && cost.next >= pressure_basis(w) * w.trigger / 100 {
+    } else if preview.deferred {
+        changes.push("Auto deferred a small reduction. /compact can review it now.")
+    } else if automatic(w) && scheduling_cost(cost) >= pressure_basis(w) * w.trigger / 100 {
         changes.push("Auto found no safe savings. Text and the latest tool batch stay. Review Recent turns or use /new.")
     }
     // Cache the applied rows with the estimate; warm edits need no history scan.
@@ -276,6 +280,7 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
             let base = cost.clone()
             base.ordinary = base.ordinary.saturating_sub(tail.ordinary)
             base.next = base.next.saturating_sub(tail.ordinary)
+            if base.pressure is .Some(n) { base.pressure = .Some(n.saturating_sub(tail.ordinary)) }
             base.bytes = base.bytes.saturating_sub(tail.bytes)
             warm = .Some(Warm { key: previous.clone(), keep: choice.keep, base, applied: applied.clone(), usage: usage.clone() })
         }
@@ -337,8 +342,8 @@ priv fn show_cost(e: Engine, work: Preview, choice: Choice, cost: Cost, w: Windo
     rows.push(planning_label(w))
     if automatic(w) { rows.push("Auto ${w.trigger}%, target ${w.target}%; protect ${w.recent} closed turns") }
     else { rows.push("Auto off • ${inactive_reason(w)} • /context settings") }
-    if automatic(w) && usable_input(w) == 0 {
-        rows.push("Estimated pressure at ~${pressure_basis(w)*w.trigger/100} tokens; not a limit")
+    if automatic(w) && usable_input(w) == 0 && cost.quality != .Unavailable {
+        rows.push("Scheduling pressure ~${scheduling_cost(cost)}; trigger ~${pressure_basis(w)*w.trigger/100}; not a limit")
     }
     if w.mode == .Local { rows.push("Local ceiling ${w.ceiling}; input limit ${usable_input(w)}") }
     if choice.keep is .Some(event) && work.omission.is_none() { rows.push("Event $event included for next turn only. U to undo.") }
