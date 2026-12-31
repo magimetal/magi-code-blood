@@ -456,7 +456,7 @@ fn context_help(p: SettingsPanel) -> str {
         return "Local limit capped by known usable input"
     }
     if !automatic(w) { return "Auto off: ${inactive_reason(w)}. Limits still apply." }
-    if !w.mapped { return "Estimated pressure only. No enforced input limit." }
+    if !w.mapped { return "Scheduling pressure only. No enforced input limit." }
     "Auto uses estimated input; no fit guarantee"
 }
 

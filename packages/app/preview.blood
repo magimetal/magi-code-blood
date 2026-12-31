@@ -261,7 +261,7 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
         changes.push(explain(preview))
         if preview.reason == .Results { range_rows(desk.history, preview.selected, "Preview", mut changes) }
     } else if preview.deferred {
-        changes.push("Auto deferred a small reduction. /compact can review it now.")
+        changes.push("Auto deferred a reduction below the minimum saving. /compact can review it now.")
     } else if automatic(w) && scheduling_cost(cost) >= pressure_basis(w) * w.trigger / 100 {
         changes.push("Auto found no safe savings. Text and the latest tool batch stay. Review Recent turns or use /new.")
     }
