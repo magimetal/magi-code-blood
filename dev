@@ -10,6 +10,11 @@
   ./dev ui --list                           # groups and frontends, no build
   ./dev ui [--run-only] selection --frontend both  # builds interactive
   ./dev full                                # serial CI, consumers from committed HEAD
+  ./dev packages [--workspace DIR]          # offline ownership, pins and checkout status
+  ./dev packages --workspace DIR checkout NAME
+  ./dev packages [--workspace DIR] test NAME [--dirty]  # disposable candidate and both builds
+  ./dev packages verify                     # committed pins, grants and standalone consumers
+  ./dev packages update NAME REV [--apply]  # preview; apply requires the full commit
 
 Repeat on a known current fixture with --run-only. It does NOT check freshness.
 Run quick once before push, plus affected cases. Leave exhaustive checks to CI.
@@ -145,10 +150,20 @@ def interactive_checks():
 STAGES = {'blood': blood_checks, 'native': native_checks, 'apps': app_checks, 'interactive': interactive_checks}
 
 
-def main(command='help', *rest):
+def main(command='help', *rest, invocation=None):
     args = list(rest)
     if command in ('help', '--help', '-h') and not args:
         print(__doc__)
+    elif command == 'packages':
+        workflow = runpy.run_path('scripts/dev-packages.py')
+        try:
+            workflow['main'](Path.cwd(), invocation or Path.cwd(), args, TARGETS)
+        except (workflow['Problem'], KeyError, TypeError) as error:
+            sys.exit(f'packages: {error}')
+        except subprocess.CalledProcessError as error:
+            if error.stderr:
+                print(error.stderr.decode(errors='replace').strip(), file=sys.stderr)
+            sys.exit(error.returncode)
     elif command == 'test':
         run('blood', 'test', *args)
     elif command == 'quick' and not args:
@@ -176,9 +191,10 @@ def main(command='help', *rest):
 
 
 if __name__ == '__main__':
+    invocation = Path.cwd()
     os.chdir(Path(__file__).resolve().parent)
     os.environ.update(BLOOD_TOOLCHAIN_AUTO='0', BLOOD_CC=str(Path.cwd()/'scripts/openssl-cc'))
     try:
-        main(*sys.argv[1:])
+        main(*sys.argv[1:], invocation=invocation)
     except (OSError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
