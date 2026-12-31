@@ -276,6 +276,12 @@ Use `/permissions <name>` or Ctrl-P to preview a preset. Custom starts with curr
 
 App data adds a second gate. Deny always wins. Direct mutations inside the application store are refused, even in Full Access, to protect settings, credentials, locks and journals. Paths require existing parents. Linked components, multiply linked files and ambiguous paths are refused. Writes to existing files count as modifications. Replacement requires a readable original of at most 16 MiB. It writes in place and attempts rollback on error. This is not atomic. If completion is unknown, inspect the file before retrying. The policy governs model host requests, not startup discovery of project instructions or skills. Use trusted skill roots.
 
+Magi asks before each Code Mode read of a file named `.env`, ignoring ASCII case,
+in Direct and Isolated modes. This applies even in Full Access. Denials and app data
+rules still apply. The file may hold keys. If you approve, the script can send its
+contents to the active model. Approval cannot be remembered or skipped by an existing
+grant. Names such as `.env.local` are not covered. An approved shell command can still read the file.
+
 At a review, Up/Down pages through the quoted directory and complete target or command. Newlines show as `\n`. Ctrl-R then Ctrl-Y allows once. Esc denies. Ctrl-C stops. Only an ordinary workspace read can be remembered (Ctrl-R then Ctrl-G, up to 16 exact paths in this session). This lets scripts return future contents of that path. In Permissions, Ctrl-N cycles grants and Ctrl-X revokes all grants. Permission edits invalidate pending approvals. Never approve a command you do not trust. Review outcomes distinguish Denied, Cancelled, Timed out, Session change, Permission invalidated and Interface disconnected.
 
 ### Budgets

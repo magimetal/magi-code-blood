@@ -92,6 +92,12 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
         return move reply
     }
     if name != "read" && name != "write" && name != "edit" { return rejected(name, .Restricted, { t => trace(t) }) }
+    isolated_file(cmd, cwd, name, args, cancel, mut m, { t => trace(t) })
+}
+
+priv fn isolated_file(cmd: std.sys.Command, cwd: str, name: str, args: str, cancel: std.tasks.CancelToken, mut m: magi.core.Meter,
+    trace: |magi.core.Trace| -> magi.core.Permit from { trace }) -> codemode.Reply
+    needs { Approval, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stderr = .Null
     let .Ok(child) = try std.sys.spawn_io(cmd, pipes) else { return rejected(name, .StartupFailed, { t => trace(t) }) }
@@ -111,7 +117,7 @@ priv fn isolated(roots: Roots, name: str, args: str, cancel: std.tasks.CancelTok
     if !accepts_offer(name, cwd, requested, offer) {
         return rejected(name, .Restricted, { t => trace(t) })
     }
-    let rule = m.controls.rule(offer.access).0
+    let rule = env_read_rule(mut proposal, m.controls.rule(offer.access).0)
     let status: magi.core.Status = if mutation { if rule == .Deny { .Refused } else { .Requested } } else { decide(rule, proposal, cancel, mut m) }
     if status != .Requested { return rejected(name, status, { t => trace(t) }) }
     if trace(.Intent { tool: name.clone(), detail: "isolated workspace file", status }) == .Refuse { return codemode.Reply.error("Journal unavailable") }

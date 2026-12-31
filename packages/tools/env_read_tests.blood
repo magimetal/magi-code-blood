@@ -1,0 +1,134 @@
+namespace magi.tools
+
+// Match the real grant lookup: an exact target is reusable only for a
+// grantable read. Count the reviews that a person would actually see.
+priv layer EnvReview(grant: str, answer: magi.core.Decision, reviews: std.sync.Shared<std.sync.Mutex<u64>>): Approval {
+    fn ask(p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision {
+        if p.operation == "read" && p.remember && p.target == grant { return .Once }
+        assert p.operation == "read" && !p.remember && p.change.is_none()
+        assert p.summary.contains("Environment file") && p.summary.contains("may hold keys")
+        assert p.summary.contains("sent to the active model") && !p.summary.contains(ENV_FIXTURE.trim())
+        reviews.with_mutex { mut count => count += 1 }
+        answer
+    }
+    fn phase(_point: ToolPhase) {}
+    fn compared() { assert false }
+    fn interruption() -> Option<magi.core.Status> { .None }
+}
+
+priv const ENV_FIXTURE: str = "D44_SYNTHETIC=example\n"
+
+priv fn full_controls() -> magi.core.Controls {
+    let c = magi.core.Controls {}
+    for access in magi.core.accesses() { c.session.set_rule(access, magi.core.preset("full", access)) }
+    c
+}
+
+priv fn direct_read(roots: Roots, name: str, c: magi.core.Controls, expected: magi.core.Status) -> codemode.Reply
+    needs { Approval, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let meter = magi.core.Meter.start(c, std.sys.Clock.now())
+    let status: Option<magi.core.Status> = .None
+    let args: Vec<str> = [name.clone()]
+    let r = route(roots, "read", std.json.encode(args), source.token(), mut meter, { t =>
+        match t {
+            .Intent { tool, detail, .. } => assert tool == "read" && !detail.contains(ENV_FIXTURE.trim())
+            .Finish { status: result, change, .. } => { assert change.is_none(); status = .Some(result) }
+        }
+        magi.core.Permit.Run
+    })
+    assert status == .Some(expected)
+    move r
+}
+
+test "environment file read asks on every Direct read even with a matching grant" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("magi-env-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let home = "$cwd/app-data"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all("$cwd/nested")?
+        for name in [".env", "nested/.ENV", "ordinary", "nested/.env.local", "app-data/.env"] {
+            std.sys.write_text("$cwd/$name", ENV_FIXTURE)?
+        }
+        let roots = Roots { cwd: cwd.clone(), home }
+        let reviews = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move reviews)
+        provide { EnvReview("$cwd/.env", .Once, reviews) } {
+            for _ in 0..2 {
+                let r = direct_read(roots, ".env", full_controls(), .Completed)
+                assert r.ok && std.json.decode<str>(r.json)? == ENV_FIXTURE
+            }
+            assert reviews.with_mutex({ mut count => count }) == 2
+            let r = direct_read(roots, "nested/.ENV", magi.core.Controls {}, .Completed)
+            assert r.ok && std.json.decode<str>(r.json)? == ENV_FIXTURE
+            assert reviews.with_mutex({ mut count => count }) == 3
+            for name in ["ordinary", "nested/.env.local"] {
+                assert direct_read(roots, name, magi.core.Controls {}, .Completed).ok
+            }
+            let denied = full_controls()
+            denied.session.set_rule(.Read, .Deny)
+            assert !direct_read(roots, ".env", denied, .Refused).ok
+            assert !direct_read(roots, "app-data/.env", magi.core.Controls {}, .Refused).ok
+            assert reviews.with_mutex({ mut count => count }) == 3
+        }
+        for answer in [magi.core.Decision.Deny, .Remember] {
+            provide { EnvReview("$cwd/.env", answer, reviews) } {
+                let r = direct_read(roots, ".env", full_controls(), .Denied)
+                assert !r.ok && !r.json.contains(ENV_FIXTURE.trim())
+            }
+        }
+        provide { EnvReview("$cwd/ordinary", .Deny, reviews) } {
+            let ask = full_controls()
+            ask.session.set_rule(.Read, .Ask)
+            assert direct_read(roots, "ordinary", ask, .Completed).ok
+        }
+        assert reviews.with_mutex({ mut count => count }) == 5
+    }
+}
+
+// Exercise the actual Isolated parent exchange without starting an app or
+// requiring Seatbelt in the package suite. The child reads only after Dispatch.
+test "environment file read asks before Isolated dispatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("magi-env-isolated")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let path = "$cwd/nested/.ENV"
+        std.sys.Fs.make_dir_all("$cwd/nested")?
+        std.sys.write_text(path, ENV_FIXTURE)?
+        let offer = std.json.encode(Offer { access: .Read, path: path.clone() })
+        let cmd = std.sys.command("/bin/sh")
+        cmd.env = .Some([])
+        cmd.cwd = cwd.clone()
+        let answer = std.json.encode(Answer { reply: codemode.Reply.text(ENV_FIXTURE), status: .Completed, restored: false })
+        let script = std.text.join([
+            "read -r job || exit 1",
+            "printf '%s\\n' \"$1\"",
+            "read -r phase && [ \"$$phase\" = '\"Dispatch\"' ] || exit 1",
+            "read -r text < nested/.ENV && [ \"$$text\" = \"$2\" ] || exit 1",
+            "printf '%s\\n' \"$3\"",
+        ], "\n")
+        cmd.args = ["-c", script, "file-fixture", offer, ENV_FIXTURE.trim().clone(), answer]
+        let c = full_controls()
+        c.session.execution = .Some(.Isolated)
+        c.backend = .Seatbelt
+        let meter = magi.core.Meter.start(c, std.sys.Clock.now())
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let reviews = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move reviews)
+        provide { EnvReview(path, .Once, reviews) } {
+            let reviewed = false
+            let completed = false
+            let r = isolated_file(cmd, cwd, "read", "[\"nested/.ENV\"]", source.token(), mut meter, { t =>
+                if t is .Intent { .. } { reviewed = reviews.with_mutex({ mut count => count }) == 1 }
+                if t is .Finish { status, change, .. } { completed = status == .Completed && change.is_none() }
+                magi.core.Permit.Run
+            })
+            assert reviewed && completed && r.ok && std.json.decode<str>(r.json)? == ENV_FIXTURE
+        }
+    }
+}
