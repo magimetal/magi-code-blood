@@ -126,3 +126,29 @@ test "provider commands distinguish damaged settings from a saved route change" 
         for operation in ops { assert provider_command_problem(setup, codex, desk, false, operation).is_empty() }
     }
 }
+
+
+test "adopting an unchanged compatible route refreshes readiness after token budget removal" {
+    provide { codex.Secure } {
+        let p = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+            base: "http://127.0.0.1:8720/v1", model: "fixture", profile: "compatible:test"
+        }) }
+        let choice = Choice { model: "fixture", profile: active_profile(p) }
+        let blocked = magi.core.Controls { global: magi.core.Overrides { budgets: [magi.core.Budget { key: .Input, value: 100 }] } }
+        assert compatible_problem(p, choice, blocked).contains("cannot enforce token limits")
+        assert should_refresh_provider(p, p)
+        assert compatible_problem(p, choice, magi.core.Controls {}).is_empty()
+        assert !should_refresh_provider(ProviderSettings {}, ProviderSettings {})
+    }
+}
+
+test "opened history notice uses the adopted provider for the same desk" {
+    let p = ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings {
+        base: "https://provider.example/v1", model: "fixture", profile: "compatible:test", key_name: "FIXTURE_KEY"
+    }) }
+    let desk = Choice { model: "fixture", profile: active_profile(p) }
+    assert opened_history_notice(desk, p).contains("read-only")
+    assert opened_history_notice(desk, ProviderSettings {}).contains("Use /new to send on the current route")
+    assert !opened_history_notice(desk, ProviderSettings {}).contains("/continue")
+    assert opened_history_notice(Choice {}, ProviderSettings {}).contains("/continue")
+}

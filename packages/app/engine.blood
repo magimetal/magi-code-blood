@@ -393,6 +393,14 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
+priv fn opened_history_notice(choice: Choice, provider: ProviderSettings) -> str {
+    if !route_matches(choice, provider) { return "History is local. Use /new to send on the current route." }
+    if provider.active == .Compatible && provider.compatible is .Some(config) && !config.key_name.is_empty() {
+        return "Reopened keyed sessions are read-only. Use /new before sending."
+    }
+    SHARE.clone()
+}
+
 priv const SHARE: str = "History is local. /continue allows prior messages and tool output to be shared on your next send. /new starts fresh. Otherwise stay local."
 
 priv fn Engine.admission(e: Engine, client: codex.Client, generation: u64, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { codex.Failure } {
@@ -610,8 +618,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     }
                     if latest != settings || backend_changed {
                         controls = move next
+                        let refresh_provider = should_refresh_provider(settings.provider, latest.provider)
                         settings = latest.clone()
-                        if provider_switched { provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired) }
+                        if refresh_provider {
+                            provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired, !provider_switched)
+                        }
                         if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
@@ -728,14 +739,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     created
                 } else { desk.change(setup, command, serial, out) }
                 if changed { desk.show_choice(out) }
-                if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.has_history() {
-                    let info = if !route_matches(desk.choice, settings.provider) { "History is local. Use /new to send on the current route." }
-                        else if settings.provider.active == .Compatible && settings.provider.compatible is .Some(config) && !config.key_name.is_empty() {
-                            "Reopened keyed sessions are read-only. Use /new before sending."
-                        } else { SHARE.clone() }
-                    tell(out, .Problem { text: info })
-                }
-                if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
+                let refresh_destination = changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. }))
+                if refresh_destination {
                     if (try checked_settings(setup)) is .Ok(latest) {
                         if latest != settings {
                             if latest.provider != settings.provider { desk.authorized = 0; e.retire_provider(latest.provider.active, out) }
@@ -743,6 +748,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                             tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         }
                     } else { tell(out, .Problem { text: CONFLICT.clone() }) }
+                }
+                if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.has_history() {
+                    tell(out, .Problem { text: opened_history_notice(desk.choice, settings.provider) })
+                }
+                if refresh_destination {
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                     controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
                     provider_changed(e, setup, settings.provider, mut desk, controls, out)

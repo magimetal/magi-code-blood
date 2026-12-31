@@ -55,7 +55,13 @@ priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.c
     "Compatible endpoint is not configured."
 }
 
-priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false) needs { std.sys.Fs, codex.Secure } {
+/// Called only when adopting changed settings or controls. A compatible
+/// route needs a new readiness view even when its identity has not changed.
+priv fn should_refresh_provider(previous: ProviderSettings, saved: ProviderSettings) -> bool {
+    previous != saved || saved.active == .Compatible
+}
+
+priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false, refresh_only: bool = false) needs { std.sys.Fs, codex.Secure } {
     let choice = desk.choice
     let key_problem = ""
     let view = magi.core.ProviderView { generation: e.generation(), version: p.version, model: choice.model.clone() }
@@ -67,7 +73,7 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
             match resolve_key(e, setup, desk.cwd, config.key_name, out) {
                 .Ok(.Some(key)) => {
                     view.compatible_key_source = key_source(key.source)
-                    if !desk.route_retired && route_matches(choice, p) && desk.key.is_none() && !shareable_history(desk.history) {
+                    if !refresh_only && !desk.route_retired && route_matches(choice, p) && desk.key.is_none() && !shareable_history(desk.history) {
                         // Pin the key we presented, before submission can use it.
                         desk.key = .Some(key.clone())
                     }
