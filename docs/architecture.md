@@ -19,7 +19,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | [`codemode`](../packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
-| [`proctail`](../packages/proctail/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
+| [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
 | [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
 | `packages/app` | Everything that both front ends share | No |
 | `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
@@ -66,9 +66,9 @@ Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_li
 
 ### Command output
 
-Blood's `std.sys.run_bytes` stops the producer on overflow. A build must be able to finish even when only its last diagnostics fit. [proctail](../packages/proctail/README.md) uses `spawn_io` to keep reading, count discarded bytes and stop the owned group on return. Code Mode and file workers still use their own bidirectional protocols.
+Blood's `std.sys.run_bytes` stops the producer on overflow. A build must be able to finish even when only its last diagnostics fit. [proctail](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/README.md) uses `spawn_io` to keep reading, count discarded bytes and stop the owned group on return. Code Mode and file workers still use their own bidirectional protocols.
 
-Tools chooses the command, environment, working directory and earlier shell or turn deadline. Direct merges stderr with stdout. Isolated discards launcher stderr and requires a leading `!` on stdout. Tools checks that first byte before capture, so it never counts toward the 1 MiB tail or dropped bytes. Without it, even exit 125 cannot prove the command ran. Tools maps spawn phases, decodes the tail with lossy UTF-8 and reports the existing `Ran` result. See [stopping a command](execution-controls.md#stopping-a-command).
+Magi's tools own shell policy, permissions and result presentation. They choose the command, environment, working directory and earlier shell or turn deadline. Direct merges stderr with stdout. Isolated discards launcher stderr and requires a leading `!` on stdout. Tools checks that first byte before capture, so it never counts toward the 1 MiB tail or dropped bytes. Without it, even exit 125 cannot prove the command ran. Tools maps spawn phases, decodes the tail with lossy UTF-8 and reports the existing `Ran` result. See [stopping a command](execution-controls.md#stopping-a-command).
 
 ### Skill discovery
 
@@ -120,4 +120,4 @@ The desktop app draws `gore.Wall` behind the text, over the whole window. `Wall`
 
 The terminal app draws `gore.Pool` with `gore.Canvas` in the top rows. Each cell shows two pixels with a half block.
 
-The shared scene and adapters own animation scheduling, branding, layout and quiet behavior. The desktop adapter uses `Pool.pace` to set the speed of `Wall`. The speed changes gradually when work starts or stops. At rest, neither app repaints the blood.
+The [shared pump](../packages/app/pump.blood) schedules animation ticks. The scene and adapters control branding, layout and quiet behavior. The desktop adapter uses `Pool.pace` to set the speed of `Wall`. The speed changes gradually when work starts or stops. At rest, neither app repaints the blood.

@@ -95,6 +95,14 @@ Lock {
       path: "pkg/motion"
     }
     LockedDep {
+      name: "proctail"
+      url: "https://github.com/magimetal/blood-proctail.git"
+      version: "0.1.0"
+      commit: "3ec664323f84b09ec4939a17c59f292236fed0b4"
+      hash: "blake3:8b5f5e2c0ad912c8d1162716f651e70b331d4cb45d963866befb94f4b42e8df4"
+      caps: [.Clock, .Process, .Scheduler]
+    }
+    LockedDep {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
