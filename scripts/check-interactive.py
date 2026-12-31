@@ -137,6 +137,8 @@ class Listener(http.server.ThreadingHTTPServer):
         sock, addr = super().get_request()
         sock.settimeout(6)
         self.connections += 1
+        if getattr(self, "compatible_plain", False):
+            return sock, addr
         try:
             return self.ctx.wrap_socket(sock, server_side=True), addr
         except OSError:
@@ -157,6 +159,9 @@ class Capture(http.server.BaseHTTPRequestHandler):
         if server.daily_receipts is not None:
             server.daily_receipts.append((time.monotonic(), body))
         request = (self.command, self.path)
+        if getattr(server, "compatible_plain", False):
+            self.compatible(request, body)
+            return
         if request == ('POST', '/token'):
             require(parse_qs(body.decode()).get('refresh_token') == [server.canary], 'refresh identity')
             require('Authorization' not in self.headers, 'bearer on refresh')
@@ -195,6 +200,37 @@ class Capture(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data.encode())))
         self.end_headers()
         self.wfile.write(data.encode())
+
+    def compatible(self, request, body):
+        server = self.server
+        require(request == ('POST', '/v1/chat/completions'), 'compatible request path')
+        require('Authorization' not in self.headers and 'chatgpt-account-id' not in self.headers,
+                'credential on plain compatible transport')
+        payload = json.loads(body)
+        require(payload['model'] == 'Fixture/Case-Sensitive', 'exact compatible model')
+        require(payload['stream'] and payload['n'] == 1 and not payload['parallel_tool_calls'], 'compatible stream options')
+        require([x['function']['name'] for x in payload['tools']] == ['code_mode'], 'compatible tool set')
+        require(b'SYNTHETIC-CODEX-PRIVATE' not in body, 'private material crossed routes')
+        require(server.replies, 'extra compatible request')
+        status, wire = server.replies.pop(0)
+        server.seen.append((request, body))
+        if wire == 'hold':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(compatible_wire(dict(choices=[dict(index=0, delta=dict(content='unaccepted'))]), done=False))
+            server.streaming.set()
+            if self.connection.recv(1) == b'':
+                server.stopped.set()
+            return
+        if not status:  # Close without headers.
+            return
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(wire)))
+        self.end_headers()
+        for octet in wire:
+            self.wfile.write(bytes((octet,)))
 
     do_POST = do_GET
 
@@ -2534,10 +2570,120 @@ def journey(root, server, trap, mode, case, duration=0):
     print(mode, case, 'captures', len(replies), 'guard 1', flush=True)
 
 
+def compatible_wire(*chunks, done=True):
+    wire = ''.join('data: ' + json.dumps(chunk, ensure_ascii=False) + '\n\n' for chunk in chunks)
+    return (wire + ('data: [DONE]\n\n' if done else '')).encode()
+
+
+def compatible_trial(root, server, trap, mode, case):
+    settings = root/'state/settings.json'
+    old = settings.read_bytes() if settings.exists() else None
+    previous = set((root/'state/sessions').glob('*.jsonl'))
+    port = server.server_address[1]
+    require(port != 1455, 'reserved callback port')
+    settings.write_text(json.dumps({'provider': {'active': 'Compatible', 'version': 1, 'compatible': {
+        'base': f'http://127.0.0.1:{port}/v1', 'model': 'Fixture/Case-Sensitive', 'profile': 'compatible:fixture'}}}))
+    server.connections, server.failed, server.seen = 0, False, []
+    server.streaming, server.stopped = threading.Event(), threading.Event()
+    text = dict(choices=[dict(index=0, delta=dict(content='M17 ✓'), finish_reason='stop')])
+    call = dict(choices=[dict(index=0, delta=dict(tool_calls=[dict(index=0, id='unaccepted', type='function',
+                function=dict(name='code_mode', arguments=json.dumps({'code': "bash('touch SHOULD-NOT-EXIST')"})))]),
+                finish_reason='tool_calls')])
+    statuses = {'compatible': 200, 'compatible-before-headers': 0, 'compatible-model': 404,
+                'compatible-auth': 401, 'compatible-busy': 429, 'compatible-partial': 200, 'compatible-stop': 200}
+    wire = compatible_wire(text) if case == 'compatible' else (
+        compatible_wire(call, done=False) if case == 'compatible-partial' else b'')
+    task = case == 'compatible-task'
+    stop = case == 'compatible-stop'
+    healthy = case == 'compatible' or task
+    if task:
+        def tool(call_id, script):
+            arguments = json.dumps({'code': script})
+            cut = len(arguments)//2
+            first = dict(index=0, id=call_id, type='function', function=dict(name='code_mode', arguments=arguments[:cut]))
+            second = dict(index=0, function=dict(arguments=arguments[cut:]))
+            return compatible_wire(dict(choices=[dict(index=0, delta=dict(tool_calls=[first]))]),
+                                   dict(choices=[dict(index=0, delta=dict(tool_calls=[second]), finish_reason='tool_calls')]))
+        (root/'work/m17-task').write_text('old')
+        server.replies = [(200, tool('read', "return read('m17-task')")),
+                          (200, tool('edit', "return edit('m17-task','old','new')")),
+                          (200, tool('test', "return bash('grep -qx new m17-task && printf passed-check')")),
+                          (200, compatible_wire(text))]
+    else:
+        server.replies = [(statuses[case], 'hold' if stop else wire)]
+    prompt = 'M17 fixture prompt'
+
+    def journal_events():
+        journals = set((root/'state/sessions').glob('*.jsonl')) - previous
+        if len(journals) != 1:
+            return []
+        raw = next(iter(journals)).read_bytes()
+        return [json.loads(row) for row in raw[:raw.rfind(b'\n')+1].splitlines()]
+
+    def ended():
+        return any('TurnEnded' in event for event in journal_events())
+
+    server.compatible_plain = True
+    try:
+        with launch(root, server, trap, mode, prompt=prompt) as (wait, buf, proc, slave):
+            if task:
+                wait('review compatible edit', lambda: b'review:1 ' in buf, timeout=12, keep=True)
+                require((root/'work/m17-task').read_text() == 'old', 'premature compatible edit')
+                wait('allow compatible edit', lambda: b'review:2 ' in buf, b'\x19', timeout=12)
+                wait('allow compatible test', ended, b'\x19', timeout=12, keep=True)
+            elif stop:
+                wait('compatible stream open', server.streaming.is_set, keep=True)
+                wait('compatible Stop', lambda: ended() and server.stopped.is_set(), b'\x03', timeout=12, keep=True)
+            else:
+                wait('compatible turn journal', ended, timeout=12, keep=True)
+            expected = 4 if task else 1
+            require(len(server.seen) == expected and not server.replies, 'compatible request count')
+            _, body = server.seen[0]
+            require(json.loads(body)['messages'][-1] == dict(role='user', content=prompt), 'startup prompt mapping')
+            events = journal_events()
+            require(any('Route' in event for event in events), 'missing session route')
+            calls = [event['Called']['id'] for event in events if 'Called' in event]
+            results = [event['Returned']['id'] for event in events if 'Returned' in event]
+            require(calls == results == (['read', 'edit', 'test'] if task else []), 'compatible call/result dispatch count')
+            require(not (root/'work/SHOULD-NOT-EXIST').exists(), 'unaccepted tool was dispatched')
+            end, = [e['TurnEnded']['end'] for e in events if 'TurnEnded' in e]
+            if stop:
+                require(end == 'Cancelled', 'compatible stop status')
+                require(not any(e.get('Said', {}).get('role') == 'Assistant' for e in events if isinstance(e, dict)),
+                        'speculative text survived Stop')
+            else:
+                require(end == 'Done' if healthy else isinstance(end, dict) and 'Failed' in end, 'compatible end status')
+                if not healthy:
+                    messages = {'compatible-before-headers': 'before response headers',
+                                'compatible-model': 'model or endpoint is unavailable (404)',
+                                'compatible-auth': 'rejected authorization (401)',
+                                'compatible-busy': 'busy (429)',
+                                'compatible-partial': 'reply ended before completion'}
+                    require(messages[case] in end['Failed']['message'], 'wrong compatible failure category')
+            if task:
+                require((root/'work/m17-task').read_text() == 'new', 'approved edit missing')
+                msgs = json.loads(server.seen[-1][1])['messages']
+                require([m['tool_call_id'] for m in msgs if m['role'] == 'tool'] == calls, 'compatible tool result mapping')
+                require('passed-check' in msgs[-1]['content'], 'compatible test result missing')
+            if healthy:
+                require(any(e.get('Said') == dict(role='Assistant', text='M17 ✓') for e in events), 'split UTF-8 reply')
+                require(any('UsageMissing' in e for e in events), 'absent usage was not recorded')
+        require(len(server.seen) == expected and not server.failed, 'unexpected retry')
+        print(mode, case, 'passed', flush=True)
+    finally:
+        server.compatible_plain = False
+        if old is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(old)
+
+
 BOTH = ('terminal', 'desktop')
 DESKTOP = ('desktop',)
 # A group's first case names it. Keep settings-dependent restarts together.
 GROUPS = (
+    (BOTH, ('compatible', 'compatible-before-headers', 'compatible-model', 'compatible-auth',
+            'compatible-busy', 'compatible-partial', 'compatible-stop', 'compatible-task')),
     (BOTH, ('prompt', 'prompt-stop', 'prompt-edit', 'prompt-signed-out', 'prompt-blocked',
             'prompt-new', 'prompt-open', 'prompt-fork', 'prompt-restart')),
     (BOTH, ('wrong-ca',)), (BOTH, ('library',)), (BOTH, ('restore',)), (BOTH, ('grant',)),
@@ -2619,7 +2765,9 @@ def dispatch(root, server, trap, options):
             if mode not in modes:
                 continue
             for case in cases:
-                if case == 'wrong-ca':
+                if case.startswith('compatible'):
+                    compatible_trial(root, server, trap, mode, case)
+                elif case == 'wrong-ca':
                     server.ctx.load_cert_chain(root/'unknown.pem', root/'server.key')
                     journey(root, server, trap, mode, case)
                     require(not server.seen and server.connections == 2, 'wrong CA disclosure')
@@ -2647,6 +2795,7 @@ def main(argv=None, trials=None, observer_pair=False):
         identify(root)
         HTTPS['certificates'](root)
         trap.bind((HOST, 0))
+        require(trap.getsockname()[1] != 1455, "reserved callback port")
         trap.listen()
         # Bad profiles must fail even if executable is harmless. A successful
         # command means this host ignored the configuration error.
@@ -2655,8 +2804,10 @@ def main(argv=None, trials=None, observer_pair=False):
         require(failed.returncode != 0, 'restriction installation')
         with socket.socket() as unbound:
             unbound.bind((HOST, 0))
+            require(unbound.getsockname()[1] != 1455, "reserved callback port")
             preflight(root, trap, unbound.getsockname()[1], python)
         with Listener((HOST, 0), Capture) as server, socket.socket(socket.AF_INET6) as other:
+            require(server.server_address[1] != 1455, "reserved callback port")
             other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             other.bind(('::1', server.server_address[1]))
             other.listen()
