@@ -44,12 +44,6 @@ jobs:
           printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
           printf 'BLOOD_CC=%s/scripts/openssl-cc\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
-      - &fetch
-        name: Verify dependencies and lock
-        run: |
-          blood pkg fetch
-          git diff --exit-code -- package.lock
-
       - name: Probes, tests, check, lint, guarded tests and standalone examples
         run: ./dev ci blood
 
@@ -60,7 +54,11 @@ jobs:
     steps:
       - *checkout
       - *install
-      - *fetch
+      - &fetch
+        name: Verify dependencies and lock
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
       - name: Native execution and streaming (offline)
         timeout-minutes: 5
         run: ./dev ci native

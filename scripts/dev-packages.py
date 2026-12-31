@@ -142,8 +142,12 @@ def package_paths(name, owner):
     return {name: owner.get('member', owner.get('path', '.')), **owner.get('siblings', {})}
 
 
+def load_owners(root):
+    return json.loads((root / OWNERS).read_text(), object_pairs_hook=no_duplicates)
+
+
 def inspect(root):
-    owners = json.loads((root / OWNERS).read_text(), object_pairs_hook=no_duplicates)
+    owners = load_owners(root)
     workspace = load(root, 'workspace.blood', 'Workspace')
     paths = sorted({m / 'package.blood' for pattern in workspace['members']
                     for m in root.glob(pattern) if (m / 'package.blood').is_file()})
