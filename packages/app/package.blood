@@ -21,6 +21,8 @@ Package {
             url: "https://github.com/magimetal/blood-gore.git"
             rev: "2ecaa9724b2cce64e5b7b96b805a90d8ffeaacb8"
         } }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "ui.doc", source: .Blood }
         Dep { name: "ui.tokens", source: .Blood }
         // Only the text editor of the prompt. It draws nothing here.

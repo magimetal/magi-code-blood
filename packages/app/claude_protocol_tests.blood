@@ -219,7 +219,7 @@ test "Claude fixture handles split UTF-8 and leaves only a partial on refusal" {
     assert (try claude_finish(s, claude_fixture_records("success", false)?, 0)) is .Err(.Finish)
 }
 
-test "Claude fixture separates billing, environment and inert tool authority" {
+test "Claude fixture separates billing and environment" {
     let token = r#"{"loggedIn":true,"authMethod":"oauth_token"}"#
     assert (try claude_account(token, false)) is .Err(.Billing)
     let label = claude_account_label(claude_account(token, true)?)
@@ -239,8 +239,6 @@ test "Claude fixture separates billing, environment and inert tool authority" {
         let key = std.text.from_utf8_slice(entry.key.view_of())?
         assert key != "ANTHROPIC_API_KEY" && key != "HTTPS_PROXY"
     }
-    let response = claude_inventory_reply(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_mode"}}"#, "[]")? ?? ""
-    assert response.contains("\"isError\":true")
     assert (try claude_project(claude_fixture_history(), claude_fixture_scope(), "rules", 1_000_001)) is .Err(.Oversized)
     assert claude_input_ceiling("opus[1m]") == 202_000
 }

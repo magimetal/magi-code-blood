@@ -140,50 +140,47 @@ priv fn claude_exec_worker() -> u8 needs { std.sys.Env, std.sys.ProcSys } {
     125
 }
 
-priv fn claude_inventory_reply(line: str, inventory: str) -> Option<str> fails { ClaudeFailure } {
-    let req = claude_json(line)?
-    if !claude_unique(req, 0) || claude_text(req, "jsonrpc") != "2.0" { fail ClaudeFailure.BadRequest }
-    let id = claude_field(req, "id")
-    if id.is_null() { return .None }
-    if !id.is_str() && !id.is_number() { fail ClaudeFailure.BadRequest }
-    let data = match claude_text(req, "method") {
-        "initialize" => "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"magi-inert-inventory\",\"version\":\"1\"}}"
-        "tools/list" => "{\"tools\":$inventory}"
-        "tools/call" => "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Denied: only Magi executes tools.\"}]}"
-        "ping" => "{}"
-        _ => return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n")
+priv fn claude_inventory_session(inventory: str) -> mcp.Session fails { ClaudeFailure } {
+    let manifest = claude_json(inventory)?
+    let .List { items } = manifest else { fail ClaudeFailure.BadRequest }
+    if items.len() != 1 || !claude_unique(manifest, 0) { fail ClaudeFailure.BadRequest }
+    let entry = items[0]
+    let name = claude_text(entry, "name")
+    let description = claude_text(entry, "description")
+    let schema = claude_field(entry, "inputSchema")
+    if !entry.is_object() || entry.len() != 3 || name != magi.tools.TOOL_NAME ||
+        description != magi.tools.TOOL_DESCRIPTION || schema != claude_json(magi.tools.TOOL_SCHEMA)? {
+        fail ClaudeFailure.BadRequest
     }
-    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$data}\n")
+    let input = mcp.Schema.parse(schema.encode()) catch { _ => fail ClaudeFailure.BadRequest }
+    let tool = mcp.Tool.new(name, description, input)
+    let catalog = mcp.Catalog.new(tools: [move tool]) catch { _ => fail ClaudeFailure.BadRequest }
+    let config = mcp.Session.Config {
+        max_message_bytes: CLAUDE_LINE_BYTES,
+        unhandled_requests: .Reject,
+        ..mcp.Session.Config.new("magi-inert-inventory", "1")
+    }
+    mcp.Session.new(move config, move catalog) catch { _ => fail ClaudeFailure.BadRequest }
+}
+
+priv fn claude_inventory_run(mut session: mcp.Session) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { ClaudeFailure } {
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next = runner.next(mut session) catch { _ => fail ClaudeFailure.Process }
+        let .Some(event) = next else { break }
+        if event is .CallTool { call } {
+            let denied = mcp.Tool.Result.error("Denied: only Magi executes tools.")
+            if session.reply_tool(call.id, move denied) != .Queued { fail ClaudeFailure.Process }
+        }
+    }
+    runner.stop_reason()
 }
 
 priv fn claude_inventory(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { ClaudeFailure } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CLAUDE_LINE_BYTES) catch { _ => fail ClaudeFailure.Local }
     let inventory = bytes.to_str() ?? fail ClaudeFailure.BadRequest
-    if !claude_json(inventory)?.is_array() { fail ClaudeFailure.BadRequest }
-    let pending = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.new()
-    while true {
-        chunk.clear()
-        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => fail ClaudeFailure.Process }
-        for b in chunk.view_of() {
-            if b == 10 {
-                claude_inventory_line(pending, inventory)?
-                pending.clear()
-            } else {
-                if pending.len() >= CLAUDE_LINE_BYTES { fail ClaudeFailure.Oversized }
-                pending.push_byte(b)
-            }
-        }
-        if n == 0 { break }
-    }
-    if pending.len() != 0 { claude_inventory_line(pending, inventory)? }
-}
-
-priv fn claude_inventory_line(bytes: std.bytes.Bytes, inventory: str) needs { std.sys.Stdio } fails { ClaudeFailure } {
-    let line = bytes.to_str() ?? fail ClaudeFailure.BadRequest
-    if claude_inventory_reply(line, inventory)? is .Some(reply) {
-        std.sys.Stdio.write_out(std.bytes.of_str(reply)) catch { _ => fail ClaudeFailure.Process }
-    }
+    let session = claude_inventory_session(inventory)?
+    let _ = claude_inventory_run(mut session)?
 }
 
 /// Deliberately not called by either app entry point in the fixture-only phase.

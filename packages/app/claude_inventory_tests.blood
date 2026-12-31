@@ -1,0 +1,87 @@
+namespace magi.app
+
+priv fn claude_inventory_fixture() -> str {
+    let schema = magi.tools.TOOL_SCHEMA
+    let description = claude_quote(magi.tools.TOOL_DESCRIPTION)
+    "[{\"name\":\"code_mode\",\"description\":$description,\"inputSchema\":$schema}]"
+}
+
+priv const CLAUDE_MCP_INIT: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#
+priv const CLAUDE_MCP_PING: str = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#
+
+priv fn claude_mcp_response(lines: [str], index: u64, id: u64) -> std.json.Value fails { ClaudeFailure } {
+    let response = claude_json(lines[index])?
+    assert claude_text(response, "jsonrpc") == "2.0"
+    assert claude_field(response, "id").as_u64() == .Some(id)
+    response
+}
+
+test "Claude inert inventory negotiates fallback and only advertises and denies code_mode" {
+    provide { std.sys.Stdio.Capture } {
+        let manifest = claude_inventory_fixture()
+        let session = claude_inventory_session(manifest)?
+        for line in [CLAUDE_MCP_INIT, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            CLAUDE_MCP_PING, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_mode","arguments":{"code":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"extension/fixture"}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"other","arguments":{}}}"#
+        ] { std.sys.Stdio.Capture.feed_text("$line\n") }
+        assert claude_inventory_run(mut session)? == .Eof
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 6
+        let initialize = claude_field(claude_mcp_response(lines, 0, 1)?, "result")
+        assert claude_text(initialize, "protocolVersion") == "2025-11-25"
+        assert claude_text(claude_field(initialize, "serverInfo"), "name") == "magi-inert-inventory"
+        assert claude_field(claude_mcp_response(lines, 1, 2)?, "result") == claude_json("{}")?
+        let list = claude_field(claude_mcp_response(lines, 2, 3)?, "result")
+        // The previous inventory used the manifest verbatim as the tools array.
+        assert claude_field(list, "tools") == claude_json(manifest)?
+        let call = claude_field(claude_mcp_response(lines, 3, 4)?, "result")
+        assert claude_field(call, "isError").as_bool() == .Some(true)
+        assert claude_field(call, "content") == claude_json(r#"[{"type":"text","text":"Denied: only Magi executes tools."}]"#)?
+        let unhandled = claude_field(claude_mcp_response(lines, 4, 5)?, "error")
+        assert claude_field(unhandled, "code").encode() == "-32601"
+        let unknown = claude_field(claude_mcp_response(lines, 5, 6)?, "error")
+        assert claude_field(unknown, "code").encode() == "-32602" && claude_text(unknown, "message") == "unknown tool: other"
+    }
+}
+
+test "Claude inert inventory resyncs after malformed JSON and an oversized line" {
+    provide { std.sys.Stdio.Capture } {
+        let session = claude_inventory_session(claude_inventory_fixture())?
+        assert session.max_message_bytes() == 1024 * 1024
+        std.sys.Stdio.Capture.feed_text("not JSON\n")
+        let too_long = std.bytes.Bytes.new()
+        too_long.resize(1024 * 1024 + 1, 'x')
+        too_long.push_byte('\n')
+        std.sys.Stdio.Capture.feed(too_long.view_of())
+        std.sys.Stdio.Capture.feed_text(CLAUDE_MCP_PING)
+        assert claude_inventory_run(mut session)? == .Eof
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        let malformed = claude_json(lines[0])?
+        let oversized = claude_json(lines[1])?
+        assert claude_field(malformed, "id").is_null() && claude_field(claude_field(malformed, "error"), "code").encode() == "-32700"
+        assert claude_field(oversized, "id").is_null() && claude_field(claude_field(oversized, "error"), "code").encode() == "-32600"
+        assert claude_field(claude_mcp_response(lines, 2, 2)?, "result") == claude_json("{}")?
+    }
+}
+
+test "Claude inert inventory stops cleanly on a broken pipe" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        let session = claude_inventory_session(claude_inventory_fixture())?
+        assert session.feed(CLAUDE_MCP_PING) is .None
+        assert claude_inventory_run(mut session)? == .BrokenPipe
+    }
+}
+
+test "Claude inert inventory rejects bad and expanded manifests" {
+    let manifest = claude_inventory_fixture()
+    assert (try claude_inventory_session("[]")) is .Err(.BadRequest)
+    assert (try claude_inventory_session("not JSON")) is .Err(.BadRequest)
+    assert (try claude_inventory_session(manifest.replace("code_mode", "other"))) is .Err(.BadRequest)
+    assert (try claude_inventory_session(manifest.replace("inputSchema", "schema"))) is .Err(.BadRequest)
+    let entry = manifest[1..manifest.len()-1].clone()
+    assert (try claude_inventory_session("[$entry,$entry]")) is .Err(.BadRequest)
+}
