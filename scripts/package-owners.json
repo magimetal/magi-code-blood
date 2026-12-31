@@ -1,0 +1,7 @@
+{
+  "skillmd": {"member": "packages/skillmd"},
+  "gore": {"member": "packages/gore"},
+  "proctail": {"member": "packages/proctail"},
+  "codemode": {"member": "packages/codemode", "siblings": {"ps": "vendor/psychoscript"}},
+  "codex": {"member": "packages/codex"}
+}

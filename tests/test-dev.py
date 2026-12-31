@@ -1,10 +1,14 @@
-"""Cheap dispatch checks. No compiler, fixture executable or sockets required."""
+"""Driver dispatch checks and disposable package resolver fixtures (no sockets)."""
 from contextlib import redirect_stdout, redirect_stderr
 import io
 import json
+import os
 from pathlib import Path
 import runpy
+import shlex
+import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -357,6 +361,259 @@ class Feedback(unittest.TestCase):
         for outcome in ('refusal', 'positive'):
             self.assertEqual(self.dispatch('--isolated', outcome),
                              [('journey', 'terminal', 'isolated'), ('journey', 'desktop', 'isolated')])
+
+
+class Packages(unittest.TestCase):
+    url = 'https://fixture.invalid/codemode.git'
+    counter = 'namespace ps;\npub fn value() -> u8 { NUMBERu8 }\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='dev-packages-fixture-')
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.parent = self.tmp / 'chosen parent'
+        self.app = self.parent / 'fixture app'
+        self.upstream = self.tmp / 'upstream with spaces'
+        self.sibling = self.parent / 'blood-codemode'
+        self.env = {**os.environ, 'TMPDIR': str(self.tmp), 'GIT_ALLOW_PROTOCOL': 'file',
+                    'GIT_CONFIG_COUNT': '3', 'GIT_CONFIG_KEY_0': f'url.{self.upstream.as_uri()}.insteadOf',
+                    'GIT_CONFIG_VALUE_0': self.url, 'GIT_CONFIG_KEY_1': 'core.hooksPath',
+                    'GIT_CONFIG_VALUE_1': '/dev/null', 'GIT_CONFIG_KEY_2': 'credential.helper',
+                    'GIT_CONFIG_VALUE_2': '', 'BLOOD_DB': '', 'BLOOD_TOOLCHAIN_AUTO': '0',
+                    'GIT_TERMINAL_PROMPT': '0', 'BLOOD_PKG_CACHE': str(self.tmp / 'cache')}
+        # Blood intentionally strips ambient Git transport configuration. Its
+        # supported executable override lets the fixture redirect only the
+        # transport while retaining the canonical URL in the generated lock.
+        wrapper = self.tmp / 'fixture-git'
+        transport = shlex.join([shutil.which('git'), '-c', f'url.{self.upstream.as_uri()}.insteadOf={self.url}'])
+        wrapper.write_text(f'''#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+real_git={shlex.quote(shutil.which('git'))}
+for arg do
+    case "$arg" in --get-url) exec "$real_git" "$@" ;; esac
+done
+for arg do
+    case "$arg" in clone|fetch|ls-remote) exec {transport} "$@" ;; esac
+done
+exec "$real_git" "$@"
+''')
+        wrapper.chmod(0o755)
+        self.env['BLOOD_GIT'] = str(wrapper)
+        for key in ('BLOOD_DB', 'BLOOD_TOOLCHAIN', 'BLOOD_PKG_ALLOW_LOCAL'):
+            self.env.pop(key, None)
+        for repo in (self.upstream, self.app):
+            repo.mkdir(parents=True)
+            self.git(repo, 'init', '-q')
+            self.git(repo, 'config', 'user.email', 'fixture@example.invalid')
+            self.git(repo, 'config', 'user.name', 'Package fixture')
+
+        self.put(self.upstream, 'workspace.blood', 'Workspace { toolchain: "0.0.27", members: ["lib", "vendor/ps"] }\n')
+        self.put(self.upstream, 'lib/package.blood',
+                 'Package { name: "codemode", version: "0.1.0", caps: [.Clock],\n'
+                 '    deps: [Dep { name: "ps", caps: [.Clock] }] }\n')
+        self.put(self.upstream, 'lib/value.blood', 'namespace codemode;\npub fn value() -> u8 { ps.value() }\n')
+        self.put(self.upstream, 'lib/value_tests.blood',
+                 'namespace codemode;\ntest "fixture package reaches its sibling" { assert value() == ps.value() }\n')
+        self.put(self.upstream, 'vendor/ps/package.blood', 'Package { name: "ps", version: "0.1.0", caps: [.Clock] }\n')
+        self.put(self.upstream, 'vendor/ps/value.blood', self.counter.replace('NUMBER', '1'))
+        self.pinned = self.commit(self.upstream)
+        self.put(self.upstream, 'vendor/ps/value.blood', self.counter.replace('NUMBER', '2'))
+        self.candidate = self.commit(self.upstream)
+        self.git(self.upstream, 'tag', '-a', '-m', 'fixture', 'fixture-v2')
+
+        for path in ('dev', 'scripts/dev-packages.py', 'scripts/openssl-cc'):
+            (self.app / path).parent.mkdir(exist_ok=True)
+            shutil.copy2(path, self.app / path)
+        self.put(self.app, 'scripts/package-owners.json', json.dumps({
+            'codemode': dict(url=self.url, path='lib', siblings={'ps': 'vendor/ps'}, checkout=self.sibling.name),
+            'skillmd': dict(member='packages/skillmd'),
+        }))
+        self.put(self.app, 'workspace.blood', f'''Workspace {{
+    toolchain: "0.0.27"
+    members: ["packages/*"]
+    grants: [Grant {{ via: ["codemode", "ps"], source: .Git {{ url: "{self.url}", path: "vendor/ps" }}, caps: [.Clock] }}]
+}}
+''')
+        self.put(self.app, 'packages/skillmd/package.blood', 'Package { name: "skillmd" }\n')
+        self.put(self.app, 'packages/skillmd/stub.blood', 'pub fn stub() -> u8 { 0u8 }\n')
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/package.blood', f'''Package {{
+    name: "magi.{frontend}", entry: "magi.{frontend}.main", caps: [.Clock]
+    // Preserve this lookalike pin: {self.pinned}
+    deps: [Dep {{ name: "skillmd" }}, Dep {{ name: "codemode", caps: [.Clock],
+        source: .Git {{ url: "{self.url}", path: "lib", rev: "{self.pinned}" }} }}]
+}}
+''')
+            self.put(self.app, f'packages/{frontend}/main.blood', f'namespace magi.{frontend};\npub fn main() -> u8 {{ codemode.value() }}\n')
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 1))
+        self.put(self.app, 'scripts/check-package-distribution.sh',
+                 'set -eu\ntest "$1" = "$(git rev-parse HEAD)"\ntest ! -e ../../blood-codemode\necho independent fixture dispatch\n')
+        self.call(self.app, 'blood', 'pkg', 'lock')
+        self.commit(self.app)
+        self.pin_files = ['package.lock', 'packages/tui/package.blood', 'packages/desktop/package.blood']
+
+    @staticmethod
+    def put(repo, filename, text):
+        path = repo / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    @staticmethod
+    def expect_result(frontend, value):
+        return f'namespace magi.{frontend};\ntest "fixture app sees {value}" {{ assert main() == {value}u8 }}\n'
+
+    def call(self, repo, *args, code=0):
+        result = subprocess.run(args, cwd=repo, env=self.env, text=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        if code is None:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertEqual(result.returncode, code, result.stdout)
+        return result.stdout
+
+    def git(self, repo, *args):
+        return self.call(repo, 'git', *args).strip()
+
+    def commit(self, repo):
+        self.git(repo, 'add', '--all')
+        self.git(repo, 'commit', '-qm', 'fixture')
+        return self.git(repo, 'rev-parse', 'HEAD')
+
+    def packages(self, *args, code=0, sibling=False):
+        # Invoke from outside the app, with a relative parent containing spaces.
+        prefix = ('--workspace', self.parent.name) if sibling else ()
+        return self.call(self.tmp, str(self.app / 'dev'), 'packages', *prefix, *args, code=code)
+
+    def pins(self):
+        return [(self.app / path).read_bytes() for path in self.pin_files]
+
+    def result(self, value):
+        self.call(self.app, 'blood', 'run', 'magi.tui.main', '--frozen', code=value)
+        self.call(self.app, 'blood', 'run', 'magi.desktop.main', '--frozen', code=value)
+
+    def test_checkout_and_status_are_non_destructive(self):
+        self.assertIn('workspace member', self.packages(sibling=True))
+        self.assertIn('missing', self.packages(sibling=True))
+        self.assertFalse(self.sibling.exists())
+        self.assertIn('choose a dedicated parent', self.packages('checkout', 'codemode', code=None))
+        self.assertIn('no sibling checkout needed', self.packages('checkout', 'skillmd'))
+        self.assertIn(self.candidate, self.packages('checkout', 'codemode', sibling=True))
+        self.git(self.sibling, 'checkout', '--detach', self.pinned)
+        self.put(self.sibling, 'local.txt', 'leave me alone')
+        self.assertIn('detached, dirty', self.packages(sibling=True))
+        self.assertIn(self.pinned, self.packages('checkout', 'codemode', sibling=True))
+        self.assertEqual((self.sibling / 'local.txt').read_text(), 'leave me alone')
+        self.git(self.sibling, 'remote', 'set-url', 'origin', 'https://wrong.invalid/library.git')
+        self.assertIn('wrong origin', self.packages('checkout', 'codemode', sibling=True, code=None))
+        self.git(self.sibling, 'remote', 'remove', 'origin')
+        self.assertIn('missing or wrong origin', self.packages(sibling=True, code=None))
+
+    def test_candidate_reaches_both_apps_but_does_not_change_the_pins(self):
+        original = self.pins()
+        self.result(1)
+        self.packages('checkout', 'codemode', sibling=True)
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 2))
+        output = self.packages('test', 'codemode', sibling=True)
+        self.assertIn(f'{self.candidate}; uncommitted changes included: no', output)
+        self.assertEqual(output.count('blood build magi.'), 2)
+        self.assertIn('picked=2 executed=2 passed=2', output)
+        self.assertEqual(self.pins(), original)
+        self.result(1)
+
+        # A dirty sibling implementation reaches the app at a synthetic commit.
+        self.put(self.sibling, 'vendor/ps/value.blood', 'namespace ps;\npub fn value() -> u8 { new_value() }\n')
+        self.put(self.sibling, 'vendor/ps/extra.blood', 'namespace ps;\npub fn new_value() -> u8 { 3u8 }\n')
+        self.assertIn('candidate is dirty', self.packages('test', 'codemode', sibling=True, code=None))
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 3))
+        output = self.packages('test', 'codemode', '--dirty', sibling=True)
+        self.assertIn(f'{self.candidate}; uncommitted changes included: yes; disposable commit:', output)
+        self.assertEqual(self.git(self.sibling, 'rev-parse', 'HEAD'), self.candidate)
+        self.assertIn('?? vendor/ps/extra.blood', self.git(self.sibling, 'status', '--short'))
+        self.assertEqual(self.pins(), original)
+        self.result(1)
+
+        self.put(self.app, 'packages/tui/main_tests.blood', self.expect_result('tui', 4))
+        output = self.packages('test', 'codemode', '--dirty', sibling=True, code=None)
+        self.assertIn('failed=1', output)
+        self.assertNotIn('blood build', output)
+        self.assertEqual(self.pins(), original)
+        self.assertFalse(list(self.tmp.glob('dev-packages-*')))
+
+    def test_update_preview_apply_repeat_verify_and_rollback(self):
+        original = self.pins()
+        self.put(self.app, 'unrelated.txt', 'keep')
+        preview = self.packages('update', 'codemode', 'refs/tags/fixture-v2')
+        self.assertIn(f'{self.pinned} -> {self.candidate}', preview)
+        self.assertIn('ps: caps unchanged:', preview)
+        self.assertIn('Preview only', preview)
+        self.assertEqual(self.pins(), original)
+        self.assertIn('full commit SHA', self.packages('update', 'codemode', 'refs/tags/fixture-v2', '--apply', code=None))
+        self.assertIn('not our ref', self.packages('update', 'codemode', '0'*40, '--apply', code=None))
+        self.assertEqual(self.pins(), original)
+
+        output = self.packages('update', 'codemode', self.candidate, '--apply')
+        self.assertIn('Applied to the working tree', output)
+        updated = self.pins()
+        self.assertEqual(updated[0].count(self.candidate.encode()), 2)  # Code Mode and ps
+        for text in updated[1:]:
+            self.assertIn(f'rev: "{self.candidate}"'.encode(), text)
+            self.assertIn(f'// Preserve this lookalike pin: {self.pinned}'.encode(), text)
+        self.assertNotIn(b'file:', b''.join(updated))
+        self.assertEqual(self.git(self.app, 'diff', '--cached', '--name-only'), '')
+        self.assertIn('no changes', self.packages('update', 'codemode', self.candidate, '--apply'))
+        self.assertEqual(self.pins(), updated)
+        self.result(2)
+        self.git(self.app, 'add', '--', *self.pin_files)
+        self.git(self.app, 'commit', '-qm', 'fixture pin update')
+        self.put(self.app, 'packages/tui/package.blood', 'uncommitted invalid manifest')
+        self.assertIn('independent fixture dispatch', self.packages('verify'))
+        self.assertEqual((self.app / 'packages/tui/package.blood').read_text(), 'uncommitted invalid manifest')
+        (self.app / self.pin_files[1]).write_bytes(updated[1])
+        self.packages('update', 'codemode', self.pinned, '--apply')
+        self.assertEqual(self.pins(), original)
+        self.assertEqual((self.app / 'unrelated.txt').read_text(), 'keep')
+        self.result(1)
+
+    def test_pin_update_does_not_apply_a_release_that_needs_more_authority(self):
+        original = self.pins()
+        manifest = self.upstream / 'lib/package.blood'
+        manifest.write_text(manifest.read_text().replace('.Clock', '.Clock, .Fs'))
+        sibling = self.upstream / 'vendor/ps/package.blood'
+        sibling.write_text(sibling.read_text().replace('.Clock', '.Clock, .Fs'))
+        more_caps = self.commit(self.upstream)
+        output = self.packages('update', 'codemode', more_caps, '--apply', code=None)
+        self.assertIn('blood pkg lock', output)
+        self.assertIn('.Fs', output)
+        self.assertNotIn('Applied to', output)
+        self.assertEqual(self.pins(), original)
+        self.assertEqual(self.git(self.app, 'status', '--short'), '')
+
+    def test_workspace_candidate_can_include_new_files_without_remapping(self):
+        original = self.pins()
+        name = 'packages/skillmd/stub_tests.blood'
+        self.put(self.app, name, 'test "workspace fixture" { assert stub() == 0u8 }\n')
+        self.assertIn('candidate is dirty', self.packages('test', 'skillmd', code=None))
+        output = self.packages('test', 'skillmd', '--dirty')
+        self.assertIn('uncommitted changes included: yes', output)
+        self.assertIn('picked=3', output)
+        self.assertNotIn('blood pkg lock', output)
+        self.assertEqual(self.pins(), original)
+        self.assertIn(f'?? {name}', self.git(self.app, 'status', '--short'))
+
+    def test_refuses_inconsistent_duplicate_and_dirty_pin_inputs(self):
+        path = self.app / self.pin_files[1]
+        good = path.read_text()
+        path.write_text(good.replace(f'rev: "{self.pinned}"', f'rev: "{self.candidate}"'))
+        self.assertIn('inconsistent pin', self.packages(code=None))
+        path.write_text(good + '// unrelated staged change\n')
+        self.git(self.app, 'add', '--', self.pin_files[1])
+        before = self.pins()
+        self.assertIn('staged or working edits', self.packages('update', 'codemode', self.candidate, '--apply', code=None))
+        self.assertEqual(self.pins(), before)
+        self.put(self.app, 'packages/duplicate/package.blood', 'Package { name: "skillmd" }\n')
+        self.assertIn('duplicate package name skillmd', self.packages(code=None))
 
 
 if __name__ == '__main__':
