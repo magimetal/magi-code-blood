@@ -220,6 +220,9 @@ class Capture(http.server.BaseHTTPRequestHandler):
     def compatible(self, request, body):
         server = self.server
         require(request == ('POST', '/v1/chat/completions'), 'compatible request path')
+        if getattr(server, 'forbidden_key', None) is not None:
+            require(all(server.forbidden_key not in value for _, value in self.headers.items()),
+                    'old route credential in B request headers')
         if getattr(server, 'startup_painted', None) is not None:
             require(server.startup_painted.exists(), 'compatible startup requested before destination paint')
         if getattr(server, 'compatible_https', False):
@@ -2635,8 +2638,13 @@ def compatible_switch_trial(root, server, trap, mode):
     server.connections, server.seen, server.failed, server.rejected_tls = 0, [], False, 0
     server.compatible_https, server.hold_handshake, server.key = True, False, key
     a_text, a_prompt, stopped_prompt, b_prompt = ('M17 A only reply', 'M17 A only prompt', 'M17 not delivered', 'M17 B fresh prompt')
-    server.replies = [(200, compatible_wire(dict(choices=[dict(index=0,
-        delta=dict(content=a_text, reasoning_content=private), finish_reason='stop')])))]
+    tool_result = 'M17-A-tool-result'
+    (root/'work/m17-a-only').write_text(tool_result)
+    call = dict(index=0, id='m17-a-read', type='function',
+                function=dict(name='code_mode', arguments=json.dumps(dict(code="return read('m17-a-only')"))))
+    server.replies = [(200, compatible_wire(dict(choices=[dict(index=0, delta=dict(tool_calls=[call]),
+                                                               finish_reason='tool_calls')]))),
+                      (200, compatible_wire(dict(choices=[dict(index=0, delta=dict(content=a_text), finish_reason='stop')])))]
 
     def journals():
         rows = []
@@ -2656,13 +2664,29 @@ def compatible_switch_trial(root, server, trap, mode):
             base_b = f'http://127.0.0.1:{port_b}/v1'
             b.connections, b.seen, b.failed, b.daily_receipts = 0, [], False, None
             b.compatible_plain = True
+            b.forbidden_key = key
             b.replies = [(200, compatible_wire(dict(choices=[dict(index=0, delta=dict(content='M17 ✓'), finish_reason='stop')])))]
             worker = threading.Thread(target=b.serve_forever)
             worker.start()
             try:
-                with launch(root, server, trap, mode, prompt=a_prompt, secondary=b) as (wait, buf, _, __):
+                with launch(root, server, trap, mode, prompt=a_prompt) as (wait, buf, _, __):
                     wait('A turn rendered', lambda: finished(1) and b'compatible-settled:true' in buf, keep=True)
-                    require(len(server.seen) == 1 and not b.seen, 'A did not receive exactly one request')
+                    require(len(server.seen) == 2 and not b.seen, 'A request or tool result count')
+                a_path, = set((root/'state/sessions').glob('*.jsonl')) - previous
+                events = journals()[0]
+                require(any(isinstance(e, dict) and e.get('Returned', {}).get('id') == 'm17-a-read'
+                            and tool_result in json.dumps(e['Returned']) for e in events), 'A tool result absent')
+                # Seed an actual provider-private journal item inside the completed A turn, then reopen it.
+                kept = {'Kept': {'json': json.dumps(dict(type='reasoning', id='rs_fixture', encrypted_content=private))}}
+                end = next(i for i, e in enumerate(events) if isinstance(e, dict) and 'TurnEnded' in e)
+                events.insert(end, kept)
+                a_path.write_text(''.join(json.dumps(event)+'\n' for event in events))
+                require(kept in journals()[0] and tool_result in a_path.read_text(), 'A receipt controls absent')
+                require(not server.failed, 'A fixture failed')
+                server.connections = 0
+                with launch(root, server, trap, mode, target=a_path.stem, secondary=b) as (wait, buf, _, __):
+                    wait('A journal picker ready', lambda: picker_target(buf) == (0, 0), b'/sessions \r')
+                    wait('A journal verified', lambda: b'history:true' in buf and b'compatible-read-only-view:true' in buf, b'\r')
                     wait('A context unknown', lambda: b'compatible-context:unknown' in buf, b'/context \r')
                     wait('leave A context panel', lambda: b'pick:none ' in buf, b'\x1b')
                     wait('provider settings', lambda: b'pick:settings ' in buf, b'/provider \r')
@@ -2675,19 +2699,19 @@ def compatible_switch_trial(root, server, trap, mode):
                     wait('key reference cleared', lambda: b'compatible-field:empty' in buf, erase*len('K'))
                     wait('B proposal shown', lambda: b'compatible-proposal:true' in buf, b'\x13')
                     wait('new provider saved', lambda: b'pick:none ' in buf and base_b == json.loads(settings.read_bytes())['provider']['compatible']['base'], b'\x19')
-                    require(len(server.seen) == 1 and not b.seen, 'settings review sent a request')
-                    wait('old desk consent review', lambda: b'compatible-consent:true' in buf, b'/continue \r')
-                    wait('A cannot continue after endpoint switch', lambda: b'compatible-notice:route-changed' in buf, b'\x19')
+                    require(len(server.seen) == 2 and not b.seen, 'settings review sent a request')
+                    wait('A cannot continue after endpoint switch', lambda: b'compatible-notice:route-changed' in buf, b'/continue \r')
+                    require(b'compatible-consent:true' not in buf, 'A was offered sharing after the switch')
                     wait('old desk rejects Send', lambda: b'compatible-blocked:true' in buf, stopped_prompt.encode()+b'\r')
-                    require(len(server.seen) == 1 and not b.seen, 'an old desk sent after the switch')
+                    require(len(server.seen) == 2 and not b.seen, 'an old desk sent after the switch')
                     wait('new B desk', lambda: b'history:false' in buf, b'/new \r')
                     wait('B context unknown', lambda: b'compatible-context:unknown' in buf, b'/context \r')
                     wait('leave B context panel', lambda: b'pick:none ' in buf, b'\x1b')
-                    require(len(server.seen) == 1 and not b.seen, 'rejected draft auto-sent')
+                    require(len(server.seen) == 2 and not b.seen, 'rejected draft auto-sent')
                     wait('B turn rendered', lambda: finished(2) and b'compatible-settled:true' in buf, b_prompt.encode()+b'\r')
-                    require(len(b.seen) == 1 and not b.replies and len(server.seen) == 1, 'endpoint switch request count')
+                    require(len(b.seen) == 1 and not b.replies and len(server.seen) == 2, 'endpoint switch request count')
                     raw = b.seen[0][1]
-                    require(not any(value.encode() in raw for value in (key, private, a_prompt, a_text, stopped_prompt)), 'A material crossed routes')
+                    require(not any(value.encode() in raw for value in (key, private, a_prompt, a_text, tool_result, stopped_prompt)), 'A material crossed routes')
                     msgs = json.loads(raw)['messages']
                     require([m for m in msgs if m['role'] != 'system'] == [dict(role='user', content=b_prompt)], 'B received old history')
                     routes = [e['Route']['profile'] for rows in journals() for e in rows if 'Route' in e]
@@ -2701,6 +2725,7 @@ def compatible_switch_trial(root, server, trap, mode):
         print(mode, 'compatible-switch passed', flush=True)
     finally:
         server.compatible_https = False
+        (root/'work/m17-a-only').unlink(missing_ok=True)
         home_env.unlink(missing_ok=True)
         if old is None:
             settings.unlink()
@@ -2756,7 +2781,7 @@ def compatible_tool_stop_trial(root, server, trap, mode):
             require([e['Called']['id'] for e in stopped if 'Called' in e] == ['active-shell'], 'duplicate accepted call')
             require([e['ToolStep']['tool'] for e in stopped if 'ToolStep' in e] == ['bash'], 'duplicate host dispatch')
             require([e['ToolOutcome']['status'] for e in stopped if 'ToolOutcome' in e] == ['Cancelled'], 'wrong tool outcome')
-            wait('next compatible prompt completes', lambda: ends() == ['Cancelled', 'Done'] and b'compatible-settled:true' in buf,
+            wait('next compatible prompt completes', lambda: ends() == ['Cancelled', 'Done'] and b'compatible-settled:true' in buf and b'prompt:done' in buf,
                  b'M17 healthy after Stop\r')
             require(len(server.seen) == 2 and not server.replies and not server.failed, 'unexpected retry or follow-up')
             require(json.loads(server.seen[-1][1])['messages'][-1] == dict(role='user', content='M17 healthy after Stop'),

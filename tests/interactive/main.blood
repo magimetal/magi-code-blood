@@ -266,49 +266,6 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     row.push(" grants:${s.grant_count()}")
     let estimate = 0u64
     let status = s.scene.prompt_status()
-    if s.scene.state.live_text.starts_with("Fixture live text") { row.push(" compatible-live:true") }
-    let retired = false
-    let consent = false
-    let compatible_end = false
-    let shared = false
-    let blocked = false
-    let last_notice = "none"
-    for block in s.scene.state.blocks {
-        if block is .Notice { text } {
-            last_notice = compatible_category(text)
-            if text.contains("compatible key or its source changed") || text.contains("no in-memory key pin") { retired = true }
-            if text.starts_with("Share prior messages and tool output") { consent = true }
-            if text.starts_with("History sharing enabled for this session and endpoint") { shared = true }
-            if text.contains("Prompt stayed here.") { blocked = true }
-            if text == "Turn stopped." || text.starts_with("HTTPS certificate or hostname verification failed.") ||
-                text.contains("before response headers") || text.starts_with("Compatible model or endpoint is unavailable") ||
-                text.starts_with("Compatible endpoint rejected authorization") || text.starts_with("Compatible endpoint is busy") ||
-                text.starts_with("Compatible reply ended before completion") { compatible_end = true }
-            if text.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only:true") }
-        }
-        if block is .Assistant { text } && (text.starts_with("Fixture live text") || text == "Keyed session completed" || text == "M17 ✓" || text == "M17 A only reply") {
-            compatible_end = true
-        }
-    }
-    if compatible_end && !s.scene.state.running && s.scene.waiting == 0 { row.push(" compatible-settled:true") }
-    let whisper = s.scene.whisper()
-    if whisper.starts_with("Compatible · https://localhost:") { row.push(" compatible-ready:true") }
-    if whisper.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only-view:true") }
-    row.push(" compatible-status:")
-    row.push(compatible_category(whisper))
-    row.push(" compatible-notice:$last_notice")
-    if retired { row.push(" compatible-retired:true") }
-    if s.scene.picking == .Settings && s.settings.section == .Provider {
-        let field = s.settings.input.text()
-        row.push(if field.starts_with("http://127.0.0.1:") { " compatible-field:loopback" } else if field.is_empty() { " compatible-field:empty" }
-            else if field == "Fixture/Case-Sensitive" { " compatible-field:model" }
-            else if field == "K" { " compatible-field:key-name" } else { " compatible-field:other" })
-        if s.settings.confirm { row.push(" compatible-proposal:true") }
-    }
-    if consent { row.push(" compatible-consent:true") }
-    if shared { row.push(" compatible-shared:true") }
-    if blocked { row.push(" compatible-blocked:true") }
-    if s.input.text() == "M17 must stay local" { row.push(" compatible-restored:true") }
     let number = false
     for c in status.chars() {
         if c == '~' { number = true; continue }
@@ -416,6 +373,49 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
     if s.scene.picked == 1 && row.contains(" result:applying") && !(last.contains(" result:applying") && last.contains(" selected:1 ")) {
         let _ = release.try_send(true)
     }
+    // Keep the legacy observation fields in order for the journey assertions.
+    if s.scene.state.live_text.starts_with("Fixture live text") { row.push(" compatible-live:true") }
+    let retired = false
+    let consent = false
+    let compatible_end = false
+    let shared = false
+    let blocked = false
+    let last_notice = "none"
+    for block in s.scene.state.blocks {
+        if block is .Notice { text } {
+            last_notice = compatible_category(text)
+            if text.contains("compatible key or its source changed") || text.contains("no in-memory key pin") { retired = true }
+            if text.starts_with("Share prior messages and tool output") { consent = true }
+            if text.starts_with("History sharing enabled for this session and endpoint") { shared = true }
+            if text.contains("Prompt stayed here.") { blocked = true }
+            if text == "Turn stopped." || text.starts_with("HTTPS certificate or hostname verification failed.") ||
+                text.contains("before response headers") || text.starts_with("Compatible model or endpoint is unavailable") ||
+                text.starts_with("Compatible endpoint rejected authorization") || text.starts_with("Compatible endpoint is busy") ||
+                text.starts_with("Compatible reply ended before completion") { compatible_end = true }
+            if text.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only:true") }
+        }
+        if block is .Assistant { text } && (text.starts_with("Fixture live text") || text == "Keyed session completed" || text == "M17 ✓" || text == "M17 A only reply") {
+            compatible_end = true
+        }
+    }
+    if compatible_end && !s.scene.state.running && s.scene.waiting == 0 { row.push(" compatible-settled:true") }
+    if whisper.starts_with("Compatible · https://localhost:") { row.push(" compatible-ready:true") }
+    if whisper.starts_with("Reopened keyed sessions are read-only.") { row.push(" compatible-read-only-view:true") }
+    row.push(" compatible-status:")
+    row.push(compatible_category(whisper))
+    row.push(" compatible-notice:$last_notice")
+    if retired { row.push(" compatible-retired:true") }
+    if s.scene.picking == .Settings && s.settings.section == .Provider {
+        let field = s.settings.input.text()
+        row.push(if field.starts_with("http://127.0.0.1:") { " compatible-field:loopback" } else if field.is_empty() { " compatible-field:empty" }
+            else if field == "Fixture/Case-Sensitive" { " compatible-field:model" }
+            else if field == "K" { " compatible-field:key-name" } else { " compatible-field:other" })
+        if s.settings.confirm { row.push(" compatible-proposal:true") }
+    }
+    if consent { row.push(" compatible-consent:true") }
+    if shared { row.push(" compatible-shared:true") }
+    if blocked { row.push(" compatible-blocked:true") }
+    if s.input.text() == "M17 must stay local" { row.push(" compatible-restored:true") }
     if row != last { std.sys.Stdio.eprintln("turn:$turns $row"); last = row }
     if s.input.text() == "from-B" || s.input.text() == "鍵" { let _ = release.try_send(true) }
 }

@@ -82,7 +82,7 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
         view.destination = view.compatible_base.clone()
         view.model = view.compatible_model.clone()
         view.billing = "Server-controlled; cost unknown (not Codex)"
-        view.compatible_read_only = !view.compatible_key_name.is_empty() && desk.key.is_none() && shareable_history(desk.history)
+        view.compatible_read_only = route_matches(choice, p) && !view.compatible_key_name.is_empty() && desk.key.is_none() && shareable_history(desk.history)
     } else {
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"

@@ -728,7 +728,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 } else { desk.change(setup, command, serial, out) }
                 if changed { desk.show_choice(out) }
                 if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.has_history() {
-                    tell(out, .Problem { text: SHARE.clone() })
+                    let info = if !route_matches(desk.choice, settings.provider) { "History is local. Use /new to send on the current route." }
+                        else if settings.provider.active == .Compatible && settings.provider.compatible is .Some(config) && !config.key_name.is_empty() {
+                            "Reopened keyed sessions are read-only. Use /new before sending."
+                        } else { SHARE.clone() }
+                    tell(out, .Problem { text: info })
                 }
                 if changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. })) {
                     if (try checked_settings(setup)) is .Ok(latest) {
@@ -788,7 +792,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let text = if !route_matches(desk.choice, settings.provider) || !desk.choice.profile.is_empty() || !current_provider(setup, settings) { "Speed is only available on Codex." }
+                let text = if !route_matches(desk.choice, settings.provider) || !desk.choice.profile.is_empty() { "Speed is only available on Codex." }
+                    else if (try checked_settings(setup)).is_err() { CONFLICT.clone() }
+                    else if !current_provider(setup, settings) { "Provider changed. Review the destination before setting speed." }
                     else { e.set_speed(setup, desk.choice, mut settings, speed, toggle, source.token(), out) }
                 e.rest()
                 tell(out, .Problem { text })

@@ -56,7 +56,7 @@ pub fn run(setup: magi.app.Setup, prompt: str, presented: |magi.app.Stage| -> ()
                 s.displayed = s.stage.review_id()
                 presented(s.stage)
                 let first = post_first_frame(mut s, inbox)
-                let destination = s.destination_visible && s.stage.note_destination_painted()
+                let destination = s.stage.note_destination_painted(s.destination_visible)
                 if destination && !first { let _ = inbox.try_send(.FirstFrame) }
                 if first || destination { let _ = waker.wake() }
             },

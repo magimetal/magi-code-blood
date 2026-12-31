@@ -52,7 +52,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
     // type into the field selected before the click. Nothing crosses turns.
     let deferred: Vec<Msg> = []
     let cancelled: Option<magi.app.CancelledRoute> = .None
-    let destination = false
+    let destination: magi.app.StartupPaint = .NotNeeded
     let alive = r.next(
         mut d,
         { _, mut sh =>
@@ -71,7 +71,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
                 let first = (s.prompt.row + 1).saturating_sub(shown_prompt_rows(s))
                 let last = std.num.min(first + shown_prompt_rows(s), s.prompt.rows.len())
                 magi.app.Observer.painted(s.stage.scene.book.rows[s.from..s.to], s.prompt.rows[first..last])
-                destination = s.stage.destination_visible(s.stage.scene.book.rows[s.from..s.to])
+                destination = s.stage.destination_visibility(s.from, s.to)
             }
             if s.stage.review_id() != 0 { magi.app.Observer.mark(.ReviewDraw, s.stage.review_id()) }
             magi.app.Observer.mark(.Draw, s.stage.wraps())
@@ -106,7 +106,7 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut d: Desk, engine: magi.a
         let _ = WakeSys.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0, d.review_fence.to_i64(), 0)
     }
     d.displayed = d.stage.review_id()
-    if destination { let _ = d.stage.note_destination_painted() }
+    let _ = d.stage.note_destination_painted(destination)
     alive
 }
 

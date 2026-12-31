@@ -4,7 +4,7 @@ priv struct Screen {
     priv stage: magi.app.Stage
     priv displayed: u64 = 0
     priv awaiting_frame: bool = false
-    priv destination_visible: bool = false
+    priv destination_visible: magi.app.StartupPaint = .NotNeeded
     priv approvals: Vec<(magi.app.Control, ui.tokens.Area)> = []
     priv pressed: Option<(magi.app.Control, u64)> = .None
     priv columns: u64 = 0
@@ -231,7 +231,7 @@ priv fn draw_slash(mut v: tui.View<magi.app.Beat>, picker: magi.app.SlashPicker,
     }
 }
 
-priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) -> bool needs { magi.app.Observer } {
+priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi.app.Beat>) -> magi.app.StartupPaint needs { magi.app.Observer } {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     s.scene.lay_context(std.num.max(1u64, (width * 96 / 100).saturating_sub(6)))
@@ -245,13 +245,13 @@ priv fn draw(mut s: magi.app.Stage, mut blood: gore.Canvas, mut v: tui.View<magi
     let room = available - slash_rows
     s.input.sync_scroll(width.saturating_sub(4).to_u16(), input_rows.to_u16())
 
-    let destination = false
+    let destination: magi.app.StartupPaint = .NotNeeded
     v.col(tui.Box { width: .Fill, height: .Fill, background: ink(magi.app.NIGHT) }) { mut v =>
         draw_blood(mut v, mut blood, s.scene.pool, width, blood_rows)
         v.col(tui.Box { width: .Fill, height: .Fixed { cells: room.to_u16() }, clip: true }) { mut v =>
             magi.app.Observer.mark(.Layout, s.scene.state.live_text.len() + s.scene.state.live_thought.len())
             let (from, to) = s.scene.window(width, room)
-            if s.scene.picking == .Nothing && !s.reviewing() { destination = s.destination_visible(s.scene.book.rows[from..to]) }
+            if s.scene.picking == .Nothing && !s.reviewing() { destination = s.destination_visibility(from, to) }
             magi.app.Observer.mark(.Laid, s.scene.book.rows.len())
             if to == 0 { draw_welcome(mut v, s.scene, width) }
             for i in from..to {

@@ -36,4 +36,4 @@ pub fn main() -> u8 {
 }
 ```
 
-Copyright (C) 2026 magimetal and contributors. Licensed under [AGPL-3.0-or-later](../../LICENSE).
+Copyright (C) 2026 magimetal and contributors. Licensed under [AGPL-3.0-or-later](LICENSE).

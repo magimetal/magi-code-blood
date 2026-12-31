@@ -386,11 +386,11 @@ fn Stage.sheet(s: Stage, width: u64, height: u64) -> Sheet {
             if p.provider.active == "compatible" {
                 sheet.note("Context window and tokenizer unknown on this route. No estimate or compaction.", .Text)
             } else {
-            let w = policy(p.model, p.preview)
-            sheet.note("${p.model}   ·   ${planning_label(w)}", .Text)
-            sheet.fields(p, target, ["Auto compaction", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"])
-            sheet.note(context_help(p))
+                let w = policy(p.model, p.preview)
+                sheet.note("${p.model}   ·   ${planning_label(w)}", .Text)
             }
+            sheet.fields(p, target, ["Auto compaction", "Local input tokens", "Trigger %", "Target %", "Reply tokens", "Safety tokens", "Recent turns", "Old results", "Above bytes"])
+            if p.provider.active != "compatible" { sheet.note(context_help(p)) }
         }
         if !p.confirm {
             sheet.tools([Button { action: .Change, label: "→ Edit" }, Button { action: .Inherit, label: "← Remove override" }, Button { action: .Reset, label: "Ctrl-R Reset section" }])

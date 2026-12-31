@@ -61,7 +61,7 @@ pub fn Stage.update_context(mut s: Stage, e: Engine) {
 pub fn Stage.schedule(mut s: Stage, e: Engine) needs { Observer } {
     if s.startup.armed {
         if !s.startup.account || !s.startup.controls || s.scene.state.id.is_empty() { return }
-        if !s.startup.compatible_destination.is_empty() && !s.startup.destination_painted { return }
+        if s.startup.problem.is_empty() && !s.startup.compatible_destination.is_empty() && !s.startup.destination_painted { return }
         submit_startup(mut s, e)
     }
     s.admit(e, { revision => Observer.mark(.Enqueue, revision) })
