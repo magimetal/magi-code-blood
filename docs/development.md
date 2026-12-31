@@ -126,7 +126,7 @@ Use the package commands when working across repositories. The ordinary app buil
 
 | Command | What it does |
 | --- | --- |
-| `./dev packages [--workspace DIR]` | Reports ownership, app pins and local status without contacting remotes. An in-tree library has no Git pin. |
+| `./dev packages [--workspace DIR]` | Reports ownership, app pins and local status without contacting remotes. An in-tree library has no Git pin. Paths with Git filters (such as Git LFS) can appear dirty, and edits inside submodules are not reported. |
 | `./dev packages --workspace DIR checkout NAME` | Clones a missing external library into the dedicated parent. It reuses a matching checkout at its current revision, even if detached or dirty. It does not fetch into an existing checkout. |
 | `./dev packages [--workspace DIR] test NAME [--dirty]` | Tests the package, then tests the app and builds the terminal and desktop in a disposable copy. It does not launch either app or replace a release executable. |
 | `./dev packages verify` | Checks pins and grants from committed HEAD and runs the distribution checker. It needs no sibling checkout. |
