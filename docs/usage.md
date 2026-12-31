@@ -264,7 +264,7 @@ Both apps start with Direct + Supervised unless your settings override it. Ordin
 
 **Isolated is a preview, not a build environment.** There is no guest or import step. An approved preview shell can change the checkout immediately, including files that influence the next prompt. Do not switch to Direct to work around missing isolation. Check the effective mode after installation or rollback. The current default still gives host access.
 
-Isolated requires a dedicated local project separate from the installed binary and application data. Full Access removes prompts, not OS restrictions. File tools stay in the project. Shell can write across it, read runtime files and inspect metadata. No network or fork: use builtins or `exec /bin/cat src`, not pipelines. HOME and TMPDIR point into the project. Unavailable means no operations, not Direct. See [limits and troubleshooting](isolation.md).
+Isolated requires a dedicated local project separate from the installed binary and application data. Full Access removes most prompts, not OS restrictions. `.env` reads still ask. File tools stay in the project. Shell can write across it, read runtime files and inspect metadata. No network or fork: use builtins or `exec /bin/cat src`, not pipelines. HOME and TMPDIR point into the project. Unavailable means no operations, not Direct. See [limits and troubleshooting](isolation.md).
 
 ### Permissions
 
@@ -287,6 +287,14 @@ Use `/permissions <name>` or Ctrl-P to preview a preset. Custom starts with curr
 | custom | Editable | Editable | Editable | Editable | Editable | Editable | Ask or Deny |
 
 App data adds a second gate. Deny always wins. Direct mutations inside the application store are refused, even in Full Access, to protect settings, credentials, locks and journals. Paths require existing parents. Linked components, multiply linked files and ambiguous paths are refused. Writes to existing files count as modifications. Replacement requires a readable original of at most 16 MiB. It writes in place and attempts rollback on error. This is not atomic. If completion is unknown, inspect the file before retrying. The policy governs model host requests, not startup discovery of project instructions or skills. Use trusted skill roots.
+
+Magi asks before each Code Mode read of a file named `.env`, ignoring ASCII case,
+in Direct and Isolated modes. This applies even in Full Access. Denials and app data
+rules still apply. The file may hold keys. If you approve, the script can send its
+contents to the active model. Magi can save those contents as a normal tool result
+and send them again with later requests in this session. Approval cannot be remembered
+or skipped by an existing grant. Names such as `.env.local` are not covered. An approved
+shell command can still read the file.
 
 At a review, Up/Down pages through the quoted directory and complete target or command. Newlines show as `\n`. Ctrl-R then Ctrl-Y allows once. Esc denies. Ctrl-C stops. Only an ordinary workspace read can be remembered (Ctrl-R then Ctrl-G, up to 16 exact paths in this session). This lets scripts return future contents of that path. In Permissions, Ctrl-N cycles grants and Ctrl-X revokes all grants. Permission edits invalidate pending approvals. Never approve a command you do not trust. Review outcomes distinguish Denied, Cancelled, Timed out, Session change, Permission invalidated and Interface disconnected.
 
