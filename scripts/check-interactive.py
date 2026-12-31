@@ -2854,7 +2854,8 @@ def compatible_https_trial(root, server, trap, mode, case):
                 wait('keyed history consent confirmed', lambda: b'compatible-shared:true' in buf, b'\x19')
                 wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')
                 require(not server.seen and end(before) == 'Done', 'request on old keyed session')
-                wait('fresh keyed session', lambda: b'history:false' in buf, b'/new \r')
+                # A new desk may render before the worker's key lookup and Provider ack.
+                wait('fresh keyed session ready', lambda: re.search(rb'history:false[^\n]*compatible-ready:true', buf), b'/new \r')
                 wait('fresh keyed reply', lambda: len(cases_on_disk()) == 2 and end(next(p for p in cases_on_disk() if p != before)) == 'Done', b'fresh after restart\r')
                 require_captures(1)
                 wait('fresh completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)

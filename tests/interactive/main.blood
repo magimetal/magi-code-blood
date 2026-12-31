@@ -272,6 +272,7 @@ priv fn frame(s: magi.app.Stage, target: str, mut last: str, mut turns: u64, rel
         }
     }
     if compatible_end && !s.scene.state.running && s.scene.waiting == 0 { row.push(" compatible-settled:true") }
+    if s.scene.whisper().starts_with("Compatible · https://localhost:") { row.push(" compatible-ready:true") }
     if retired { row.push(" compatible-retired:true") }
     if consent { row.push(" compatible-consent:true") }
     if shared { row.push(" compatible-shared:true") }
