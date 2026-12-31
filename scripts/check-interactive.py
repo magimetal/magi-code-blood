@@ -528,6 +528,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                 print('last states', markers[-3:])
                 notices = re.findall(rb'compatible-notice:(none|key-lookup-unavailable|key-now-available|key-or-source-changed|route-changed|session-busy|settings-conflict|connection-failure|other)\b', buf)
                 print('last compatible notice:', notices[-1].decode() if notices else 'not-rendered', flush=True)
+                statuses = re.findall(rb'compatible-status:([a-z-]+)', buf)
+                print('last compatible status:', [s.decode() for s in statuses[-4:]], flush=True)
                 raise RuntimeError(f'{mode} {phase}, exit={proc.poll()}, accepts={server.connections}, '
                                    f'captures={len(server.seen)}, guard={b"guard-ready" in buf}, bytes={len(buf)}')
 
@@ -2861,6 +2863,10 @@ def compatible_https_trial(root, server, trap, mode, case):
                 wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')
                 require(not server.seen and end(before) == 'Done', 'request on old keyed session')
                 wait('fresh keyed desk displayed', lambda: b'history:false' in buf, b'/new \r')
+                wait('fresh keyed readiness or lookup failure',
+                     lambda: b'compatible-ready:true' in buf or b'compatible-status:key-lookup-unavailable' in buf,
+                     keep=True)
+                print(mode, 'fresh keyed provider:', 'ready' if b'compatible-ready:true' in buf else 'key-lookup-unavailable', flush=True)
                 wait('fresh keyed reply', lambda: len(cases_on_disk()) == 2 and end(next(p for p in cases_on_disk() if p != before)) == 'Done', b'fresh after restart\r')
                 require_captures(1)
                 wait('fresh completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)
