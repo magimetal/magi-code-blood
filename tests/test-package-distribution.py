@@ -82,6 +82,16 @@ def fixture_env(base, remotes):
 
 
 class Distribution(unittest.TestCase):
+    def setUp(self):
+        cache = tempfile.TemporaryDirectory(prefix='distribution-fixture-cache-')
+        self.addCleanup(cache.cleanup)
+        env = {key: value for key, value in os.environ.items() if not key.startswith(('GIT_', 'BLOOD_'))}
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='file',
+                   BLOOD_PKG_CACHE=cache.name, BLOOD_TOOLCHAIN_AUTO='0')
+        isolation = patch.dict(os.environ, env, clear=True)
+        isolation.start()
+        self.addCleanup(isolation.stop)
+
     def test_git_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             caller, fixture = (Path(tmp).resolve() / name for name in ('caller', 'fixture'))
@@ -293,6 +303,23 @@ class Distribution(unittest.TestCase):
                     finally:
                         path.write_text(before)
 
+            for target, reason in [('extra', 'unexpected transitive grant for client -> extra'),
+                                   ('http', 'grant for direct dependency http')]:
+                with self.subTest(grant_target=target):
+                    extra = f'Grant {{ via: ["client", "{target}"], source: .Blood, caps: [.Clock] }}'
+                    workspace(app, owners, f'grants: [{schedule}, {extra}]')
+                    try:
+                        with self.assertRaisesRegex(distribution['Problem'], reason):
+                            verify()
+                        if target == 'http':
+                            result = subprocess.run(['blood', 'check', '--frozen'], cwd=app, env=env,
+                                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                    stderr=subprocess.STDOUT, text=True)
+                            self.assertNotEqual(result.returncode, 0, result.stdout)
+                            self.assertIn('direct dependency', result.stdout)
+                    finally:
+                        workspace(app, owners, f'grants: [{schedule}]')
+
             before = (app / cli).read_text()
             put(app, cli, before.rstrip()[:-1] + f', grants: [{schedule}] }}')
             with self.assertRaisesRegex(distribution['Problem'], 'grants belong in workspace.blood'):
@@ -422,8 +449,8 @@ class Distribution(unittest.TestCase):
                     lockpath.write_text(text.replace('deps: [', f'deps: [\n    {entry}', 1))
                 return result
 
-            # Leave the real resolver and README alone. Only the lock guard
-            # should detect this extra app entry in the generated lock.
+            # Inject after the real resolver runs. The checker's app-only lock
+            # guard fires first; without it, blood check rejects the missing hash.
             with patch('subprocess.run', side_effect=add_app_lock_entry):
                 with self.assertRaisesRegex(distribution['Problem'], 'standalone example resolved an app-only dependency'):
                     verify()

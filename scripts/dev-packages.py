@@ -22,7 +22,7 @@ GIT_CONTEXT = (
     'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_IMPLICIT_WORK_TREE', 'GIT_CONFIG',
     'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_QUARANTINE_PATH', 'GIT_REPLACE_REF_BASE',
 )
-PATCH_DIFF = ('diff', '--binary', '--no-ext-diff', '--no-textconv',
+PATCH_DIFF = ('diff', '-U3', '--binary', '--no-ext-diff', '--no-textconv',
               '--no-color', '--src-prefix=a/', '--dst-prefix=b/')
 TOKEN = re.compile(r'\s+|//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\\n]|\\.)*"|[\w.-]+|[{}\[\]:,]')
 
@@ -239,7 +239,18 @@ def changes(repo, *paths):
 
 def state(repo, *paths):
     branch = git(repo, 'symbolic-ref', '--quiet', '--short', 'HEAD', check=False)
-    return f'{branch.stdout.decode().strip() or "detached"}, {"dirty" if changes(repo, *paths) else "clean"}'
+    # Status compares without running clean filters (including long-running
+    # filter processes). A filtered path can therefore appear dirty here.
+    keys = git(repo, 'config', '--null', '--name-only', '--get-regexp',
+               r'^filter\..*\.(clean|process|required)$', check=False)
+    if keys.returncode != 1:  # no matching config keys
+        keys.check_returncode()
+    config = [arg for key in sorted(set(os.fsdecode(keys.stdout).split('\0')[:-1]))
+              for arg in ('-c', key + ('=false' if key.endswith('.required') else '='))]
+    # Don't inspect submodule working trees, which have their own filters.
+    dirty = git(repo, *config, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+                '--ignore-submodules=dirty', '--', *paths).stdout
+    return f'{branch.stdout.decode().strip() or "detached"}, {"dirty" if dirty else "clean"}'
 
 
 def checkout_path(root, parent, owner):
@@ -257,15 +268,17 @@ def local_checkout(path, url):
     if path.is_symlink():
         raise Problem(f'{path}: expected a real checkout, not a symlink')
     if not path.exists():
-        return False
+        return None
     top = git(path, 'rev-parse', '--show-toplevel', check=False) if path.is_dir() else None
     if not top or top.returncode or Path(top.stdout.decode().strip()).resolve() != path:
         raise Problem(f'{path}: not a Git checkout root')
     remotes = git(path, 'config', '--get-all', 'remote.origin.url', check=False).stdout.decode().splitlines()
     if remotes != [url]:
         raise Problem(f'{path}: missing or wrong origin (expected {url})')
-    revision(path)
-    return True
+    head = git(path, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}', check=False)
+    if head.returncode:
+        raise Problem(f'{path}: no commit at HEAD')
+    return head.stdout.decode().strip()
 
 
 def status(root, parent, owners, pins):
@@ -279,7 +292,8 @@ def status(root, parent, owners, pins):
         if parent is not None:
             try:
                 path = checkout_path(root, parent, owner)
-                local = f'{path} {revision(path)} ({state(path)})' if local_checkout(path, owner['url']) else f'{path} missing'
+                head = local_checkout(path, owner['url'])
+                local = f'{path} {head} ({state(path)})' if head else f'{path} missing'
             except Problem as error:
                 local, failed = str(error), True
         print(f'{name}: {owner["url"]}; app pin {pins[name]} ({owner.get("path", ".")}); {local}')
@@ -296,7 +310,7 @@ def clone(repo, destination, rev):
 def overlay(source, dest, rev, paths=(), *, untracked=False):
     patch = git(source, *PATCH_DIFF, '--no-renames', rev, '--', *paths).stdout
     if patch:
-        git(dest, 'apply', '--binary', '-', input=patch)
+        git(dest, 'apply', '--binary', '--whitespace=nowarn', '-', input=patch)
     extra = copy_untracked(source, dest, paths) if untracked else False
     return bool(patch) or extra
 
@@ -406,6 +420,7 @@ def test(root, parent, name, owner, args, targets):
             raise Problem('app ownership changed while taking the snapshot')
         if not member:
             remap_candidate(app, name, owner, consumers, workspace, before, candidate, snapshot)
+        run(app, 'blood', 'check', '--frozen', local=not member)
         run(app, 'blood', 'test', 'packages', '--frozen', local=not member)
         for target in ('tui', 'desktop'):
             entry, _ = targets[target]
@@ -474,7 +489,7 @@ def update(root, name, owner, pin, locked, consumers, args):
         if args.apply:
             if revision(root) != head or changes(root, *files) or not inputs_match():
                 raise Problem('pin inputs changed while preparing the update; nothing applied')
-            git(root, 'apply', '--binary', '-', input=patch)
+            git(root, 'apply', '--binary', '--whitespace=nowarn', '-', input=patch)
             print('Applied to the working tree; review and commit the manifests and lock together.')
         else:
             print(f'Preview only. Apply with ./dev packages update {name} {resolved} --apply')
@@ -531,18 +546,15 @@ def main(root, invocation, argv, targets):
         print(f'{name}: workspace member in {root / owner["member"]}; no sibling checkout needed')
     elif args.action == 'checkout':
         path = checkout_path(root, parent, owner)
-        if not local_checkout(path, owner['url']):
-            # Clone beside the final destination, then reserve it without
-            # replacing any directory that appeared during the clone.
+        head = local_checkout(path, owner['url'])
+        if not head:
+            # Validate the staged clone before publishing it. A single rename
+            # never exposes an empty placeholder or replaces a populated directory.
             with tempfile.TemporaryDirectory(prefix='.dev-checkout-', dir=path.parent) as tmp:
                 dest = Path(tmp) / 'checkout'
                 git(path.parent, 'clone', '--quiet', '--', owner['url'], str(dest))
-                path.mkdir()
-                try:
-                    dest.rename(path)
-                except OSError:
-                    path.rmdir()
-                    raise
-        print(f'{name}: {path} {revision(path)} ({state(path)}); existing work left intact')
+                head = local_checkout(dest, owner['url'])
+                dest.rename(path)
+        print(f'{name}: {path} {head} ({state(path)}); existing work left intact')
     else:
         update(root, name, owner, pins[name], locked, consumers, args)
