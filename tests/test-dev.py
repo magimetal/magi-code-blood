@@ -392,13 +392,15 @@ class Packages(unittest.TestCase):
         self.app = self.parent / 'fixture app'
         self.upstream = self.tmp / 'upstream with spaces'
         self.sibling = self.parent / 'blood-codemode'
-        self.env = {**self.git_env(os.environ), 'TMPDIR': str(self.tmp), 'GIT_ALLOW_PROTOCOL': 'file',
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        self.env.update({'TMPDIR': str(self.tmp), 'GIT_ALLOW_PROTOCOL': 'file',
+                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                     'GIT_CONFIG_COUNT': '5', 'GIT_CONFIG_KEY_0': f'url.{self.upstream.as_uri()}.insteadOf',
                     'GIT_CONFIG_VALUE_0': self.url, 'GIT_CONFIG_KEY_1': 'core.hooksPath',
                     'GIT_CONFIG_VALUE_1': '/dev/null', 'GIT_CONFIG_KEY_2': 'credential.helper',
                     'GIT_CONFIG_VALUE_2': '', 'GIT_CONFIG_KEY_3': 'diff.noprefix', 'GIT_CONFIG_VALUE_3': 'true',
                     'GIT_CONFIG_KEY_4': 'color.ui', 'GIT_CONFIG_VALUE_4': 'always', 'BLOOD_TOOLCHAIN_AUTO': '0',
-                    'GIT_TERMINAL_PROMPT': '0', 'BLOOD_PKG_CACHE': str(self.tmp / 'cache')}
+                    'GIT_TERMINAL_PROMPT': '0', 'BLOOD_PKG_CACHE': str(self.tmp / 'cache')})
         # Blood intentionally strips ambient Git transport configuration. Its
         # supported executable override lets the fixture redirect only the
         # transport while retaining the canonical URL in the generated lock.
@@ -470,6 +472,17 @@ exec "$real_git" "$@"
         self.commit(self.app)
         self.pin_files = ['package.lock', 'packages/tui/package.blood', 'packages/desktop/package.blood']
 
+    def blood_wrapper(self, script):
+        wrapper = self.tmp / 'blood'
+        wrapper.write_text(f'#!/bin/sh\nset -eu\n{shlex.quote(shutil.which("blood"))} "$@"\n' + script)
+        wrapper.chmod(0o755)
+        return patch.dict(self.env, PATH=f'{self.tmp}:{self.env["PATH"]}')
+
+    def patch_defaults(self, policy):
+        # Both the source checkout and the disposable clone see these defaults.
+        return patch.dict(self.env, GIT_CONFIG_COUNT='7', GIT_CONFIG_KEY_5='diff.context', GIT_CONFIG_VALUE_5='0',
+                          GIT_CONFIG_KEY_6='apply.whitespace', GIT_CONFIG_VALUE_6=policy, GIT_DIFF_OPTS='-u0')
+
     @staticmethod
     def put(repo, filename, text):
         path = repo / filename
@@ -526,6 +539,98 @@ exec "$real_git" "$@"
         self.git(self.sibling, 'remote', 'remove', 'origin')
         self.assertIn('missing or wrong origin', self.packages(sibling=True, code=None))
 
+    def test_checkout_uses_origin_even_with_a_different_clone_default(self):
+        with patch.dict(self.env, GIT_CONFIG_COUNT='6', GIT_CONFIG_KEY_5='clone.defaultRemoteName',
+                        GIT_CONFIG_VALUE_5='upstream'):
+            self.assertIn(self.candidate, self.packages('checkout', 'codemode', sibling=True))
+        self.assertEqual(self.git(self.sibling, 'remote'), 'origin')
+        self.assertEqual(self.git(self.sibling, 'config', '--get', 'remote.origin.url'), self.url)
+
+    def test_empty_sibling_reports_other_rows_and_empty_clone_is_not_published(self):
+        self.sibling.mkdir()
+        self.git(self.sibling, 'init', '-q')
+        self.git(self.sibling, 'remote', 'add', 'origin', self.url)
+        self.put(self.sibling, 'local.txt', 'uncommitted work')
+        output = self.packages(sibling=True, code=1)
+        self.assertIn('no commit at HEAD', output)
+        self.assertIn('skillmd: ', output)
+        self.assertNotIn('fatal:', output)
+        self.assertIn('no commit at HEAD', self.packages('checkout', 'codemode', sibling=True, code=1))
+        self.assertEqual((self.sibling / 'local.txt').read_text(), 'uncommitted work')
+
+        self.sibling.rename(self.tmp / 'empty-upstream')
+        empty = self.tmp / 'empty-upstream'
+        with patch.dict(self.env, GIT_CONFIG_KEY_0=f'url.{empty.as_uri()}.insteadOf'):
+            output = self.packages('checkout', 'codemode', sibling=True, code=1)
+        self.assertIn(f'{self.sibling}: no commit at HEAD', output)
+        self.assertNotIn('.dev-checkout-', output)
+        self.assertNotIn('fatal:', output)
+        self.assertFalse(self.sibling.exists())
+
+    def test_checkout_interruption_and_concurrent_work(self):
+        main = runpy.run_path(str(self.app / 'scripts/dev-packages.py'))['main']
+        rename = Path.rename
+
+        def interrupt(source, dest):
+            self.assertTrue((source / '.git/HEAD').is_file())
+            raise KeyboardInterrupt
+
+        def concurrent(source, dest):
+            self.put(dest, 'local.txt', 'concurrent work')
+            return rename(source, dest)
+
+        args = self.app, self.tmp, ['--workspace', self.parent.name, 'checkout', 'codemode'], {}
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(Path, 'rename', interrupt), self.assertRaises(KeyboardInterrupt):
+                main(*args)
+            self.assertFalse(self.sibling.exists())
+            with patch.object(Path, 'rename', concurrent), self.assertRaises(OSError):
+                main(*args)
+            self.assertEqual((self.sibling / 'local.txt').read_text(), 'concurrent work')
+            self.assertFalse(list(self.parent.glob('.dev-checkout-*')))
+
+    def test_status_does_not_run_clean_filters(self):
+        self.packages('checkout', 'codemode', sibling=True)
+        marker = self.tmp / 'clean-ran'
+        command = f'touch {shlex.quote(str(marker))}; cat'
+        path = self.sibling / 'lib/value.blood'
+        content = path.read_bytes()
+        path.write_bytes(content.replace(b'namespace', b'Namespace', 1))  # same size: Git compares content
+        os.utime(path, (1, 1))
+        for driver in ('Mixed.Case', 'a=b'):
+            self.git(self.sibling, 'config', f'filter.{driver}.required', 'true')
+            self.put(self.sibling, '.git/info/attributes', f'lib/value.blood filter={driver}\n')
+            for mode in ('clean', 'process'):
+                with self.subTest(driver=driver, mode=mode):
+                    key = f'filter.{driver}.{mode}'
+                    # A process filter need only leave the inert marker before exiting.
+                    self.git(self.sibling, 'config', key, command if mode == 'clean' else command.split(';')[0])
+                    try:
+                        # Positive control: Git attempts to run the configured filter.
+                        self.call(self.sibling, 'git', 'status', '--porcelain', code=0 if mode == 'clean' else None)
+                        self.assertTrue(marker.exists())
+                        marker.unlink()
+                        with patch.dict(self.env, GIT_ALLOW_PROTOCOL=''):
+                            self.assertIn('dirty', self.packages(sibling=True))
+                        self.assertFalse(marker.exists())
+                    finally:
+                        self.git(self.sibling, 'config', '--unset', key)
+                        marker.unlink(missing_ok=True)
+
+    def test_status_does_not_enter_submodule_worktrees(self):
+        self.packages('checkout', 'codemode', sibling=True)
+        self.git(self.sibling, 'submodule', 'add', '--quiet', str(self.upstream), 'nested')
+        module, marker = self.sibling / 'nested', self.tmp / 'nested-clean-ran'
+        self.git(module, 'config', 'filter.marker.clean', f'touch {shlex.quote(str(marker))}; cat')
+        self.put(module, '.gitattributes', 'lib/value.blood filter=marker\n')
+        path = module / 'lib/value.blood'
+        path.write_bytes(path.read_bytes().replace(b'namespace', b'Namespace', 1))
+        os.utime(path, (1, 1))
+        self.packages(sibling=True)
+        self.assertFalse(marker.exists())
+        self.git(self.sibling, 'status', '--porcelain')
+        self.assertTrue(marker.exists())
+
     def test_inherited_git_context_cannot_select_the_decoy(self):
         decoy = self.tmp / 'decoy checkout'
         decoy.mkdir()
@@ -571,7 +676,7 @@ fi
         self.assertNotIn('independent fixture dispatch', output)
         self.assertEqual(self.pins(), original)
 
-    def test_candidate_may_drop_a_transitive_dependency(self):
+    def pin_with_extra(self):
         workspace = self.upstream / 'workspace.blood'
         workspace.write_text(workspace.read_text().replace('"vendor/ps"', '"vendor/ps", "vendor/extras"'))
         self.put(self.upstream, 'vendor/extras/package.blood', 'Package { name: "extras", version: "0.1.0", caps: [] }\n')
@@ -587,9 +692,36 @@ fi
             self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 2))
         self.call(self.app, 'blood', 'pkg', 'lock')
         self.commit(self.app)
-        original = self.pins()
-        self.assertIn(b'name: "extras"', original[0])
+        self.assertIn(b'name: "extras"', self.pins()[0])
+        return manifest, without_extras
 
+    def test_candidate_rejects_a_changed_pin_outside_the_group(self):
+        self.pin_with_extra()
+        original = self.pins()
+        self.packages('checkout', 'codemode', sibling=True)
+        output = self.packages('test', 'codemode', sibling=True, code=1)
+        self.assertIn('candidate lock changed an existing pin outside the selected package and its siblings', output)
+        self.assertNotIn('blood build', output)
+        self.assertEqual(self.pins(), original)
+        self.assertEqual(self.git(self.app, 'status', '--porcelain'), '')
+
+    def test_candidate_reports_a_missing_sibling_in_the_lock(self):
+        manifest = self.upstream / 'lib/package.blood'
+        manifest.write_text('Package { name: "codemode", version: "0.1.0", caps: [.Clock] }\n')
+        self.put(self.upstream, 'lib/value.blood', 'namespace codemode;\npub fn value() -> u8 { 2 }\n')
+        self.put(self.upstream, 'lib/value_tests.blood', 'namespace codemode;\ntest "no sibling" { assert value() == 2 }\n')
+        self.commit(self.upstream)
+        self.packages('checkout', 'codemode', sibling=True)
+        original = self.pins()
+        output = self.packages('test', 'codemode', sibling=True, code=1)
+        self.assertIn('ps: candidate lock did not resolve vendor/ps', output)
+        self.assertNotIn('blood build', output)
+        self.assertEqual(self.pins(), original)
+        self.assertEqual(self.git(self.app, 'status', '--porcelain'), '')
+
+    def test_candidate_may_drop_a_transitive_dependency(self):
+        manifest, without_extras = self.pin_with_extra()
+        original = self.pins()
         manifest.write_text(without_extras)
         without_extras_rev = self.commit(self.upstream)
         self.assertIn('unrelated lock entries would change: extras',
@@ -600,6 +732,57 @@ fi
         self.assertIn('Candidate lock removed: extras', output)
         self.assertEqual(output.count('blood build magi.'), 2)
         self.assertEqual(self.pins(), original)
+
+    def test_candidate_checks_native_and_interactive_dependencies(self):
+        self.packages('checkout', 'codemode', sibling=True)
+        workspace = self.app / 'workspace.blood'
+        workspace.write_text(workspace.read_text().replace('"packages/*"', '"packages/*", "tests/*"'))
+        self.put(self.app, 'packages/codex/package.blood', 'Package { name: "codex" }\n')
+        self.put(self.app, 'packages/codex/value.blood', 'namespace codex;\npub fn value() -> u8 { 0 }\n')
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 2))
+        for harness, dep in (('native', 'codemode'), ('interactive', 'codex')):
+            with self.subTest(harness=harness):
+                source = ('source: .Git { ' + f'url: "{self.url}", path: "lib", rev: "{self.pinned}" }}, '
+                          'caps: [.Clock]' if dep == 'codemode' else '')
+                path = f'tests/{harness}'
+                self.put(self.app, f'{path}/package.blood',
+                         f'Package {{ name: "{harness}", deps: [Dep {{ name: "{dep}", {source} }}] }}\n')
+                self.put(self.app, f'{path}/value.blood', f'namespace {harness};\npub fn value() -> u8 {{ {dep}.missing() }}\n')
+                self.commit(self.app)
+                original = self.pins()
+                output = self.packages('test', 'codemode', sibling=True, code=1)
+                self.assertIn('blood check --frozen', output)
+                self.assertIn(f'{dep}.missing', output)
+                self.assertNotIn('blood build', output)
+                self.assertEqual(self.pins(), original)
+                self.assertEqual(self.git(self.app, 'status', '--porcelain'), '')
+                value = self.app / path / 'value.blood'
+                value.write_text(value.read_text().replace('.missing()', '.value()'))
+
+    def test_candidate_overlay_preserves_bytes_under_git_defaults(self):
+        self.packages('checkout', 'codemode', sibling=True)
+        original = self.pins()
+        # Keep context after the edited line: Git can apply some zero-context
+        # hunks at EOF even without --unidiff-zero.
+        trailer = '// unchanged after the edited test\n'
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood', self.expect_result(frontend, 1) + trailer)
+        self.commit(self.app)
+        for frontend in ('tui', 'desktop'):
+            self.put(self.app, f'packages/{frontend}/main_tests.blood',
+                     self.expect_result(frontend, 2).rstrip() + '  \n' + trailer)
+        path = 'packages/tui/main_tests.blood'
+        original_test = (self.app / path).read_bytes()
+        with self.blood_wrapper(f'''if [ "$1" = check ]; then
+    cmp {shlex.quote(str(self.app / path))} {shlex.quote(path)}
+fi
+'''):
+            for policy in ('error', 'fix'):
+                with self.subTest(policy=policy), self.patch_defaults(policy):
+                    self.assertEqual(self.packages('test', 'codemode', sibling=True).count('blood build magi.'), 2)
+                    self.assertEqual((self.app / path).read_bytes(), original_test)
+                    self.assertEqual(self.pins(), original)
 
     def test_candidate_reaches_both_apps_but_does_not_change_the_pins(self):
         original = self.pins()
@@ -668,6 +851,33 @@ fi
         self.assertEqual(self.pins(), original)
         self.assertEqual((self.app / 'unrelated.txt').read_text(), 'keep')
         self.result(1)
+
+    def test_update_apply_preserves_reviewed_bytes_under_git_defaults(self):
+        original = self.pins()
+        review = self.tmp / 'review'
+        review.mkdir()
+        files = ' '.join(map(shlex.quote, self.pin_files))
+        with self.blood_wrapper(f'''case "$1 $2" in
+    'pkg lock') printf '// reviewed whitespace  \n' >> package.lock ;;
+    'check --frozen')
+        for file in {files}; do
+            mkdir -p "$(dirname {shlex.quote(str(review))}/"$file")"
+            cp "$file" {shlex.quote(str(review))}/"$file"
+        done ;;
+esac
+'''):
+            for policy in ('error', 'fix'):
+                with self.subTest(policy=policy), self.patch_defaults(policy):
+                    preview = self.packages('update', 'codemode', self.candidate)
+                    self.assertEqual(self.pins(), original)
+                    reviewed = [(review / path).read_bytes() for path in self.pin_files]
+                    self.assertTrue(reviewed[0].endswith(b'// reviewed whitespace  \n'))
+                    applied = self.packages('update', 'codemode', self.candidate, '--apply')
+                    self.assertEqual(preview.split('diff --git ', 1)[1].split('Preview only.', 1)[0],
+                                     applied.split('diff --git ', 1)[1].split('Applied to', 1)[0])
+                    self.assertEqual(self.pins(), reviewed)
+                    self.assertEqual(self.git(self.app, 'diff', '--cached', '--name-only'), '')
+                    self.git(self.app, 'restore', '--', *self.pin_files)
 
     def test_pin_update_does_not_apply_a_release_that_needs_more_authority(self):
         original = self.pins()
