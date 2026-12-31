@@ -111,6 +111,7 @@ These libraries work without either app. Each linked README includes or links to
 | --- | --- |
 | [`codemode`](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. See the [install and example](https://github.com/magimetal/blood-codemode/blob/88e5e5cdf29a31101f798a279b8729b663b93b08/README.md). |
 | [`codex`](https://github.com/magimetal/blood-codex/blob/e7a61f89134092bfe3785142904d6dae0eed9646/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Experimental and unaudited; requires OpenSSL and explicit FFI approval. |
+| [`openai_compat`](packages/openai_compat/README.md) | Encodes and decodes streamed Chat Completions with caller-owned transport. |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/56a07988deede505c7186e177ccb229163569bdc/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
 | [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ec664323f84b09ec4939a17c59f292236fed0b4/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |
 | [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/20ffa0f4430fb82e1da2828c93417fa0a98c4d46/README.md) | Finds skills across directories and parses `SKILL.md` metadata. |

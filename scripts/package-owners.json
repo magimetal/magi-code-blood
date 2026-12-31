@@ -1,4 +1,5 @@
 {
+  "openai_compat": {"member": "packages/openai_compat"},
   "skillmd": {"url": "https://github.com/magimetal/blood-skillmd.git", "checkout": "blood-skillmd"},
   "gore": {"url": "https://github.com/magimetal/blood-gore.git", "checkout": "blood-gore"},
   "proctail": {"url": "https://github.com/magimetal/blood-proctail.git", "checkout": "blood-proctail"},
