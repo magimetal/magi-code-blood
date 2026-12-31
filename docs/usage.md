@@ -162,6 +162,8 @@ Magi checks the process environment, then `.env` in the app home (honoring `MAGI
 
 The files must be regular files of at most 64 KiB. Use `NAME=value`, optionally preceded by `export `. Blank lines, comments, single quotes and double quotes are supported; no variable expansion or command execution. Magi reads only the named variable. These files cannot change the endpoint, model or any other setting, and their contents are not exported. If the key or its source changes, use `/new`. Keys and their hashes are not saved to sessions; after restarting, use a new session for a keyed route.
 
+For keys of at least 16 bytes, Magi checks replies for an exact key echo and discards the reply if it finds one. It briefly holds back the end of streamed text to catch echoes split across chunks. Shorter keys, including placeholders such as `EMPTY`, are not checked.
+
 Keep `.env` out of Git and set the app home file to mode 600. File tools ask for approval before each `.env` read. Approved content can be saved in the session and sent again. An approved Direct shell command can still read `.env` files and inherits environment variables.
 
 ## Choose Codex speed

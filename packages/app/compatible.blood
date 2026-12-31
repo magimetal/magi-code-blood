@@ -233,8 +233,24 @@ priv fn compatible_request(model: str, rules: str, history: [magi.core.Event]) -
     openai_compat.Request { model: model.clone(), messages, tool: openai_compat.Function { name: magi.tools.TOOL_NAME, description: magi.tools.TOOL_DESCRIPTION, parameters: schema } }
 }
 
+priv const ECHO_MIN_BYTES: u64 = 16
+priv const CREDENTIAL_ECHO: str = "Compatible reply contained the configured credential and was discarded."
+
+priv fn compatible_text_delta(mut held: str, text: str, secret: str) -> str fails { magi.core.ModelError } {
+    if secret.len() < ECHO_MIN_BYTES { return text.clone() }
+    held.push(text)
+    if held.contains(secret) { fail magi.core.ModelError.Failed { message: CREDENTIAL_ECHO.clone() } }
+    let end = held.len().saturating_sub(secret.len() - 1)
+    // Round down to a UTF-8 boundary, keeping any incomplete boundary character.
+    while end > 0 && (held.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    if end == 0 { return "" }
+    let ready = held[..end].clone()
+    held = held[end..].clone()
+    move ready
+}
+
 priv fn compatible_echo(answer: openai_compat.Answer, secret: str) -> bool {
-    if secret.is_empty() { return false }
+    if secret.len() < ECHO_MIN_BYTES { return false }
     if answer.text.contains(secret) { return true }
     if answer.call is .Some(call) {
         if call.id.contains(secret) || call.name.contains(secret) || call.arguments.contains(secret) { return true }
@@ -270,7 +286,7 @@ priv fn compatible_refused(status: u16) -> str {
 }
 
 priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Option<u64>, cancel: std.tasks.CancelToken, key: Option<CompatibleKey>,
-    out: std.sync.Sink<magi.core.Signal>) -> openai_compat.Answer needs { Machine } fails { magi.core.ModelError } {
+    out: std.sync.Sink<magi.core.Signal>) -> (openai_compat.Answer, str) needs { Machine } fails { magi.core.ModelError } {
     let stream = compatible_open(endpoint, body, deadline, cancel, key)?
     defer http.HttpStream.close(move stream)
     // Fixed categories only. No error bodies, including ones that reflect credentials.
@@ -282,6 +298,8 @@ priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Opt
     }
     let parser = http.SseParser.new()
     let reply = openai_compat.Stream.new(magi.tools.TOOL_NAME)
+    let held = ""
+    let secret = if key is .Some(value) { value.value.clone() } else { "" }
     while !reply.completed() {
         let event = http.HttpStream.next_sse_with_cancel(mut stream, mut parser, cancel) catch {
             _ => {
@@ -292,9 +310,13 @@ priv fn compatible_stream(endpoint: CompatibleEndpoint, body: str, deadline: Opt
         if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
         let .Some(part) = event else { fail compatible_failure(.Interrupted) }
         let delta = openai_compat.Stream.push(mut reply, part.data) catch { e => fail compatible_failure(e) }
-        if key.is_none() && delta is .Some(text) { tell(out, .Stream { flow: .Text { delta: text.clone() } }) }
+        if delta is .Some(text) {
+            let safe = compatible_text_delta(mut held, text, secret)?
+            if !safe.is_empty() { tell(out, .Stream { flow: .Text { delta: move safe } }) }
+        }
     }
-    openai_compat.Stream.answer(move reply) catch { e => fail compatible_failure(e) }
+    let answer = openai_compat.Stream.answer(move reply) catch { e => fail compatible_failure(e) }
+    (move answer, move held)
 }
 
 priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls: magi.core.Controls, rules: str, deadline: Option<u64>, key: Option<CompatibleKey>, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model needs { Machine } {
@@ -310,7 +332,7 @@ priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls
             fail magi.core.ModelError.Cancelled
         }
         if cancel.is_cancelled() || !authority_current(setup, setup.cwd, settings, controls) { fail magi.core.ModelError.Cancelled }
-        let answer = compatible_stream(endpoint, body, deadline, cancel, key, out) catch {
+        let (answer, held) = compatible_stream(endpoint, body, deadline, cancel, key, out) catch {
             e => { tell(out, .Stream { flow: .Restart }); fail e }
         }
         if !key_current(setup, setup.cwd, settings, key) { let _ = invalidated_key(gate) }
@@ -322,11 +344,13 @@ priv layer Compatible(choice: Choice, setup: Setup, settings: Settings, controls
             tell(out, .Stream { flow: .Restart })
             fail compatible_failure(.UnsupportedTool)
         }
-        // Never display speculative chunks on a keyed stream. Check the joined
-        // reply, including decoded arguments, before journaling or tool dispatch.
+        // Check the full reply and decoded arguments before releasing the tail,
+        // journaling, or dispatching a tool call.
         if key is .Some(secret) && compatible_echo(answer, secret.value) {
-            fail magi.core.ModelError.Failed { message: "Compatible reply contained the configured credential and was discarded." }
+            tell(out, .Stream { flow: .Restart })
+            fail magi.core.ModelError.Failed { message: CREDENTIAL_ECHO.clone() }
         }
+        if !held.is_empty() { tell(out, .Stream { flow: .Text { delta: move held } }) }
         let events: Vec<magi.core.Event> = []
         if !answer.text.is_empty() { events.push(.Said { role: .Assistant, text: answer.text.clone() }) }
         if answer.call is .Some(c) { events.push(.Called { id: c.id.clone(), name: c.name.clone(), args: c.arguments.clone() }) }

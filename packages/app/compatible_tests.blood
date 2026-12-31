@@ -56,12 +56,31 @@ test "compatible transport classification uses the caller's cancellation state" 
 }
 
 test "compatible keyed response rejects echoes in text and decoded tool arguments" {
-    let key = "FIXTURE-key"
-    let text = openai_compat.Answer { text: "echo: FIXTURE-key", call: .None, usage: .None }
+    let key = "FIXTURE-key-12345"
+    let text = openai_compat.Answer { text: "echo: FIXTURE-key-12345", call: .None, usage: .None }
     assert compatible_echo(text, key)
     let tool = openai_compat.Answer { text: "", call: .Some(openai_compat.Call {
-        id: "fixture", name: "code_mode", arguments: "{\"code\":\"FIXTURE\\u002dkey\"}"
+        id: "fixture", name: "code_mode", arguments: "{\"code\":\"FIXTURE\\u002dkey-12345\"}"
     }), usage: .None }
     assert compatible_echo(tool, key)
     assert !compatible_echo(text, "different")
+}
+
+
+test "compatible keyed text streams a UTF-8 prefix and catches a split echo" {
+    let secret = "FIXTURE-key-12345"
+    let tail = ""
+    let safe = compatible_text_delta(mut tail, "Before the end: ✓0123456789abcd", secret)?
+    assert safe == "Before the end: " && tail == "✓0123456789abcd"
+    let prefix = compatible_text_delta(mut tail, " FIXTURE-", secret)?
+    assert !prefix.contains("FIXTURE-")
+    assert (try compatible_text_delta(mut tail, "key-12345", secret)) is .Err(.Failed { .. })
+}
+
+test "compatible placeholder key does not suppress ordinary EMPTY text" {
+    let tail = ""
+    assert compatible_text_delta(mut tail, "EMPTY is a normal word.", "EMPTY")? == "EMPTY is a normal word."
+    assert tail.is_empty()
+    let answer = openai_compat.Answer { text: "EMPTY is a normal word.", call: .None, usage: .None }
+    assert !compatible_echo(answer, "EMPTY")
 }
