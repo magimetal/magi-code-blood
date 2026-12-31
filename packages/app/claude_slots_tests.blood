@@ -45,16 +45,3 @@ test "Claude large projected history never becomes private scratch input" {
     assert body.len() > CLAUDE_REQUEST_BYTES - 4096 && body.len() <= CLAUDE_REQUEST_BYTES
     assert !body.contains(CLAUDE_PLACEHOLDER)
 }
-
-test "Claude expands oversize instructions in memory and keeps managed metadata" {
-    let rules = "x".repeat(CLAUDE_INPUT_BYTES + 1)
-    let p = claude_project(claude_fixture_history(), claude_fixture_scope(), rules, 1)?
-    assert p.system.len() > CLAUDE_INPUT_BYTES
-    assert claude_system_input(p.system) == CLAUDE_SYSTEM_BOOTSTRAP
-    let system = "[{\"type\":\"text\",\"text\":\"managed\"},{\"type\":\"text\",\"text\":${claude_quote(CLAUDE_SYSTEM_BOOTSTRAP)},\"cache_control\":{\"type\":\"ephemeral\"}}]"
-    let body = claude_restore(claude_fixture_native(p, CLAUDE_STUB, system), p)?
-    assert body.len() > CLAUDE_INPUT_BYTES && body.len() < CLAUDE_REQUEST_BYTES
-    assert body.contains(claude_quote(p.system)) && body.contains("managed") && body.contains("cache_control")
-    assert !body.contains(CLAUDE_SYSTEM_BOOTSTRAP)
-    assert (try claude_restore(claude_fixture_native(p, CLAUDE_STUB), p)) is .Err(.BadRequest)
-}

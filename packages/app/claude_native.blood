@@ -74,15 +74,9 @@ priv fn claude_nonce() -> str needs { std.sys.Random } fails { ClaudeFailure } {
     hex.to_str() ?? fail ClaudeFailure.Local
 }
 
-priv const CLAUDE_SYSTEM_BOOTSTRAP: str = "Magi host system instructions are supplied by the local admission relay. You must ONLY use tools prefixed with mcp__magi__."
-
-priv fn claude_system_input(system: str) -> str {
-    if system.len() > CLAUDE_INPUT_BYTES { CLAUDE_SYSTEM_BOOTSTRAP } else { system.clone() }
-}
-
 priv fn claude_files(dir: std.os.DirFd, path: str, projection: ClaudeProjection) -> ClaudeFiles needs { ClaudeSlotFs } fails { ClaudeFailure } {
     let extra = claude_quote("{\"tools\":${projection.tools}}")
-    claude_slot_write(dir, "system.md", claude_system_input(projection.system))?
+    claude_slot_write(dir, "system.md", projection.system)?
     claude_slot_write(dir, "settings.json", "{\"env\":{\"CLAUDE_CODE_EXTRA_BODY\":$extra}}")?
     claude_slot_write(dir, "tools.json", projection.inventory)?
     ClaudeFiles { root: path.clone(), system: "$path/system.md", settings: "$path/settings.json", manifest: "$path/tools.json" }
