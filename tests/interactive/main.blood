@@ -56,7 +56,7 @@ priv fn Traffic.note(mut t: Traffic, point: magi.app.Pulse, n: u64, now: u64) ->
     (point is .Forward && t.inbox.count == 66) || (point is .Decode && t.signals.count == 83)
 }
 
-priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phases: bool, quiet: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
+priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phases: bool, quiet: bool, hold_destination: bool, traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): magi.app.Observer needs { std.sys.Stdio, std.sys.Clock } {
     fn painted(rows: [magi.app.Row], prompt: [str]) {
         if !trace { return }
         let flags = 0u64
@@ -76,8 +76,8 @@ priv layer Events(release: std.sync.Channel<bool>, trace: bool, slow: bool, phas
     }
     fn mark(point: magi.app.Pulse, value: u64) {
         if quiet { return }
-        // First return from New. Hold only the pump, never the UI thread.
-        if point is .Destination && value == 2 {
+        // Delay the second destination only in the journeys that exercise the hold.
+        if hold_destination && point is .Destination && value == 2 {
             std.sys.Stdio.eprintln("ack-held")
             if release.recv_timeout(3_000_000_000).is_ok() { std.sys.Stdio.eprintln("ack-released") }
         }
@@ -595,6 +595,7 @@ pub fn main() -> u8 {
         let quiet = std.sys.Fs.exists("$root/quiet") ?? false
         let phases = std.sys.Fs.exists("$root/phases") ?? false
         let slow = std.sys.Fs.exists("$root/slow") ?? false
+        let hold_destination = std.sys.Env.var("MAGI_FIXTURE_HOLD_DESTINATION") == .Some("1")
         defer {
             if trace && !quiet && !phases {
                 let result = traffic.with_mutex { mut t => t.clone() }
@@ -603,7 +604,7 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("@received:${result.received}:${result.first};")
             }
         }
-        provide { Events(release, trace, slow, phases, quiet, traffic), Connections(allowed, phases), Local(origin, "$root/fixture-ca.pem", phases, release) } {
+        provide { Events(release, trace, slow, phases, quiet, hold_destination, traffic), Connections(allowed, phases), Local(origin, "$root/fixture-ca.pem", phases, release) } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }
@@ -666,7 +667,7 @@ test "stream observer accounts five handoffs without allocating per delta" {
         defer std.sync.Channel.release(move release)
         let traffic = std.sync.Shared.new_mutex(Traffic {})
         defer std.sync.Shared.release_mutex(move traffic)
-        provide { Events(release, true, false, false, false, traffic) } {
+        provide { Events(release, true, false, false, false, false, traffic) } {
             let start = std.sys.Clock.now()
             let allocs = std.perf.heap_allocs()
             let bytes = std.perf.heap_bytes()

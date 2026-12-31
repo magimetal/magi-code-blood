@@ -407,7 +407,7 @@ def shutdown_fixture(proc, foreground, approvals):
 
 
 @contextlib.contextmanager
-def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None, fixture_key=None):
+def launch(root, server, trap, mode, exit_case='', project='work', capture=None, target=None, prompt=None, fixture_key=None, hold_destination=False):
     port = server.server_address[1]
     require(server.server_address == (HOST, port) and port >= 1024, 'unbound origin')
     profile = restriction(port)
@@ -415,6 +415,8 @@ def launch(root, server, trap, mode, exit_case='', project='work', capture=None,
                TMPDIR=str(root/'tmp'), TERM='xterm-256color', LC_ALL='en_US.UTF-8')
     if fixture_key is not None:
         env['M17_FIXTURE_KEY'] = fixture_key
+    if hold_destination:
+        env['MAGI_FIXTURE_HOLD_DESTINATION'] = '1'
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, server.python, '-I', '-S', str(root/'guard.py'),
            str(trap.getsockname()[1]), str(root/'interactive'), mode, str(port), str(root)]
     if target is not None or prompt is not None:
@@ -1464,7 +1466,7 @@ def prompt_switch(root, server, trap, mode, case, prompt):
     parent.write_text(''.join(json.dumps(e)+'\n' for e in events))
     before = set(directory.glob('*.jsonl'))
     server.replies = []
-    with launch(root, server, trap, mode, prompt=prompt, target=parent.stem) as (wait, buf, proc, slave):
+    with launch(root, server, trap, mode, prompt=prompt, target=parent.stem, hold_destination=True) as (wait, buf, proc, slave):
         def key(data, marker):
             wait(case+' '+marker.decode(), lambda: marker in buf, data)
 
@@ -1754,7 +1756,7 @@ def journey(root, server, trap, mode, case, duration=0):
     # rows. Bind Enter to the seeded session, not just the empty hint.
     target = parent.stem if case == 'selective' else recovered.stem if case == 'recovery' else None
     with launch(root, server, trap, mode, exit_case, project, replay.capture if replay else None,
-                target=target) as (wait, buf, proc, slave):
+                target=target, hold_destination=case == 'switch') as (wait, buf, proc, slave):
         if case == 'approvals':
             if mode == 'window':
                 print('Fixture PID', proc.pid, 'Verify window before typing. Follow docs/development.md.', flush=True)
@@ -2863,10 +2865,8 @@ def compatible_https_trial(root, server, trap, mode, case):
                 wait('restart rejects old keyed session', lambda: b'compatible-retired:true' in buf, b'must not resume\r')
                 require(not server.seen and end(before) == 'Done', 'request on old keyed session')
                 wait('fresh keyed desk displayed', lambda: b'history:false' in buf, b'/new \r')
-                wait('fresh keyed readiness or lookup failure',
-                     lambda: b'compatible-ready:true' in buf or b'compatible-status:key-lookup-unavailable' in buf,
-                     keep=True)
-                print(mode, 'fresh keyed provider:', 'ready' if b'compatible-ready:true' in buf else 'key-lookup-unavailable', flush=True)
+                wait('fresh keyed provider ready', lambda: b'compatible-ready:true' in buf, keep=True)
+                require(b'ack-held' not in buf, 'restart was blocked by the destination fixture')
                 wait('fresh keyed reply', lambda: len(cases_on_disk()) == 2 and end(next(p for p in cases_on_disk() if p != before)) == 'Done', b'fresh after restart\r')
                 require_captures(1)
                 wait('fresh completion rendered', lambda: b'compatible-settled:true' in buf, keep=True)
