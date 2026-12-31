@@ -105,7 +105,7 @@ Full Access can remove approval prompts. The optional [macOS Isolated preview](d
 
 ## Reusable Blood packages
 
-These libraries work without either app. Each linked README includes a manifest and an example for Blood 0.0.27. Replace `FULL_COMMIT_SHA` with the full commit you reviewed. Links to external repositories point to the commit the app uses. See [package checks](docs/development.md#check-packages-before-sharing).
+These libraries work without either app. Each linked README includes or links to a manifest and an example for Blood 0.0.27. Replace `FULL_COMMIT_SHA` with the full commit you reviewed. Links to external repositories point to the commit the app uses. See [package checks](docs/development.md#check-packages-before-sharing).
 
 | Package | What it does |
 | --- | --- |

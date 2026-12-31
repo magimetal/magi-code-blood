@@ -57,9 +57,10 @@ def catalog(app, owners, pins):
 def package_readme(source, path, *, member):
     readme = (source / path / 'README.md').read_text()
     # A nested external package can point to the repository README instead of
-    # duplicating its install blocks. Follow only this explicit, repo-local
-    # link to the root of the same pinned checkout; never fetch a link target.
-    if not member and path != '.':
+    # duplicating its install blocks. Keep the package README if it declares
+    # either section, so a missing or invalid block still fails validation.
+    # Follow only the explicit link to the root of the same pinned checkout.
+    if not member and path != '.' and not {'## Install', '## Example'}.intersection(readme.splitlines()):
         root_link = '../' * len(Path(path).parts) + 'README.md'
         if f'[repository README]({root_link})' in readme:
             return (source / 'README.md').read_text()
