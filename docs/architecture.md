@@ -115,7 +115,7 @@ Publication assumes a trusted sessions directory and cooperating writers. The fr
 
 ### The desktop window is woken from another thread
 
-`Runner.next` waits for window events. The pump runs in another task, so it posts an empty event through `WakeSys`. This is the only native function that magi-code declares itself.
+`Runner.next` waits for window events. The pump runs in another task, so it posts an empty event through `WakeSys`. The app declares one other native function, `magi_open_authorization`, which opens the sign-in page.
 
 ### The front ends draw different blood
 

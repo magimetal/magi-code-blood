@@ -1,6 +1,7 @@
 /// Private integration target; never distributed.
 Package {
     name: "interactive"
+    version: "0.1.0"
     ffi: Ffi {}
     deps: [
         Dep { name: "magi.tui.adapter", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }

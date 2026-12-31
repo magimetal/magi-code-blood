@@ -1,6 +1,7 @@
 /// `magi.tui.adapter`: magi-code in a terminal.
 Package {
     name: "magi.tui.adapter"
+    version: "0.1.0"
     deps: [
         Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
