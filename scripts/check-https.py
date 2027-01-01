@@ -3679,7 +3679,9 @@ class HTTPS(unittest.TestCase):
         self.assertTrue(self.disconnected.wait(1))
 
     def test_truncated_quota_refusal_does_not_retry(self):
-        error = '{"error":{"code":"insufficient_quota","message":"' + ECHO
+        # Put the complete code past the fallback's 300-byte text window,
+        # but inside the 64 KiB cap that cuts the JSON short.
+        error = '{"error":{' + ' '*320 + '"code":"usage_not_included","message":"' + ECHO
         self.serve([(429, error.ljust(65537) + '"}}'), (200, FINAL)])
         self.clean(self.case.run_fixture('reply') + str(self.case.events()))
         self.assertEqual(self.paths(), ['/reply'])
