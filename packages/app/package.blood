@@ -30,7 +30,7 @@ Package {
             url: "https://github.com/magimetal/blood-skillmd.git"
             rev: "fbacd8e5e638252e2c70f327610e86a70769f5c6"
         }, caps: [.Fs] }
-        Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", tag: "blood-v0.2.0", path: "blood" } }
+        Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", rev: "5ede9ab6825f78b3795af1d8bc3bc3eda95e28a2", path: "blood" } }
     ]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
 }
