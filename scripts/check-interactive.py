@@ -281,12 +281,17 @@ def identify(root):
             and not check.stdout, 'wrong fixture executable')
 
 
-def restriction(port, second=None):
+def restriction(port, second=None, relay_ports=()):
+    require(len(relay_ports) <= 8 and len(set(relay_ports)) == len(relay_ports)
+            and all(type(p) is int and 49152 <= p <= 65535 and p not in (port, second) for p in relay_ports),
+            'invalid relay pool')
     return ('(version 1)(allow default)(deny network*)'
             '(deny file-read* file-write* (subpath "/Users"))'
             '(deny process-exec (literal "/usr/bin/open"))'
             f'(allow network-outbound (remote tcp4 "localhost:{port}"))'
-            + (f'(allow network-outbound (remote tcp4 "localhost:{second}"))' if second is not None else ''))
+            + (f'(allow network-outbound (remote tcp4 "localhost:{second}"))' if second is not None else '')
+            + ''.join(f'(allow network-bind network-inbound (local tcp4 "localhost:{p}"))'
+                      f'(allow network-outbound (remote tcp4 "localhost:{p}"))' for p in relay_ports))
 
 
 def capability(root, port):

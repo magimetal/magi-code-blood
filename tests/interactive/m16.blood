@@ -1,0 +1,180 @@
+namespace interactive
+
+// The test launcher and its children must use the same disposable roots.
+priv fn m16_root() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = std.sys.Env.var("M16_JOURNEY_ROOT") ?? return .None
+    if !root.starts_with("/private/tmp/") || root.contains("..") ||
+        (try std.sys.Fs.resolve(root)) != .Ok(root.clone()) || (try std.sys.Fs.resolve(".")) != .Ok("$root/work") ||
+        (try std.sys.Process.self_path()) != .Ok("$root/interactive") ||
+        std.sys.Env.var("HOME") != .Some("$root/home") || std.sys.Env.var("MAGI_CODE_BLOOD_HOME") != .Some("$root/state") {
+        return .None
+    }
+    if std.sys.Env.arg(0) == .Some("--claude-exec") && std.sys.Env.arg(1) != .Some("$root/m16-fake-cli") { return .None }
+    .Some(root)
+}
+
+priv layer M16Session(config: magi.app.ClaudeFixtureConfig, blocked: bool): magi.app.SessionTask needs {
+    magi.app.Observer, std.os.Libc, std.sys.ProcSys, std.sys.Net, magi.app.Browser, codex.Secure,
+    std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks
+} {
+    fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+        // These journeys use synthetic stored accounts, never a setup token.
+        provide { std.sys.Env.Empty, codex.Verified(config.ca) } {
+            if blocked { return engine.serve(setup, out) }
+            engine.serve_claude_fixture(setup, out, config)
+        }
+    }
+}
+
+priv layer M16Observer: magi.app.Observer needs { std.sys.Stdio } {
+    fn painted(rows: [magi.app.Row], _prompt: [str]) {
+        for row in rows {
+            if row.ink == .Assistant && row.text.contains("M16 stream café") {
+                std.sys.Stdio.eprintln("m16-paint:stream")
+                break
+            }
+        }
+    }
+    fn mark(point: magi.app.Pulse, _value: u64) {
+        if point is .Joined { std.sys.Stdio.eprintln("m16-joined") }
+    }
+}
+
+// Trace known fixture values only. Do not print raw prompts, review contents,
+// provider errors, credentials or session IDs from the app.
+priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial: u64) needs { std.sys.Stdio } {
+    let st = s.scene.state
+    if st.id.is_empty() { return }
+    if session != st.id { session = st.id.clone(); serial += 1 }
+    let draft = match s.input.text() {
+        "" => "empty",
+        "M16 blocked startup" => "blocked",
+        "M16 hold draft" => "held",
+        "M16 before send" => "before-send",
+        "M16 queued" => "queued",
+        "M16 after new" => "after-new",
+        _ => "other"
+    }
+    let row = "m16-frame desk:$serial draft:$draft caret:${s.input.caret()} running:${st.running} waiting:${s.scene.waiting} review:${s.review_id()} grants:${s.grant_count()} usage:${st.usage_reported} output:${st.output_tokens}"
+    if st.live_text == "M16 stream café" { row.push(" live:true") }
+    if st.blocks.is_empty() { row.push(" empty:true") }
+    for block in st.blocks {
+        if block is .Notice { text } {
+            if text.starts_with("Prompt not sent. Claude subscription is not available") { row.push(" startup-blocked:true") }
+            if text.starts_with("Claude account changed or could not be verified.") { row.push(" authority-lost:true") }
+            if text.contains("Partial response (not sent back)") { row.push(" partial:true") }
+            if text.contains("Share prior messages and tool output") { row.push(" consent:true") }
+        }
+        if block is .Assistant { text: "M16 stream café complete" } { row.push(" answer:true") }
+        if block is .Assistant { text: "M16 continuation" } { row.push(" continuation:true") }
+        if block is .Assistant { text: "M16 new account" } { row.push(" new-account:true") }
+    }
+    let whisper = s.scene.whisper()
+    if whisper == "Stopped" { row.push(" stopped:true") }
+    if whisper.starts_with("Claude subscription is not available") { row.push(" unavailable:true") }
+    if whisper == "Turn complete" { row.push(" done:true") }
+    if s.review_id() != 0 {
+        let review = std.text.join(s.lines(120), " ")
+        if review.contains("src.txt") && review.contains("edit") { row.push(" edit:true") }
+    }
+    row.push(" picker:${s.scene.picking == .Session}")
+    if s.scene.picking == .Session { row.push(" selected:${s.scene.picked} rows:${s.scene.listing(12).rows.len()}") }
+    if s.scene.picking == .Settings && s.settings.section == .Provider {
+        row.push(" provider:true confirm:${s.settings.confirm}")
+        let labels = std.text.join(s.lines(120), " ")
+        if labels.contains("Billing: Fixture only; no provider billing") { row.push(" fixture-billing:true") }
+        if labels.contains("Destination: m16-a@example.invalid") { row.push(" account:a") }
+        if labels.contains("Destination: m16-b@example.invalid") { row.push(" account:b") }
+        if labels.contains("Billing: ChatGPT subscription") { row.push(" codex-billing:true") }
+        if labels.contains("Billing: Unavailable") { row.push(" billing-unavailable:true") }
+        if labels.contains("Proposed destination and billing: ChatGPT subscription.") { row.push(" propose-codex:true") }
+    }
+    if row != last { std.sys.Stdio.eprintln(row); last = row }
+}
+
+priv fn m16_port(arg: u64) -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.arg(arg) ?? ""
+    let n = std.num.parse_u64(raw) ?? 0
+    if n < 49152 || n > 65535 || raw != "$n" { return 0 }
+    n.to_u16()
+}
+
+priv fn m16_run(root: str) -> u8 needs {
+    std.os.Libc, std.os.ExitCleanup, magi.app.Browser, codex.Secure, std.sys.ProcSys,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals,
+    std.tasks.Tasks, ui.WindowHost, magi.desktop.adapter.WakeSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+} {
+    let mode = std.sys.Env.arg(1) ?? ""
+    if mode != "terminal" && mode != "desktop" { return 64 }
+    let port = m16_port(2)
+    let second = m16_port(3)
+    let source = std.sys.Env.arg(4) ?? ""
+    if port == 0 || second == 0 || port == second || (source != "fixture" && source != "blocked") { return 64 }
+    let args = std.os.args()
+    let .Ok(prompt) = try magi.app.launch_prompt(if args.len() > 5 { args.slice(5, args.len()) } else { [] }) else { return 64 }
+    let .Ok(setup) = try magi.app.Setup.from_env() else { return 64 }
+    let origin = "https://localhost:$port"
+    setup.open_browser = false
+    setup.client = codex.Client { store: "$root/state/auth.json", allow_loopback: true,
+        authorize_url: "", token_url: "$origin/token", models_url: "$origin/models", responses_url: "$origin/reply" }
+    if !valid(setup.client, origin) { return 64 }
+    std.sys.Process.ignore_sigpipe()
+    let ca = "$root/fixture-ca.pem"
+    let config = magi.app.ClaudeFixtureConfig { launcher: "$root/interactive", cli: "$root/m16-fake-cli",
+        model: "claude-m16-fixture", effort: "high", ca: ca.clone(), port: second }
+    let blocked = source == "blocked"
+    let pool: Vec<u16> = []
+    let raw = std.sys.Env.var("M16_RELAY_PORTS") ?? ""
+    for item in raw.split(",") {
+        let n = std.num.parse_u64(item) ?? 0
+        if n < 49152 || n > 65535 || item != "$n" { return 64 }
+        let p = n.to_u16()
+        if p == port || p == second || pool.contains(p) || pool.len() >= 8 { return 64 }
+        pool.push(p)
+    }
+    if pool.is_empty() { return 64 }
+    let ports = std.sync.Shared.new_mutex(move pool)
+    defer std.sync.Shared.release_mutex(move ports)
+    let last = ""
+    let session = ""
+    let serial = 0u64
+    provide { M16Observer, Connections(std.sys.SocketAddr.localhost(port), .Some(std.sys.SocketAddr.localhost(second)), false, ports, !blocked),
+        M16Session(config, blocked) } {
+        if mode == "terminal" { return magi.tui.adapter.run(setup, prompt, { s => m16_frame(s, mut last, mut session, mut serial) }) }
+        let r = ui.app.Runner.open_headless<ui.app.Main, magi.desktop.adapter.Msg>()
+        defer r.close()
+        let handles = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move handles)
+        scope {
+            let input = fork { feed(handles) }
+            let status = magi.desktop.adapter.run(setup, prompt, mut r, { h => let _ = handles.send(h) },
+                { s => m16_frame(s, mut last, mut session, mut serial) })
+            handles.close()
+            if !std.tasks.Task.join_ok(move input) { return 65 }
+            return status
+        }
+    }
+}
+
+// Called only with the test driver's actively listening synthetic trap.
+priv fn m16_refuse(root: str, child: bool) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let port = m16_port(1)
+    if port == 0 { return 64 }
+    let denied = false
+    let fd: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 250_000_000 }))?)
+    } catch {
+        std.sys.IoError { kind: .NotPermitted | .Denied, .. } => { denied = true; .None }
+        _ => return 71
+    }
+    if move fd is .Some(socket) { std.sys.Net.close_quiet(move socket); return 70 }
+    if !denied { return 71 }
+    if child { std.sys.Stdio.eprintln("m16-guard:child-denied"); return 0 }
+    let cmd = std.sys.command("$root/interactive")
+    cmd.cwd = "$root/work"
+    cmd.args = ["m16-refuse-child", "$port"]
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result.is_none() { return 72 }
+    std.sys.Stdio.eprintln("m16-guard:fixture-and-child-denied")
+    0
+}
