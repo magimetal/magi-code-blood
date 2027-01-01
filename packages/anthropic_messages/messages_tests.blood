@@ -67,3 +67,27 @@ test "Messages accepts absent or null but rejects malformed cache counts" {
         }
     }
 }
+
+
+test "Messages validates final cache counts without adding them to usage" {
+    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        for value in ["", "null", "7", "\"4\"", "true", "[]", "{}", "-1", "1.5", "18446744073709551616"] {
+            let s = Stream.new()
+            assert s.push(START)? is .Quiet
+            assert s.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}"#)? is .TextDelta { text: "ok" }
+            assert s.push(r#"{"type":"content_block_stop","index":0}"#)? is .TextBlock { text: "ok" }
+            let extra = if value.is_empty() { "" } else { ",\"$key\":$value" }
+            let delta = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3$extra}}"
+            if value.is_empty() || value == "null" || value == "7" {
+                assert s.push(delta)? is .Quiet
+                assert s.push(END)? is .Done
+                let done = s.summary()?
+                assert done.usage.input == 12 && done.usage.cached == 4 && done.usage.output == 3
+            } else {
+                assert (try s.push(delta)) is .Err(.BadStream)
+                assert (try s.push(END)) is .Err(.Finish)
+                assert (try s.summary()) is .Err(.Finish)
+            }
+        }
+    }
+}

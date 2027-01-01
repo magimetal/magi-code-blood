@@ -334,9 +334,12 @@ def guard(root, codex, claude, pool, trap):
     cmd = ['/usr/bin/sandbox-exec', '-p', profile, str(root/'interactive')]
     probe = subprocess.run(cmd + ['m16-refuse', str(trap.getsockname()[1])], env=fixture_env(root, pool),
                            cwd=root/'work', stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    marker = next((line.decode('ascii') for line in probe.stderr.splitlines() if re.fullmatch(
+        rb'm16-guard:(?:fixture-and-child-denied|child-denied|unexpected-connect-error: [A-Za-z_.]+(?: \{ code: -?[0-9]+ \})?)', line)),
+        'no recognized m16-guard marker')
     check(probe.returncode == 0 and probe.stderr.strip() == b'm16-guard:fixture-and-child-denied'
           and not probe.stdout and not select.select([trap], [], [], 0)[0],
-          f'exact-port guard failed (exit {probe.returncode})')
+          f'exact-port guard failed (exit {probe.returncode}): {marker}')
     return cmd
 
 

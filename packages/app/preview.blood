@@ -190,9 +190,13 @@ priv fn show_context(e: Engine, setup: Setup, desk: Desk, cached: Settings, cont
     }
     if desk.route_retired || settings.provider.active != .Codex || !desk.choice.profile.is_empty() {
         warm = .None
-        if previous == "!compatible" { return true }
-        previous = "!compatible"
-        return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: ["Compatible context window and tokenizer are unknown. Estimates and reduction are unavailable."], ticket: "" })
+        let claude = claude_route_blocked(settings.provider, desk.choice)
+        let key = if claude { "!claude" } else { "!compatible" }
+        if previous == key { return true }
+        previous = key.clone()
+        let text = if claude { "Context window and tokenizer are unknown. Estimates and reduction are unavailable." }
+            else { "Compatible context window and tokenizer are unknown. Estimates and reduction are unavailable." }
+        return publish_context(e, work, out, .Context { selection: .None, revision: work.revision, session: desk.id.clone(), status: "context ? | ", rows: [text], ticket: "" })
     }
     let choice = e.selection(desk.choice, settings.speed)
     e.speed_status(choice, settings.speed, out)

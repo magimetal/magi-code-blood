@@ -183,7 +183,10 @@ priv fn Stream.accept(mut s: Stream, doc: std.json.Value) -> Step fails { Failur
             let reason = text(field(doc, "delta"), "stop_reason")
             if reason == "refusal" { fail Failure.Refusal }
             if s.has_tool && reason != "tool_use" || !s.has_tool && reason != "end_turn" && reason != "stop_sequence" { fail Failure.Finish }
-            s.output = amount(field(doc, "usage"), "output_tokens")?
+            let usage = field(doc, "usage")
+            let _ = cache_amount(usage, "cache_read_input_tokens")?
+            let _ = cache_amount(usage, "cache_creation_input_tokens")?
+            s.output = amount(usage, "output_tokens")?
             s.stop = reason
             .Quiet
         }

@@ -10,9 +10,8 @@ priv layer LocalDisk: Publication needs { std.sys.Fs } {
     fn sync(dir: str) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
 }
 
-/// The child's stable lease is held throughout. Only the private staging
-/// name exists until the complete, closed file is published.
-priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks, Publication } fails { std.sys.IoError } {
+/// Stage a complete journal under a private name while its lease is held.
+priv fn stage_journal(path: str, events: [magi.core.Event], stopped: () -> bool) -> str needs { std.sys.Fs, Publication } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
     let temp = "$path.$pid.$nonce.tmp"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
@@ -20,7 +19,7 @@ priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.Ca
     {
         errdefer std.sys.Fs.close_quiet(move fd)
         for event in events {
-            if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
+            if stopped() { fail std.sys.io(.Invalid, path) }
             let line = std.json.encode(event)
             line.push("\n")
             Publication.line(fd, line)?
@@ -28,11 +27,36 @@ priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.Ca
         std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.close(move fd)?
+    temp
+}
+
+priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks, Publication } fails { std.sys.IoError } {
+    let temp = stage_journal(path, events, { => cancel.is_cancelled() })?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
     require_absent(path)?
     if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
     std.sys.Fs.rename(temp, path)?
     // After rename: never retry or roll back an already visible child.
     (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
+}
+
+priv fn publish_opening(path: str, events: [magi.core.Event]) -> bool needs { std.sys.Fs } fails { magi.core.SaveError } {
+    if magi.core.analyze(events).issue.is_some() {
+        fail magi.core.SaveError { message: "Cannot reconcile inconsistent history." }
+    }
+    let written = provide { LocalDisk } {
+        try {
+            require_absent(path)?
+            let temp = stage_journal(path, events, { => false })?
+            defer { let _ = try std.sys.Fs.remove(temp) }
+            // Atomic and no-replace even if a non-cooperating writer creates the destination.
+            let _ = std.sys.Fs.copy_file_with(temp, path, std.sys.CopyOptions { overwrite: .FailIfExists })?
+            // Publication already committed. A directory sync failure must not retry it.
+            (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
+        }
+    }
+    let .Ok(synced) = written else { fail magi.core.SaveError { message: "Cannot publish new journal: $path" } }
+    synced
 }
 
 priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.core.Cut, mut lease: Option<std.os.Fd>, cancel: std.tasks.CancelToken) -> (Desk, bool) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { LocalError } {

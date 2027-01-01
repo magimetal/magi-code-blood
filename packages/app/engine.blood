@@ -1050,11 +1050,17 @@ priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.F
 
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
     let path = magi.core.session_path(setup.sessions(), d.id)
-    provide { magi.core.Journal.File(path) } {
-        magi.core.reconcile(path, mut d.history, mut d.pending)?
-        d.saved = true
-        if remembered(d.history) is .Some(pair) { d.choice = pair.clone() }
+    // A failed first turn can already have a journal prefix. Only an absent
+    // journal takes the new publication path; saved journals still reconcile.
+    if !d.saved && d.history.is_empty() && !d.pending.is_empty() && (try require_absent(path)).is_ok() {
+        // A failed directory sync after publication is not an unsaved opening.
+        let _ = publish_opening(path, d.pending)?
+        d.history = std.mem.take(mut d.pending)
+    } else {
+        provide { magi.core.Journal.File(path) } { magi.core.reconcile(path, mut d.history, mut d.pending)? }
     }
+    d.saved = true
+    if remembered(d.history) is .Some(pair) { d.choice = pair.clone() }
 }
 
 fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: std.sync.Sink<magi.core.Signal>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {

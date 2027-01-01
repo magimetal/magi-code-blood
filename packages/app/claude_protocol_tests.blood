@@ -300,3 +300,21 @@ test "Claude cannot release a tool from a reply with malformed cache usage" {
         assert result is .Err(.BadStream)
     }
 }
+
+
+test "Claude cannot release a tool from a reply with malformed final cache usage" {
+    for field in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        let s = claude_sse(claude_fixture_scope())
+        let delta = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3,\"$field\":\"bad\"}}"
+        let tool = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"mcp__magi__code_mode","input":{"code":"return true"}}}"#
+        let result = try {
+            let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
+            let _ = claude_fixture_feed(mut s, tool)?
+            let _ = claude_fixture_feed(mut s, r#"{"type":"content_block_stop","index":0}"#)?
+            let _ = claude_fixture_feed(mut s, delta)?
+            let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_STOP)?
+            claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)?
+        }
+        assert result is .Err(.BadStream)
+    }
+}

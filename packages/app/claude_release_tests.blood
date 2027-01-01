@@ -67,7 +67,7 @@ priv fn recovery_signal(ch: std.sync.Channel<magi.core.Signal>, mut stage: Stage
     .None
 }
 
-priv fn claude_recovery(mode: str) needs { Machine } fails { std.sys.IoError, magi.core.SaveError } {
+priv fn claude_recovery(mode: str, route: str) needs { Machine } fails { std.sys.IoError, magi.core.SaveError } {
     let setup = claude_release_fixture_setup()
     std.sys.Fs.make_dir_all(setup.sessions())?
     std.sys.Fs.create_dir(setup.cwd)?
@@ -100,9 +100,9 @@ priv fn claude_recovery(mode: str) needs { Machine } fails { std.sys.IoError, ma
         stage.write("/restore ")
         let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
         assert stage.input.text() == "keep this draft"
-        e.send(.SaveProvider { active: "codex", base: "", model: "", expected: 9 })
+        e.send(.SaveProvider { active: route.clone(), base: "https://fixture.example/v1", model: "fixture", expected: 9 })
         let saved = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
-        assert saved is .Some(.Provider { view, error: "", .. }) && view.active == "codex"
+        assert saved is .Some(.Provider { view, error: "", .. }) && view.active == route
         if mode == "new" {
             let _ = stage.scene.submit("/new", e)
         } else if mode == "open" {
@@ -118,7 +118,8 @@ priv fn claude_recovery(mode: str) needs { Machine } fails { std.sys.IoError, ma
         let changed = recovery_signal(ch, mut stage, { s => s is .Destination { .. } })
         assert changed is .Some(.Destination { error: "", .. })
         assert stage.scene.state.id != origin && stage.input.text() == "keep this draft"
-        assert saved is .Some(.Provider { view, .. }) && view.blocked.contains("/new")
+        let notice = "This Claude session stays local. Use /new to send on the selected route."
+        assert saved is .Some(.Provider { view, .. }) && view.blocked == notice
         let list = magi.core.list_sessions(setup.sessions(), 50)
         assert list.any({ row => row.id == origin })
         let path = magi.core.session_path(setup.sessions(), origin)
@@ -129,30 +130,43 @@ priv fn claude_recovery(mode: str) needs { Machine } fails { std.sys.IoError, ma
         assert recovery_signal(ch, mut stage, { s => s is .Destination { .. } }) is .Some(.Destination { error: "", .. })
         assert stage.scene.state.id == origin
         let provider = recovery_signal(ch, mut stage, { s => s is .Provider { .. } })
-        assert provider is .Some(.Provider { view, .. }) && view.blocked.contains("/new")
+        assert provider is .Some(.Provider { view, .. }) && view.blocked == notice
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        let settings_before = std.sys.Fs.read(setup.settings())?
+        let _ = stage.scene.submit("/effort default", e)
+        assert recovery_signal(ch, mut stage, { s => s is .Problem { .. } }).is_some()
+        assert stage.scene.whisper() == notice && std.sys.Fs.read(setup.settings())? == settings_before
         e.send(.Send { text: "still blocked", generation: stage.scene.generation })
         assert recovery_signal(ch, mut stage, { s => s is .Rejected { .. } }) is .Some(.Rejected { prompt: "still blocked" })
+        let refused = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+        assert refused is .Some(.Problem { text }) && text == notice
         assert std.sys.Fs.read(path)? == original
     }
 }
 
 // Use only the shipping composition, with a fake filesystem, no account and no UI.
 test "Claude refused startup origin survives New" {
-    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
-        codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-        std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("new")? }
+    for route in ["codex", "compatible"] {
+        provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
+            codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+            std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("new", route)? }
+    }
 }
 
 test "Claude refused startup origin survives Open" {
-    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
-        codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-        std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("open")? }
+    for route in ["codex", "compatible"] {
+        provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
+            codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+            std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("open", route)? }
+    }
 }
 
 test "Claude refused startup origin survives Fork" {
-    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
-        codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-        std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("fork")? }
+    for route in ["codex", "compatible"] {
+        provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
+            codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+            std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("fork", route)? }
+    }
 }
 
 test "a dormant compatible entry must be valid under a stored Claude route" {
@@ -164,4 +178,61 @@ test "a dormant compatible entry must be valid under a stored Claude route" {
             assert (try checked_settings(setup)).is_ok() == base.starts_with("https:")
         }
     }
+}
+
+
+// Fail an individual write after leaving a torn fragment in that file.
+priv layer OpeningWriteFault(at: u64, writes: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let n = writes.with_mutex { mut n => n += 1; n }
+        if n == at {
+            std.sys.Fs.write_all(fd, "{")?
+            fail std.sys.io(.Invalid, "injected journal write")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv fn check_opening_write_failures(claude: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let setup = claude_release_fixture_setup()
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.Fs.create_dir(setup.cwd)?
+    let settings = Settings { provider: if claude { ProviderSettings { active: .ClaudeSubscription } }
+        else { ProviderSettings { active: .Compatible, compatible: .Some(CompatibleSettings { base: "https://fixture.example/v1", model: "fixture", profile: "compatible:fixture" }) } } }
+    let choice = starting(settings)
+    let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move signals)
+    let out = signals.sink()
+    defer std.sync.Sink.release(move out)
+    for at in 1..=3 {
+        let desk = Desk.fresh(setup.cwd, choice)
+        let id = desk.id.clone()
+        let path = magi.core.session_path(setup.sessions(), id)
+        let expected = desk.history.clone()
+        assert expected.len() == 3 && expected[2] is .Route { .. }
+        desk.needs_listing = true
+        let lease: Option<std.os.Fd> = .None
+        defer release_lease(move lease)
+        let writes = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move writes)
+        provide { OpeningWriteFault(at, writes) } { assert (try desk.ensure_origin(setup, mut lease, out)).is_err() }
+        assert writes.with_mutex({ mut n => n }) == at
+        assert lease.is_some() && !desk.saved && desk.history.is_empty() && desk.pending == expected
+        assert !std.sys.Fs.exists(path)? && Desk.load(setup, id).is_none()
+        assert desk.change(setup, .Save, 1, out)
+        assert desk.saved && desk.pending.is_empty() && desk.history == expected
+        assert desk.change(setup, .New, 2, out) && desk.id != id
+        let .Some(reopened) = Desk.load(setup, id) else { assert false; return }
+        assert reopened.choice.profile == choice.profile && reopened.history == expected
+        assert !route_matches(reopened.choice, ProviderSettings {})
+    }
+}
+
+test "first Claude save publishes the route with the whole opening or nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } { check_opening_write_failures(true)? }
+}
+
+test "first Compatible save publishes the route with the whole opening or nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } { check_opening_write_failures(false)? }
 }
