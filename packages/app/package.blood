@@ -4,8 +4,10 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["magi_open_authorization"]
-        common: Link { c_sources: ["browser.c"] }
-        macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
+        links: [
+            Link { c_sources: ["browser.c"] }
+            Link { target: "macos", frameworks: ["CoreFoundation", "CoreServices"] }
+        ]
     }
     deps: [
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
