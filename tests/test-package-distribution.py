@@ -30,7 +30,7 @@ def put(repo, path, text):
 
 def workspace(repo, owners, grants=''):
     put(repo, 'scripts/package-owners.json', json.dumps(owners))
-    put(repo, 'workspace.blood', 'Workspace { toolchain: "0.0.27", '
+    put(repo, 'workspace.blood', 'Workspace { toolchain: "0.0.29", '
         'members: ["packages/*", "vendor/*", "tests/*"]' + (', ' + grants if grants else '') + ' }\n')
 
 
@@ -50,7 +50,7 @@ def demo_readme(name, url, path, example, caps='[]', grants=''):
     fence = chr(96) * 3
     source_path = f'        path: "{path}"\n' if path else ''
     return (f'## Install\n\n{fence}blood\nPackage {{\n'
-            '    name: "demo"\n    entry: "demo.main"\n    toolchain: "0.0.27"\n'
+            '    name: "demo"\n    entry: "demo.main"\n    toolchain: "0.0.29"\n'
             f'    caps: {caps}\n'
             f'    deps: [Dep {{ name: "{name}", source: .Git {{\n'
             f'        url: "{url}"\n        rev: "FULL_COMMIT_SHA"\n{source_path}'
@@ -302,14 +302,14 @@ class Distribution(unittest.TestCase):
             lib_url = 'https://fixture.invalid/client.git'
             http = 'Dep { name: "http", source: .Blood, caps: [.Clock] }'
             schedule = 'Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }'
-            put(first, 'workspace.blood', 'Workspace { toolchain: "0.0.27", members: ["pkg/*"] }')
+            put(first, 'workspace.blood', 'Workspace { toolchain: "0.0.29", members: ["pkg/*"] }')
             put(first, 'pkg/http/package.blood', 'Package { name: "http", caps: [.Clock], '
                 'deps: [Dep { name: "schedule", source: .Blood, caps: [.Clock] }] }')
             put(first, 'pkg/http/value.blood', 'namespace http;\npub fn value() -> u8 { schedule.value() }\n')
             put(first, 'pkg/schedule/package.blood', 'Package { name: "schedule", caps: [.Clock] }')
             put(first, 'pkg/schedule/value.blood', 'namespace schedule;\npub fn value() -> u8 { 0 }\n')
             commit(first)
-            git(first, 'tag', 'v0.0.27')
+            git(first, 'tag', 'v0.0.29')
             put(lib, 'package.blood', f'Package {{ name: "client", caps: [.Clock], deps: [{http}] }}')
             put(lib, 'value.blood', 'namespace client;\npub fn value() -> u8 { http.value() }\n')
             put(lib, 'LICENSE', 'Fixture license\n')
@@ -397,7 +397,7 @@ class Distribution(unittest.TestCase):
             gore_url = 'https://fixture.invalid/blood-gore.git'
             for repo in (code, gore):
                 put(repo, '.github/workflows/ci.yml', '# Synthetic package CI marker\n')
-            put(code, 'workspace.blood', 'Workspace { toolchain: "0.0.27", members: ["lib", "vendor/ps"] }')
+            put(code, 'workspace.blood', 'Workspace { toolchain: "0.0.29", members: ["lib", "vendor/ps"] }')
             put(code, 'lib/package.blood', 'Package { name: "codemode", caps: [.Clock], '
                 'deps: [Dep { name: "ps", caps: [.Clock] }] }')
             put(code, 'lib/value.blood', 'namespace codemode;\npub fn value() -> u8 { ps.value() }\n')
