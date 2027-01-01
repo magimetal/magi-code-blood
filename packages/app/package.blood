@@ -4,19 +4,21 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["magi_open_authorization"]
-        common: Link { c_sources: ["browser.c"] }
-        macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
+        links: [
+            Link { c_sources: ["browser.c"] }
+            Link { target: "macos", frameworks: ["CoreFoundation", "CoreServices"] }
+        ]
     }
     deps: [
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "magi.tools", caps: [.Fs, .Process, .Clock, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codex", source: .Git {
             url: "https://github.com/magimetal/blood-codex.git"
-            rev: "e7a61f89134092bfe3785142904d6dae0eed9646"
+            rev: "74f73162b362146715ce7af8f88f9c3d1b73743f"
         }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "gore", source: .Git {
             url: "https://github.com/magimetal/blood-gore.git"
-            rev: "56a07988deede505c7186e177ccb229163569bdc"
+            rev: "2ecaa9724b2cce64e5b7b96b805a90d8ffeaacb8"
         } }
         Dep { name: "ui.doc", source: .Blood }
         Dep { name: "ui.tokens", source: .Blood }
@@ -26,9 +28,9 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "skillmd", source: .Git {
             url: "https://github.com/magimetal/blood-skillmd.git"
-            rev: "20ffa0f4430fb82e1da2828c93417fa0a98c4d46"
+            rev: "fbacd8e5e638252e2c70f327610e86a70769f5c6"
         }, caps: [.Fs] }
-        Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", tag: "blood-v0.2.0", path: "blood" } }
+        Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", rev: "5ede9ab6825f78b3795af1d8bc3bc3eda95e28a2", path: "blood" } }
     ]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
 }

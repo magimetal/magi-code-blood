@@ -7,7 +7,7 @@ priv struct Cohort {
     route: str = "codex-subscription"
     model: str
     policy: Window
-    tokenizer: str = "magi_tokenizer/0.2.0:o200k_base"
+    tokenizer: str = "magi_tokenizer/0.2.2+5ede9ab:o200k_base"
     source: str
     shape: str
     view_kind: str

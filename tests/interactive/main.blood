@@ -474,12 +474,12 @@ priv layer NoBrowser: magi.app.Browser needs { std.sys.Stdio } {
 
 // Forward every operation to the verified provider, including partial writes.
 priv layer Timing: http.Tls needs { http.Tls, std.sys.Clock, std.sys.Stdio } {
-    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
-        http.Tls.connect(fd, config)?
+    fn connect(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<http.TlsOpened, http.TlsConnectError> {
+        http.Tls.connect(move fd, config)
     }
-    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+    fn connect_start(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<http.TlsStream, http.TlsConnectError> {
         stamp("TlsStart")
-        http.Tls.connect_start(fd, config)?
+        http.Tls.connect_start(move fd, config)
     }
     fn handshake_within(s: http.TlsStream, timeout: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
         let result = http.Tls.handshake_within(s, timeout)?
@@ -505,7 +505,7 @@ priv fn stamp(tag: str) needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<bool>): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
-    pub fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+    fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         if setup.open_browser || !valid(setup.client, origin) { return false }
         // For the early edit case, the engine cannot publish any startup signal
         // until the adapter has presented the modified draft.

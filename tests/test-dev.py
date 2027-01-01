@@ -429,7 +429,7 @@ exec "$real_git" "$@"
             self.git(repo, 'config', 'user.email', 'fixture@example.invalid')
             self.git(repo, 'config', 'user.name', 'Package fixture')
 
-        self.put(self.upstream, 'workspace.blood', 'Workspace { toolchain: "0.0.27", members: ["lib", "vendor/ps"] }\n')
+        self.put(self.upstream, 'workspace.blood', 'Workspace { toolchain: "0.0.29", members: ["lib", "vendor/ps"] }\n')
         self.put(self.upstream, 'lib/package.blood',
                  'Package { name: "codemode", version: "0.1.0", caps: [.Clock],\n'
                  '    deps: [Dep { name: "ps", caps: [.Clock] }] }\n')
@@ -451,7 +451,7 @@ exec "$real_git" "$@"
             'skillmd': dict(member='packages/skillmd'),
         }))
         self.put(self.app, 'workspace.blood', f'''Workspace {{
-    toolchain: "0.0.27"
+    toolchain: "0.0.29"
     members: ["packages/*"]
     grants: [Grant {{ via: ["codemode", "ps"], source: .Git {{ url: "{self.url}", path: "vendor/ps" }}, caps: [.Clock] }}]
 }}

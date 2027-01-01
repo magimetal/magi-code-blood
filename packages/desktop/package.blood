@@ -7,7 +7,7 @@ Package {
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "gore", source: .Git {
             url: "https://github.com/magimetal/blood-gore.git"
-            rev: "56a07988deede505c7186e177ccb229163569bdc"
+            rev: "2ecaa9724b2cce64e5b7b96b805a90d8ffeaacb8"
         } }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

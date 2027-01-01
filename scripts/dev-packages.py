@@ -1,4 +1,4 @@
-"""Optional package workflow for the Blood 0.0.27 workspace."""
+"""Optional package workflow for the Blood workspace."""
 import argparse
 import json
 import os
@@ -358,7 +358,7 @@ def rewrite(root, edits):
 def remap_candidate(app, name, owner, consumers, workspace, before, candidate, rev):
     url = candidate.as_uri()
     if '%' in url:
-        raise Problem('Blood 0.0.27 cannot use this scratch path as a Git URL; set TMPDIR to a path without spaces or special characters')
+        raise Problem('The package workflow cannot use this scratch path as a Git URL; set TMPDIR to a path without spaces or special characters')
     edits = {}
     group = package_paths(name, owner)
     for pkg in group:
