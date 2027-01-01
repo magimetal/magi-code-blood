@@ -111,6 +111,7 @@ These libraries work without either app. Each linked README includes or links to
 | --- | --- |
 | [`codemode`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. See the [install and example](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/README.md). |
 | [`codex`](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Experimental and unaudited; requires OpenSSL and explicit FFI approval. |
+| [`anthropic_messages`](packages/anthropic_messages/README.md) | Encodes Messages request blocks and decodes streamed replies with caller-owned transport. |
 | [`openai_compat`](packages/openai_compat/README.md) | Encodes and decodes streamed Chat Completions with caller-owned transport. |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/0d6a828592dc9c4926f18b42be5609fa3053926f/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
 | [`proctail`](https://github.com/magimetal/blood-proctail/blob/3e60df876a3b0e0bfe88d09053c4fdf6310ae1dc/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |

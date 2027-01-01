@@ -17,6 +17,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/core` | Events, state, agent loop, sessions | No |
 | [`codex`](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
 | [`codemode`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
+| [`anthropic_messages`](../packages/anthropic_messages/README.md) | Messages request blocks and complete SSE event decoding, with caller-owned transport | Yes |
 | [`openai_compat`](../packages/openai_compat/README.md) | Streaming Chat Completions request and reply types, with caller-owned transport | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/0d6a828592dc9c4926f18b42be5609fa3053926f/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |

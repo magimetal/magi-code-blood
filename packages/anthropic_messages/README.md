@@ -4,12 +4,25 @@ Anthropic Messages request blocks and a decoder for complete SSE events. This
 package has no Magi imports, dependencies, host capabilities or FFI. It does not
 open connections, hold credentials, frame bytes, or execute tools.
 
-Tested with Blood 0.0.27. From a workspace that includes this directory, add
-`Dep { name: "anthropic_messages" }` to the consumer's manifest. For a local path dependency, add
-`Dep { name: "anthropic_messages", source: .Path { path: "../anthropic_messages" } }`
-and adjust the path relative to the consumer. There is no published release.
+## Install
 
-## Offline example
+This package is in-tree, not published. The example uses Blood 0.0.30. Replace
+`FULL_COMMIT_SHA` with the full Magi Code Blood commit containing the package.
+
+```blood
+Package {
+    name: "example"
+    entry: "example.main"
+    toolchain: "0.0.30"
+    deps: [Dep { name: "anthropic_messages", source: .Git {
+        url: "https://github.com/magimetal/magi-code-blood.git"
+        rev: "FULL_COMMIT_SHA"
+        path: "packages/anthropic_messages"
+    } }]
+}
+```
+
+## Example
 
 Feed the decoder the `data` text of each complete SSE event, without the
 `data:` prefix. The caller owns byte framing, the total stream budget, timeout
@@ -17,7 +30,7 @@ and clean EOF. Only commit the response after `message_stop` and clean EOF.
 Private blocks and incremental tool data are not display text or permission to
 execute a tool.
 
-~~~blood
+```blood
 namespace example
 
 pub fn main() -> u8 {
@@ -36,6 +49,6 @@ pub fn main() -> u8 {
     let .Ok(summary) = try s.summary() else { return 1 }
     if summary.id == "example" && summary.usage.output == 1 { 0 } else { 1 }
 }
-~~~
+```
 
-Copyright (C) 2026 magimetal and contributors. Licensed under [AGPL-3.0-or-later](../../LICENSE).
+Copyright (C) 2026 magimetal and contributors. Licensed under [AGPL-3.0-or-later](LICENSE).
