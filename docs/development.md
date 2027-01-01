@@ -47,6 +47,72 @@ Native and UI commands normally check and build first. Repeat with `--run-only` 
 
 Both native suites use `dist/integrity`. Give each command one unittest filter. Multiple raw `-k` patterns are alternatives and can hide a typo. The UI harness uses `dist/interactive`. Each invocation runs guard and refusal checks first. `library` exercises signed-out history, `selection` checks stale choices and draft recovery, and `session` checks permissions through expiry. Linked cases run in the listed order. Both adapters run by default. Desktop-only groups require `--frontend desktop`. Omit the group to run all journeys for the chosen adapters.
 
+### Claude subscription fixtures
+
+The Claude subscription route is unavailable until the separate live check
+in [#32](https://github.com/magimetal/magi-code-blood/issues/32) is approved
+and passes. Only the private interactive launcher can compose these journeys.
+The separate release-fence harness uses a hashed inert dial witness, not the
+protocol fake. That witness does not implement a model.
+
+The protocol fake runs at a trusted absolute path in a disposable project.
+The launcher filters both child environments by name. It removes API-key
+and alternate-backend overrides, custom endpoints and headers, and proxy
+variables. The bypass list names only loopback. Generation gets the relay
+base URL. The launcher does not change the parent environment or read CLI
+settings files. The code checks setup-token presence by name, not value.
+The journeys use synthetic stored accounts only. Authorization is
+request-scoped. Do not log it or include it in fixture receipts.
+
+The relay claims one nonce-bound IPv4 loopback request per generation. The
+nonce does not identify the calling process or protect against same-user
+inspection. The test network layer maps the relay's ephemeral bind to the
+next free port in the driver's exact pool and permits connections only to
+the two fixture upstreams. The process guard allows those upstream ports
+and the exact relay pool, never the login callback. The fixture verifies HTTPS
+with a throwaway CA. The driver tests denial against its own separate listener.
+
+The relay caps heads at 32 KiB, requests at 8 MiB, responses at 16 MiB and
+lines at 1 MiB. These are wire limits, not heap bounds. It retries typed
+transient failures only before response headers, at most twice with waits of
+1 s and 2 s. The retry journey observes the pre-header reset, not entry into
+backoff. Its control lets the identical request retry without Stop. Private
+inputs can contain instructions, not headers or credentials. The Messages
+codec and MCP core need no capabilities. MCP stdio adds only Stdio. None of
+this enables the route in a shipping app.
+
+Run the driver assertion check without either adapter:
+
+~~~sh
+python3 -I -B scripts/check-claude-journeys.py --self-check
+~~~
+
+The runtime driver needs a private interactive build, an empty disposable
+root and separate authorization for each frontend. It runs the Terminal
+adapter in a PTY and the Desktop adapter with a headless feed. No window,
+capture, real CLI or live provider traffic is part of these runs.
+
+#### Account changes and the #32 check
+
+Same-process Claude re-enrollment is not proved. The fixture creates one
+admission per Engine. `serve_claude_fixture` pins it to one readiness account
+and epoch. A failed recheck sets `Gate.claude_retired`. The normal `/new` path
+creates a desk from saved settings. It neither probes for a new account nor
+resets the retired fixture authority.
+
+In both offline adapters, an account change blocked the old send or pending
+edit. In the same process, `/new` left Claude unavailable. It started no fake
+CLI generation, sent no request, and did not change the billing route. The
+unsent prompt was recoverable with `/restore`. Restarting in the same project
+and app state left the old journal intact. The new account's first request
+contained only the explicit fresh prompt, with no old history, signed thinking,
+usage, consent or queued text.
+
+The account-loss message says “Start a new session.” Before #32, make that
+instruction match the recovery path. If it stays as tested here, tell the user
+to restart and start a fresh session. Do not add re-enrollment behavior as
+part of a wording change.
+
 ### Full reproduction and diagnosis
 
 Skip the full local baseline. GitHub runs [three independent macOS jobs](../.github/workflows/ci.yml): Blood and consumers, native and release apps, and interactive verification. Report the exact PR head, what passed locally, the run link and pending results. Do not poll. Before merge, verify all three workers and **Blood checks** on the current merge candidate.
