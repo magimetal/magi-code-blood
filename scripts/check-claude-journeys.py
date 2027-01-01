@@ -126,6 +126,14 @@ class Answer:
         else:
             end = begin() + text_block(self.kind) + sse('content_block_stop', index=0) + finish('end_turn')
         handler.wfile.write(end)
+        handler.wfile.flush()
+        # This reply is close-delimited. Send TLS close_notify so the client
+        # can distinguish a complete body from a transport interruption.
+        try:
+            handler.connection.unwrap()
+        except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
+            # The client can close after reading our alert without replying.
+            pass
 
 
 class ClaudeCapture(LEGACY['Capture']):
@@ -265,10 +273,13 @@ class Adapter:
             self.collect(end - time.monotonic())
 
     def frame(self, **fields):
-        needed = {f'{key.replace("_", "-")}:{value}'.encode() for key, value in fields.items()}
         rows = bytes(self.stderr[self.offset:]).split(b'\n')[:-1]
         frames = [r for r in rows if r.startswith(b'm16-frame ')]
-        return bool(frames and needed.issubset(frames[-1].split()))
+        if not frames:
+            return False
+        values = dict(field.split(b':', 1) for field in frames[-1].split()[1:])
+        return all(values.get(key.replace('_', '-').encode()) == (None if value is None else str(value).encode())
+                   for key, value in fields.items())
 
     def step(self, label, keys=None, **fields):
         if keys is not None:
@@ -276,8 +287,24 @@ class Adapter:
             self.send(keys)
         self.until(label, lambda: self.frame(**fields))
 
+    def close_provider(self):
+        # A legacy terminal can combine Escape with the next character as Alt+key.
+        # The observer omits provider/confirm when the sheet closes.
+        self.step('Provider sheet closed', b'\x1b', provider=None, confirm=None, picker='false', review=0)
+
+    def cancel_consent(self, mode):
+        start = len(self.stdout)
+        self.send(b'\x1b')
+        if mode == 'terminal':
+            # consent:true is a historical notice, not a live question flag.
+            self.until('history consent cancelled', lambda: b'History stays local. Nothing sent.' in
+                       re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', self.stdout[start:]))
+        # The Desktop feeder posts each scalar as a distinct event; it cannot
+        # merge Escape with the next byte, and it has no transcript stdout.
+
     def stop(self):
-        self.step('Stop to idle with draft', b'\x03', draft='held', caret=14, running='false', waiting=0, stopped='true')
+        # Ctrl-C clears a nonempty prompt; Escape stops without clearing it.
+        self.step('Stop to idle with draft', b'\x1b', draft='held', caret=14, running='false', waiting=0, stopped='true')
 
     def quiet(self, label, invariant, duration=1.4):
         end = time.monotonic() + duration
@@ -334,6 +361,9 @@ def adapter(root, cmd, pool, codex, claude, mode, label, prompt=None, blocked=Fa
         into = proc.stdin.fileno() if master is None else master
         ctl = Adapter(root, proc, into, {})
         ctl.src.update({out: ctl.stdout, proc.stderr.fileno(): ctl.stderr})
+        # Do not send keys while the PTY is still echoing and translating CR.
+        # The first Stage frame also fences the headless feeder's startup.
+        ctl.until('first adapter frame', lambda: ctl.frame(desk=1))
         yield ctl
         ctl.close(mode)
     finally:
@@ -416,7 +446,7 @@ def flow(root, cmd, pool, codex, claude, mode):
         first.release.set()
         ctl.step('startup turn completed', answer='true', running='false', usage='true', output=7)
         open_provider(ctl, account='a', fixture_billing='true')
-        ctl.send(b'\x1b')
+        ctl.close_provider()
         review(ctl, root, b'M16 deny\r')
         ctl.step('denied edit continued', b'\x1b', running='false', waiting=0, continuation='true', output=21)
         check(proof_location(root).read_bytes() == b'old', 'denied edit ran')
@@ -432,17 +462,23 @@ def flow(root, cmd, pool, codex, claude, mode):
         check_cleanup(root, pool)
         no_fallback(codex)
         ctl.step('open saved-session picker', b'\x02', picker='true', selected=0, rows=1)
-        ctl.step('reload journal without dispatch', b'\r', picker='false', continuation='true', answer='true', output=35)
+        # The picker closes before the worker acknowledges Open. The blocked
+        # whisper appears only after the destination and its Provider view arrive.
+        ctl.step('reload journal without dispatch', b'\r', picker='false', continuation='true', answer='true',
+                 output=35, unavailable='true')
         check(journals(root) == {old: saved} and len(claude.seen) == 5, 'reload replayed or duplicated history')
         check(set(root.rglob('*.jsonl')) == {old}, 'second transcript created')
         open_provider(ctl)
         ctl.step('review explicit Codex route', b'\r\x13', provider='true', confirm='true', propose_codex='true')
-        ctl.step('save the reviewed Codex route', b'\x19', provider='false', confirm='false')
+        ctl.step('save the reviewed Codex route', b'\x19', provider=None, confirm=None, picker='false', review=0)
         open_provider(ctl, codex_billing='true')
-        ctl.step('new Codex desk', b'\x1b/new \r', desk=2, empty='true', usage='false')
-        set_replies(codex, (LEGACY['MODELS'], HTTPS['MODELS']), (LEGACY['REPLY'], LEGACY['F']['FINAL']))
+        ctl.close_provider()
+        ctl.step('new Codex desk', b'/new \r', desk=2, empty='true', usage='false', unavailable=None)
+        set_replies(codex, (LEGACY['REPLY'], LEGACY['F']['FINAL']))
         ctl.step('explicit Codex fixture turn', b'M16 Codex only\r', running='false', waiting=0, done='true')
-        check([r for r, _ in codex.seen] == [LEGACY['MODELS'], LEGACY['REPLY']], 'Codex request order')
+        routes = [r for r, _ in codex.seen]
+        check(routes == [LEGACY['REPLY']] and codex.connections == 1 and not codex.failed,
+              f'Codex request order: routes={routes!r}, connections={codex.connections}, server_failed={codex.failed}')
         body = codex.seen[-1][1]
         check(b'M16 Codex only' in body and FIRST.encode() not in body and THOUGHT.encode() not in body,
               'Claude history leaked to Codex')
@@ -460,7 +496,8 @@ def stopped(root, cmd, pool, codex, claude, mode, case):
     set_replies(claude, *(test, again) if control else (test,))
     with adapter(root, cmd, pool, codex, claude, mode, case) as ctl:
         open_provider(ctl, account='a', fixture_billing='true')
-        ctl.send(b'\x1b' + prompt.encode() + b'\r')
+        ctl.close_provider()
+        ctl.send(prompt.encode() + b'\r')
         if case == 'generation':
             ctl.until('generation streaming', lambda: test.ready.is_set() and ctl.frame(live='true', running='true')
                       and (mode == 'terminal' or b'm16-paint:stream' in ctl.stderr))
@@ -501,7 +538,7 @@ def switch_account(root, cmd, pool, codex, claude, mode, during_review):
         first.release.set()
         ctl.step('old usage established', running='false', answer='true', usage='true', output=7)
         open_provider(ctl, fixture_billing='true', account='a')
-        ctl.send(b'\x1b')
+        ctl.close_provider()
         if during_review:
             ctl.send(b'M16 held edit\r')
             ctl.until('hold edit response before review', lambda: held.ready.is_set() and ctl.frame(running='true'))
@@ -517,7 +554,7 @@ def switch_account(root, cmd, pool, codex, claude, mode, during_review):
             ctl.step('clear checked recovery', b'\x03', draft='empty')
         else:
             ctl.step('old history-sharing question', b'\x10', consent='true')
-            ctl.send(b'\x1b')
+            ctl.cancel_consent(mode)
             account(root, 'b')
             ctl.step('new send rejected on old desk', b'M16 before send\r', authority_lost='true', waiting=0, running='false')
             ctl.step('restore exactly the rejected draft', b'/restore \r', draft='before-send')
@@ -527,7 +564,7 @@ def switch_account(root, cmd, pool, codex, claude, mode, during_review):
         no_fallback(codex)
         ctl.step('new desk in old process cannot enroll B', b'/new \r', unavailable='true', desk=2, usage='false')
         open_provider(ctl, billing_unavailable='true')
-        ctl.send(b'\x1b')
+        ctl.close_provider()
         ctl.step('old process rejects new-desk prompt', b'M16 after new\r', draft='empty', unavailable='true', waiting=0)
         ctl.step('recover same new-desk draft', b'/restore \r', draft='after-new')
         ctl.step('clear checked draft before closing', b'\x03', draft='empty')
@@ -543,7 +580,8 @@ def switch_account(root, cmd, pool, codex, claude, mode, during_review):
         open_provider(ctl, account='b', fixture_billing='true', usage='false', output=0, grants=0, waiting=0, draft='empty')
         check(journals(root) == old, 'restart changed old journals')
         ctl.quiet('restart replayed before explicit prompt', lambda: len(claude.seen) == count, .25)
-        ctl.step('explicit new account request', b'\x1bM16 explicit B\r', running='false', new_account='true', output=7)
+        ctl.close_provider()
+        ctl.step('explicit new account request', b'M16 explicit B\r', running='false', new_account='true', output=7)
         check(len(claude.seen) == count + 1, 'extra request under new account')
         body = claude.seen[-1]
         check(all(x.encode() not in body for x in (FIRST, THOUGHT, SIGNED, 'M16 queued', 'M16 before send', 'M16 after new')),
@@ -649,6 +687,18 @@ def self_check():
             pass
         else:
             raise RuntimeError('missed synthetic credential marker')
+    observer = Adapter(None, None, None, {})
+    observer.stderr.extend(b'm16-frame provider:true confirm:false picker:false review:0\n')
+    check(observer.frame(provider='true') and not observer.frame(provider=None), 'open Provider frame')
+    observer.offset = len(observer.stderr)
+    check(not observer.frame(provider=None), 'closed Provider requires a fresh frame')
+    observer.stderr.extend(b'm16-frame picker:false review:0\n')
+    check(observer.frame(provider=None, confirm=None, picker='false', review=0), 'closed Provider frame')
+    replay = dict(picker='false', continuation='true', answer='true', output=35)
+    observer.stderr.extend(b'm16-frame picker:false continuation:true answer:true output:35\n')
+    check(observer.frame(**replay) and not observer.frame(**replay, unavailable='true'), 'pending reload is not ready')
+    observer.stderr.extend(b'm16-frame picker:false continuation:true answer:true output:35 unavailable:true\n')
+    check(observer.frame(**replay, unavailable='true'), 'settled blocked reload frame')
     check(b'"stop_reason": "tool_use"' in edit_wire('deny'), 'incomplete synthetic edit')
     print('M16 driver: legacy profile, exact relay pool, fresh history and credential assertions PASS')
 
