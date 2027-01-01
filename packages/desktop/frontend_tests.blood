@@ -1,5 +1,27 @@
 namespace magi.desktop.adapter
 
+test "a discrete wheel notch scrolls three desktop transcript rows" {
+    provide { magi.app.Quiet } {
+        let engine = magi.app.Engine.new()
+        defer magi.app.Engine.release(move engine)
+        let d = Desk { stage: magi.app.Stage.new(7, 0), width: FIRST_W, height: FIRST_H, blood: gore.Wall.new(7) }
+        d.stage.scene.state.apply(.Said { role: .Assistant, text: "line\n".repeat(200) })
+        arrange(mut d)
+        let cmds = ui.Cmds.new<Msg>()
+        // Blood's macOS host delivers 40 points per discrete notch. Two
+        // half-row precise events should still accumulate to one row.
+        let steps: [(f32, bool, u64); 4] = [(-40.0, false, 3), (40.0, false, 0), (-11.0, true, 0), (-11.0, true, 1)]
+        for (dy, precise, back) in steps {
+            let .Send(msg) = on_input(ui.InputEvent {
+                kind: .Wheel { dx: 0.0, dy, precise }, x: 0.0, y: 0.0,
+                rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0,
+            }) else { assert false; return }
+            act(mut d, engine, move msg, mut cmds)
+            assert d.stage.scene.back == back
+        }
+    }
+}
+
 test "posted Unicode and slash completion survive picker dismissal and focus changes" {
     provide { magi.app.Quiet, ui.WindowHost, WakeSys } {
         let engine = magi.app.Engine.new()
