@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     members: ["packages/*", "tests/native", "tests/interactive"]
     grants: [
         // Code Mode resolves PsychoScript from the same repository and revision.

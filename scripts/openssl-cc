@@ -1,5 +1,6 @@
 #!/bin/sh
 # Configure only the Codex adapter. Do not rely on CPATH.
+# On Apple silicon, /usr/bin/clang must be Apple Clang 17 or newer.
 set -eu
 for arg do
     case "$arg" in
