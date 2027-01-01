@@ -87,8 +87,12 @@ priv fn claude_put(value: std.json.Value, key: str, encoded: str) -> str fails {
     let inserted = false
     for i in 0..keys.len() {
         let replacement = keys[i] == key
-        let part = if replacement { encoded.clone() } else { values[i].encode() }
-        fields.push("${claude_quote(keys[i])}:$part")
+        if replacement {
+            fields.push("${claude_quote(keys[i])}:$encoded")
+        } else {
+            let part = values[i].encode()
+            fields.push("${claude_quote(keys[i])}:$part")
+        }
         inserted = inserted || replacement
     }
     if !inserted { fields.push("${claude_quote(key)}:$encoded") }

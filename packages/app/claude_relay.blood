@@ -237,7 +237,7 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
             if workers.len_linear() == 8 { let _ = cancel.wait_timeout(CLAUDE_POLL_NS); continue }
             let socket = std.sys.Net.accept_nonblocking(listener) catch {
                 std.sys.IoError { kind: .WouldBlock, .. } => { let _ = cancel.wait_timeout(CLAUDE_POLL_NS); continue }
-                _ => { relay.with_mutex { mut g => g.failure = .Some(.Local) }; break }
+                std.sys.IoError { .. } => { relay.with_mutex { mut g => g.failure = .Some(.Local) }; break }
             }
             let raw = std.os.into_raw(move socket)
             let task = fork {
