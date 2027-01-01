@@ -8,11 +8,11 @@ Package {
         Dep { name: "magi.core", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "proctail", source: .Git {
             url: "https://github.com/magimetal/blood-proctail.git"
-            rev: "3ae666dd44ac3f16531bc2c992828a401f996261"
+            rev: "3e60df876a3b0e0bfe88d09053c4fdf6310ae1dc"
         }, caps: [.Process, .Clock, .Scheduler] }
         Dep { name: "codemode", source: .Git {
             url: "https://github.com/magimetal/blood-codemode.git"
-            rev: "476339389abce31eba157dcc46e9c8fd4935ba51"
+            rev: "9f38ffceb8a797effa4b86b6707c29f8beefd2b7"
             path: "packages/codemode"
         }, caps: [.Process, .Clock, .Scheduler, .Stdio] }
     ]

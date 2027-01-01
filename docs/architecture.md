@@ -15,18 +15,18 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | Package | Job | Reusable |
 | --- | --- | --- |
 | `packages/core` | Events, state, agent loop, sessions | No |
-| [`codex`](https://github.com/magimetal/blood-codex/blob/74f73162b362146715ce7af8f88f9c3d1b73743f/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
-| [`codemode`](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
+| [`codex`](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
+| [`codemode`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
 | [`openai_compat`](../packages/openai_compat/README.md) | Streaming Chat Completions request and reply types, with caller-owned transport | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
-| [`gore`](https://github.com/magimetal/blood-gore/blob/2ecaa9724b2cce64e5b7b96b805a90d8ffeaacb8/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
-| [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ae666dd44ac3f16531bc2c992828a401f996261/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
-| [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/fbacd8e5e638252e2c70f327610e86a70769f5c6/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
+| [`gore`](https://github.com/magimetal/blood-gore/blob/0d6a828592dc9c4926f18b42be5609fa3053926f/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
+| [`proctail`](https://github.com/magimetal/blood-proctail/blob/3e60df876a3b0e0bfe88d09053c4fdf6310ae1dc/README.md) | Owns a command process group and captures a bounded byte tail | Yes |
+| [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/908c0954006c0dff2201672ac4aaf63903c7857f/README.md) | Parses `SKILL.md` headers and discovers metadata across ordered roots | Yes |
 | `packages/app` | Everything that both front ends share | No |
 | `packages/tui_main` and `packages/desktop_main` | Grant `std.sys.Host` and dispatch workers before opening either UI | No |
 | `packages/tui` | Terminal adapter on `tui`, shared with `tests/interactive` | No |
 | `packages/desktop` | Window adapter on `ui` and `ui.app`, shared with `tests/interactive` | No |
-| [`ps`](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
+| [`ps`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/vendor/psychoscript/VENDOR.md) | Vendored PsychoScript JavaScript engine | Upstream |
 
 The [standalone libraries](../README.md#reusable-blood-packages) expose no `magi.*` types. Codex owns transport and the login protocol. Magi owns the account UI, route selection, session state and billing policy. The script runner owns the child protocol, not host permissions or output shortening. The painters own the pixel buffers, not a display or timer. Keep those boundaries in [independent consumer checks](development.md#check-packages-before-sharing).
 
@@ -59,7 +59,7 @@ Standalone programs dispatch `codemode.CHILD_ARG` to `codemode.child_main()`. Ma
 
 ### PsychoScript ships with Code Mode
 
-The app pins `codemode` and resolves its PsychoScript sibling (`ps`) from the same blood-codemode Git commit. The workspace grants only `.Clock` to `ps` through `codemode`. The engine takes `regex` from the Blood release. See [the vendor notes](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/vendor/psychoscript/VENDOR.md) for the upstream revision, patches and update instructions.
+The app pins `codemode` and resolves its PsychoScript sibling (`ps`) from the same blood-codemode Git commit. The workspace grants only `.Clock` to `ps` through `codemode`. The engine takes `regex` from the Blood release. See [the vendor notes](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/vendor/psychoscript/VENDOR.md) for the upstream revision, patches and update instructions.
 
 ### Verified Codex transport
 
@@ -69,7 +69,7 @@ Both executable roots provide codex.Secure and magi.app.Browser. Engine.serve_li
 
 ### Command output
 
-Blood's `std.sys.run_bytes` stops the producer on overflow. A build must be able to finish even when only its last diagnostics fit. [proctail](https://github.com/magimetal/blood-proctail/blob/3ae666dd44ac3f16531bc2c992828a401f996261/README.md) uses `spawn_io` to keep reading, count discarded bytes and stop the owned group on return. Code Mode and file workers still use their own bidirectional protocols.
+Blood's `std.sys.run_bytes` stops the producer on overflow. A build must be able to finish even when only its last diagnostics fit. [proctail](https://github.com/magimetal/blood-proctail/blob/3e60df876a3b0e0bfe88d09053c4fdf6310ae1dc/README.md) uses `spawn_io` to keep reading, count discarded bytes and stop the owned group on return. Code Mode and file workers still use their own bidirectional protocols.
 
 Magi's tools own shell policy, permissions and result presentation. They choose the command, environment, working directory and earlier shell or turn deadline. Direct merges stderr with stdout. Isolated discards launcher stderr and requires a leading `!` on stdout. Tools checks that first byte before capture, so it never counts toward the 1 MiB tail or dropped bytes. Without it, even exit 125 cannot prove the command ran. Tools maps spawn phases, decodes the tail with lossy UTF-8 and reports the existing `Ran` result. See [stopping a command](execution-controls.md#stopping-a-command).
 

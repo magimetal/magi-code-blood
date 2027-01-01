@@ -8,7 +8,7 @@ Package {
         Dep { name: "magi.app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env], allow_ffi: true }
         Dep { name: "codex", source: .Git {
             url: "https://github.com/magimetal/blood-codex.git"
-            rev: "74f73162b362146715ce7af8f88f9c3d1b73743f"
+            rev: "f3afbecbcad0487d8f0780136ec7465242016ea8"
         }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]

@@ -40,14 +40,14 @@ We rebuilt [magi-code](https://magi-code.app) in Blood around one provider, Code
 > [!WARNING]
 > **Experimental preview. Not for production.** Use trusted projects only. The default, Direct + Supervised, allows ordinary project reads and asks before writes and shell commands. Direct commands run with your privileges and can bypass file permissions set in the app. The JavaScript process is not a sandbox. The [OpenSSL integration](docs/secure-transport.md) and Blood dependencies remain unaudited.
 
-You'll need an Apple silicon Mac, Apple's Command Line Tools, Homebrew and [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29). From the repository root:
+You'll need an Apple silicon Mac, Apple Clang 17+ (from Apple's Command Line Tools), Homebrew and [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Blood also supports upstream Clang 18+ for macOS and Linux arm64 targets; this app’s OpenSSL wrapper uses `/usr/bin/clang`. From the repository root:
 
 ```sh
 brew install openssl
 export BLOOD_CC="$PWD/scripts/openssl-cc"
-unset BLOOD_TOOLCHAIN
+export BLOOD_TOOLCHAIN=0.0.30
 export BLOOD_TOOLCHAIN_AUTO=0
-blood --version  # expect 0.0.29
+blood --version  # expect 0.0.30
 blood pkg fetch
 blood check
 ```
@@ -105,16 +105,16 @@ Full Access can remove approval prompts. The optional [macOS Isolated preview](d
 
 ## Reusable Blood packages
 
-These libraries work without either app. Each linked README includes or links to a manifest and an example for Blood 0.0.29. Replace `FULL_COMMIT_SHA` with the full commit you reviewed. Links to external repositories point to the commit the app uses. See [package checks](docs/development.md#check-packages-before-sharing).
+These libraries work without either app. Each linked README includes or links to a manifest and an example for Blood 0.0.30. Replace `FULL_COMMIT_SHA` with the full commit you reviewed. Links to external repositories point to the commit the app uses. See [package checks](docs/development.md#check-packages-before-sharing).
 
 | Package | What it does |
 | --- | --- |
-| [`codemode`](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. See the [install and example](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/README.md). |
-| [`codex`](https://github.com/magimetal/blood-codex/blob/74f73162b362146715ce7af8f88f9c3d1b73743f/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Experimental and unaudited; requires OpenSSL and explicit FFI approval. |
+| [`codemode`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/packages/codemode/README.md) | Runs JavaScript in a child process and calls host functions you supply. See the [install and example](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/README.md). |
+| [`codex`](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) | Handles ChatGPT sign-in, lists models and streams Codex replies. Experimental and unaudited; requires OpenSSL and explicit FFI approval. |
 | [`openai_compat`](packages/openai_compat/README.md) | Encodes and decodes streamed Chat Completions with caller-owned transport. |
-| [`gore`](https://github.com/magimetal/blood-gore/blob/2ecaa9724b2cce64e5b7b96b805a90d8ffeaacb8/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
-| [`proctail`](https://github.com/magimetal/blood-proctail/blob/3ae666dd44ac3f16531bc2c992828a401f996261/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |
-| [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/fbacd8e5e638252e2c70f327610e86a70769f5c6/README.md) | Finds skills across directories and parses `SKILL.md` metadata. |
+| [`gore`](https://github.com/magimetal/blood-gore/blob/0d6a828592dc9c4926f18b42be5609fa3053926f/README.md) | Simulates blood and paints it into an RGBA buffer without external dependencies. |
+| [`proctail`](https://github.com/magimetal/blood-proctail/blob/3e60df876a3b0e0bfe88d09053c4fdf6310ae1dc/README.md) | Runs cancellable commands, keeps the latest output and counts discarded bytes. |
+| [`skillmd`](https://github.com/magimetal/blood-skillmd/blob/908c0954006c0dff2201672ac4aaf63903c7857f/README.md) | Finds skills across directories and parses `SKILL.md` metadata. |
 
 ## Development
 
@@ -126,8 +126,8 @@ Copyright (C) 2026 magimetal and contributors.
 
 | Part | License |
 | --- | --- |
-| [`codemode`](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/LICENSE), [`codex`](https://github.com/magimetal/blood-codex/blob/74f73162b362146715ce7af8f88f9c3d1b73743f/LICENSE), [`gore`](https://github.com/magimetal/blood-gore/blob/2ecaa9724b2cce64e5b7b96b805a90d8ffeaacb8/LICENSE), [standalone `proctail`](https://github.com/magimetal/blood-proctail/blob/3ae666dd44ac3f16531bc2c992828a401f996261/LICENSE), [standalone `skillmd`](https://github.com/magimetal/blood-skillmd/blob/fbacd8e5e638252e2c70f327610e86a70769f5c6/LICENSE) | `Apache-2.0` |
-| [PsychoScript](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/vendor/psychoscript/LICENSE) ([vendor notes](https://github.com/magimetal/blood-codemode/blob/476339389abce31eba157dcc46e9c8fd4935ba51/vendor/psychoscript/VENDOR.md)) | `MIT` |
+| [`codemode`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/LICENSE), [`codex`](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/LICENSE), [`gore`](https://github.com/magimetal/blood-gore/blob/0d6a828592dc9c4926f18b42be5609fa3053926f/LICENSE), [standalone `proctail`](https://github.com/magimetal/blood-proctail/blob/3e60df876a3b0e0bfe88d09053c4fdf6310ae1dc/LICENSE), [standalone `skillmd`](https://github.com/magimetal/blood-skillmd/blob/908c0954006c0dff2201672ac4aaf63903c7857f/LICENSE) | `Apache-2.0` |
+| [PsychoScript](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/vendor/psychoscript/LICENSE) ([vendor notes](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/vendor/psychoscript/VENDOR.md)) | `MIT` |
 | Everything else, including both apps | [`AGPL-3.0-or-later`](LICENSE) |
 
 Previously published in-tree copies of `skillmd` and `proctail` remain AGPL-3.0-or-later.
