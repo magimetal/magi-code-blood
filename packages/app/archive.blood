@@ -31,12 +31,18 @@ priv fn stage_journal(path: str, events: [magi.core.Event], stopped: () -> bool)
 }
 
 priv fn publish_child(path: str, events: [magi.core.Event], cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks, Publication } fails { std.sys.IoError } {
-    let temp = stage_journal(path, events, { => cancel.is_cancelled() })?
+    publish_journal(path, events, { => cancel.is_cancelled() })?
+}
+
+/// The caller holds the journal lease. Ordinary rename is atomic, but it
+/// can replace a file created after the absence check by a writer ignoring the lease.
+priv fn publish_journal(path: str, events: [magi.core.Event], stopped: () -> bool) -> bool needs { std.sys.Fs, Publication } fails { std.sys.IoError } {
+    let temp = stage_journal(path, events, stopped)?
     errdefer { let _ = try std.sys.Fs.remove(temp) }
     require_absent(path)?
-    if cancel.is_cancelled() { fail std.sys.io(.Invalid, path) }
+    if stopped() { fail std.sys.io(.Invalid, path) }
     std.sys.Fs.rename(temp, path)?
-    // After rename: never retry or roll back an already visible child.
+    // After rename: never retry or roll back an already visible journal.
     (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
 }
 
@@ -44,24 +50,7 @@ priv fn publish_opening(path: str, events: [magi.core.Event]) -> bool needs { st
     if magi.core.analyze(events).issue.is_some() {
         fail magi.core.SaveError { message: "Cannot reconcile inconsistent history." }
     }
-    let written = provide { LocalDisk } {
-        try {
-            require_absent(path)?
-            let temp = stage_journal(path, events, { => false })?
-            let staged = true
-            defer { if staged { let _ = try std.sys.Fs.remove(temp) } }
-            if (try std.sys.Fs.copy_file_with(temp, path, std.sys.CopyOptions { overwrite: .FailIfExists })).is_err() {
-                // Some local filesystems have neither no-replace rename nor hard links.
-                // As for Fork, the lease excludes cooperating writers, not a program
-                // that creates the destination between this check and rename.
-                require_absent(path)?
-                std.sys.Fs.rename(temp, path)?
-                staged = false
-            }
-            // Publication already committed. A directory sync failure must not retry it.
-            (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
-        }
-    }
+    let written = provide { LocalDisk } { try publish_journal(path, events, { => false }) }
     let .Ok(synced) = written else { fail magi.core.SaveError { message: "Cannot publish new journal: $path" } }
     synced
 }
