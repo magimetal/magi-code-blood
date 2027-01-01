@@ -251,7 +251,7 @@ priv struct Desk {
 }
 
 priv fn starting(s: Settings) -> Choice {
-    if s.provider.active == .ClaudeSubscription { return Choice { model: "", profile: CLAUDE_SUBSCRIPTION_ROUTE } }
+    if s.provider.active == .ClaudeSubscription { return Choice { model: "Claude subscription", profile: CLAUDE_SUBSCRIPTION_ROUTE } }
     if s.provider.active == .Compatible && s.provider.compatible is .Some(config) {
         return Choice { model: config.model.clone(), profile: active_profile(s.provider) }
     }
@@ -396,7 +396,7 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
 priv fn opened_history_notice(choice: Choice, provider: ProviderSettings) -> str {
-    if claude_route_blocked(provider, choice) { return CLAUDE_SUBSCRIPTION_BLOCKED }
+    if claude_route_blocked(provider, choice) { return claude_blocked_notice(provider) }
     if !route_matches(choice, provider) { return "History is local. Use /new to send on the current route." }
     if provider.active == .Compatible && provider.compatible is .Some(config) && !config.key_name.is_empty() {
         return "Reopened keyed sessions are read-only. Use /new before sending."
@@ -471,7 +471,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     } }
     e.gate.with_mutex { mut g => g.provider = settings.provider.active }
     let controls = resolve(setup, settings, setup.cwd, 1)
-    claude_sweep(setup.home)
+    if activation.is_some() { claude_sweep(setup.home) }
     let base = starting(settings)
     let initial = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) { claude_fixture_choice(admitted) } else { base }
     let desk = Desk.fresh(setup.cwd, initial)
@@ -652,7 +652,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        if claude_route_blocked(settings.provider, desk.choice) { CLAUDE_SUBSCRIPTION_BLOCKED }
+                        if claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
                         else if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
                         else { "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending." }
                     } else { CONFLICT.clone() }
@@ -664,7 +664,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if fixture.is_none() && claude_route_blocked(settings.provider, desk.choice) {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
+                    tell(out, .Problem { text: claude_blocked_notice(settings.provider) })
                     continue
                 }
                 let local = settings.provider.active == .Compatible
@@ -1138,7 +1138,7 @@ priv layer ObserveAppend: magi.core.Journal needs { Observer, magi.core.Journal 
 priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings, controls: magi.core.Controls, counter: Counter, mut desk: Desk, text: str, rules: str, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>, fixture: Option<ClaudeFixtureAdmission>) needs { Machine, ClaudeUpstream } {
     if fixture.is_none() && claude_route_blocked(settings.provider, choice) {
         tell(out, .Rejected { prompt: text.clone() })
-        tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
+        tell(out, .Problem { text: claude_blocked_notice(settings.provider) })
         return
     }
     e.gate.with_mutex { mut g => g.key_invalidated = false }

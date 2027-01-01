@@ -45,3 +45,25 @@ test "Messages rejects oversized, mismatched and incomplete events" {
     assert (try s.push(r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"out of order"}}"#)) is .Err(.BadStream)
     assert (try s.summary()) is .Err(.Finish)
 }
+
+test "Messages accepts absent or null but rejects malformed cache counts" {
+    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        for value in ["", "null", "0", "\"4\"", "true", "[]", "{}", "-1", "1.5", "18446744073709551616"] {
+            let s = Stream.new()
+            let extra = if value.is_empty() { "" } else { ",\"$key\":$value" }
+            let start = "{\"type\":\"message_start\",\"message\":{\"id\":\"sample\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":2$extra}}}"
+            if value.is_empty() || value == "null" || value == "0" {
+                assert s.push(start)? is .Quiet
+                assert s.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}"#)? is .TextDelta { text: "ok" }
+                assert s.push(r#"{"type":"content_block_stop","index":0}"#)? is .TextBlock { text: "ok" }
+                assert s.push(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#)? is .Quiet
+                assert s.push(END)? is .Done
+                let done = s.summary()?
+                assert done.usage.input == 2 && done.usage.cached == 0
+            } else {
+                assert (try s.push(start)) is .Err(.BadStream)
+                assert (try s.summary()) is .Err(.Finish)
+            }
+        }
+    }
+}

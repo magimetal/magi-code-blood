@@ -284,3 +284,19 @@ test "Claude fixture refuses a second tool and does not publish the suffix" {
     assert s.stream.events.len() == 3
     assert (try claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)) is .Err(.Finish)
 }
+
+test "Claude cannot release a tool from a reply with malformed cache usage" {
+    for field in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+        let s = claude_sse(claude_fixture_scope())
+        let start = "{\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":2,\"$field\":\"bad\"}}}"
+        let tool = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"mcp__magi__code_mode","input":{"code":"return true"}}}"#
+        let result = try {
+            let _ = claude_fixture_feed(mut s, start)?
+            let _ = claude_fixture_feed(mut s, tool)?
+            let _ = claude_fixture_feed(mut s, r#"{"type":"content_block_stop","index":0}"#)?
+            claude_fixture_finish(mut s, "tool_use")?
+            claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)?
+        }
+        assert result is .Err(.BadStream)
+    }
+}

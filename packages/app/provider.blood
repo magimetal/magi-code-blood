@@ -35,14 +35,18 @@ priv fn claude_route_blocked(p: ProviderSettings, choice: Choice) -> bool {
     p.active == .ClaudeSubscription || claude_route_name(choice.profile)
 }
 
+priv fn claude_blocked_notice(p: ProviderSettings) -> str {
+    if p.active == .ClaudeSubscription { return CLAUDE_SUBSCRIPTION_BLOCKED }
+    "This Claude session stays local. Use /new to send on the selected route."
+}
+
 priv fn valid_provider(p: ProviderSettings, allow_fixture: bool = false) -> bool {
-    // Recognize a saved disabled route without interpreting it as Codex.
-    if p.active == .ClaudeSubscription { return true }
     if p.compatible is .Some(value) {
         if !value.profile.starts_with("compatible:") || !valid_compatible_model(value.model) || !valid_key_name(value.key_name) { return false }
         return compatible_endpoint(value.base, allow_fixture) is .Ok(endpoint) && endpoint.url == value.base && (!endpoint.local || value.key_name.is_empty())
     }
-    p.active == .Codex
+    // Recognize a saved disabled route without interpreting it as Codex.
+    p.active == .Codex || p.active == .ClaudeSubscription
 }
 
 priv fn active_profile(p: ProviderSettings) -> str {
@@ -58,7 +62,7 @@ priv fn route_matches(choice: Choice, p: ProviderSettings) -> bool {
 }
 
 priv fn compatible_problem(p: ProviderSettings, choice: Choice, controls: magi.core.Controls, allow_fixture: bool = false) -> str needs { codex.Secure } {
-    if claude_route_blocked(p, choice) { return CLAUDE_SUBSCRIPTION_BLOCKED }
+    if claude_route_blocked(p, choice) { return claude_blocked_notice(p) }
     if !route_matches(choice, p) { return "This session belongs to a different route. Use /new; nothing sent." }
     if p.active == .Codex { return "" }
     if controls.limit(.Input).0.is_some() || controls.limit(.Output).0.is_some() || policy(choice.model, controls).mode == .Local {
@@ -112,7 +116,7 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"
     }
-    view.blocked = if claude_route_blocked(p, choice) { CLAUDE_SUBSCRIPTION_BLOCKED } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
+    view.blocked = if claude_route_blocked(p, choice) { claude_blocked_notice(p) } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
     tell(out, .Provider { view, error: error.clone(), ack })
 }
 
@@ -148,7 +152,7 @@ priv enum ProviderCommand { Speed, SignIn, SignOut, ListModels, Use, SetEffort, 
 /// account commands may proceed without settings, and only on a Codex desk.
 priv fn provider_command_problem(setup: Setup, settings: Settings, choice: Choice, retired: bool,
     operation: ProviderCommand) -> str needs { std.sys.Fs } {
-    if claude_route_blocked(settings.provider, choice) { return CLAUDE_SUBSCRIPTION_BLOCKED }
+    if claude_route_blocked(settings.provider, choice) { return claude_blocked_notice(settings.provider) }
     let account = operation == .SignIn || operation == .SignOut
     let codex = settings.provider.active == .Codex
     let wrong = match operation {

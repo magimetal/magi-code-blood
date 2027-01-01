@@ -166,8 +166,9 @@ If the app refused a startup prompt from a saved Claude route, use `/restore`
 in the original session before quitting. This brings the unsent text back to
 the editor, one prompt at a time. Save a copy of the draft before switching.
 To send elsewhere, explicitly select Codex or OpenAI-compatible in **Provider**,
-confirm the change, and use `/new`. Check the destination and billing label,
-then submit the text yourself. Old history stays local. Changing the route does
+confirm the change, and use `/new` as the old desk directs. You do not need to
+restart the app. Check the destination and billing label, then submit the
+text yourself. Old history stays local. Changing the route does
 not replay the prompt or fall back to API-key billing. Magi does not change
 subscription or usage-credit settings.
 
@@ -400,7 +401,8 @@ settings and MCP inventory there. Startup can reclaim a recognized stale slot
 only when it can lock the slot and prove that the registered process group is
 gone. It leaves uncertain entries in place. If all 32 slots are occupied, the
 fixture refuses generation without evicting a slot or changing routes. Restart
-Magi first to reclaim stale slots it can verify.
+the fixture first to reclaim stale slots it can verify. Shipped apps do not
+sweep fixture slots.
 
 If the root is still full, reboot. Before starting any Magi instance, you can remove that exact
 scratch directory. Do not remove the state home or any session files.

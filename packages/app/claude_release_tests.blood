@@ -48,7 +48,120 @@ test "stored Claude route is recognized and cannot default to Codex" {
 test "Claude desk restore stays local regardless of the saved M17 route" {
     let choice = Choice { model: "fixture", profile: "claude-subscription:fixture" }
     for provider in [ProviderSettings {}, ProviderSettings { active: .Compatible }] {
-        assert opened_history_notice(choice, provider) == CLAUDE_SUBSCRIPTION_BLOCKED
+        assert opened_history_notice(choice, provider).contains("/new")
         assert !route_matches(choice, provider)
+    }
+}
+
+priv layer NoClaudeRecoveryBrowser: Browser {
+    fn authorize(_url: [u8]) { assert false }
+}
+
+priv fn recovery_signal(ch: std.sync.Channel<magi.core.Signal>, mut stage: Stage,
+    matches: |magi.core.Signal| -> bool) -> Option<magi.core.Signal> {
+    for _ in 0..64 {
+        let .Ok(signal) = ch.recv_timeout(2_000_000_000) else { return .None }
+        stage.hear(.Signal { signal: signal.clone() })
+        if matches(signal) { return .Some(signal.clone()) }
+    }
+    .None
+}
+
+priv fn claude_recovery(mode: str) needs { Machine } fails { std.sys.IoError, magi.core.SaveError } {
+    let setup = claude_release_fixture_setup()
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.Fs.create_dir(setup.cwd)?
+    std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription","version":9}}"#)?
+    let seed = "blocked-history"
+    let seed_path = magi.core.session_path(setup.sessions(), seed)
+    provide { magi.core.Journal.File(seed_path) } {
+        magi.core.Journal.append(.Opened { id: seed.clone(), cwd: setup.cwd.clone(), at_ms: 1 })?
+        magi.core.Journal.append(.Selected { model: "fixture", effort: "" })?
+        magi.core.Journal.append(.Route { profile: CLAUDE_SUBSCRIPTION_ROUTE })?
+        magi.core.Journal.append(.TurnStarted)?
+        magi.core.Journal.append(.Said { role: .User, text: "old prompt" })?
+        magi.core.Journal.append(.Said { role: .Assistant, text: "old answer" })?
+        magi.core.Journal.append(.TurnEnded { end: .Done })?
+    }
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0, "keep this draft")
+    scope {
+        let worker = fork { e.serve(setup, out) }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        let origin = stage.scene.state.id.clone()
+        stage.schedule(e)
+        assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text.starts_with("Prompt not sent. Claude subscription") })
+        stage.write("/restore ")
+        let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+        assert stage.input.text() == "keep this draft"
+        e.send(.SaveProvider { active: "codex", base: "", model: "", expected: 9 })
+        let saved = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+        assert saved is .Some(.Provider { view, error: "", .. }) && view.active == "codex"
+        if mode == "new" {
+            let _ = stage.scene.submit("/new", e)
+        } else if mode == "open" {
+            stage.scene.requested += 1
+            e.send(.Open { id: seed.clone() })
+        } else {
+            e.send(.Inspect { id: seed.clone(), version: "", serial: 1 })
+            let .Some(.Inspection { token, .. }) = recovery_signal(ch, mut stage, { s => s is .Inspection { .. } }) else { assert false; return }
+            assert !token.is_empty()
+            stage.scene.requested += 1
+            e.send(.Branch { id: seed.clone(), token: token.clone(), cut: magi.core.Cut { turn: 1, count: 7 } })
+        }
+        let changed = recovery_signal(ch, mut stage, { s => s is .Destination { .. } })
+        assert changed is .Some(.Destination { error: "", .. })
+        assert stage.scene.state.id != origin && stage.input.text() == "keep this draft"
+        assert saved is .Some(.Provider { view, .. }) && view.blocked.contains("/new")
+        let list = magi.core.list_sessions(setup.sessions(), 50)
+        assert list.any({ row => row.id == origin })
+        let path = magi.core.session_path(setup.sessions(), origin)
+        let original = std.sys.Fs.read(path)?
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        stage.scene.requested += 1
+        e.send(.Open { id: origin.clone() })
+        assert recovery_signal(ch, mut stage, { s => s is .Destination { .. } }) is .Some(.Destination { error: "", .. })
+        assert stage.scene.state.id == origin
+        let provider = recovery_signal(ch, mut stage, { s => s is .Provider { .. } })
+        assert provider is .Some(.Provider { view, .. }) && view.blocked.contains("/new")
+        e.send(.Send { text: "still blocked", generation: stage.scene.generation })
+        assert recovery_signal(ch, mut stage, { s => s is .Rejected { .. } }) is .Some(.Rejected { prompt: "still blocked" })
+        assert std.sys.Fs.read(path)? == original
+    }
+}
+
+// Use only the shipping composition, with a fake filesystem, no account and no UI.
+test "Claude refused startup origin survives New" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
+        codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("new")? }
+}
+
+test "Claude refused startup origin survives Open" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
+        codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("open")? }
+}
+
+test "Claude refused startup origin survives Fork" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys,
+        codex.Secure, codex.Verified(""), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Process.Test, std.sys.MemFs, std.tasks.PoolTasks } { claude_recovery("fork")? }
+}
+
+test "a dormant compatible entry must be valid under a stored Claude route" {
+    provide { std.sys.MemFs } {
+        let setup = claude_release_fixture_setup()
+        std.sys.Fs.create_dir(setup.home)?
+        for base in ["https://fixture.example/v1", "http://fixture.example/v1"] {
+            std.sys.write_text(setup.settings(), "{\"provider\":{\"active\":\"ClaudeSubscription\",\"compatible\":{\"base\":\"$base\",\"model\":\"fixture\",\"profile\":\"compatible:fixture\"}}}")?
+            assert (try checked_settings(setup)).is_ok() == base.starts_with("https:")
+        }
     }
 }

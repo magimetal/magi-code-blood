@@ -52,8 +52,10 @@ Both native suites use `dist/integrity`. Give each command one unittest filter. 
 The Claude subscription route is unavailable until the separate live check
 in [#32](https://github.com/magimetal/magi-code-blood/issues/32) is approved
 and passes. Only the private interactive launcher can compose these journeys.
-The separate release-fence harness uses a hashed inert dial witness, not the
-protocol fake. That witness does not implement a model.
+The tracked release-fence tests are in
+[claude_release_tests.blood](../packages/app/claude_release_tests.blood).
+A separate local check used a hashed inert dial witness. That witness is not
+in the repository and does not implement a model.
 
 The protocol fake runs at a trusted absolute path in a disposable project.
 The launcher filters both child environments by name. It removes API-key

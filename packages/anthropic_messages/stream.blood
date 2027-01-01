@@ -59,6 +59,12 @@ priv fn amount(doc: std.json.Value, key: str) -> u64 fails { Failure } {
     field(doc, key).as_u64() ?? fail Failure.BadStream
 }
 
+priv fn cache_amount(usage: std.json.Value, key: str) -> u64 fails { Failure } {
+    let value = field(usage, key)
+    if value.is_null() { return 0 }
+    value.as_u64() ?? fail Failure.BadStream
+}
+
 priv fn Stream.accept(mut s: Stream, doc: std.json.Value) -> Step fails { Failure } {
     if !unique(doc, 0) || s.stopped { fail Failure.BadStream }
     let kind = text(doc, "type")
@@ -67,14 +73,16 @@ priv fn Stream.accept(mut s: Stream, doc: std.json.Value) -> Step fails { Failur
     if kind == "message_start" {
         if !s.message_id.is_empty() { fail Failure.BadStream }
         let message = field(doc, "message")
-        s.message_id = text(message, "id")
+        let id = text(message, "id")
         let content = field(message, "content")
-        if s.message_id.is_empty() || !content.is_array() || content.len() != 0 || text(message, "role") != "assistant" { fail Failure.BadStream }
+        if id.is_empty() || !content.is_array() || content.len() != 0 || text(message, "role") != "assistant" { fail Failure.BadStream }
         let usage = field(message, "usage")
-        s.cached = field(usage, "cache_read_input_tokens").as_u64() ?? 0
         let uncached = amount(usage, "input_tokens")?
-        let written = field(usage, "cache_creation_input_tokens").as_u64() ?? 0
-        s.input = uncached.saturating_add(written).saturating_add(s.cached)
+        let cached = cache_amount(usage, "cache_read_input_tokens")?
+        let written = cache_amount(usage, "cache_creation_input_tokens")?
+        s.message_id = id
+        s.cached = cached
+        s.input = uncached.saturating_add(written).saturating_add(cached)
         return .Quiet
     }
     if s.message_id.is_empty() { fail Failure.BadStream }
