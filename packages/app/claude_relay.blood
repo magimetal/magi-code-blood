@@ -223,7 +223,7 @@ priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64,
 }
 
 priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
-    scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
