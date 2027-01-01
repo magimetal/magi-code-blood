@@ -420,7 +420,7 @@ pub shareable service SessionTask {
 }
 
 pub layer LiveSession: SessionTask needs { std.os.Libc, std.sys.Net, Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
-    pub fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+    fn serve(engine: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         engine.serve_live(setup, out)
     }
 }

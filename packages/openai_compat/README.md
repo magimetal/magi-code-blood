@@ -1,6 +1,6 @@
 # openai_compat
 
-Typed streaming Chat Completions subset for Blood 0.0.27. No capabilities, native symbols or external dependencies. The caller owns endpoint and credential policy, HTTP framing, time/byte budgets and cancellation. The decoder takes complete SSE data events; raw network chunks do not belong in it. Discard speculative text on failure and never dispatch an unaccepted call. The caller validates the returned arguments against the actual tool schema before dispatch.
+Typed streaming Chat Completions subset for Blood 0.0.29. No capabilities, native symbols or external dependencies. The caller owns endpoint and credential policy, HTTP framing, time/byte budgets and cancellation. The decoder takes complete SSE data events; raw network chunks do not belong in it. Discard speculative text on failure and never dispatch an unaccepted call. The caller validates the returned arguments against the actual tool schema before dispatch.
 
 ## Install
 
@@ -10,7 +10,7 @@ This package is in-tree, not published. An independent consumer can pin the exac
 Package {
     name: "consumer"
     entry: "consumer.main"
-    toolchain: "0.0.27"
+    toolchain: "0.0.29"
     deps: [Dep { name: "openai_compat", source: .Git {
         url: "https://github.com/magimetal/magi-code-blood.git"
         rev: "FULL_COMMIT_SHA"
