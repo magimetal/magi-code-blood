@@ -44,6 +44,17 @@ test "skill discovery uses the repo root, home, and ordered extra roots without 
     }
 }
 
+test "skill discovery skips an embedded BOM in unquoted YAML but keeps quoted text" {
+    provide { std.sys.MemFs } {
+        let root = "/user/.agents/skills"
+        seed_skill(root, "plain", "---\nname: plain\ndescription: before\u{feff}after\n---\n")?
+        seed_skill(root, "comment", "---\nname: comment\ndescription: ordinary # before\u{feff}after\n---\n")?
+        seed_skill(root, "quoted", "---\nname: quoted\ndescription: 'before\u{feff}after'\n---\n")?
+        let found = discover_skills("/project", "/user", [])
+        assert found == [skillmd.Metadata { name: "quoted", description: "before\u{feff}after", path: "$root/quoted/SKILL.md" }]
+    }
+}
+
 test "no skill catalog is added when none are found" {
     provide { std.sys.MemFs } {
         assert !instructions("/project", "", Settings {}).contains("Available skills")
