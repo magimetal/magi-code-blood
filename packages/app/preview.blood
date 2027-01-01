@@ -357,3 +357,30 @@ priv fn show_cost(e: Engine, work: Preview, choice: Choice, cost: Cost, w: Windo
     for line in usage { rows.push(line.clone()) }
     publish_context(e, work, out, .Context { selection: .Some((choice.model.clone(), effort.clone())), revision: work.revision, session: work.session.clone(), status, rows, ticket: ticket.clone() })
 }
+
+
+test "Claude context shows unknown limits without naming a different route" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
+        std.sys.Fs.create_dir(setup.home)?
+        std.sys.Fs.create_dir(setup.cwd)?
+        std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"}}"#)?
+        let settings = checked_settings(setup)?
+        let desk = Desk { id: "saved", cwd: setup.cwd.clone(), history: [], choice: starting(settings), saved: true }
+        let controls = magi.core.Controls { identity: workspace_id(setup.cwd) }
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let counter = Counter.new()
+        defer Counter.release(move counter)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let work = Preview { revision: 1, session: "saved", draft: "", watch: true, manual: false, panel: true, epoch: 1 }
+        let previous = ""
+        let warm: Option<Warm> = .None
+        assert show_context(e, setup, desk, settings, controls, counter, work, mut previous, mut warm, out)
+        let .Ok(.Context { rows, .. }) = ch.try_recv() else { assert false; return }
+        assert rows.len() == 1 && rows[0] == "Context window and tokenizer are unknown. Estimates and reduction are unavailable."
+    }
+}

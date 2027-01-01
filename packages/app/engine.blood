@@ -1288,6 +1288,48 @@ pub shareable extern service BrowserSys {
     fn authorize(url: [u8]) = "magi_open_authorization"
 }
 
+priv layer OpeningCopyFailure(occupy: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if occupy { std.sys.write_text(to, "already here")? }
+        fail std.sys.io(.Invalid, to)
+    }
+    ..
+}
+
+test "a failed no-replace copy can publish an absent opening under the lease" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let events: Vec<magi.core.Event> = [.Opened { id: "new", cwd: setup.cwd.clone(), at_ms: 1 },
+            .Selected { model: "fixture", effort: "" }, .Route { profile: "compatible:fixture" }]
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
+        let lease: Option<std.os.Fd> = .None
+        defer release_lease(move lease)
+        desk.reserve(setup, mut lease)?
+        provide { OpeningCopyFailure(false) } { desk.save(setup)? }
+        assert desk.saved && desk.pending.is_empty()
+        assert magi.core.load_session(magi.core.session_path(setup.sessions(), "new"))?.events == events
+        assert std.sys.Fs.list(setup.sessions())?.len() == 2
+    }
+}
+
+test "a destination created during a failed copy is not replaced" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let events: Vec<magi.core.Event> = [.Opened { id: "new", cwd: setup.cwd.clone(), at_ms: 1 },
+            .Selected { model: "fixture", effort: "" }, .Route { profile: "compatible:fixture" }]
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
+        let lease: Option<std.os.Fd> = .None
+        defer release_lease(move lease)
+        desk.reserve(setup, mut lease)?
+        provide { OpeningCopyFailure(true) } { assert (try desk.save(setup)).is_err() }
+        assert !desk.saved && desk.pending == events && desk.history.is_empty()
+        assert std.sys.Fs.read_text(magi.core.session_path(setup.sessions(), "new"))? == "already here"
+        assert std.sys.Fs.list(setup.sessions())?.len() == 2
+    }
+}
+
 test "an empty model never enters a selection write" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test } {
         let setup = Setup { home: "/data", cwd: "/repo", client: codex.Client { store: "/data/auth.json" } }

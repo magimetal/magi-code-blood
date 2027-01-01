@@ -48,9 +48,16 @@ priv fn publish_opening(path: str, events: [magi.core.Event]) -> bool needs { st
         try {
             require_absent(path)?
             let temp = stage_journal(path, events, { => false })?
-            defer { let _ = try std.sys.Fs.remove(temp) }
-            // Atomic and no-replace even if a non-cooperating writer creates the destination.
-            let _ = std.sys.Fs.copy_file_with(temp, path, std.sys.CopyOptions { overwrite: .FailIfExists })?
+            let staged = true
+            defer { if staged { let _ = try std.sys.Fs.remove(temp) } }
+            if (try std.sys.Fs.copy_file_with(temp, path, std.sys.CopyOptions { overwrite: .FailIfExists })).is_err() {
+                // Some local filesystems have neither no-replace rename nor hard links.
+                // As for Fork, the lease excludes cooperating writers, not a program
+                // that creates the destination between this check and rename.
+                require_absent(path)?
+                std.sys.Fs.rename(temp, path)?
+                staged = false
+            }
             // Publication already committed. A directory sync failure must not retry it.
             (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
         }
@@ -166,6 +173,26 @@ test "staging errors and cancellation leave no journal; visible children survive
         }
         assert std.sys.Fs.list("/s")?.len() == 1
         assert magi.core.load_session(path)?.events == events
+    }
+}
+
+test "opening publication leaves a real existing file and dangling link unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("magi-opening")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = "$root/file.jsonl"
+        let link = "$root/link.jsonl"
+        let missing = "$root/missing"
+        std.sys.write_text(file, "keep me")?
+        std.sys.Fs.symlink(missing, link)?
+        for path in [file.clone(), link.clone()] {
+            let events: Vec<magi.core.Event> = [.Opened { id: "fixture", cwd: root.clone(), at_ms: 1 }]
+            assert (try publish_opening(path, events)).is_err()
+        }
+        assert std.sys.Fs.read_text(file)? == "keep me"
+        assert std.sys.Fs.read_link(link)? == missing && !std.sys.Fs.exists(missing)?
+        assert std.sys.Fs.list(root)?.len() == 2
     }
 }
 
