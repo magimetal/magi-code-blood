@@ -248,8 +248,8 @@ priv fn on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
         }
         .Text { text } => .Send(.Text { text: text.clone() })
         .Composing { text, .. } => .Send(.Compose { text: text.clone() })
-        // One notch of a wheel that counts in lines moves three rows, as in the terminal.
-        .Wheel { dy, precise, .. } => .Send(.Wheel { points: if precise { dy } else { dy * 3.0 * LINE } })
+        // Blood's macOS host sends 40 points per discrete notch. Move three rows per notch.
+        .Wheel { dy, precise, .. } => .Send(.Wheel { points: if precise { dy } else { dy / 40.0 * 3.0 * LINE } })
         _ => .Pass
     }
 }
