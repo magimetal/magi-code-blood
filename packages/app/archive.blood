@@ -13,7 +13,9 @@ priv layer LocalDisk: Publication needs { std.sys.Fs } {
 /// Stage a complete journal under a private name while its lease is held.
 priv fn stage_journal(path: str, events: [magi.core.Event], stopped: () -> bool) -> str needs { std.sys.Fs, Publication } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let temp = "$path.$pid.$nonce.tmp"
+    // A fresh session's .jsonl.lock leaf is 33 bytes. With up to seven PID
+    // digits and twenty nonce digits, the staging leaf is at most 33 too.
+    let temp = std.path.join(std.path.parent(path) ?? ".", ".$pid.$nonce.tmp")
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
     errdefer { let _ = try std.sys.Fs.remove(temp) }
     {
@@ -162,6 +164,41 @@ test "staging errors and cancellation leave no journal; visible children survive
         }
         assert std.sys.Fs.list("/s")?.len() == 1
         assert magi.core.load_session(path)?.events == events
+    }
+}
+
+// Model the same path limit for the lease and staging, with the largest seed.
+priv layer OpeningPathLimit(limit: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn temp_seed(_leaf: str) -> (i32, u64) { (4_194_303, std.u64.MAX) }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.len() > limit { fail std.sys.io(.Invalid, path.display_safe()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "the first opening fits a path budget the size of the session lease" {
+    provide { std.sys.MemFs } {
+        let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let id = "1735689600000-deadbeef"
+        let path = magi.core.session_path(setup.sessions(), id)
+        let lease = claim(setup, id, true)?
+        defer std.sys.Fs.close_quiet(move lease)
+        let events: Vec<magi.core.Event> = [.Opened { id, cwd: setup.cwd.clone(), at_ms: 1 },
+            .Selected { model: "fixture", effort: "" }, .Route { profile: "compatible:fixture" }]
+        provide { OpeningPathLimit(path.len() + 5) } {
+            let _ = publish_opening(path, events)?
+            let loaded = magi.core.load_session(path)?
+            assert !loaded.torn && loaded.events == events
+            assert std.sys.Fs.list(setup.sessions())?.len() == 2
+
+            std.sys.Fs.remove(path)?
+            let stage = std.path.join(setup.sessions(), ".4194303.18446744073709551615.tmp")
+            std.sys.write_text(stage, "keep me")?
+            assert (try publish_opening(path, events)).is_err()
+            assert std.sys.Fs.read_text(stage)? == "keep me" && !std.sys.Fs.exists(path)?
+        }
     }
 }
 
