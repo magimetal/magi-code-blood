@@ -23,8 +23,9 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
         identity = f'{ws.stat().st_dev}:0:{ws.stat().st_ino}:{ws}'
         # Hold the interpreter on its first read after the trusted exec. A
         # handle passed deliberately across the first exec must not survive.
-        with subprocess.Popen([exe, '__codemode-child'], cwd='/', env={}, pass_fds=(source.fileno(),),
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as script:
+        with subprocess.Popen([exe, '__codemode-child'], cwd='/', env={'HOME': str(root/'home')},
+                              pass_fds=(source.fileno(),), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as script:
             try:
                 deadline = time.monotonic()+5
                 while time.monotonic() < deadline:

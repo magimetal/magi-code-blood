@@ -5,9 +5,9 @@ No live account used. No independent audit of this integration.
 
 ## Decision and compiled feasibility
 
-Keep [Blood HTTP](https://github.com/anomalyco/blood/tree/v0.0.29/pkg/http).
+Keep [Blood HTTP](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/http).
 Blood replaced its Linux-only TLS OpenSSL package with
-[tls.awslc](https://github.com/anomalyco/blood/tree/v0.0.29/pkg/tls/awslc) in
+[tls.awslc](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/tls/awslc) in
 0.0.28. Magi still uses blood-codex's separate Homebrew OpenSSL adapter.
 `codex.Verified` implements the streaming `http.Tls` service, not the `tls.Tls`
 service used by the reactor. Neither AWS-LC layer handles our requests or PKCE.
@@ -49,7 +49,7 @@ Alternatives:
 
 ## Setup and supported paths
 
-On Apple silicon macOS use Blood 0.0.29, Apple command line tools and a patched
+On Apple silicon macOS use Blood 0.0.30, Apple Clang 17+ and a patched
 OpenSSL 3 or 4. Run `brew install openssl`. From the repository root, export
 `BLOOD_CC="$PWD/scripts/openssl-cc"` before running Blood. Blood removes CPATH
 from native compiler jobs. This compiler wrapper calls Apple Clang and supplies
@@ -75,7 +75,7 @@ compiler restriction, not a TLS readiness failure.
 |---|---|---|
 | Terminal and desktop | main provides Secure and Browser. Engine.serve_live keeps only the token path, resets Client and installs Verified(SYSTEM_CA). | macOS arm64 release smoke; missing roots show a shared notice, drafts remain usable. No real sign-in. |
 | Native integrity | Same Verified layer; one temporary CA, localhost mapped to 127.0.0.1. Separate plaintext M3 fixture permits literal loopback only. | Offline trust and HTTP tests, not evidence for public DNS or provider availability. |
-| Standalone codex | [README](https://github.com/magimetal/blood-codex/blob/74f73162b362146715ce7af8f88f9c3d1b73743f/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
+| Standalone codex | [README](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) installs the root services. Caller owns composition, trusted paths and cancel source. | Separate project lock, check and release run load system trust without credentials. No browser dependency. |
 | Other platforms / prefixes | No live support claim. No backend chooser. | Unsupported builds not tested. Local features do not require successful TLS setup. |
 
 ## Credential routes
@@ -83,7 +83,7 @@ compiler restriction, not a TLS readiness failure.
 Before M4 the live engine selected Blood TLS and DNS. The token, model and
 Responses routes used Blood HTTP. PKCE used std.crypto.sha256. The browser
 launcher passed its URL in process arguments. HTTP remains first-party; there
-is no experimental TLS retry. Callers are in [blood-codex](https://github.com/magimetal/blood-codex/blob/74f73162b362146715ce7af8f88f9c3d1b73743f/README.md) unless noted.
+is no experimental TLS retry. Callers are in [blood-codex](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) unless noted.
 
 | Caller / previous boundary | Destination and private data now | Deadline, retry and proof (scripts/check-https.py) |
 |---|---|---|
@@ -166,8 +166,10 @@ The listener checks EOF before any TLS bytes. The next prompt encounters a
 refused first address, then completes one verified request to the fixture.
 
 Wire head 65,536 bytes including trailing CRLF. Body 16 MiB including SSE,
-refusal 64 KiB, TLS read/write 16 KiB, SSE line 1 MiB and event data 4 MiB.
-No content decompressor. Pull reads stop while Blood handles events. These caps
+refusal text 64 KiB, TLS read/write 16 KiB, SSE line 1 MiB and event data 4 MiB.
+An oversized refusal keeps its HTTP status. Codex stops reading at the refusal
+text cap and can classify a complete quota or rate code within that prefix.
+Provider text is not shown. No content decompressor. Pull reads stop while Blood handles events. These caps
 are not a heap bound: JSON, transcript, task channels and application signals can
 allocate additional memory. test_header_limits, test_refusal_limits,
 test_model_limits and test_sse_limits check below, at and above each boundary.

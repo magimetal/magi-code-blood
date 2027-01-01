@@ -236,7 +236,10 @@ class HTTPS(unittest.TestCase):
                     if not owner.release.wait(3):
                         return
                     body = TOKEN
-                if body in ('headers', 'stall'):
+                if isinstance(body, bytes):
+                    # Send a prefix without ending the body; the client must stop reading.
+                    self.wfile.write(body)
+                if isinstance(body, bytes) or body in ('headers', 'stall'):
                     owner.ready.set()
                     try:
                         if not self.connection.recv(1):
@@ -3661,10 +3664,26 @@ class HTTPS(unittest.TestCase):
         self.web('models', 'Invalid')
 
     def test_refusal_limits(self):
-        self.serve([(403, 'x'*n) for n in (65535, 65536, 65537)])
-        self.web('models', '403')
-        self.web('models', '403')
-        self.web('models', 'limit')
+        status = 'Codex refused request (403).'
+        # Below, at, and above the error-body cap: keep the HTTP status.
+        self.serve([(403, ECHO.ljust(n)) for n in (65535, 65536, 65537)])
+        for _ in range(3):
+            self.web('models', status)
+        self.assertEqual(self.paths(), ['/models']*3)
+
+    def test_refusal_cap_stops_reading(self):
+        # The peer never ends the body. The client cuts the partial UTF-8 scalar
+        # at its 64 KiB read cap and keeps the status without waiting for EOF.
+        self.serve([(403, ECHO.encode().ljust(65535) + b'\xf0')])
+        self.web('models', 'Codex refused request (403).')
+        self.assertTrue(self.disconnected.wait(1))
+
+    def test_truncated_quota_refusal_does_not_retry(self):
+        error = '{"error":{"code":"insufficient_quota","message":"' + ECHO
+        self.serve([(429, error.ljust(65537) + '"}}'), (200, FINAL)])
+        self.clean(self.case.run_fixture('reply') + str(self.case.events()))
+        self.assertEqual(self.paths(), ['/reply'])
+        self.assertIn('Account usage limit reached.', str(self.case.events()))
 
     def test_model_limits(self):
         self.serve([(200, MODELS.ljust(n)) for n in (16777215, 16777216, 16777217)])

@@ -42,7 +42,7 @@ Estimated (default) can schedule a reduction when only catalog capacity is known
 
 ## Ownership and invalidation
 
-Blood 0.0.29 resolves [magi_tokenizer 0.2.2 at the merged revision](https://github.com/magimetal/magi-tokenizer/tree/5ede9ab6825f78b3795af1d8bc3bc3eda95e28a2/blood) without aliases, capability grants, scripts or FFI. The tokenizer code and tables are unchanged from `blood-v0.2.0`. The app’s synthetic request comparison produced identical byte and ordinary-token counts for both pins. Apache-2.0; see upstream LICENSE and NOTICE.
+Blood 0.0.30 resolves [magi_tokenizer 0.2.2 at the merged revision](https://github.com/magimetal/magi-tokenizer/tree/3281bdba2a21580d37fbffaef1dbadf6e342efda/blood) without aliases, capability grants, scripts or FFI. The tokenizer code and tables are unchanged from `blood-v0.2.0`. The app’s synthetic request comparison produced identical byte and ordinary-token counts for both pins. Apache-2.0; see upstream LICENSE and NOTICE.
 
 One scoped actor owns borrowed vocabulary tables. One job and result slot, one engine producer. Count cache stores at most 2048 BLAKE3 hex keys and counts; clear on capacity. Reuse immutable byte counts only under the same tokenizer. Split long strings at scanner-piece boundaries around 8192 bytes; leave long pieces intact. Warm edits replace the final user text suffix and request trailer from a fixed word/punctuation boundary, not independent BPE sums. History is not scanned per frame. At or above trigger use the full planner again.
 

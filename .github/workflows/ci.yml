@@ -28,6 +28,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - &compiler
+        name: Check Apple Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/bin/clang --version)
+          printf '%s\n' "$version"
+          if [[ ! $version =~ ^Apple\ clang\ version\ ([0-9]+)\. ]] || (( BASH_REMATCH[1] < 17 )); then
+            echo "this CI job needs Apple Clang 17+" >&2
+            exit 1
+          fi
+
       - &install
         name: Install pinned Blood toolchain
         shell: bash
@@ -37,8 +49,8 @@ jobs:
           archive="$install_dir/blood.tar.gz"
           curl --disable --fail --silent --show-error --location --retry 3 \
             --proto '=https' --proto-redir '=https' --output "$archive" \
-            https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-macos-arm64.tar.gz
-          printf '%s  %s\n' f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86 "$archive" | shasum -a 256 -c -
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-macos-arm64.tar.gz
+          printf '%s  %s\n' 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed "$archive" | shasum -a 256 -c -
           tar -xzf "$archive" -C "$install_dir"
           "$install_dir/blood" --version
           printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
@@ -53,6 +65,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
+      - *compiler
       - *install
       - &fetch
         name: Verify dependencies and lock
@@ -71,6 +84,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - *checkout
+      - *compiler
       - *install
       - *fetch
       - name: Contained PTY and headless sessions, idle wake and measurement completeness
