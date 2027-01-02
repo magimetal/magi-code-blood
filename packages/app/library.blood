@@ -182,8 +182,7 @@ fn Stage.library_key(mut stage: Stage, engine: Engine, code: u32, mods: u8, repe
         return
     }
     if (panel == .Read && code == 'd') || (panel == .Delete && ctrl && code == 'y') {
-        let notice = if stage.scene.save_blocked { OPENING_ABANDON.clone() }
-            else if stage.scene.unsaved { "Use /save or /abandon before deletion." }
+        let notice = if stage.scene.unsaved { "Use /save or /abandon before deletion." }
             else if id == stage.scene.state.id { "Active session. Switch away first." } else { "" }
         for pair in stage.rejected { if pair.0 == id { notice = "Unsent text. Open this session and /restore first." } }
         if !notice.is_empty() {

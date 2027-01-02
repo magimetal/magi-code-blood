@@ -232,10 +232,6 @@ test "a switch rejects pending prompts and choices but does not cancel sign-in" 
     assert login.is_cancelled()
 }
 
-priv enum OpeningRecovery { Reconcile, Publish, Unverified }
-
-priv const OPENING_ABANDON: str = "Use /restore and copy the prompt before /abandon."
-
 /// The session on the screen.
 priv struct Desk {
     priv history: Vec<magi.core.Event>
@@ -252,7 +248,6 @@ priv struct Desk {
     /// A first submit needs a selectable origin. Only Stage tracks unsent text.
     priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
-    priv opening_recovery: OpeningRecovery = .Reconcile
 }
 
 priv fn starting(s: Settings) -> Choice {
@@ -829,7 +824,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let before = settings.provider.clone()
                 let reviewed = std.mem.take(mut reviewed_key)
                 let error = if source.is_cancelled() { "Stopped. Route unchanged." }
-                    else if !desk.pending.is_empty() { desk.pending_guidance() }
+                    else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
                     else if active == "compatible" && !key_name.is_empty() &&
                         !review_matches(e, setup, desk.cwd, key_name, key_source, reviewed, out) { "Key source or value changed. Review again; nothing saved." }
                     else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
@@ -928,7 +923,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 defer std.tasks.CancelSource.close(move source)
                 defer e.rest()
                 if !desk.pending.is_empty() {
-                    tell(out, .Problem { text: "Unsaved work. ${desk.pending_guidance()}" })
+                    tell(out, .Problem { text: "Unsaved work. Use /save or /abandon first." })
                     continue
                 }
                 if wanted.model.is_empty() {
@@ -1022,7 +1017,6 @@ priv fn Desk.confirm_listing(mut d: Desk, list: [magi.core.Saved]) {
 priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> needs { std.sys.Fs } fails { magi.core.SaveError } {
     if !d.saved {
         d.pending = std.mem.take(mut d.history)
-        d.opening_recovery = .Publish
         d.save(setup)?
     }
     let list = magi.core.list_sessions(setup.sessions(), LISTED)
@@ -1049,35 +1043,16 @@ priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.F
         d.needs_listing = true
         d.pending.push(d.history[0].clone())
         d.history.clear()
-        d.opening_recovery = .Publish
     }
     d.pending.push(selection_event(wanted))
     d.save(setup)?
 }
 
-fn Desk.pending_guidance(d: Desk) -> str {
-    if d.opening_recovery is .Unverified { OPENING_ABANDON.clone() }
-    else { "Use /save or /abandon first." }
-}
-
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
     let path = magi.core.session_path(setup.sessions(), d.id)
-    if d.opening_recovery is .Unverified {
-        fail magi.core.SaveError { message: "Cannot verify journal after the failed write: $path. $OPENING_ABANDON" }
-    }
-    let publish = if d.opening_recovery is .Publish || (!d.saved && d.history.is_empty() && !d.pending.is_empty()) {
-        match (try std.sys.Fs.lstat(path)) {
-            .Ok(_) if d.opening_recovery is .Publish => fail magi.core.SaveError { message: "Journal already exists: $path" }
-            .Ok(info) if info.kind is .File => false
-            .Ok(_) => fail magi.core.SaveError { message: "Journal is not a regular file: $path" }
-            .Err(error) if error.kind is .NotFound => true
-            .Err(_) => fail magi.core.SaveError { message: "Cannot check journal destination: $path" }
-        }
-    } else { false }
-    if publish {
+    if !d.saved {
         // A failed directory sync after publication is not an unsaved opening.
         let _ = publish_opening(path, d.pending)?
-        d.opening_recovery = .Reconcile
         d.history = std.mem.take(mut d.pending)
     } else {
         provide { magi.core.Journal.File(path) } { magi.core.reconcile(path, mut d.history, mut d.pending)? }
@@ -1103,7 +1078,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
                 .Ok(latest) => d = Desk.fresh(setup.cwd, starting(latest))
                 .Err(_) => error = CONFLICT.clone()
             }
-            _ => error = "Unsaved work. ${d.pending_guidance()}"
+            _ => error = "Unsaved work. Use /save or /abandon."
         }
     } else {
         match command {
@@ -1128,7 +1103,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
     accepted
 }
 
-fn Desk.execute(mut d: Desk, engine: Engine, path: str, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock } {
     if !d.pending.is_empty() { tell(out, .Rejected { prompt: text.clone() }); return }
     let start = d.history.len()
     let result = try {
@@ -1144,29 +1119,14 @@ fn Desk.execute(mut d: Desk, engine: Engine, path: str, text: str, mut meter: ma
         })?
     }
     if result is .Err(error) {
-        let rejected = d.history.len() == start
-        if !d.saved {
-            // Classify the failed append under the lease, before another save can see a new entry.
-            d.opening_recovery = match (try std.sys.Fs.lstat(path)) {
-                .Err(problem) if problem.kind is .NotFound => .Publish
-                .Ok(info) if info.kind is .File => .Reconcile
-                _ => .Unverified
-            }
-            d.pending = std.mem.take(mut d.history)
-        }
-        if rejected { tell(out, .Rejected { prompt: text.clone() }) }
-        let message = "Unsaved: ${error.message}."
-        let save_blocked = d.opening_recovery is .Unverified
-        if save_blocked {
-            message.push(" Cannot verify journal after the failed write. $OPENING_ABANDON")
-        } else {
-            message.push(" /save retries storage only; /abandon discards pending work.")
-        }
+        if d.history.len() == start { tell(out, .Rejected { prompt: text.clone() }) }
+        if !d.saved { d.pending = std.mem.take(mut d.history) }
+        let message = "Unsaved: ${error.message}. /save retries storage only; /abandon discards pending work."
         if d.pending[0] is .Said { role: .User, .. } { message.push("\nPrompt not dispatched.") }
         for event in d.pending {
             if event is .Returned { output, .. } { message.push("\nUnsaved result: $output") }
         }
-        tell(out, .Unsaved { text: message, save_blocked })
+        tell(out, .Unsaved { text: message })
     }
 }
 
@@ -1227,13 +1187,13 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                     let current = admitted.clone()
                     current.run.deadline = deadline ?? 0
                     provide { ClaudeFixtureModel(current, rules, claude_fixture_input(desk.history, text, rules), e.gate) } {
-                        desk.execute(e, path, text, mut meter, cancel, out)
+                        desk.execute(e, text, mut meter, cancel, out)
                     }
                 } else if compatible {
-                    provide { Compatible(choice, snapshot, settings, controls, rules, deadline, key, e.gate) } { desk.execute(e, path, text, mut meter, cancel, out) }
+                    provide { Compatible(choice, snapshot, settings, controls, rules, deadline, key, e.gate) } { desk.execute(e, text, mut meter, cancel, out) }
                 } else {
                     provide { Codex(setup.client.clone(), choice.clone(), rules.clone(), desk.id.clone(), counter, e, .Some((snapshot, settings.clone())), controls.clone()) } {
-                        desk.execute(e, path, text, mut meter, cancel, out)
+                        desk.execute(e, text, mut meter, cancel, out)
                     }
                 }
             }
@@ -1364,7 +1324,7 @@ test "failed opening rename leaves events pending; failed directory sync does no
         std.sys.Fs.make_dir_all(setup.sessions())?
         let events = opening_save_events(setup.cwd)
         let path = magi.core.session_path(setup.sessions(), "new")
-        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone(), opening_recovery: .Publish }
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
         let lease: Option<std.os.Fd> = .None
         defer release_lease(move lease)
         desk.reserve(setup, mut lease)?
@@ -1377,7 +1337,7 @@ test "failed opening rename leaves events pending; failed directory sync does no
         defer std.sync.Sink.release(move out)
         provide { OpeningSyncFailure } { assert desk.change(setup, .Save, 1, out) }
         let loaded = magi.core.load_session(path)?
-        assert desk.saved && desk.opening_recovery is .Reconcile && desk.pending.is_empty() && loaded.events == events && !loaded.torn
+        assert desk.saved && desk.pending.is_empty() && loaded.events == events && !loaded.torn
         assert std.sys.Fs.list(setup.sessions())?.len() == 2
     }
 }
@@ -1419,7 +1379,7 @@ priv fn check_opening_retry_collision(link: bool) needs { std.sys.Fs, std.sys.En
     }
     assert std.sys.Fs.lstat(path)?.file_id() == before
     assert !accepted && !desk.saved && desk.history.is_empty() && desk.pending == events
-    assert ch.try_recv() is .Ok(.Destination { serial: 1, error, storage_only: true, .. }) && error.contains("Journal already exists:")
+    assert ch.try_recv() is .Ok(.Destination { serial: 1, error, storage_only: true, .. }) && error.contains(path) && error.contains("does not match")
     assert std.sys.Fs.list(setup.sessions())?.len() == 2
 }
 
@@ -1437,7 +1397,7 @@ test "a destination that appears while staging an opening is not replaced" {
         std.sys.Fs.make_dir_all(setup.sessions())?
         let events = opening_save_events(setup.cwd)
         let path = magi.core.session_path(setup.sessions(), "new")
-        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone(), opening_recovery: .Publish }
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
         let lease: Option<std.os.Fd> = .None
         defer release_lease(move lease)
         desk.reserve(setup, mut lease)?
@@ -1454,13 +1414,13 @@ test "a denied opening path check does not try to append" {
         std.sys.Fs.make_dir_all(setup.sessions())?
         let events = opening_save_events(setup.cwd)
         let path = magi.core.session_path(setup.sessions(), "new")
-        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone(), opening_recovery: .Publish }
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
         let lease: Option<std.os.Fd> = .None
         defer release_lease(move lease)
         desk.reserve(setup, mut lease)?
         provide { OpeningCheckFailure(path) } {
             let saved = try desk.save(setup)
-            assert saved is .Err(error) && error.message.starts_with("Cannot check journal destination:")
+            assert saved is .Err(error) && error.message.contains(path) && error.message.starts_with("Cannot check or publish")
         }
         assert !desk.saved && desk.pending == events && desk.history.is_empty()
         assert !std.sys.Fs.exists(path)? && std.sys.Fs.list(setup.sessions())?.len() == 1

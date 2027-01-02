@@ -132,7 +132,7 @@ The selection lasts through that submission's model steps and retries. A failed,
 
 To keep originals on the next request, set Off **before** restoring. Off alone keeps a compatible saved view. R on a reduced view appends a restore for all models in this session. R on an original view does nothing. Preserve all bypasses reductions. Changing protected turns or minimum bytes excludes incompatible checkpoints. Returning to old settings can reactivate a matching view. If originals exceed a limit, shorten input, review compaction or use `/new`.
 
-Local size rejection before dispatch → prompt not sent. Provider context refusal → prompt already submitted. In either case, if no model step succeeded, use `/restore` to edit the oldest available prompt for this session. Existing typing stays intact. Recovery is in memory. Check the text and press Enter to submit it yourself. Failed prompt-only turns stay in local history, not future requests. After tool work, inspect effects before continuing. No automatic retry or whole-task recovery then. See [When saving fails](#when-saving-fails) for storage recovery. Review a changed preview before applying again.
+Local size rejection before dispatch → prompt not sent. Provider context refusal → prompt already submitted. In either case, if no model step succeeded, use `/restore` to edit the oldest available prompt for this session. Existing typing stays intact. Recovery is in memory. Check the text and press Enter to submit it yourself. Failed prompt-only turns stay in local history, not future requests. After tool work, inspect effects before continuing. No automatic retry or whole-task recovery then. On a storage failure, `/save` retries storage only. Review a changed preview before applying again.
 
 ## Choose the model
 
@@ -262,8 +262,7 @@ While a session opens or `/new` starts, you can edit your draft. Enter keeps it 
 
 The turn stops. Check the transcript for unsaved results and rejected prompts. New prompts and session changes wait for your decision:
 
-- When the app offers a retry, use `/save` or press Ctrl-S outside settings. This retries storage without running tools or contacting the model. Use `/restore` to edit the oldest rejected prompt, then check the destination before sending.
-- If the app cannot verify the journal after a failed opening write and refuses retries, use `/restore` and copy the prompt before `/abandon`.
+- Use `/save` or press Ctrl-S outside settings to retry storage. This does not run tools or contact the model. Use `/restore` to edit the oldest rejected prompt, then check the destination before sending.
 - Use `/abandon` to discard unsaved events and start fresh. This cannot undo file changes or commands. The saved part of the previous session stays on disk.
 - Stop work and resolve save failures before quitting. Closing the window or terminal can bypass the prompt. The worker tries to save once more and reports failure on standard error with a nonzero exit status. A crash or forced exit can lose unsaved data.
 

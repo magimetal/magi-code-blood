@@ -50,17 +50,46 @@ priv fn publish_journal(path: str, events: [magi.core.Event], stopped: () -> boo
     (try Publication.sync(std.path.parent(path) ?? ".")).is_ok()
 }
 
+/// A matching length and timestamp are not enough: validate even a torn line byte for byte.
+priv fn opening_stamp(path: str, opening: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind: .NotFound, .. } => { return .None }, _ => ? }
+    if !(st.kind is .File) || st.len > opening.len() { fail std.sys.io(.Exists, path) }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != st { fail std.sys.io(.Exists, path) }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, st.len, mut bytes)? != st.len || bytes.view_of() != opening[..st.len] || std.sys.Fs.lstat(path)? != st {
+        fail std.sys.io(.Exists, path)
+    }
+    .Some(st)
+}
+
 priv fn publish_opening(path: str, events: [magi.core.Event]) -> bool needs { std.sys.Fs } fails { magi.core.SaveError } {
     if magi.core.analyze(events).issue.is_some() {
         fail magi.core.SaveError { message: "Cannot reconcile inconsistent history." }
     }
-    let written = provide { LocalDisk } { try publish_journal(path, events, { => false }) }
-    let .Ok(synced) = written else { fail magi.core.SaveError { message: "Cannot publish new journal: $path" } }
-    synced
+    let opening = std.bytes.Bytes.new()
+    for event in events {
+        opening.push_str(std.json.encode(event))
+        opening.push_byte(10)
+    }
+    try {
+        let before = opening_stamp(path, opening.view_of())?
+        let temp = provide { LocalDisk } { stage_journal(path, events, { => false })? }
+        errdefer { let _ = try std.sys.Fs.remove(temp) }
+        if opening_stamp(path, opening.view_of())? != before { fail std.sys.io(.Exists, path) }
+        std.sys.Fs.rename(temp, path)?
+        // A directory sync failure does not undo publication.
+        provide { LocalDisk } { (try Publication.sync(std.path.parent(path) ?? ".")).is_ok() }
+    } catch {
+        std.sys.IoError { kind: .Exists, path: conflict } if conflict == path =>
+            fail magi.core.SaveError { message: "Journal does not match the pending opening: $path" },
+        std.sys.IoError { .. } => fail magi.core.SaveError { message: "Cannot check or publish new journal: $path" },
+    }
 }
 
 priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.core.Cut, mut lease: Option<std.os.Fd>, cancel: std.tasks.CancelToken) -> (Desk, bool) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { LocalError } {
-    if !desk.pending.is_empty() { fail LocalError { text: desk.pending_guidance() } }
+    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
     let parent: Option<std.os.Fd> = .None
     defer release_lease(move parent)
     if id != desk.id || !desk.saved {
@@ -284,7 +313,7 @@ priv fn inspect_local(setup: Setup, desk: Desk, id: str, version: str, cancel: s
 }
 
 priv fn remove_local(setup: Setup, desk: Desk, id: str, token: str, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks } fails { LocalError } {
-    if !desk.pending.is_empty() { fail LocalError { text: desk.pending_guidance() } }
+    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
     if id == desk.id { fail LocalError { text: "Active session. Switch away first." } }
     let .Ok(fd) = try claim(setup, id, false) else { fail LocalError { text: BUSY.clone() } }
     defer std.sys.Fs.close_quiet(move fd)

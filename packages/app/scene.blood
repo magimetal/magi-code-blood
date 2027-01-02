@@ -64,7 +64,6 @@ pub struct Scene {
     priv requested: u64 = 0
     priv acknowledged: u64 = 0
     priv unsaved: bool = false
-    priv save_blocked: bool = false
     priv confirm: bool = false
     priv changes: Changes = Changes {}
     priv held: bool = false
@@ -148,7 +147,7 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     return
                 }
                 .Rejected { .. } => s.waiting = s.waiting.saturating_sub(1)
-                .Unsaved { save_blocked, .. } => { s.unsaved = true; s.save_blocked = save_blocked }
+                .Unsaved { .. } => s.unsaved = true
                 .Destination { serial, error, storage_only, .. } => {
                     if serial <= s.acknowledged || serial > s.requested { return }
                     s.acknowledged = serial
@@ -158,7 +157,6 @@ pub fn Scene.hear(mut s: Scene, beat: Beat) {
                     if error.is_empty() {
                         if !storage_only { s.reset_review() }
                         s.unsaved = false
-                        s.save_blocked = false
                         s.warmth = 1.0
                         s.back = 0
                         s.finish = ""; s.pulse = false
@@ -332,10 +330,6 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
                 engine.send(.Send { text: text.clone(), generation: s.generation })
                 return .Stay
             }
-            if command is .Save && s.save_blocked {
-                s.state.receive(.Problem { text: OPENING_ABANDON.clone() })
-                return .Stay
-            }
             if (command is .Abandon || command is .Save) && !s.unsaved {
                 s.state.receive(.Problem { text: "No unsaved work." })
                 return .Stay
@@ -386,8 +380,7 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
 fn Scene.quit(mut s: Scene, engine: Engine) -> Next {
     if s.unsaved || s.state.running || s.waiting > 0 || s.requested != s.acknowledged {
         engine.send(.Stop)
-        let text = if s.save_blocked { OPENING_ABANDON.clone() } else { "Wait for work to stop. Use /save or /abandon for unsaved work before quitting." }
-        s.state.receive(.Problem { text })
+        s.state.receive(.Problem { text: "Wait for work to stop. Use /save or /abandon for unsaved work before quitting." })
         return .Stay
     }
     .Quit
@@ -595,7 +588,6 @@ fn Scene.confirm_directory(mut s: Scene, engine: Engine) {
 pub fn Scene.whisper(s: Scene) -> str {
     if !s.startup_hint.is_empty() { return s.startup_hint.clone() }
     let t = s.state
-    if s.save_blocked { return "Unsaved: $OPENING_ABANDON" }
     if s.unsaved { return "Unsaved: /save to retry or /abandon to discard" }
     if s.requested != s.acknowledged { return "Switch pending. Check destination before sending." }
     if s.confirm { return "Switch failed. Ctrl-S confirms ${t.cwd} or choose another session." }
