@@ -90,11 +90,15 @@ priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial
     if st.blocks.is_empty() { row.push(" empty:true") }
     for block in st.blocks {
         if block is .Notice { text } {
+            if text.starts_with("Send was stopped during the Claude sign-in check.") { row.push(" send-stopped:true") }
+            if text.starts_with("Claude CLI is signed out.") { row.push(" startup-send-refused:true") }
             if text.starts_with("Prompt not sent. Claude subscription is not available") { row.push(" startup-blocked:true") }
             if text.starts_with("Claude account changed or could not be verified.") { row.push(" authority-lost:true") }
             if text.starts_with("Private Claude run limit reached") { row.push(" budget-refused:true") }
             if text == "Claude did not return a usable reply. No tool was released." { row.push(" generation-failed:true") }
             if text.contains("Partial response (not sent back)") { row.push(" partial:true") }
+            if text.starts_with("This history stays local. Restart the app") { row.push(" history-restart:true") }
+            if text.starts_with("Claude does not share local history with /continue.") { row.push(" claude-continue-refused:true") }
             if text.contains("Share prior messages and tool output") { row.push(" consent:true") }
         }
         if block is .Assistant { text: "M16 stream café complete" } { row.push(" answer:true") }
@@ -102,8 +106,14 @@ priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial
         if block is .Assistant { text: "M16 new account" } { row.push(" new-account:true") }
     }
     let whisper = s.scene.whisper()
+    if whisper.starts_with("Claude settings could not be read.") { row.push(" settings-unreadable:true") }
+    if whisper.starts_with("Claude CLI is signed out.") { row.push(" signed-out:true") }
+    if whisper == "Claude sign-in verified" { row.push(" claude-ready:true") }
     if whisper == "Stopped" { row.push(" stopped:true") }
-    if whisper.starts_with("Claude subscription is not available") { row.push(" unavailable:true") }
+    if whisper.starts_with("Claude subscription is not available") || whisper.starts_with("This history stays local. Restart the app") ||
+        whisper.starts_with("Claude sign-in is not authorized for this session.") ||
+        whisper.starts_with("Claude account changed or could not be verified.") { row.push(" unavailable:true") }
+    if s.scene.status_for(150).contains("Ultrafast") { row.push(" recovered-speed:true") }
     if whisper == "Turn complete" { row.push(" done:true") }
     if s.review_id() != 0 {
         let review = std.text.join(s.lines(120), " ")
@@ -111,8 +121,12 @@ priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial
     }
     row.push(" picker:${s.scene.picking == .Session}")
     if s.scene.picking == .Session { row.push(" selected:${s.scene.picked} rows:${s.scene.listing(12).rows.len()}") }
+    if s.scene.picking == .Settings && s.settings.section == .Permissions {
+        row.push(" permissions:true confirm:${s.settings.confirm}")
+    }
     if s.scene.picking == .Settings && s.settings.section == .Provider {
         row.push(" provider:true confirm:${s.settings.confirm}")
+        if s.settings.error.starts_with("Settings changed,") { row.push(" save-conflict:true") }
         let labels = std.text.join(s.lines(120), " ")
         if labels.contains("Billing: Fixture only; no provider billing") { row.push(" fixture-billing:true") }
         if labels.contains("Destination: m16-a@example.invalid") { row.push(" account:a") }

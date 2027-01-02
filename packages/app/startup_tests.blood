@@ -137,6 +137,14 @@ test "Claude startup sends once after opening, provider and controls in any orde
     }
 }
 
+test "verified Claude readiness replaces the login hint before the first prompt" {
+    let s = Scene.new(1, 0)
+    s.hear(opening())
+    s.hear(claude_startup())
+    assert s.activity_line(120).contains("Claude sign-in verified")
+    assert !s.activity_line(120).contains("/login")
+}
+
 test "Claude startup draft stays in the editor when the route changes before controls" {
     provide { Quiet } {
         for next in [login(9), Beat.Signal { signal: .Provider { view: magi.core.ProviderView { active: "codex", generation: 8 } } },

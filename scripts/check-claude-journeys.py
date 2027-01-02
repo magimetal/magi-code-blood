@@ -292,16 +292,6 @@ class Adapter:
         # The observer omits provider/confirm when the sheet closes.
         self.step('Provider sheet closed', b'\x1b', provider=None, confirm=None, picker='false', review=0)
 
-    def cancel_consent(self, mode):
-        start = len(self.stdout)
-        self.send(b'\x1b')
-        if mode == 'terminal':
-            # consent:true is a historical notice, not a live question flag.
-            self.until('history consent cancelled', lambda: b'History stays local. Nothing sent.' in
-                       re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', self.stdout[start:]))
-        # The Desktop feeder posts each scalar as a distinct event; it cannot
-        # merge Escape with the next byte, and it has no transcript stdout.
-
     def expect_relay_close(self):
         active = [group for group in group_ids(self.root) if not gone(group)]
         check(len(active) == 1, 'expected one active generation before relay closes')
@@ -414,7 +404,7 @@ def check_cleanup(root, pool):
     owner = witnesses(root, 'ownership')
     expected = group_ids(root)
     check({r['pgid'] for r in owner} == expected and all(r['pid'] == r['pgid'] > 1 and r['port'] in pool
-          and r['mcp_version'] == '2025-11-25' for r in owner), 'missing owned-generation witness')
+          and r['mcp_version'] == '2026-07-28' for r in owner), 'missing owned-generation witness')
     end = time.monotonic() + 3
     for group in expected:
         while not gone(group):
@@ -474,7 +464,7 @@ def flow(root, cmd, pool, codex, claude, mode):
         # The picker closes before the worker acknowledges Open. The blocked
         # whisper appears only after the destination and its Provider view arrive.
         ctl.step('reload journal without dispatch', b'\r', picker='false', continuation='true', answer='true',
-                 output=35, unavailable='true')
+                 output=35, unavailable='true', history_restart='true')
         check(journals(root) == {old: saved} and len(claude.seen) == 5, 'reload replayed or duplicated history')
         check(set(root.rglob('*.jsonl')) == {old}, 'second transcript created')
         open_provider(ctl)
@@ -562,8 +552,7 @@ def switch_account(root, cmd, pool, codex, claude, mode, during_review):
             ctl.step('restore rejected old queued text', b'/restore \r', draft='queued')
             ctl.step('clear checked recovery', b'\x03', draft='empty')
         else:
-            ctl.step('old history-sharing question', b'\x10', consent='true')
-            ctl.cancel_consent(mode)
+            ctl.step('Claude history-sharing refused', b'\x10', claude_continue_refused='true', consent=None)
             account(root, 'b')
             ctl.step('new send rejected on old desk', b'M16 before send\r', authority_lost='true', waiting=0, running='false')
             ctl.step('restore exactly the rejected draft', b'/restore \r', draft='before-send')
@@ -640,6 +629,7 @@ def rehearsal(root, cmd, pool, codex, claude, mode):
                 Answer('allow', lambda p: last_prompt(p, 'M16 approve')),
                 Answer(CONTINUE, continued('allow', False)))
     with adapter(root, cmd, pool, codex, claude, mode, 'rehearsal', budgeted=True) as ctl:
+        ctl.step('verified Claude sign-in shown before the first prompt', claude_ready='true')
         startup = status_calls(root)
         check(startup == 1 and not claude.seen, 'unexpected startup attempts')
         ctl.send(FIRST.encode() + b'\r')
@@ -685,6 +675,8 @@ def rehearsal(root, cmd, pool, codex, claude, mode):
         check(set(root.rglob('*.jsonl')) == set(journals(root)), 'second transcript created')
         sent = len(list((root/'budget').glob('messages-*')))
         status = status_calls(root)
+        check(len(list((root/'budget').glob('mcp-2026-07-28-*'))) == sent,
+              'expected one MCP discovery version marker per generation')
         check(sent == len(claude.seen) and status == len(witnesses(root, 'probe')) and 0 < status <= 42,
               'run budget does not match actual attempts')
         print(f'{mode} rehearsal: {sent} synthetic Messages attempts, {status} synthetic status invocations '
@@ -740,7 +732,162 @@ def budgeted_failure(root, cmd, pool, codex, claude, mode):
         no_fallback(codex)
 
 
+def stopped_status(root, cmd, pool, codex, claude, mode):
+    set_replies(claude, Answer(CONTINUE, lambda p: user_only(p, 'M16 deliberate follow-up')))
+    with adapter(root, cmd, pool, codex, claude, mode, 'stopped-status', budgeted=True) as ctl:
+        ctl.step('verified before holding status', claude_ready='true')
+        (root/'hold-status').touch(exist_ok=False)
+        ctl.send(b'M16 before send\r')
+        ctl.until('pre-send status command held', lambda: len(list((root/'witness').glob('*.held-status'))) == 1)
+        ctl.send(b'\x1b')
+        ctl.step('Stop processed before releasing the fake status', send_stopped='true', waiting=0,
+                 running='false', authority_lost=None)
+        (root/'release-status').touch(exist_ok=False)
+        ctl.quiet('Stop must not send or replay', lambda: not claude.connections and not group_ids(root), .25)
+        ctl.step('deliberate next send works without a restart', b'M16 deliberate follow-up\r',
+                 continuation='true', done='true', waiting=0, running='false', authority_lost=None)
+        check(len(claude.seen) == 1, 'expected exactly one deliberate request')
+        raw, = journals(root).values()
+        check(b'M16 before send' not in raw, 'stopped prompt was journaled')
+        check_cleanup(root, pool)
+        no_fallback(codex)
+
+
+def signed_out_startup(root, cmd, pool, codex, claude, mode):
+    account(root, 'signed-out')
+    with adapter(root, cmd, pool, codex, claude, mode, 'signed-out-startup', budgeted=True) as ctl:
+        ctl.step('signed-out startup shown', signed_out='true', waiting=0, running='false')
+        ctl.step('later Send keeps the draft and reports the reason', b'M16 hold draft\r',
+                 draft='held', startup_send_refused='true', waiting=0, running='false')
+        check(list(probe_records(root).values()) == ['signed-out'], 'unexpected readiness probes')
+        check(not journals(root) and not group_ids(root) and not claude.connections,
+              'startup refusal saved or sent a prompt')
+        no_fallback(codex)
+        # Terminal /quit is typed in the composer; clear only after asserting the draft.
+        if mode == 'terminal':
+            ctl.step('clear asserted draft to type Quit', b'\x03', draft='empty')
+
+
+def codex_recovery_permissions(root, cmd, pool, codex, claude, mode, lane):
+    account(root, 'signed-out')
+    settings = root/'state/settings.json'
+    if lane == 'repaired':
+        settings.write_text('{unreadable')
+    with adapter(root, cmd, pool, codex, claude, mode, 'recovery-'+lane, budgeted=True) as ctl:
+        ctl.step('Claude startup refused', **({'settings_unreadable': 'true'} if lane == 'repaired' else {'signed_out': 'true'}))
+        open_provider(ctl)
+        ctl.step('review explicit Codex route', b'\r\x13', provider='true', confirm='true', propose_codex='true')
+        rules = dict(permissions=[dict(key='Read', value='Deny')])
+        skill_dir = root/'recovered-skills'
+        skill = skill_dir/'recovered-skill'
+        skill.mkdir(parents=True)
+        (skill/'SKILL.md').write_text('---\nname: recovered-skill\ndescription: Recovery fixture skill.\n---\n')
+        changed = dict(model='fixture-recovered', effort='high', skill_dirs=[str(skill_dir)],
+                       provider=dict(active='ClaudeSubscription'))
+        if lane == 'global':
+            changed['speed'] = 'Ultrafast'
+        if lane == 'repaired':
+            changed['provider']['version'] = 4
+        if lane == 'workspace':
+            cwd = root/'work'
+            st = cwd.stat()
+            changed['workspaces'] = [dict(identity=f'{st.st_dev}:0:{st.st_ino}:{cwd}', overrides=rules, permission_epoch=1)]
+        else:
+            changed['global'] = rules
+            changed['permission_epoch'] = 1
+        pending = settings.with_suffix('.next')
+        pending.write_text(json.dumps(changed))
+        pending.replace(settings)
+        saved = dict(provider=None, confirm=None, picker='false')
+        if lane == 'global':
+            saved['recovered_speed'] = 'true'
+        if lane == 'repaired':
+            ctl.step('stale save refused with the repaired version', b'\x19', provider='true', confirm='false',
+                     save_conflict='true', settings_unreadable='true')
+            check(json.loads(settings.read_text())['provider'] == changed['provider'], 'stale save changed the repaired file')
+            ctl.step('discard stale draft and review deliberate retry', b'\x0b\r\x13',
+                     provider='true', confirm='true', propose_codex='true')
+        ctl.step('saved Codex after outside settings update', b'\x19', **saved)
+        f = LEGACY['F']
+        call = f['stream'](f['call']('recovered-read', "return read('src.txt')"), f['completed']())
+        replies = []
+        if lane == 'global':
+            offer = dict(slug='fixture-recovered', visibility='list', additional_speed_tiers=['ultrafast'],
+                         supported_reasoning_levels=[dict(effort='high')])
+            replies.append((LEGACY['MODELS'], json.dumps(dict(models=[offer]))))
+        replies += [(LEGACY['REPLY'], call), (LEGACY['REPLY'], f['FINAL'])]
+        set_replies(codex, *replies)
+        ctl.step('same opening completes a Codex turn', b'M16 test recovered permissions\r',
+                 desk=1, running='false', waiting=0, done='true')
+        raw, = journals(root).values()
+        check([(e['call_id'], e['status']) for e in events(raw, 'ToolOutcome')] == [('recovered-read', 'Refused')],
+              'Codex turn did not use the recovered Read rule')
+        check([route for route, _ in codex.seen] == [route for route, _ in replies]
+              and not claude.seen and not claude.connections and not group_ids(root), 'unexpected route or process after recovery')
+        request = json.loads(next(raw for route, raw in codex.seen if route == LEGACY['REPLY']))
+        check(request['model'] == 'fixture-recovered' and request['reasoning']['effort'] == 'high', 'model or effort default not refreshed')
+        check('recovered-skill' in request['instructions'], 'skill directory not refreshed')
+        if lane == 'global':
+            check(request['service_tier'] == 'ultrafast', 'speed preference not refreshed')
+        check(len(probe_records(root)) == (0 if lane == 'repaired' else 1), 'unexpected Claude status calls')
+
+
+def codex_after_refusal(root, cmd, pool, codex, claude, mode):
+    account(root, 'signed-out')
+    with adapter(root, cmd, pool, codex, claude, mode, 'codex-after-refusal', budgeted=True) as ctl:
+        ctl.step('Claude startup refused', signed_out='true')
+        open_provider(ctl)
+        ctl.step('review explicit Codex route', b'\r\x13', provider='true', confirm='true', propose_codex='true')
+        ctl.step('save Codex and clear the Claude refusal', b'\x19', provider=None, confirm=None,
+                 picker='false', signed_out=None)
+        set_replies(codex, (LEGACY['REPLY'], LEGACY['F']['FINAL']))
+        ctl.step('send on Codex without restarting', b'M16 Codex after refusal\r', running='false', waiting=0, done='true')
+        check([route for route, _ in codex.seen] == [LEGACY['REPLY']] and codex.connections == 1,
+              'expected one explicit Codex request')
+        check(b'M16 Codex after refusal' in codex.seen[0][1], 'wrong Codex prompt')
+        # The release-safe Provider sheet cannot save Claude. Simulate an external
+        # selection by restoring the private route setting, then open a new desk.
+        settings = root/'state/settings.json'
+        updated = json.loads(settings.read_text())
+        updated['provider']['active'] = 'ClaudeSubscription'
+        updated['provider']['version'] += 1
+        updated['global'] = dict(permissions=[dict(key='Read', value='Deny')])
+        next_settings = settings.with_suffix('.next')
+        next_settings.write_text(json.dumps(updated))
+        next_settings.replace(settings)
+        ctl.step('first Send after an outside route change gives the startup reason', b'M16 before send\r',
+                 desk=1, startup_send_refused='true', signed_out='true', running='false', waiting=0)
+        check(len(codex.seen) == 1 and not claude.seen, 'outside route change dispatched the prompt')
+        ctl.step('startup reason returns on Claude', b'/new \r', desk=2, signed_out='true')
+        ctl.step('later Claude Send keeps its draft', b'M16 hold draft\r', draft='held',
+                 startup_send_refused='true', waiting=0, running='false')
+        check(list(probe_records(root).values()) == ['signed-out'] and not claude.connections and not group_ids(root),
+              'refusal started a Claude process or generation')
+        ctl.step('clear the asserted draft', b'\x03', draft='empty')
+        ctl.step('open second session permissions', b'/permissions \r', permissions='true', confirm='false')
+        right = b'\x1b[C' if mode == 'terminal' else b'\x1f'
+        ctl.step('review session Read override', right + b'\x13', permissions='true', confirm='true')
+        ctl.step('save session Read override', b'\x19', permissions=None, confirm=None)
+        open_provider(ctl)
+        ctl.step('review second Codex recovery', b'\r\x13', provider='true', confirm='true', propose_codex='true')
+        ctl.step('save second Codex recovery', b'\x19', provider=None, confirm=None, signed_out=None)
+        f = LEGACY['F']
+        call = f['stream'](f['call']('second-recovery-read', "return read('src.txt')"), f['completed']())
+        set_replies(codex, (LEGACY['REPLY'], call), (LEGACY['REPLY'], f['FINAL']))
+        ctl.step('second Codex recovery uses the same desk', b'M16 second Codex recovery\r',
+                 desk=2, waiting=0, running='false', done='true')
+        outcomes = [e for raw in journals(root).values() for e in events(raw, 'ToolOutcome')]
+        check([(e['call_id'], e['status']) for e in outcomes] == [('second-recovery-read', 'Refused')],
+              'second recovery still used the session Read override')
+        check(len(codex.seen) == 3 and not claude.connections and not group_ids(root), 'unexpected requests after second recovery')
+
+
 CASES = {
+    'codex-after-refusal': (1, codex_after_refusal),
+    'recovery-global': (1, lambda *args: codex_recovery_permissions(*args, 'global')),
+    'recovery-workspace': (1, lambda *args: codex_recovery_permissions(*args, 'workspace')),
+    'recovery-repaired': (1, lambda *args: codex_recovery_permissions(*args, 'repaired')),
+    'signed-out-startup': (1, signed_out_startup), 'stopped-status': (1, stopped_status),
     'flow': (7, flow), 'blocked': (1, blocked), 'rehearsal': (7, rehearsal),
     'budgeted-account-change': (2, budgeted_account_change),
     'budgeted-limit': (3, budgeted_limit), 'budgeted-failure': (2, budgeted_failure),

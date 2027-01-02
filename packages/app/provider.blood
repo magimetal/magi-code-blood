@@ -80,7 +80,20 @@ priv fn should_refresh_provider(previous: ProviderSettings, saved: ProviderSetti
     previous != saved || saved.active == .Compatible
 }
 
-priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false, refresh_only: bool = false) needs { std.sys.Fs, codex.Secure } {
+priv const CLAUDE_NO_SESSION: str = "Claude sign-in is not authorized for this session. Restart the app and start a fresh session. Nothing sent."
+priv const CLAUDE_NO_CONTINUE: str = "Claude does not share local history with /continue. To send without this history, restart the app and start a fresh session."
+
+priv fn claude_desk_problem(e: Engine, desk: Desk, admitted: ClaudeFixtureAdmission) -> str {
+    let retired = claude_retired_problem(e)
+    if !retired.is_empty() { return retired }
+    if desk.has_history() && (desk.authorized != e.generation() || !claude_fixture_matches(admitted, desk.choice) || desk.route_retired) {
+        return CLAUDE_HISTORY_LOCAL
+    }
+    if desk.route_retired || !claude_fixture_matches(admitted, desk.choice) { return CLAUDE_NO_SESSION }
+    ""
+}
+
+priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, activation: Option<ClaudeFixtureAdmission>, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false, refresh_only: bool = false, blocked_by_settings: str = "") needs { std.sys.Fs, codex.Secure } {
     let choice = desk.choice
     let key_problem = ""
     let view = magi.core.ProviderView { generation: e.generation(), version: p.version, model: choice.model.clone() }
@@ -116,7 +129,12 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"
     }
-    view.blocked = if claude_route_blocked(p, choice) { claude_blocked_notice(p) } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
+    let startup_problem = if p.active == .ClaudeSubscription { e.claude_startup_problem() } else { "" }
+    view.blocked = if !startup_problem.is_empty() { startup_problem.clone() } else if claude_route_blocked(p, choice) { claude_blocked_notice(p) } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
+    if startup_problem.is_empty() && p.active == .ClaudeSubscription && activation is .Some(admitted) {
+        view.blocked = if blocked_by_settings.is_empty() { claude_desk_problem(e, desk, admitted) } else { blocked_by_settings.clone() }
+        claude_provider_labels(mut view, admitted)
+    }
     tell(out, .Provider { view, error: error.clone(), ack })
 }
 
@@ -151,7 +169,15 @@ priv enum ProviderCommand { Speed, SignIn, SignOut, ListModels, Use, SetEffort, 
 /// Distinguish a known route change from a settings read failure. Only Codex
 /// account commands may proceed without settings, and only on a Codex desk.
 priv fn provider_command_problem(setup: Setup, settings: Settings, choice: Choice, retired: bool,
-    operation: ProviderCommand) -> str needs { std.sys.Fs } {
+    operation: ProviderCommand, private_claude: bool = false) -> str needs { std.sys.Fs } {
+    if private_claude && settings.provider.active == .ClaudeSubscription {
+        return match operation {
+            .Speed => "Speed is only available on Codex."
+            .SignIn | .SignOut => "Manage Claude sign-in in Claude Code. Changes there may require restarting this app."
+            .ListModels | .Use | .SetEffort => "This Claude route uses a fixed model and effort. Review /provider."
+            .Continue => CLAUDE_NO_CONTINUE
+        }
+    }
     if claude_route_blocked(settings.provider, choice) { return claude_blocked_notice(settings.provider) }
     let account = operation == .SignIn || operation == .SignOut
     let codex = settings.provider.active == .Codex

@@ -630,7 +630,7 @@ priv fn pump_input(host: u64, handles: std.sync.Channel<u64>) -> bool needs { st
 pub fn main() -> u8 {
     provide { std.os.Libc, std.os.ExitCleanup, NoBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, magi.desktop.adapter.WakeSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         if m16_root() is .Some(root) {
-            if magi.app.claude_fixture_worker() is .Some(status) { return status }
+            if magi.app.claude_fixture_worker("$root/budget") is .Some(status) { return status }
             if std.sys.Env.arg(0) == .Some("m16-bootstrap-eof") { return if (try m16_bootstrap_eof(root)).is_ok() { 0 } else { 125 } }
             if std.sys.Env.arg(0) == .Some("m16") { return m16_run(root) }
             if std.sys.Env.arg(0) == .Some("m16-refuse") { return m16_refuse(root, false) }

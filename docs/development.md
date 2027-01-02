@@ -150,7 +150,13 @@ loopback upstream. This is not evidence of live compatibility or billing.
 
 Do not change the CLI sign-in during a run. If the account changes after the
 last check and before the CLI sends, the app refuses the reply, but the
-request has already been sent. Do not start the internal worker arguments
+request has already been sent. The app checks saved permissions and execution
+after the pre-send sign-in check and before it starts the turn. A change
+after that check can still race with turn startup. Direct edits and writes that replace an
+existing file check authority after staging recovery data. They then
+revalidate the target before the first content write. An external authority change can still land between
+that check and the write; neither the file lock nor Stop makes that interval
+atomic. Isolated edits still check authority before dispatch to the worker. Do not start the internal worker arguments
 by hand. A manual worker start runs the status command without the counter
 and emits raw output. The apps and the probe count the call and do not emit
 that output.

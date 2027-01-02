@@ -57,15 +57,11 @@ test "Claude prelive last account check keeps only published text" {
 }
 
 test "private Claude refuses a good reply when the final billing check fails" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, codex.Secure } {
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
         let engine = Engine.new()
         defer Engine.release(move engine)
-        let signals = std.sync.Channel.unbounded<magi.core.Signal>()
-        defer std.sync.Channel.release(move signals)
-        let out = signals.sink()
-        defer std.sync.Sink.release(move out)
         let admitted = ClaudeFixtureAdmission { live_labels: true, account: .Stored { email: "fixture@example.invalid", org: "" },
             run: ClaudeRun { launcher: "/fixture/app", cli: "/fixture/claude", cwd: "/fixture/work", temp_parent: "/fixture/state",
                 scope: claude_fixture_scope(), effort: "high", budget: "/fixture/budget" } }
@@ -77,10 +73,51 @@ test "private Claude refuses a good reply when the final billing check fails" {
         let result = try claude_complete(move outcome, { => claude_pin_result(admitted, engine.gate, probe) }, source.token())
         assert result is .Err(.Partial { text: "visible", message }) && message == .Some(CLAUDE_AUTHORITY_LOST)
         assert claude_fixture_retired(engine.gate)
-        claude_provider_view(engine, admitted, 0, out)
-        let signal = signals.try_recv()?
+        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let setup = Setup { cwd: "/project", home: "/state", client: codex.Client { store: "/state/auth.json" } }
+        let desk = Desk { history: [], choice: claude_fixture_choice(admitted), id: "fixture", cwd: setup.cwd.clone(), saved: false }
+        provider_changed(engine, setup, ProviderSettings { active: .ClaudeSubscription }, mut desk, magi.core.Controls {},
+            .Some(admitted.clone()), out)
+        let signal = ch.try_recv()?
         assert signal is .Provider { view, .. } && view.billing == "Unavailable" &&
-            view.blocked == "Claude CLI did not report a first-party subscription sign-in."
+            view.blocked == "Claude CLI did not report a first-party subscription sign-in." &&
+            view.destination == "Claude subscription"
+    }
+}
+
+test "Claude records complete authority loss even when Stop races the status result" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let account = ClaudeAccount.Stored { email: "fixture@example.invalid", org: "" }
+        let admitted = ClaudeFixtureAdmission { live_labels: true, account: account.clone(),
+            run: ClaudeRun { launcher: "/fixture/app", cli: "/fixture/claude", cwd: "/fixture/work", temp_parent: "/fixture/state",
+                scope: claude_fixture_scope(), effort: "high", budget: "/fixture/budget" } }
+        let probes: Vec<(Result<ClaudeAccount, ClaudeFailure>, bool)> = [
+            (.Ok(.Stored { email: "other@example.invalid", org: "" }), true),
+            (.Err(.SignedOut), true), (.Err(.Billing), true), (.Ok(account.clone()), false),
+            (.Err(.Cancelled), false), (.Err(.Process), false)]
+        for (probe, retired) in probes {
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let e = Engine.new()
+            defer Engine.release(move e)
+            let allowed = claude_check_probe(admitted, e.gate, source.token(), { => source.cancel(); probe.clone() })
+            assert !allowed && claude_fixture_retired(e.gate) == retired
+        }
+    }
+}
+
+test "Claude status exit poll preserves a result when Stop lands during the preceding poll" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let first = try claude_status_exit(source.token(), { => source.cancel(); .Ok(.None) })
+        assert first is .Ok(.None)
+        let complete = std.sys.Exit.Code { code: 1 }
+        assert (try claude_status_exit(source.token(), { => .Ok(.Some(complete)) })) == .Ok(.Some(complete))
+        assert (try claude_status_exit(source.token(), { => .Ok(.None) })) == .Err(.Cancelled)
     }
 }
 

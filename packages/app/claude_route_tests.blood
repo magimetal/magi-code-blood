@@ -1,0 +1,502 @@
+namespace magi.app
+
+priv fn claude_route_fixture(root: str, status_script: str) -> (Setup, ClaudeRun)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let setup = Setup { home: "$root/state", user_home: "$root/home", cwd: root.clone(),
+        client: codex.Client { store: "$root/state/auth.json" } }
+    std.sys.Fs.make_dir_all(setup.user_home)?
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"}}"#)?
+    let script = status_script.replace("#!/bin/sh\n", r#"#!/bin/sh
+export HOME="$PWD/home" MAGI_CODE_BLOOD_HOME="$PWD/state"
+"#)
+    let launcher = claude_write_generation_shim(root, script)?
+    let run = ClaudeRun { launcher, cli: "$root/m16-fake-cli", cwd: root.clone(), temp_parent: setup.home.clone(),
+        scope: claude_fixture_scope(), effort: "high" }
+    (setup, run)
+}
+
+priv const SIGNED_IN_STATUS: str = r#"#!/bin/sh
+[ "$1" = --claude-exec ] && [ "$3" = probe ] || exit 125
+printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fixture@example.invalid"}'
+"#
+
+priv const SIGNED_OUT_STATUS: str = r#"#!/bin/sh
+[ "$1" = --claude-exec ] && [ "$3" = probe ] || exit 125
+printf '%s\n' '{"loggedIn":false}'
+exit 1
+"#
+
+test "Claude signed-out startup refuses later Send without clearing the editor or trapping Quit" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-startup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (setup, run) = claude_route_fixture(temp.path(), SIGNED_OUT_STATUS)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let stage = Stage.new(1, 0)
+        scope {
+            let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+            defer { e.close(); let _ = std.tasks.Task.join_ok(move worker) }
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { view, .. } && view.blocked.contains("signed out") }).is_some()
+            stage.write("keep this draft")
+            assert stage.press(e, ui.tokens.KEY_ENTER, 0) == .Stay
+            assert stage.input.text() == "keep this draft" && stage.scene.waiting == 0
+            assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text.contains("signed out") })
+            assert stage.scene.quit(e) == .Quit
+            assert std.sys.Fs.list(setup.sessions())?.is_empty()
+        }
+    }
+}
+
+test "Claude reopening history requires restart rather than a same-process new session" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (setup, run) = claude_route_fixture(temp.path(), SIGNED_IN_STATUS)?
+        let seed = "old"
+        provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), seed)) } {
+            magi.core.Journal.append(.Opened { id: seed.clone(), cwd: setup.cwd.clone(), at_ms: 1 })?
+            magi.core.Journal.append(.Selected { model: run.scope.model.clone(), effort: run.effort.clone() })?
+            magi.core.Journal.append(.Route { profile: "$CLAUDE_SUBSCRIPTION_ROUTE:prior-epoch" })?
+            magi.core.Journal.append(.TurnStarted)?
+            magi.core.Journal.append(.Said { role: .User, text: "old prompt" })?
+            magi.core.Journal.append(.TurnEnded { end: .Done })?
+        }
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let stage = Stage.new(1, 0)
+        scope {
+            let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+            defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+            stage.scene.requested += 1
+            e.send(.Open { id: seed })
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert notice is .Some(.Problem { text }) && text.contains("Restart the app") && !text.contains("/new")
+            e.send(.Send { text: "do not send" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "do not send" } }).is_some()
+            let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert refusal is .Some(.Problem { text }) && text.contains("Restart the app") && !text.contains("/new")
+        }
+    }
+}
+
+priv fn claude_route_work(case: str) needs { Machine, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let temp = std.test.TempDir.with_prefix("magi-claude-view")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let (setup, run) = claude_route_fixture(temp.path(), SIGNED_IN_STATUS)?
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let writes = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move writes)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork {
+            provide { UnavailableClaudeUpstream, OpeningWriteFault(if case == "save" { 1 } else { 0 }, writes) } {
+                serve_admitted_claude(e, setup, out, run, false, true)
+            }
+        }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .Provider { view, .. } && view.blocked.is_empty() }).is_some()
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        if case == "save" {
+            e.send(.Send { text: "refuse first opening write" })
+            assert recovery_signal(ch, mut stage, { s => s is .Unsaved { .. } }).is_some()
+            let _ = stage.scene.submit("/save", e)
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", storage_only: true, .. } }).is_some()
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
+            assert stage.scene.provider.blocked.is_empty()
+        } else if case == "save-provider" {
+            stage.write("/provider ")
+            assert stage.press(e, ui.tokens.KEY_ENTER, 0) == .Stay
+            let _ = stage.press(e, 's', ui.tokens.MOD_CTRL)
+            assert stage.settings.confirm
+            let _ = stage.press(e, 'y', ui.tokens.MOD_CTRL)
+            let reply = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert reply is .Some(.Provider { view, error, .. }) && view.blocked.is_empty() && !error.is_empty() &&
+                !error.contains("not available in this build")
+        } else if case == "open" {
+            let origin = stage.scene.state.id.clone()
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
+            e.send(.Send { text: "refuse the first prompt" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "refuse the first prompt" } }).is_some()
+            let _ = stage.scene.submit("/new", e)
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
+            assert !stage.scene.provider.blocked.is_empty()
+            stage.scene.requested += 1
+            e.send(.Open { id: origin.clone() })
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
+            assert stage.scene.state.id == origin && stage.scene.provider.blocked.is_empty()
+        } else if case == "provider-conflict" {
+            let generation = e.generation()
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"Codex","version":1}}"#)?
+            e.send(.SaveProvider { active: "codex", base: "", model: "", expected: 0 })
+            let saved = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert saved is .Some(.Provider { view, error, .. }) && error == CONFLICT && view.blocked.starts_with("Provider settings changed") &&
+                view.billing == "Unavailable" && view.destination == "Claude subscription"
+            assert !claude_fixture_retired(e.gate) && e.generation() == generation
+            e.send(.Send { text: "stale Claude draft" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stale Claude draft" } }).is_some()
+            let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert refusal is .Some(.Problem { text }) && text.starts_with("Provider settings changed")
+            assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
+            return
+        } else if case == "save-permissions" || case == "save-execution" || case == "save-stale-claude" || case == "save-restored" {
+            let original = std.sys.Fs.read_text(setup.settings()) ?? ""
+            assert !original.is_empty()
+            let changed = if case == "save-permissions" { r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"# }
+                else if case == "save-execution" { r#"{"provider":{"active":"ClaudeSubscription"},"global":{"execution":"Isolated"}}"# }
+                else { r#"{"provider":{"active":"Codex","version":1}}"# }
+            std.sys.write_text(setup.settings(), changed)?
+            let active = if case == "save-stale-claude" { CLAUDE_SUBSCRIPTION_ROUTE } else { "codex" }
+            e.send(.SaveProvider { active: active.clone(), base: "", model: "", expected: 0 })
+            let refused = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert refused is .Some(.Provider { view, error, .. }) && !error.is_empty() && !view.blocked.is_empty() && view.billing == "Unavailable"
+            assert !claude_fixture_retired(e.gate) && e.generation() == 1 && stage.scene.provider.active == CLAUDE_SUBSCRIPTION_ROUTE
+            if case == "save-restored" {
+                std.sys.write_text(setup.settings(), original)?
+                e.send(.Send { text: "send after restoring settings" })
+                assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "send after restoring settings" } } }).is_some()
+                assert stage.scene.provider.active == CLAUDE_SUBSCRIPTION_ROUTE && stage.scene.provider.blocked.is_empty()
+                return
+            }
+            e.send(.Send { text: "send after failed save" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "send after failed save" } }).is_some()
+            let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            let message = if case == "save-stale-claude" { "Provider settings changed" } else { "Permissions or execution changed" }
+            assert refusal is .Some(.Problem { text }) && text.starts_with(message)
+            assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
+            return
+        } else if case == "permissions" {
+            // Replace the authority settings as an independent writer would.
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
+            e.send(.Send { text: "permission race" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "permission race" } }).is_some()
+            let reply = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert reply is .Some(.Problem { text }) && text.starts_with("Permissions or execution changed")
+            assert stage.scene.provider.blocked.is_empty()
+        } else {
+            for command in ["/login", "/logout", "/model", "/effort", "/fast", "/ultrafast"] {
+                let _ = stage.scene.submit(command, e)
+                let reply = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+                assert reply is .Some(.Problem { text }) && !text.contains("not available in this build")
+                assert stage.scene.provider.blocked.is_empty()
+                stage.scene.picking = .Nothing
+            }
+            let _ = stage.scene.submit("/continue", e)
+            assert stage.scene.sharing.is_none() && stage.scene.provider.blocked.is_empty()
+            assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text == CLAUDE_NO_CONTINUE })
+        }
+        // The fake launcher refuses generation; reaching the journaled turn proves
+        // the UI and pre-send authority gate agreed without upstream traffic.
+        e.send(.Send { text: "deliberate next Send" })
+        assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "deliberate next Send" } } }).is_some()
+    }
+}
+
+test "Claude provider view stays admitted after session save recovery" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save")? }
+}
+
+test "Claude provider view stays admitted after unsuccessful provider save" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-provider")? }
+}
+
+test "Claude provider view restores admission on opening an empty desk" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("open")? }
+}
+
+test "Claude provider view reports real external permissions conflict" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("permissions")? }
+}
+
+test "Claude provider view remains accurate through non-Claude slash commands" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("commands")? }
+}
+
+test "Claude provider view is unavailable after an outside provider save conflicts" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("provider-conflict")? }
+}
+
+test "Claude failed provider save follows Send for permissions" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-permissions")? }
+}
+
+test "Claude failed provider save follows Send for execution" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-execution")? }
+}
+
+test "Claude failed provider save follows Send for stale Claude" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-stale-claude")? }
+}
+
+test "Claude failed provider save follows Send for restored settings" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-restored")? }
+}
+
+priv const HELD_STATUS: str = r#"if [ -f hold-status ]; then
+    : > status-entered
+    while [ ! -f release-status ]; do /bin/sleep .02; done
+fi
+"#
+
+priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstream } fails { std.sys.IoError, std.os.Errno, magi.core.SaveError } {
+    let temp = std.test.TempDir.with_prefix("magi-claude-stop-send")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let guard = "[ \"$1\" = --claude-exec ] && [ \"$3\" = probe ] || exit 125\n"
+    let (setup, run) = claude_route_fixture(root, SIGNED_IN_STATUS.replace(guard, "$guard$HELD_STATUS"))?
+    if lane == "open" {
+        provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), "local")) } {
+            magi.core.Journal.append(.Opened { id: "local", cwd: setup.cwd.clone(), at_ms: 1 })?
+            magi.core.Journal.append(.Selected { model: "local", effort: "" })?
+        }
+    }
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        let origin = stage.scene.state.id.clone()
+        std.sys.write_text("$root/hold-status", "")?
+        stage.write("stop this prompt")
+        let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+        assert std.test.wait_until(std.time.seconds(3)) { std.sys.Fs.exists("$root/status-entered")? }?
+        if lane == "new" { let _ = stage.scene.submit("/new", e) }
+        else if lane == "open" { stage.scene.requested += 1; e.send(.Open { id: "local" }) }
+        else if lane == "permissions" {
+            e.send(.Configure { scope: .Session, draft: magi.core.Overrides {}, revision: 1, section: .Permissions })
+        } else if lane == "outside" {
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
+        } else { let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0) }
+        std.sys.write_text("$root/release-status", "")?
+        let settled = recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stop this prompt" } ||
+            s is .Fact { event: .Said { role: .User, .. } } })
+        assert settled is .Some(.Rejected { prompt: "stop this prompt" })
+        let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+        let expected = match lane {
+            "new" | "open" => "Send did not run because the session changed."
+            "permissions" => "Send did not run because permissions or execution changed."
+            "outside" => "Permissions or execution changed in another window."
+            _ => "Send was stopped"
+        }
+        assert notice is .Some(.Problem { text }) && text.starts_with(expected) && !text.contains("Restart")
+        assert !claude_fixture_retired(e.gate) && stage.scene.provider.blocked.is_empty()
+        if lane == "new" || lane == "open" {
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            // This response is ordered after every signal for the switch.
+            e.send(.ListSkills)
+            assert recovery_signal(ch, mut stage, { s => s is .Skills { .. } }).is_some()
+            assert stage.scene.state.id != origin && (lane != "open" || stage.scene.state.id == "local")
+            stage.scene.lay_book(150, 150)
+            assert stage.scene.book.rows.any({ row => row.text.contains(expected) })
+            assert !stage.scene.book.rows.any({ row => row.text.contains("stop this prompt") })
+            return
+        }
+        if lane == "outside" {
+            stage.write("/restore ")
+            let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "stop this prompt" && stage.scene.waiting == 0
+            assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
+            return
+        }
+        if !lane.is_empty() { return }
+        stage.write("send this on purpose")
+        let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+        assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "send this on purpose" } } }).is_some()
+    }
+}
+
+test "Claude Stop during pre-send sign-in leaves the next deliberate Send admitted" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        claude_held_status("")?
+    }
+}
+
+test "Claude interrupted pre-send status explains session and permissions changes" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        for lane in ["new", "open", "permissions"] { claude_held_status(lane)? }
+    }
+}
+
+test "Claude rechecks outside permissions after the held sign-in check before journaling" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        claude_held_status("outside")?
+    }
+}
+
+priv layer NoClaudeNonce: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+priv fn claude_bad_startup(lane: str) needs { Machine, std.sys.Env } fails { std.sys.IoError } {
+    let setup = Setup { home: "/state", user_home: "/home", cwd: "/project",
+        client: codex.Client { store: "/state/auth.json", allow_loopback: lane.starts_with("fixture") } }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.Fs.make_dir_all(setup.user_home)?
+    std.sys.Fs.make_dir_all(setup.cwd)?
+    if lane == "unreadable" { std.sys.Fs.make_dir_all(setup.settings())? }
+    if lane == "codex" { std.sys.write_text(setup.settings(), r#"{"provider":{"active":"Codex"}}"#)? }
+    if lane == "nonce" || lane == "parent" || lane.starts_with("fixture") { std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"}}"#)? }
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork {
+            if lane.starts_with("fixture") {
+                let cli = if lane == "fixture-nonce" { "/unused/m16-fake-cli" } else { "/unused/fake" }
+                e.serve_claude_fixture(setup, out, ClaudeFixtureConfig { launcher: "/unused/launcher", cli,
+                    model: "fixture", effort: "high", ca: "unused", port: 49155 })
+            } else {
+                let budget = if lane == "parent" { "/" } else { "/state/budget" }
+                e.serve_claude_live(setup, out, "/unused/launcher", "/unused/claude", budget)
+            }
+        }
+        defer { e.close(); let _ = std.tasks.Task.join_ok(move worker) }
+        let expected = if lane == "unreadable" { "settings could not be read" } else if lane.ends_with("nonce") { "run identity" }
+            else if lane == "parent" { "run directory's parent" }
+            else if lane == "fixture" { "fixture configuration" } else { "explicit Claude route" }
+        assert recovery_signal(ch, mut stage, { s => s is .Provider { view, .. } && view.blocked.contains(expected) }).is_some()
+        stage.write("keep the refused draft")
+        assert stage.press(e, ui.tokens.KEY_ENTER, 0) == .Stay
+        assert stage.input.text() == "keep the refused draft" && stage.scene.waiting == 0
+        assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text.contains(expected) })
+        assert stage.scene.quit(e) == .Quit
+        assert std.sys.Fs.list(setup.sessions())?.is_empty() && !std.sys.Fs.exists("/state/budget")?
+    }
+}
+
+test "private Claude preflight refusals report the reason, preserve Send and allow Quit" {
+    for lane in ["codex", "missing", "unreadable", "parent", "nonce", "fixture", "fixture-nonce"] {
+        provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, NoClaudeNonce, std.sys.Env.Empty,
+            std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { claude_bad_startup(lane)? }
+    }
+}
+
+priv fn refused_claude_recovery(versioned: bool) needs { Machine, std.sys.Env } fails { std.sys.IoError } {
+    let setup = Setup { home: "/state", user_home: "/home", cwd: "/project",
+        client: codex.Client { store: "/state/auth.json", allow_loopback: true } }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.Fs.make_dir_all(setup.cwd)?
+    let saved = r#"{"provider":{"active":"ClaudeSubscription"},"global":{"permissions":[{"key":"Read","value":"Deny"}]}}"#
+    std.sys.write_text(setup.settings(), if versioned { "{" } else { saved })?
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork {
+            if versioned {
+                e.serve_claude_fixture(setup, out, ClaudeFixtureConfig { launcher: "/unused/launcher", cli: "/unused/m16-fake-cli",
+                    model: "fixture", effort: "high", ca: "unused", port: 49155 })
+            } else { refuse_claude_startup(e, setup, out, "Synthetic startup refusal.") }
+        }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        if versioned {
+            let repaired = saved.replace(r#""active":"ClaudeSubscription""#, r#""active":"ClaudeSubscription","version":4"#)
+            std.sys.write_text(setup.settings(), repaired)?
+            e.send(.SaveProvider { active: "codex", base: "", model: "", expected: stage.settings.provider.version })
+            let failed = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert failed is .Some(.Provider { view, error, .. }) && error == CONFLICT && view.active == CLAUDE_SUBSCRIPTION_ROUTE &&
+                view.blocked.contains("settings could not be read")
+            assert (std.sys.Fs.read_text(setup.settings()) ?? "") == repaired
+            assert stage.settings.provider.version == 4
+            e.send(.ListSkills)
+            assert recovery_signal(ch, mut stage, { s => s is .Skills { .. } }).is_some()
+        }
+        e.send(.SaveProvider { active: "codex", base: "", model: "", expected: stage.settings.provider.version })
+        let passed = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+        assert passed is .Some(.Provider { view, error: "", .. }) && view.active == "codex"
+        if !versioned {
+            let again = saved.replace(r#""active":"ClaudeSubscription""#, r#""active":"ClaudeSubscription","version":2"#)
+            std.sys.write_text(setup.settings(), again)?
+            let _ = stage.scene.submit("/new", e)
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+            assert stage.settings.provider.active == CLAUDE_SUBSCRIPTION_ROUTE
+            let allow = magi.core.Overrides {}
+            allow.set_rule(.Read, .Allow)
+            e.send(.Configure { scope: .Session, draft: move allow, revision: stage.settings.active.revision, section: .Permissions })
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { ack: true, error: "", .. } }).is_some()
+            assert stage.settings.active.rule(.Read) == (.Allow, .Session)
+            let before = stage.settings.active.revision
+            e.send(.SaveProvider { active: "codex", base: "", model: "", expected: stage.settings.provider.version })
+            let recovered = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert recovered is .Some(.Provider { view, error: "", .. }) && view.active == "codex"
+            assert stage.settings.active.rule(.Read) == (.Deny, .Global)
+            assert stage.settings.active.revision > before
+        }
+    }
+}
+
+test "Claude recovery refreshes the editor version after repairing unreadable settings" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty,
+        std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { refused_claude_recovery(true)? }
+}
+
+test "Claude second Codex recovery discards the session Read override" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty,
+        std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { refused_claude_recovery(false)? }
+}

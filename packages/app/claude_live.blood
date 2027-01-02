@@ -13,21 +13,19 @@ priv fn claude_readiness_problem(problem: ClaudeFailure) -> str {
     }
 }
 
-priv fn claude_provider_view(e: Engine, admitted: ClaudeFixtureAdmission, version: u64, out: std.sync.Sink<magi.core.Signal>) {
-    let blocked = e.gate.with_mutex { mut g =>
+priv fn claude_retired_problem(e: Engine) -> str {
+    e.gate.with_mutex { mut g =>
         if !g.claude_retired { "" }
         else if g.claude_problem.is_empty() { CLAUDE_AUTHORITY_LOST.clone() }
         else { g.claude_problem.clone() }
     }
-    let destination = if !admitted.live_labels { claude_account_label(admitted.account) }
-        else if blocked.is_empty() { "api.anthropic.com · ${claude_auth_method(admitted.account)}" }
-        else { "api.anthropic.com" }
-    let billing = if !admitted.live_labels { "Fixture only; no provider billing" }
-        else if !blocked.is_empty() { "Unavailable" }
-        else { "Claude subscription (CLI-reported sign-in; charges not verified)" }
-    tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
-        model: admitted.run.scope.model.clone(), generation: e.generation(), version,
-        destination, billing, blocked }, error: "", ack: false })
+}
+
+priv fn claude_provider_labels(mut view: magi.core.ProviderView, admitted: ClaudeFixtureAdmission) {
+    if !view.blocked.is_empty() { return }
+    view.destination = if admitted.live_labels { "api.anthropic.com · ${claude_auth_method(admitted.account)}" } else { claude_account_label(admitted.account) }
+    view.billing = if admitted.live_labels { "Claude subscription (CLI-reported sign-in; charges not verified)" }
+        else { "Fixture only; no provider billing" }
 }
 
 priv fn claude_auth_method(account: ClaudeAccount) -> str {
@@ -40,15 +38,21 @@ priv fn claude_live_cli(cli: str) -> bool { cli.starts_with("/") && cli.ends_wit
 /// session and release worker never call these entry points.
 pub fn Engine.serve_claude_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, launcher: str, cli: str, budget: str) -> bool
     needs { Machine } {
-    if setup.client.allow_loopback || !claude_live_cli(cli) || !launcher.starts_with("/") || !budget.starts_with("/") ||
-        !((try checked_settings(setup)) is .Ok(settings) && settings.provider.active == .ClaudeSubscription) {
-        tell(out, .Problem { text: "Private Claude needs an explicit Claude route and private run directory." })
-        return false
+    if setup.client.allow_loopback || !claude_live_cli(cli) || !launcher.starts_with("/") || !budget.starts_with("/") {
+        return refuse_claude_startup(e, setup, out, "Private Claude needs a valid CLI and private run directory. Restart after correcting the launch configuration.")
+    }
+    let .Ok(settings) = try checked_settings(setup) else {
+        return refuse_claude_startup(e, setup, out, "Claude settings could not be read. Check settings and restart the app.")
+    }
+    if settings.provider.active != .ClaudeSubscription {
+        return refuse_claude_startup(e, setup, out, "Private Claude needs an explicit Claude route. Check settings and restart the app.")
     }
     let notice = codex.live_notice()
-    if !notice.is_empty() { tell(out, .Problem { text: notice }); return false }
-    let .Ok(root) = try std.path.parent(budget) else { return false }
-    let .Ok(epoch) = try claude_nonce() else { return false }
+    if !notice.is_empty() { return refuse_claude_startup(e, setup, out, notice) }
+    let .Ok(root) = try std.path.parent(budget) else {
+        return refuse_claude_startup(e, setup, out, "Cannot find the private run directory's parent. Check the launch configuration and restart.")
+    }
+    let .Ok(epoch) = try claude_nonce() else { return refuse_claude_startup(e, setup, out, CLAUDE_STARTUP_IDENTITY) }
     let run = ClaudeRun { launcher: launcher.clone(), cli: cli.clone(), cwd: setup.cwd.clone(), temp_parent: setup.home.clone(),
         scope: ClaudeScope { model: CLAUDE_LIVE_MODEL.clone(), epoch }, effort: CLAUDE_LIVE_EFFORT.clone(), budget: budget.clone(),
         mcp_env: [("MAGI_CLAUDE_LIVE_ROOT", root), ("MAGI_CLAUDE_LIVE_CLI", cli.clone())] }

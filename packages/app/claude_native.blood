@@ -208,12 +208,42 @@ priv fn claude_inventory_session(inventory: str) -> mcp.Session fails { ClaudeFa
     mcp.Session.new(move config, move catalog) catch { _ => fail ClaudeFailure.BadRequest }
 }
 
-priv fn claude_inventory_run(mut session: mcp.Session, observed: |mcp.Version| -> ()) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { ClaudeFailure } {
+priv fn claude_inventory_version(evidence: str, version: mcp.Version, seen: std.sync.Shared<std.sync.Mutex<Set<mcp.Version>>>) needs { std.sys.Fs } {
+    if evidence.is_empty() || !seen.with_mutex({ mut versions => versions.insert(version) }) { return }
+    let kind = match version.to_str() {
+        "2025-11-25" => "mcp-2025-11-25"
+        "2026-07-28" => "mcp-2026-07-28"
+        _ => "mcp-other"
+    }
+    let _ = claude_reserve_counter(evidence, kind, CLAUDE_LIVE_REQUESTS)
+}
+
+// The pinned Session handles discovery internally, without yielding an Event.
+// The pinned stdio runner writes a whole reply at once (Blood v0.0.30,
+// pkg/mcp/stdio/runner.blood:319-339). The current modern era has one
+// version, and discovery does not change the session phase.
+priv layer ClaudeDiscovery(evidence: str, seen: std.sync.Shared<std.sync.Mutex<Set<mcp.Version>>>): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        if !evidence.is_empty() && (try std.text.from_utf8_slice(bytes)) is .Ok(text) && (try claude_json(text)) is .Ok(frame) {
+            let result = claude_field(frame, "result")
+            if claude_field(result, "supportedVersions") is .List { items } && items.len() == 1 &&
+                items[0].as_str() == .Some("2026-07-28") && mcp.Version.parse("2026-07-28") is .Some(version) {
+                claude_inventory_version(evidence, version, seen)
+            }
+        }
+    }
+    ..
+}
+
+priv fn claude_inventory_run(mut session: mcp.Session, evidence: str = "") -> mcp.stdio.StopReason needs { std.sys.Stdio, std.sys.Fs } fails { ClaudeFailure } {
     let runner = mcp.stdio.Runner.new()
+    let seen = std.sync.Shared.new_mutex(Set.new<mcp.Version>())
+    defer std.sync.Shared.release_mutex(move seen)
     loop {
-        let next = runner.next(mut session) catch { _ => fail ClaudeFailure.Process }
+        let next = try { provide { ClaudeDiscovery(evidence, seen) } { runner.next(mut session)? } } catch { _ => fail ClaudeFailure.Process }
         let .Some(event) = next else { break }
-        if event is .Initialized { version, .. } { observed(version) }
+        if event is .Initialized { version, .. } { claude_inventory_version(evidence, version, seen) }
         if event is .CallTool { call } {
             let denied = mcp.Tool.Result.error("Denied: only Magi executes tools.")
             if session.reply_tool(call.id, move denied) != .Queued { fail ClaudeFailure.Process }
@@ -226,12 +256,7 @@ priv fn claude_inventory(path: str, evidence: str) needs { std.sys.Fs, std.sys.S
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CLAUDE_LINE_BYTES) catch { _ => fail ClaudeFailure.Local }
     let inventory = bytes.to_str() ?? fail ClaudeFailure.BadRequest
     let session = claude_inventory_session(inventory)?
-    let _ = claude_inventory_run(mut session, { version =>
-        if !evidence.is_empty() {
-            let kind = if version.to_str() == "2025-11-25" { "mcp-2025-11-25" } else { "mcp-other" }
-            let _ = claude_reserve_counter(evidence, kind, CLAUDE_LIVE_REQUESTS)
-        }
-    })?
+    let _ = claude_inventory_run(mut session, evidence)?
 }
 
 /// Not called by either release entry point.
@@ -264,6 +289,15 @@ priv fn claude_probe(cmd: std.sys.Command, setup_token_present: bool, cancel: st
     account
 }
 
+priv fn claude_status_exit(cancel: std.tasks.CancelToken, poll: || -> Result<Option<std.sys.Exit>, std.sys.IoError>) -> Option<std.sys.Exit>
+    needs { std.tasks.Tasks } fails { ClaudeFailure } {
+    // Do not combine a pre-exit result with a Stop that arrived during the poll.
+    let stopped = cancel.is_cancelled()
+    let .Ok(done) = poll() else { fail ClaudeFailure.Process }
+    if stopped && done.is_none() { fail ClaudeFailure.Cancelled }
+    done
+}
+
 priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken) -> (str, bool)
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let child = claude_spawn(cmd)?
@@ -274,16 +308,23 @@ priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken)
     let eof = false
     let done: Option<std.sys.Exit> = .None
     while true {
-        if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
         let now = std.sys.Clock.now()
-        if now >= tail { fail ClaudeFailure.Startup }
+        if now >= tail {
+            if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
+            fail ClaudeFailure.Startup
+        }
         if done.is_none() {
-            done = child.try_wait() catch { _ => fail ClaudeFailure.Process }
+            done = claude_status_exit(cancel, { => try child.try_wait() })?
             if done.is_some() { tail = std.num.min(deadline, now.saturating_add(250_000_000)) }
         }
+        // After exit, collect bytes already in the pipe. Stop never waits on
+        // a live CLI or keeps waiting on a pipe that another process holds open.
         if !eof {
             let n = child.read_stdout_within(mut bytes, CLAUDE_POLL_NS) catch {
-                std.sys.IoError { kind: .TimedOut, .. } => continue
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    if done.is_some() && cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
+                    continue
+                }
                 _ => fail ClaudeFailure.Process
             }
             if bytes.len() > CLAUDE_PROBE_LIMIT { fail ClaudeFailure.IncompatibleCli }

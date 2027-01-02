@@ -11,9 +11,21 @@ priv struct ClaudeFixtureAdmission {
 
 priv fn claude_fixture_authority(a: ClaudeFixtureAdmission, gate: std.sync.Shared<std.sync.Mutex<Gate>>, stop: std.tasks.CancelToken) -> bool
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    claude_check_probe(a, gate, stop, { => try claude_readiness_present(a.run, a.token_present, stop) })
+}
+
+priv fn claude_check_probe(a: ClaudeFixtureAdmission, gate: std.sync.Shared<std.sync.Mutex<Gate>>,
+    stop: std.tasks.CancelToken, check: || -> Result<ClaudeAccount, ClaudeFailure>) -> bool needs { std.tasks.Tasks } {
     if stop.is_cancelled() || claude_fixture_retired(gate) { return false }
-    let probe = try claude_readiness_present(a.run, a.token_present, stop)
-    if stop.is_cancelled() { return false }
+    let probe = check()
+    if stop.is_cancelled() {
+        // A completed, usable status can still disprove the pinned account.
+        // An interrupted transport or incomplete output is not account evidence.
+        if probe is .Ok(_) || probe is .Err(.SignedOut) || probe is .Err(.Billing) || probe is .Err(.Account) {
+            let _ = claude_pin_result(a, gate, probe)
+        }
+        return false
+    }
     claude_pin_result(a, gate, probe)
 }
 
@@ -105,14 +117,29 @@ pub struct ClaudeFixtureConfig {
     pub mcp_env: Vec<(str, str)> = [],
 }
 
+priv const CLAUDE_STARTUP_IDENTITY: str = "Cannot allocate a Claude run identity. Restart the app."
+
+priv fn refuse_claude_startup(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, text: str) -> bool needs { Machine } {
+    e.gate.with_mutex { mut g =>
+        g.provider = .ClaudeSubscription
+        g.claude_startup_problem = text.clone()
+    }
+    provide { UnavailableClaudeUpstream } { serve_composed(e, setup, out, .None) }
+}
+
 pub fn Engine.serve_claude_fixture(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, f: ClaudeFixtureConfig) -> bool
     needs { Machine, std.sys.Env, std.sys.ProcSys } {
     if !setup.client.allow_loopback || !f.cli.starts_with("/") || !f.cli.ends_with("/m16-fake-cli") ||
         !f.launcher.starts_with("/") || f.model.is_empty() || f.effort.is_empty() || f.ca.is_empty() || f.port < 49152 {
-        tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
-        return false
+        return refuse_claude_startup(e, setup, out, "Invalid Claude fixture configuration. Check the launch configuration and restart.")
     }
-    let .Ok(epoch) = try claude_nonce() else { return false }
+    let .Ok(settings) = try checked_settings(setup) else {
+        return refuse_claude_startup(e, setup, out, "Claude settings could not be read. Check settings and restart the app.")
+    }
+    if settings.provider.active != .ClaudeSubscription {
+        return refuse_claude_startup(e, setup, out, "Private Claude needs an explicit Claude route. Check settings and restart the app.")
+    }
+    let .Ok(epoch) = try claude_nonce() else { return refuse_claude_startup(e, setup, out, CLAUDE_STARTUP_IDENTITY) }
     let run = ClaudeRun { launcher: f.launcher.clone(), cli: f.cli.clone(), cwd: setup.cwd.clone(),
         temp_parent: setup.home.clone(), scope: ClaudeScope { model: f.model.clone(), epoch }, effort: f.effort.clone(), budget: f.budget.clone(),
         mcp_env: f.mcp_env.clone() }
@@ -125,24 +152,16 @@ priv fn serve_admitted_claude(e: Engine, setup: Setup, out: std.sync.Sink<magi.c
     let token = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move token)
     let account = claude_readiness_present(run, token_present, token.token()) catch {
-        err => {
-            let text = if live_labels { claude_readiness_problem(err) } else { CLAUDE_AUTHORITY_LOST }
-            if live_labels {
-                tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
-                    model: run.scope.model.clone(), destination: "api.anthropic.com", billing: "Unavailable", blocked: text.clone() },
-                    error: "", ack: false })
-            } else { tell(out, .Problem { text }) }
-            return false
-        }
+        err => return refuse_claude_startup(e, setup, out, claude_readiness_problem(err))
     }
     let activation = ClaudeFixtureAdmission { run: run.clone(), account, token_present, live_labels }
     serve_composed(e, setup, out, .Some(activation))
 }
 
-pub fn claude_fixture_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
+pub fn claude_fixture_worker(evidence: str = "") -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
     if std.sys.Env.arg(0) == .Some(CLAUDE_EXEC_ARG) {
         let cli = std.sys.Env.arg(1) ?? ""
         if !cli.starts_with("/") || !cli.ends_with("/m16-fake-cli") { return .Some(125) }
     }
-    claude_worker()
+    claude_worker(evidence)
 }
