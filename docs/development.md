@@ -74,9 +74,12 @@ request-scoped. Do not log it or include it in fixture receipts.
 The relay claims one nonce-bound IPv4 loopback request per generation. The
 nonce does not identify the calling process or protect against same-user
 inspection. At most eight pending request heads are read by the accept loop.
-A pending head expires one second after accept. When the pool is full, a new
-connection replaces the oldest pending head. Only the admitted request starts
-an exchange worker. This does not guarantee access under sustained local
+Each peer has a 32 KiB head limit and a 15-second deadline from accept, also
+bounded by the overall deadline. The pending set buffers at most 256 KiB of
+wire bytes, not counting allocations or kernel buffers. The accept loop reads
+up to 4 KiB from each pending peer per pass. After scanning the whole set, it
+may replace the oldest incomplete peer with a new one. Only the admitted
+request starts an exchange worker. This does not guarantee access under sustained local
 connection churn. The test network layer maps the relay's ephemeral bind to the
 next free port in the driver's exact pool and permits connections only to
 the two fixture upstreams. The process guard allows those upstream ports

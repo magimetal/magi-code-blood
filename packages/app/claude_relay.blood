@@ -2,7 +2,7 @@ namespace magi.app
 
 priv const CLAUDE_HARD_NS: u64 = 1_800_000_000_000
 priv const CLAUDE_PENDING_HEADS: u64 = 8
-priv const CLAUDE_HEAD_NS: u64 = 1_000_000_000
+priv const CLAUDE_HEAD_NS: u64 = 15_000_000_000
 
 priv struct ClaudeTime {
     pub startup: u64,
@@ -244,9 +244,6 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
     scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
     let pending: Vec<ClaudePendingHead> = []
-    defer {
-        for peer in pending { std.sys.Net.close_quiet(move std.os.from_raw(peer.raw)) }
-    }
     let claim = std.sync.Channel.new<ClaudeAdmittedPeer>(1)
     defer std.sync.Channel.close_drain(move claim) { move job =>
         std.sys.Net.close_quiet(move std.os.from_raw(job.peer.raw))
@@ -254,7 +251,7 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
     scope {
         // A valid claim consumes admission before queueing, so at most one task exists.
         let worker = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while (try claude_check(relay, cancel)).is_ok() {
+        while (try claude_check(relay, cancel)).is_ok() && relay.with_mutex({ mut g => g.failure.is_none() }) {
             let time = relay.with_mutex { mut g => g.time.clone() }
             let now = std.sys.Clock.now()
             let i = 0u64
@@ -284,7 +281,7 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
                                     state.with_mutex { mut g =>
                                         match move result {
                                             .Ok(sse) => g.result = .Some(sse)
-                                            .Err(err) => g.failure = .Some(err)
+                                            .Err(err) => if g.failure.is_none() { g.failure = .Some(err) }
                                         }
                                     }
                                 }
@@ -300,10 +297,14 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
                     }
                 } else { std.sys.Net.close_quiet(move std.os.from_raw(peer.raw)) }
             }
-            for _ in 0..CLAUDE_PENDING_HEADS {
+            if relay.with_mutex({ mut g => g.failure.is_some() }) { break }
+            // Fill unused slots, or replace just one peer after the full scan.
+            // Each newly accepted peer gets a read before it can be evicted.
+            let accepts = if pending.len() < CLAUDE_PENDING_HEADS { CLAUDE_PENDING_HEADS - pending.len() } else { 1 }
+            for _ in 0..accepts {
                 let socket = std.sys.Net.accept_nonblocking(listener) catch {
                     std.sys.IoError { kind: .WouldBlock, .. } => break
-                    std.sys.IoError { .. } => { relay.with_mutex { mut g => g.failure = .Some(.Local) }; break }
+                    std.sys.IoError { .. } => { relay.with_mutex { mut g => if g.failure.is_none() { g.failure = .Some(.Local) } }; break }
                 }
                 if pending.len() == CLAUDE_PENDING_HEADS {
                     let .Ok(oldest) = try pending.remove(0) else { std.sys.Net.close_quiet(move socket); break }
@@ -314,6 +315,8 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
             }
             let _ = cancel.wait_timeout(CLAUDE_POLL_NS)
         }
+        for peer in pending { std.sys.Net.close_quiet(move std.os.from_raw(peer.raw)) }
+        cancel.cancel()
         worker.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
 }

@@ -170,55 +170,161 @@ test "Claude prelive synthetic billing overrides are filtered in both modes" {
     }
 }
 
-test "Claude prelive admits the fixture past eight idle sockets" {
-    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let (raw, port) = {
-            let listener = claude_listen()?
-            errdefer std.sys.Net.close_quiet(move listener)
-            let port = std.sys.Net.local_port(listener)?
-            (std.os.into_raw(move listener), port)
+priv fn claude_test_response(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure, std.sys.IoError, std.Malformed } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let until = std.sys.Clock.now() + 2_000_000_000
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 1024 {
+        if claude_recv(fd, mut bytes, 1024 - bytes.len(), until, source.token())? == 0 {
+            return bytes.to_str()?
         }
-        let source = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move source)
-        let token = source.token()
-        let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), 0) })
-        defer std.sync.Shared.release_mutex(move state)
-        let projection = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
-        let body = claude_fixture_native(projection, CLAUDE_STUB)
-        let head = "POST /admit/fixture/v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: fixture credential\r\nContent-Length: ${body.len()}\r\n"
-        let addr = std.sys.SocketAddr.localhost(port)
-        let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1, nsec: 0 })
-        let sequence = std.sync.Shared.new_mutex(0u64)
-        defer std.sync.Shared.release_mutex(move sequence)
-        provide { ClaudeFixture(sequence, "relay"), ClaudeFixtureUpstream } {
-            scope {
-                let task = fork {
-                    let owned = state.share()
-                    defer std.sync.Shared.release_mutex(move owned)
-                    claude_serve(std.os.from_raw(raw), owned, "/admit/fixture", port, projection, claude_fixture_scope(), token)
+    }
+    fail ClaudeFailure.Oversized
+}
+
+priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure, std.sys.IoError, std.Malformed } {
+    let (raw, port) = {
+        let listener = claude_listen()?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        (std.os.into_raw(move listener), port)
+    }
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let token = source.token()
+    let deadline = if lane == "deadline" { std.sys.Clock.now() + 900_000_000 } else { 0 }
+    let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), deadline) })
+    defer std.sync.Shared.release_mutex(move state)
+    let projection = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
+    let body = claude_fixture_native(projection, CLAUDE_STUB)
+    let head = "POST /admit/fixture/v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: fixture credential\r\nContent-Length: ${body.len()}\r\n"
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1, nsec: 0 })
+    let sequence = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move sequence)
+    provide { ClaudeFixture(sequence, "relay"), ClaudeFixtureUpstream } {
+        scope {
+            let task = fork {
+                let owned = state.share()
+                defer std.sync.Shared.release_mutex(move owned)
+                claude_serve(std.os.from_raw(raw), owned, "/admit/fixture", port, projection, claude_fixture_scope(), token)
+            }
+            let checked: Option<bool> = try {
+                let idle = Vec.new_linear<std.os.Fd>()
+                defer idle.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                let cleanup = lane == "stop" || lane == "deadline" || lane == "oversized"
+                let count: u64 = if cleanup { 3 } else { 8 }
+                for _ in 0..count {
+                    let peer = std.sys.Net.connect(addr, timeout)?
+                    errdefer std.sys.Net.close_quiet(move peer)
+                    if lane == "full" { std.sys.Net.send(peer, std.bytes.of_str("POST "))? }
+                    idle.push_linear(move peer)
                 }
-                let checked = try {
-                    let idle = Vec.new_linear<std.os.Fd>()
-                    defer idle.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-                    for _ in 0..8 { idle.push_linear(move std.sys.Net.connect(addr, timeout)?) }
-                    let _ = token.wait_timeout(150_000_000)
+                let _ = token.wait_timeout(150_000_000)
+                if cleanup {
+                    // The wrong-route response confirms the earlier peers were accepted.
+                    let ping = std.sys.Net.connect(addr, timeout)?
+                    defer std.sys.Net.close_quiet(move ping)
+                    std.sys.Net.send(ping, std.bytes.of_str("GET / HTTP/1.1\r\n\r\n"))?
+                    assert claude_test_response(ping)?.starts_with("HTTP/1.1 404 Not Found\r\n")
+                    let peer = std.sys.Net.connect(addr, timeout)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    if lane == "stop" { token.cancel() }
+                    if lane == "oversized" {
+                        let large = head.replace("${body.len()}", "${CLAUDE_REQUEST_BYTES + 1}")
+                        std.sys.Net.send(peer, std.bytes.of_str("$large\r\n"))?
+                    }
+                    for j in 0..idle.len_linear() {
+                        assert claude_test_response(idle.view_linear()[j])?.is_empty()
+                    }
+                    let failure: Option<ClaudeFailure> = if lane == "oversized" { .Some(.Oversized) } else { .None }
+                    assert state.with_mutex({ mut g => g.failure }) == failure
+                    sequence.with_mutex { mut n => n } == 0
+                } else {
                     let intended = std.sys.Net.connect(addr, timeout)?
                     defer std.sys.Net.close_quiet(move intended)
-                    std.sys.Net.send(intended, std.bytes.of_str(head))?
-                    let _ = token.wait_timeout(2 * CLAUDE_POLL_NS)
-                    std.sys.Net.send(intended, std.bytes.of_str("\r\n$body"))?
-                    let end = std.sys.Clock.now() + 750_000_000
+                    if lane == "split" {
+                        std.sys.Net.send(intended, std.bytes.of_str(head))?
+                        // Wait for promotion into the full set before new peers connect.
+                        assert claude_test_response(idle.view_linear()[0])?.is_empty()
+                        for _ in 0..2 { idle.push_linear(move std.sys.Net.connect(addr, timeout)?) }
+                        std.sys.Net.send(intended, std.bytes.of_str("\r\n$body"))?
+                    } else if lane == "drip" {
+                        let slow = std.sys.Net.connect(addr, timeout)?
+                        defer std.sys.Net.close_quiet(move slow)
+                        let drip = std.bytes.of_str("X\r\n\r\n")
+                        for i in 0..drip.len() {
+                            std.sys.Net.send(slow, drip.view_of()[i..i+1])?
+                            let _ = token.wait_timeout(2 * CLAUDE_POLL_NS)
+                        }
+                        assert claude_test_response(slow)?.starts_with("HTTP/1.1 404 Not Found\r\n")
+                        std.sys.Net.send(intended, std.bytes.of_str("$head\r\n$body"))?
+                    } else if lane == "duplicate" {
+                        std.sys.Net.send(intended, std.bytes.of_str("$head\r\n"))?
+                        let end = std.sys.Clock.now() + 1_000_000_000
+                        while !state.with_mutex({ mut g => g.admission.used }) && std.sys.Clock.now() < end {
+                            let _ = token.wait_timeout(CLAUDE_POLL_NS)
+                        }
+                        assert state.with_mutex({ mut g => g.admission.used })
+                        let second = std.sys.Net.connect(addr, timeout)?
+                        defer std.sys.Net.close_quiet(move second)
+                        std.sys.Net.send(second, std.bytes.of_str("$head\r\n"))?
+                        let response = claude_test_response(second)?
+                        assert response.starts_with("HTTP/1.1 400 Bad Request\r\n") && response.ends_with("MODEL_ADMISSION_CONSUMED")
+                        assert sequence.with_mutex({ mut n => n }) == 0
+                        std.sys.Net.send(intended, std.bytes.of_str(body))?
+                    } else {
+                        // One write supplies the complete head and body.
+                        std.sys.Net.send(intended, std.bytes.of_str("$head\r\n$body"))?
+                    }
+                    let end = std.sys.Clock.now() + 1_000_000_000
                     while !state.with_mutex({ mut g => g.result.is_some() }) && std.sys.Clock.now() < end {
                         let _ = token.wait_timeout(CLAUDE_POLL_NS)
                     }
-                    state.with_mutex { mut g => g.result.is_some() } && sequence.with_mutex({ mut n => n }) == 1
+                    let completed = state.with_mutex { mut g => g.result.is_some() } && sequence.with_mutex({ mut n => n }) == 1
+                    if lane == "idle" && completed {
+                        // On normal completion the supervisor closes the relay ticket.
+                        token.cancel()
+                        for j in 0..idle.len_linear() {
+                            assert claude_test_response(idle.view_linear()[j])?.is_empty()
+                        }
+                    }
+                    completed
                 }
-                token.cancel()
-                std.tasks.Task.join_ok(move task)
-                assert checked is .Ok(true)
             }
+            token.cancel()
+            std.tasks.Task.join_ok(move task)
+            assert checked.is_some()
+            assert checked == .Some(true)
         }
     }
+}
+
+test "Claude pending relay admits a single head and body write past eight idle peers" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("idle")? }
+}
+test "Claude pending relay admits a valid request past a full set of incomplete peers" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("full")? }
+}
+test "Claude pending relay keeps a two-part head while new peers connect" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("split")? }
+}
+test "Claude pending relay parses a head sent one byte at a time" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("drip")? }
+}
+test "Claude pending relay rejects a duplicate while the admitted worker waits for its body" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("duplicate")? }
+}
+test "Claude pending relay closes pending peers on Stop" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("stop")? }
+}
+test "Claude pending relay closes pending peers at the overall deadline" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("deadline")? }
+}
+test "Claude pending relay keeps oversized admission failure and closes pending peers" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("oversized")? }
 }
 
 test "Claude prelive exchange drains text updates rather than keeping a second prefix" {
