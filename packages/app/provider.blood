@@ -93,7 +93,7 @@ priv fn claude_desk_problem(e: Engine, desk: Desk, admitted: ClaudeFixtureAdmiss
     ""
 }
 
-priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, activation: Option<ClaudeFixtureAdmission>, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false, refresh_only: bool = false) needs { std.sys.Fs, codex.Secure } {
+priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk: Desk, controls: magi.core.Controls, activation: Option<ClaudeFixtureAdmission>, out: std.sync.Sink<magi.core.Signal>, error: str = "", ack: bool = false, retired: bool = false, refresh_only: bool = false, blocked_by_settings: str = "") needs { std.sys.Fs, codex.Secure } {
     let choice = desk.choice
     let key_problem = ""
     let view = magi.core.ProviderView { generation: e.generation(), version: p.version, model: choice.model.clone() }
@@ -132,14 +132,8 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
     let startup_problem = if p.active == .ClaudeSubscription { e.claude_startup_problem() } else { "" }
     view.blocked = if !startup_problem.is_empty() { startup_problem.clone() } else if claude_route_blocked(p, choice) { claude_blocked_notice(p) } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
     if startup_problem.is_empty() && p.active == .ClaudeSubscription && activation is .Some(admitted) {
-        // A conflict can leave the cached route behind the disk. Show that
-        // refusal without changing admission or the worker's authority.
-        if error == CONFLICT && !((try checked_settings(setup)) is .Ok(latest) && latest.provider == p) {
-            view.blocked = CONFLICT
-        } else {
-            view.blocked = claude_desk_problem(e, desk, admitted)
-            claude_provider_labels(mut view, admitted)
-        }
+        view.blocked = if blocked_by_settings.is_empty() { claude_desk_problem(e, desk, admitted) } else { blocked_by_settings.clone() }
+        claude_provider_labels(mut view, admitted)
     }
     tell(out, .Provider { view, error: error.clone(), ack })
 }

@@ -474,6 +474,31 @@ priv fn prepare_home(setup: Setup) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.make_dir_all(setup.sessions())?
 }
 
+priv struct SendSettings {
+    priv saved: Settings
+    priv controls: magi.core.Controls
+    priv problem: str
+}
+
+// Compare against the admitted desk without changing its authority. Used both
+// by Send and by the provider view after a failed save.
+priv fn send_settings(setup: Setup, cwd: str, cached: Settings, controls: magi.core.Controls) -> Option<SendSettings>
+    needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(saved) = try checked_settings(setup) else { return .None }
+    if controls.identity.is_empty() || controls.identity != workspace_id(cwd) { return .None }
+    let next = refreshed_controls(setup, cwd, cached, saved, controls)
+    let problem = if cached.provider != saved.provider {
+        "Provider settings changed in another window. Review the destination and permissions, then /restore before sending."
+    } else if next.backend != controls.backend || !same_authority(cached, saved, controls) {
+        "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending."
+    } else { "" }
+    .Some(SendSettings { saved, controls: next, problem })
+}
+
+priv fn send_settings_problem(current: Option<SendSettings>) -> str {
+    if current is .Some(next) { next.problem.clone() } else { CONFLICT.clone() }
+}
+
 priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, counter: Counter, activation: Option<ClaudeFixtureAdmission>) -> bool needs { Machine, ClaudeUpstream } {
     if (try prepare_home(setup)) is .Err(_) {
         tell(out, .Problem { text: "Cannot create ${setup.home}. Sessions and sign-in will not be saved." })
@@ -517,6 +542,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let warm: Option<Warm> = .None
     let monitor = false
     let switched_send = false
+    let claude_save_blocked = false
     loop {
         // Only a live credential writer arms the short wake. A readiness
         // transition publishes no preview, catalog or history work by itself.
@@ -638,49 +664,47 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     continue
                 }
                 // Refresh between turns only. Do not silently dispatch a prompt under new authority.
-                let current: Option<Settings> = try checked_settings(setup)
-                let ready = false
-                let provider_switched = false
-                if current is .Some(latest) && !controls.identity.is_empty() && controls.identity == workspace_id(desk.cwd) {
-                    let next = refreshed_controls(setup, desk.cwd, settings, latest, controls)
-                    let backend_changed = next.backend != controls.backend
-                    ready = !backend_changed && same_authority(settings, latest, controls)
-                    provider_switched = settings.provider != latest.provider
+                let current = send_settings(setup, desk.cwd, settings, controls)
+                let settings_problem = send_settings_problem(current)
+                if current is .Some(snapshot) {
+                    let latest = snapshot.saved
+                    let provider_switched = settings.provider != latest.provider
                     if provider_switched {
-                        ready = false
                         desk.authorized = 0
                         desk.route_retired = true
                         desk.key = .None
                         e.retire_provider(latest.provider.active, out)
                     }
-                    if latest != settings || backend_changed {
-                        controls = move next
+                    if latest != settings || snapshot.controls.backend != controls.backend {
+                        controls = snapshot.controls.clone()
                         let refresh_provider = should_refresh_provider(settings.provider, latest.provider)
                         settings = latest.clone()
                         if refresh_provider {
+                            claude_save_blocked = false
                             provider_changed(e, setup, settings.provider, mut desk, controls, activation, out, "", false, desk.route_retired, !provider_switched)
                         }
                         if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                         tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     }
-                    if !ready {
+                    if !settings_problem.is_empty() {
                         e.gate.with_mutex { mut g => g.grants.clear() }
                         tell(out, .Grants { list: [] })
                     }
                 }
-                if !ready {
+                if !settings_problem.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let startup_problem = e.claude_startup_problem()
                     let message = if !startup_problem.is_empty() { startup_problem }
-                    else if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        if activation.is_none() && claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
-                        else if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
-                        else { "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending." }
-                    } else { CONFLICT.clone() }
+                        else if current.is_some() && activation.is_none() && claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
+                        else { settings_problem.clone() }
                     tell(out, .Problem { text: message })
                     continue
+                }
+                if claude_save_blocked {
+                    claude_save_blocked = false
+                    provider_changed(e, setup, settings.provider, mut desk, controls, activation, out, "", false, desk.route_retired)
                 }
                 let fixture: Option<ClaudeFixtureAdmission> = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) { .Some(admitted.clone()) } else { .None }
                 let claude_blocked = if fixture is .Some(admitted) { claude_desk_problem(e, desk, admitted) }
@@ -757,6 +781,19 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         continue
                     }
                     route.keep = .Some(pin.event)
+                }
+                // The sign-in check can wait for a child. Recheck disk authority
+                // before journaling or starting the turn; the monitor still runs.
+                if fixture.is_some() {
+                    let problem = send_settings_problem(send_settings(setup, desk.cwd, settings, controls))
+                    if !problem.is_empty() {
+                        e.rest()
+                        e.gate.with_mutex { mut g => g.grants.clear() }
+                        tell(out, .Grants { list: [] })
+                        tell(out, .Rejected { prompt: text.clone() })
+                        tell(out, .Problem { text: problem })
+                        continue
+                    }
                 }
                 desk.authorized = generation
                 e.turn(setup, route, settings, controls, counter, mut desk, text, rules, source.token(), out, fixture)
@@ -867,7 +904,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 defer std.tasks.CancelSource.close(move source)
                 defer e.rest()
                 let before = settings.provider.clone()
-                let recovered = false
+                let recovering = !e.claude_startup_problem().is_empty()
                 let reviewed = std.mem.take(mut reviewed_key)
                 let error = if source.is_cancelled() { "Stopped. Route unchanged." }
                     else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
@@ -875,20 +912,20 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         !review_matches(e, setup, desk.cwd, key_name, key_source, reviewed, out) { "Key source or value changed. Review again; nothing saved." }
                     else if activation.is_some() && before.active == .ClaudeSubscription && claude_route_name(active) {
                         "This private Claude route cannot be saved from /provider. Current route unchanged."
-                    } else if refused_launch {
+                    } else if recovering {
                         // Use the disk baseline, not the refusal overlay, for an explicit save.
                         let actual: Option<Settings> = try checked_settings(setup)
                         if actual is .Some(saved) {
                             let next = saved.clone()
                             let problem = save_provider(setup, mut next, active, base, model, key_name, expected)
-                            if problem.is_empty() { settings = move next; refused_launch = false; recovered = true }
+                            if problem.is_empty() { settings = move next; refused_launch = false }
                             problem
                         } else { CONFLICT.clone() }
                     } else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
                 if error.is_empty() && before != settings.provider {
                     desk.authorized = 0
                     desk.route_retired = true
-                    if before.active == .ClaudeSubscription && !e.claude_startup_problem().is_empty() && !desk.saved && !desk.has_history() {
+                    if recovering && !desk.saved && !desk.has_history() {
                         // No journal was bound on a refused Send. Rebind only this unused opening.
                         desk.choice = starting(settings)
                         desk.history = [desk.history[0].clone(), selection_event(desk.choice)]
@@ -901,7 +938,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.retire_provider(settings.provider.active, out)
                     if settings.provider.active == .Codex { let _ = e.sync_login(setup.client, true, out) }
                 }
-                if recovered {
+                if recovering && error.is_empty() {
                     // The explicit route change cleared grants. Use the same disk
                     // snapshot for runtime controls and for the visible settings.
                     controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
@@ -909,7 +946,16 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                 }
-                provider_changed(e, setup, settings.provider, mut desk, controls, activation, out, error, true, desk.route_retired)
+                let presented = settings.provider.clone()
+                if recovering && !error.is_empty() && (try checked_settings(setup)) is .Ok(latest) {
+                    // Refresh only the editor's version. The refused route stays selected.
+                    presented.version = latest.provider.version
+                }
+                let blocked = if !error.is_empty() && activation.is_some() && settings.provider.active == .ClaudeSubscription {
+                    send_settings_problem(send_settings(setup, desk.cwd, settings, controls))
+                } else { "" }
+                claude_save_blocked = !blocked.is_empty()
+                provider_changed(e, setup, presented, mut desk, controls, activation, out, error, true, desk.route_retired, false, blocked)
             }
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }

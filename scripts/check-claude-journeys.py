@@ -786,6 +786,8 @@ def codex_recovery_permissions(root, cmd, pool, codex, claude, mode, lane):
                        provider=dict(active='ClaudeSubscription'))
         if lane == 'global':
             changed['speed'] = 'Ultrafast'
+        if lane == 'repaired':
+            changed['provider']['version'] = 4
         if lane == 'workspace':
             cwd = root/'work'
             st = cwd.stat()
@@ -799,6 +801,11 @@ def codex_recovery_permissions(root, cmd, pool, codex, claude, mode, lane):
         saved = dict(provider=None, confirm=None, picker='false')
         if lane == 'global':
             saved['recovered_speed'] = 'true'
+        if lane == 'repaired':
+            ctl.step('stale save refused with the repaired version', b'\x19', provider='true', confirm='false',
+                     save_conflict='true', settings_unreadable='true')
+            check(json.loads(settings.read_text())['provider'] == changed['provider'], 'stale save changed the repaired file')
+            ctl.step('review deliberate retry', b'\x13', provider='true', confirm='true', propose_codex='true')
         ctl.step('saved Codex after outside settings update', b'\x19', **saved)
         f = LEGACY['F']
         call = f['stream'](f['call']('recovered-read', "return read('src.txt')"), f['completed']())
@@ -843,6 +850,7 @@ def codex_after_refusal(root, cmd, pool, codex, claude, mode):
         updated = json.loads(settings.read_text())
         updated['provider']['active'] = 'ClaudeSubscription'
         updated['provider']['version'] += 1
+        updated['global'] = dict(permissions=[dict(key='Read', value='Deny')])
         next_settings = settings.with_suffix('.next')
         next_settings.write_text(json.dumps(updated))
         next_settings.replace(settings)
@@ -854,8 +862,23 @@ def codex_after_refusal(root, cmd, pool, codex, claude, mode):
                  startup_send_refused='true', waiting=0, running='false')
         check(list(probe_records(root).values()) == ['signed-out'] and not claude.connections and not group_ids(root),
               'refusal started a Claude process or generation')
-        if mode == 'terminal':
-            ctl.step('clear asserted draft to type Quit', b'\x03', draft='empty')
+        ctl.step('clear the asserted draft', b'\x03', draft='empty')
+        ctl.step('open second session permissions', b'/permissions \r', permissions='true', confirm='false')
+        right = b'\x1b[C' if mode == 'terminal' else b'\x1f'
+        ctl.step('review session Read override', right + b'\x13', permissions='true', confirm='true')
+        ctl.step('save session Read override', b'\x19', permissions=None, confirm=None)
+        open_provider(ctl)
+        ctl.step('review second Codex recovery', b'\r\x13', provider='true', confirm='true', propose_codex='true')
+        ctl.step('save second Codex recovery', b'\x19', provider=None, confirm=None, signed_out=None)
+        f = LEGACY['F']
+        call = f['stream'](f['call']('second-recovery-read', "return read('src.txt')"), f['completed']())
+        set_replies(codex, (LEGACY['REPLY'], call), (LEGACY['REPLY'], f['FINAL']))
+        ctl.step('second Codex recovery uses the same desk', b'M16 second Codex recovery\r',
+                 desk=2, waiting=0, running='false', done='true')
+        outcomes = [e for raw in journals(root).values() for e in events(raw, 'ToolOutcome')]
+        check([(e['call_id'], e['status']) for e in outcomes] == [('second-recovery-read', 'Refused')],
+              'second recovery still used the session Read override')
+        check(len(codex.seen) == 3 and not claude.connections and not group_ids(root), 'unexpected requests after second recovery')
 
 
 CASES = {

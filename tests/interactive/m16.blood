@@ -121,8 +121,12 @@ priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial
     }
     row.push(" picker:${s.scene.picking == .Session}")
     if s.scene.picking == .Session { row.push(" selected:${s.scene.picked} rows:${s.scene.listing(12).rows.len()}") }
+    if s.scene.picking == .Settings && s.settings.section == .Permissions {
+        row.push(" permissions:true confirm:${s.settings.confirm}")
+    }
     if s.scene.picking == .Settings && s.settings.section == .Provider {
         row.push(" provider:true confirm:${s.settings.confirm}")
+        if s.settings.error.starts_with("Settings changed,") { row.push(" save-conflict:true") }
         let labels = std.text.join(s.lines(120), " ")
         if labels.contains("Billing: Fixture only; no provider billing") { row.push(" fixture-billing:true") }
         if labels.contains("Destination: m16-a@example.invalid") { row.push(" account:a") }

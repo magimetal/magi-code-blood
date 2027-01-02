@@ -152,13 +152,39 @@ priv fn claude_route_work(case: str) needs { Machine, std.sys.Env } fails { std.
             std.sys.write_text(setup.settings(), r#"{"provider":{"active":"Codex","version":1}}"#)?
             e.send(.SaveProvider { active: "codex", base: "", model: "", expected: 0 })
             let saved = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
-            assert saved is .Some(.Provider { view, error, .. }) && error == CONFLICT && view.blocked == CONFLICT &&
+            assert saved is .Some(.Provider { view, error, .. }) && error == CONFLICT && view.blocked.starts_with("Provider settings changed") &&
                 view.billing == "Unavailable" && view.destination == "Claude subscription"
             assert !claude_fixture_retired(e.gate) && e.generation() == generation
             e.send(.Send { text: "stale Claude draft" })
             assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stale Claude draft" } }).is_some()
             let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
             assert refusal is .Some(.Problem { text }) && text.starts_with("Provider settings changed")
+            assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
+            return
+        } else if case == "save-permissions" || case == "save-execution" || case == "save-stale-claude" || case == "save-restored" {
+            let original = std.sys.Fs.read_text(setup.settings()) ?? ""
+            assert !original.is_empty()
+            let changed = if case == "save-permissions" { r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"# }
+                else if case == "save-execution" { r#"{"provider":{"active":"ClaudeSubscription"},"global":{"execution":"Isolated"}}"# }
+                else { r#"{"provider":{"active":"Codex","version":1}}"# }
+            std.sys.write_text(setup.settings(), changed)?
+            let active = if case == "save-stale-claude" { CLAUDE_SUBSCRIPTION_ROUTE } else { "codex" }
+            e.send(.SaveProvider { active: active.clone(), base: "", model: "", expected: 0 })
+            let refused = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert refused is .Some(.Provider { view, error, .. }) && !error.is_empty() && !view.blocked.is_empty() && view.billing == "Unavailable"
+            assert !claude_fixture_retired(e.gate) && e.generation() == 1 && stage.scene.provider.active == CLAUDE_SUBSCRIPTION_ROUTE
+            if case == "save-restored" {
+                std.sys.write_text(setup.settings(), original)?
+                e.send(.Send { text: "send after restoring settings" })
+                assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "send after restoring settings" } } }).is_some()
+                assert stage.scene.provider.active == CLAUDE_SUBSCRIPTION_ROUTE && stage.scene.provider.blocked.is_empty()
+                return
+            }
+            e.send(.Send { text: "send after failed save" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "send after failed save" } }).is_some()
+            let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            let message = if case == "save-stale-claude" { "Provider settings changed" } else { "Permissions or execution changed" }
+            assert refusal is .Some(.Problem { text }) && text.starts_with(message)
             assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
             return
         } else if case == "permissions" {
@@ -224,6 +250,30 @@ test "Claude provider view is unavailable after an outside provider save conflic
         std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("provider-conflict")? }
 }
 
+test "Claude failed provider save follows Send for permissions" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-permissions")? }
+}
+
+test "Claude failed provider save follows Send for execution" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-execution")? }
+}
+
+test "Claude failed provider save follows Send for stale Claude" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-stale-claude")? }
+}
+
+test "Claude failed provider save follows Send for restored settings" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-restored")? }
+}
+
 priv const HELD_STATUS: str = r#"if [ -f hold-status ]; then
     : > status-entered
     while [ ! -f release-status ]; do /bin/sleep .02; done
@@ -262,13 +312,18 @@ priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstre
         else if lane == "open" { stage.scene.requested += 1; e.send(.Open { id: "local" }) }
         else if lane == "permissions" {
             e.send(.Configure { scope: .Session, draft: magi.core.Overrides {}, revision: 1, section: .Permissions })
+        } else if lane == "outside" {
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
         } else { let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0) }
         std.sys.write_text("$root/release-status", "")?
-        assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stop this prompt" } }).is_some()
+        let settled = recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stop this prompt" } ||
+            s is .Fact { event: .Said { role: .User, .. } } })
+        assert settled is .Some(.Rejected { prompt: "stop this prompt" })
         let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
         let expected = match lane {
             "new" | "open" => "Send did not run because the session changed."
             "permissions" => "Send did not run because permissions or execution changed."
+            "outside" => "Permissions or execution changed in another window."
             _ => "Send was stopped"
         }
         assert notice is .Some(.Problem { text }) && text.starts_with(expected) && !text.contains("Restart")
@@ -282,6 +337,13 @@ priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstre
             stage.scene.lay_book(150, 150)
             assert stage.scene.book.rows.any({ row => row.text.contains(expected) })
             assert !stage.scene.book.rows.any({ row => row.text.contains("stop this prompt") })
+            return
+        }
+        if lane == "outside" {
+            stage.write("/restore ")
+            let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+            assert stage.input.text() == "stop this prompt" && stage.scene.waiting == 0
+            assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
             return
         }
         if !lane.is_empty() { return }
@@ -304,6 +366,14 @@ test "Claude interrupted pre-send status explains session and permissions change
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
         std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
         for lane in ["new", "open", "permissions"] { claude_held_status(lane)? }
+    }
+}
+
+test "Claude rechecks outside permissions after the held sign-in check before journaling" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        claude_held_status("outside")?
     }
 }
 
@@ -358,4 +428,75 @@ test "private Claude preflight refusals report the reason, preserve Send and all
             std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, NoClaudeNonce, std.sys.Env.Empty,
             std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { claude_bad_startup(lane)? }
     }
+}
+
+priv fn refused_claude_recovery(versioned: bool) needs { Machine, std.sys.Env } fails { std.sys.IoError } {
+    let setup = Setup { home: "/state", user_home: "/home", cwd: "/project",
+        client: codex.Client { store: "/state/auth.json", allow_loopback: true } }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.Fs.make_dir_all(setup.cwd)?
+    let saved = r#"{"provider":{"active":"ClaudeSubscription"},"global":{"permissions":[{"key":"Read","value":"Deny"}]}}"#
+    std.sys.write_text(setup.settings(), if versioned { "{" } else { saved })?
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork {
+            if versioned {
+                e.serve_claude_fixture(setup, out, ClaudeFixtureConfig { launcher: "/unused/launcher", cli: "/unused/m16-fake-cli",
+                    model: "fixture", effort: "high", ca: "unused", port: 49155 })
+            } else { refuse_claude_startup(e, setup, out, "Synthetic startup refusal.") }
+        }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        if versioned {
+            let repaired = saved.replace(r#""active":"ClaudeSubscription""#, r#""active":"ClaudeSubscription","version":4"#)
+            std.sys.write_text(setup.settings(), repaired)?
+            e.send(.SaveProvider { active: "codex", base: "", model: "", expected: stage.settings.provider.version })
+            let failed = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert failed is .Some(.Provider { view, error, .. }) && error == CONFLICT && view.active == CLAUDE_SUBSCRIPTION_ROUTE &&
+                view.blocked.contains("settings could not be read")
+            assert (std.sys.Fs.read_text(setup.settings()) ?? "") == repaired
+            assert stage.settings.provider.version == 4
+            e.send(.ListSkills)
+            assert recovery_signal(ch, mut stage, { s => s is .Skills { .. } }).is_some()
+        }
+        e.send(.SaveProvider { active: "codex", base: "", model: "", expected: stage.settings.provider.version })
+        let passed = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+        assert passed is .Some(.Provider { view, error: "", .. }) && view.active == "codex"
+        if !versioned {
+            let again = saved.replace(r#""active":"ClaudeSubscription""#, r#""active":"ClaudeSubscription","version":2"#)
+            std.sys.write_text(setup.settings(), again)?
+            let _ = stage.scene.submit("/new", e)
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+            assert stage.settings.provider.active == CLAUDE_SUBSCRIPTION_ROUTE
+            let allow = magi.core.Overrides {}
+            allow.set_rule(.Read, .Allow)
+            e.send(.Configure { scope: .Session, draft: move allow, revision: stage.settings.active.revision, section: .Permissions })
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { ack: true, error: "", .. } }).is_some()
+            assert stage.settings.active.rule(.Read) == (.Allow, .Session)
+            let before = stage.settings.active.revision
+            e.send(.SaveProvider { active: "codex", base: "", model: "", expected: stage.settings.provider.version })
+            let recovered = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert recovered is .Some(.Provider { view, error: "", .. }) && view.active == "codex"
+            assert stage.settings.active.rule(.Read) == (.Deny, .Global)
+            assert stage.settings.active.revision > before
+        }
+    }
+}
+
+test "Claude recovery refreshes the editor version after repairing unreadable settings" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty,
+        std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { refused_claude_recovery(true)? }
+}
+
+test "Claude second Codex recovery discards the session Read override" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty,
+        std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { refused_claude_recovery(false)? }
 }
