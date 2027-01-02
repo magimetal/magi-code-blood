@@ -17,7 +17,7 @@ priv fn claude_test_admit(counter: Counter, projection: ClaudeProjection, model:
     input.push_str(body)
     let head = claude_fixture_request().head
     head.length = body.len()
-    claude_admission_io(fd, mut input, 0, head, projection, model, counter, relay, std.u64.MAX, stop)?
+    claude_admission_io(fd, mut input, 0, head, projection, model, counter, relay, std.u64.MAX, ClaudeRelayStop { ticket: stop, turn: stop })?
 }
 
 priv fn claude_check_second_interrupt(lane: str)
@@ -96,7 +96,6 @@ priv layer ClaudeCountRetry(captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>)
 test "Claude relay retries three times with one restored input count" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
         std.sys.Clock.Test.reset()
-        std.sys.Clock.Test.set_step(std.time.millis(100))
         let counter = Counter.new()
         defer Counter.release(move counter)
         let stop = std.tasks.CancelSource.new()
@@ -116,11 +115,16 @@ test "Claude relay retries three times with one restored input count" {
                 let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
                 count_with(counter, vocab, { point => if point is .Job { seen.with_mutex { mut n => n += 1 } } })
             }
+            // Keep the stepped clock idle until vocabulary initialization ends.
+            let warm = try claude_estimate(counter, ClaudeCountInput { segments: ["warm"], blocks: 0 }, stop.token())
+            seen.with_mutex { mut n => n = 0 }
+            std.sys.Clock.Test.set_step(std.time.millis(100))
             let result = provide { ClaudeCountRetry(captured) } {
                 try claude_test_admit(counter, p, model, body, state, stop.token())
             }
             counter.close()
             std.tasks.Task.join_ok(move actor)
+            assert warm.is_ok()
             assert result is .Err(.Transport)
             assert seen.with_mutex({ mut n => n }) == 1
             assert captured.with_mutex({ mut bodies => bodies == [expected.clone(), expected.clone(), expected.clone()] })

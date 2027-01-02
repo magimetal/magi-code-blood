@@ -121,3 +121,45 @@ test "Claude restored system and reminders refuse as model oversized before any 
         }
     }
 }
+
+
+test "Claude turn Stop at the first relay count chunk prevents any exchange" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-count-stop")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Fs.make_dir_all("$root/state")?
+        let launcher = claude_write_generation_shim(root)?
+        let model = claude_fixture_scope()
+        let projection = claude_project(claude_fixture_history(), model, "rules")?
+        let system = claude_quote(" Synthetic CLI text.".repeat(10_000))
+        std.sys.write_text("$root/request.json", claude_fixture_native(projection, CLAUDE_STUB, system))?
+        // Keep stdout silent while the fixture performs its loopback request.
+        std.sys.write_text("$root/native.jsonl", "")?
+        std.sys.write_text("$root/exit-code", "0")?
+        let run = ClaudeRun { launcher, cli: "$root/m16-fake-cli", cwd: root.clone(),
+            temp_parent: "$root/state", scope: model.clone(), effort: "", deadline: std.sys.Clock.now() + 8_000_000_000 }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let sequence = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move sequence)
+        let counter = Counter.new()
+        defer Counter.release(move counter)
+        provide { ClaudeFixture(sequence, "generation"), ClaudeFixtureUpstream } {
+            scope {
+                let actor = fork {
+                    let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
+                    count_with(counter, vocab, { point => if point is .CountChunk && !source.is_cancelled() { source.cancel() } })
+                }
+                let outcome = claude_generate(run, projection, counter, source.token(), { _ => () })
+                counter.close()
+                std.tasks.Task.join_ok(move actor)
+                assert source.is_cancelled()
+                assert outcome.failure == .Some(.Cancelled) && outcome.reply.is_none() && outcome.partial.is_empty()
+                assert sequence.with_mutex({ mut n => n }) == 0
+            }
+        }
+    }
+}

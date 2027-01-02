@@ -95,7 +95,7 @@ priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection, counte
         let relay = fork {
             let shared = state.share()
             defer std.sync.Shared.release_mutex(move shared)
-            claude_serve(std.os.from_raw(fd), shared, route, port, projection, run.scope, counter, ticket)
+            claude_serve(std.os.from_raw(fd), shared, route, port, projection, run.scope, counter, ClaudeRelayStop { ticket, turn: stop })
         }
         let result = try claude_native_loop(move child, state, stop, text)
         ticket.cancel()

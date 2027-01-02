@@ -60,27 +60,38 @@ priv fn claude_check(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, c
     t.check(now)?
 }
 
-priv fn claude_wait(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken, duration: u64)
+/// The supervisor retires the private ticket on process end. The turn token
+/// is independent: Stop cannot wait for stdout polling or child cleanup.
+@derive(Copy)
+priv struct ClaudeRelayStop { pub ticket: std.tasks.CancelToken, pub turn: std.tasks.CancelToken }
+
+priv fn ClaudeRelayStop.check(stop: ClaudeRelayStop, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    if stop.turn.is_cancelled() { fail ClaudeFailure.Cancelled }
+    claude_check(relay, stop.ticket)?
+}
+
+priv fn claude_wait(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: ClaudeRelayStop, duration: u64)
     needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let until = std.sys.Clock.now().saturating_add(duration)
     while std.sys.Clock.now() < until {
-        claude_check(relay, cancel)?
+        stop.check(relay)?
         let left = until.saturating_sub(std.sys.Clock.now())
-        let _ = cancel.wait_timeout(std.num.min(CLAUDE_POLL_NS, left))
+        let _ = stop.turn.wait_timeout(std.num.min(CLAUDE_POLL_NS, left))
     }
-    claude_check(relay, cancel)?
+    stop.check(relay)?
 }
 
-priv fn claude_exchange(request: ClaudeRequest, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken,
+priv fn claude_exchange(request: ClaudeRequest, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: ClaudeRelayStop,
     head: |u16| -> bool, chunk: |[u8]| -> bool) -> ClaudeSse
     needs { ClaudeUpstream, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let sse = claude_sse(scope)
     let overall = relay.with_mutex { mut g => g.time.overall }
     for attempt in 0..3 {
-        claude_check(relay, cancel)?
+        stop.check(relay)?
         let got: Option<u16> = .None
         let failure: Option<ClaudeFailure> = .None
-        let wire = ClaudeUpstream.exchange(request, overall, cancel, { incoming, bytes =>
+        let wire = ClaudeUpstream.exchange(request, overall, stop.ticket, { incoming, bytes =>
             if incoming is .Some(status) {
                 if got.is_some() || failure.is_some() || bytes.len != 0 { failure = .Some(.BadStream); return false }
                 got = .Some(status)
@@ -102,14 +113,14 @@ priv fn claude_exchange(request: ClaudeRequest, scope: ClaudeScope, relay: std.s
             true
         })
         if failure is .Some(err) { fail err }
-        claude_check(relay, cancel)?
+        stop.check(relay)?
         if wire == .Complete {
             if got != .Some(200) || !sse.stream.stopped || sse.frame_bytes != 0 { fail ClaudeFailure.Finish }
             return sse
         }
         if wire == .Trust { fail ClaudeFailure.Trust }
         if got.is_some() || wire != .Transient || attempt == 2 { fail ClaudeFailure.Transport }
-        claude_wait(relay, cancel, (attempt + 1) * 1_000_000_000)?
+        claude_wait(relay, stop, (attempt + 1) * 1_000_000_000)?
     }
     fail ClaudeFailure.Transport
 }
@@ -224,9 +235,9 @@ priv fn claude_reject(move fd: std.os.Fd, used: bool) needs { std.sys.Net } {
 
 // The supervisor owns the process and publishes its exit. Only pending
 // admission checks this flag; finished exchanges may still be collected.
-priv fn claude_admission_interrupted(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken)
+priv fn claude_admission_interrupted(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: ClaudeRelayStop)
     -> Option<ClaudeFailure> needs { std.sys.Clock, std.tasks.Tasks } {
-    if (try claude_check(relay, cancel)) is .Err(reason) { return .Some(reason) }
+    if (try stop.check(relay)) is .Err(reason) { return .Some(reason) }
     relay.with_mutex { mut g =>
         if g.failure.is_some() { g.failure } else if g.native_exited { .Some(ClaudeFailure.Finish) } else { .None }
     }
@@ -234,33 +245,33 @@ priv fn claude_admission_interrupted(relay: std.sync.Shared<std.sync.Mutex<Claud
 
 priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64, head: ClaudeHead,
     projection: ClaudeProjection, scope: ClaudeScope, counter: Counter, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
-    body_deadline: u64, cancel: std.tasks.CancelToken)
+    body_deadline: u64, stop: ClaudeRelayStop)
     -> ClaudeSse needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let target = end + head.length
     if input.len() > target { fail ClaudeFailure.BadRequest }
     while input.len() < target {
         let room = std.num.min(16_384, target - input.len())
-        let n = claude_recv(fd, mut input, room, body_deadline, cancel)?
+        let n = claude_recv(fd, mut input, room, body_deadline, stop.ticket)?
         if n == 0 { fail ClaudeFailure.BadRequest }
     }
-    if claude_admission_interrupted(relay, cancel) is .Some(reason) { fail reason }
+    if claude_admission_interrupted(relay, stop) is .Some(reason) { fail reason }
     let body = std.text.from_utf8_slice(input.view_of()[end..]) ?? fail ClaudeFailure.BadRequest
     input.clear()
     let (request, count_input) = claude_admitted(head, body, projection)?
     // Count the restored input fields once before any exchange. Retries are
     // confined to claude_exchange and reuse this exact checked request.
-    let cost = claude_estimate_until(counter, move count_input, { => claude_admission_interrupted(relay, cancel) })?
+    let cost = claude_estimate_until(counter, move count_input, { => claude_admission_interrupted(relay, stop) })?
     claude_fit_restored(cost.adjusted, scope.model)?
-    if claude_admission_interrupted(relay, cancel) is .Some(reason) { fail reason }
-    let complete = claude_exchange(request, scope, relay, cancel, { _ =>
-        claude_send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", relay, cancel)
-    }, { part => claude_chunk(fd, part, relay, cancel) })?
-    if !claude_send_text(fd, "0\r\n\r\n", relay, cancel) { fail ClaudeFailure.Local }
+    if claude_admission_interrupted(relay, stop) is .Some(reason) { fail reason }
+    let complete = claude_exchange(request, scope, relay, stop, { _ =>
+        claude_send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", relay, stop.ticket)
+    }, { part => claude_chunk(fd, part, relay, stop.ticket) })?
+    if !claude_send_text(fd, "0\r\n\r\n", relay, stop.ticket) { fail ClaudeFailure.Local }
     complete
 }
 
 priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
-    scope: ClaudeScope, counter: Counter, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope: ClaudeScope, counter: Counter, stop: ClaudeRelayStop) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
     let pending: Vec<ClaudePendingHead> = []
     let claim = std.sync.Channel.new<ClaudeAdmittedPeer>(1)
@@ -270,7 +281,7 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
     scope {
         // A valid claim consumes admission before queueing, so at most one task exists.
         let worker = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while (try claude_check(relay, cancel)).is_ok() && relay.with_mutex({ mut g => g.failure.is_none() }) {
+        while (try stop.check(relay)).is_ok() && relay.with_mutex({ mut g => g.failure.is_none() }) {
             let time = relay.with_mutex { mut g => g.time.clone() }
             let i = 0u64
             while i < pending.len() {
@@ -295,7 +306,7 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
                                     let state = relay.share()
                                     defer std.sync.Shared.release_mutex(move state)
                                     let body = move job.peer.input
-                                    let result = try claude_admission_io(fd, mut body, job.end, job.head, projection, scope, counter, state, job.body_deadline, cancel)
+                                    let result = try claude_admission_io(fd, mut body, job.end, job.head, projection, scope, counter, state, job.body_deadline, stop)
                                     state.with_mutex { mut g =>
                                         match move result {
                                             .Ok(sse) => g.result = .Some(sse)
@@ -331,10 +342,10 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
                 let until = std.num.min(std.sys.Clock.now().saturating_add(CLAUDE_HEAD_NS), time.overall)
                 pending.push(ClaudePendingHead { raw: std.os.into_raw(move socket), until })
             }
-            let _ = cancel.wait_timeout(CLAUDE_POLL_NS)
+            let _ = stop.turn.wait_timeout(CLAUDE_POLL_NS)
         }
         for peer in pending { std.sys.Net.close_quiet(move std.os.from_raw(peer.raw)) }
-        cancel.cancel()
+        stop.ticket.cancel()
         worker.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
 }
