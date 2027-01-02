@@ -1,0 +1,202 @@
+namespace magi.app
+
+priv fn claude_test_admit(counter: Counter, projection: ClaudeProjection, model: ClaudeScope, body: str,
+    relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken) -> ClaudeSse
+    needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    // A local connected peer supplies the sink for any forwarded response.
+    // Buffer the synthetic request body as if it arrived with the head.
+    let listener = claude_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => fail ClaudeFailure.Local }
+    let addr = std.sys.SocketAddr.localhost(port)
+    let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => fail ClaudeFailure.Local }
+    defer std.sys.Net.close_quiet(move peer)
+    let fd = claude_test_accept(listener) catch { _ => fail ClaudeFailure.Local }
+    defer std.sys.Net.close_quiet(move fd)
+    let input = std.bytes.Bytes.new()
+    input.push_str(body)
+    let head = claude_fixture_request().head
+    head.length = body.len()
+    claude_admission_io(fd, mut input, 0, head, projection, model, counter, relay, std.u64.MAX, stop)?
+}
+
+priv fn claude_check_second_interrupt(lane: str)
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { ClaudeFailure, Malformed } {
+    let counter = Counter.new()
+    defer Counter.release(move counter)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let next = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move next)
+    let sequence = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move sequence)
+    let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), 0) })
+    defer std.sync.Shared.release_mutex(move state)
+    let seen = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move seen)
+    let model = claude_fixture_scope()
+    let p = claude_project(claude_fixture_history(), model, "rules")?
+    let body = claude_fixture_native(p, CLAUDE_STUB, claude_quote(" Synthetic result.".repeat(30_000)))
+    scope {
+        let actor = fork {
+            let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
+            count_with(counter, vocab, { point =>
+                if point is .Job { seen.with_mutex { mut n => n += 1 } }
+                if point is .CountChunk && seen.with_mutex({ mut n => n == 1 }) {
+                    if lane == "stop" { source.cancel() }
+                    if lane == "deadline" { state.with_mutex { mut relay => relay.time.overall = 0 } }
+                    if lane == "exit" { state.with_mutex { mut relay => relay.native_exited = true } }
+                }
+            })
+        }
+        defer {
+            counter.close()
+            std.tasks.Task.join_ok(move actor)
+        }
+        let result = provide { ClaudeFixture(sequence, "relay"), ClaudeFixtureUpstream } {
+            try claude_test_admit(counter, p, model, body, state, source.token())
+        }
+        let wanted: ClaudeFailure = if lane == "stop" { .Cancelled } else if lane == "deadline" { .Deadline } else { .Finish }
+        let .Err(actual) = result else { assert false; return }
+        assert actual == wanted
+        assert sequence.with_mutex({ mut n => n }) == 0
+        assert seen.with_mutex({ mut n => n }) == 1
+        // A different restored request must read a count of its own.
+        let (_, input) = claude_restore_body(claude_fixture_native(p, CLAUDE_STUB, claude_quote("different")), p)?
+        let t = magi_tokenizer.Tokenizer.new()?
+        let ordinary: u64 = 0
+        for segment in input.segments { ordinary += t.count_ordinary(segment) }
+        let adjusted = ordinary + (ordinary + 3) / 4 + 1024 + 16 * input.blocks
+        let cost = claude_estimate(counter, move input, next.token())?
+        assert cost.ordinary == ordinary && cost.adjusted == adjusted
+        assert seen.with_mutex({ mut n => n }) == 2 && counter.results.try_recv().is_err()
+    }
+}
+
+test "Claude Stop during the relay count never exchanges or contaminates the next count" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } { claude_check_second_interrupt("stop")? }
+}
+
+test "Claude relay count observes deadline and native exit before any exchange" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        claude_check_second_interrupt("deadline")?
+        claude_check_second_interrupt("exit")?
+    }
+}
+
+priv layer ClaudeCountRetry(captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ClaudeUpstream {
+    fn exchange(request: ClaudeRequest, _deadline: u64, _cancel: std.tasks.CancelToken,
+        _frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire {
+        captured.with_mutex { mut bodies => bodies.push(request.body.clone()) }
+        .Transient
+    }
+}
+
+test "Claude relay retries three times with one restored input count" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.millis(100))
+        let counter = Counter.new()
+        defer Counter.release(move counter)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let model = claude_fixture_scope()
+        let p = claude_project(claude_fixture_history(), model, "rules")?
+        let body = claude_fixture_native(p, CLAUDE_STUB, claude_quote("synthetic system"))
+        let expected = claude_restore(body, p)?
+        let seen = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move seen)
+        let captured = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move captured)
+        let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), 0) })
+        defer std.sync.Shared.release_mutex(move state)
+        scope {
+            let actor = fork {
+                let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
+                count_with(counter, vocab, { point => if point is .Job { seen.with_mutex { mut n => n += 1 } } })
+            }
+            let result = provide { ClaudeCountRetry(captured) } {
+                try claude_test_admit(counter, p, model, body, state, stop.token())
+            }
+            counter.close()
+            std.tasks.Task.join_ok(move actor)
+            assert result is .Err(.Transport)
+            assert seen.with_mutex({ mut n => n }) == 1
+            assert captured.with_mutex({ mut bodies => bodies == [expected.clone(), expected.clone(), expected.clone()] })
+        }
+    }
+}
+
+priv fn claude_exact_restored_count(counter: Counter, p: ClaudeProjection, stop: std.tasks.CancelToken, target: u64) -> ClaudeCount
+    needs { std.tasks.Tasks } fails { ClaudeFailure } {
+    let lo = (target - 1024) * 4 / 5 - 1000
+    let hi = (target - 1024) * 4 / 5 + 1000
+    // Two system blocks plus the user block make both adjacent adjusted
+    // targets attainable after rounding the 25% margin.
+    while lo <= hi {
+        let size = (lo + hi) / 2
+        let system = "[${anthropic_messages.text_block(" x".repeat(size))},${anthropic_messages.text_block("end")}]"
+        let (_, input) = claude_restore_body(claude_fixture_native(p, CLAUDE_STUB, system), p)?
+        let count = claude_estimate(counter, move input, stop)?
+        if count.adjusted == target { return count }
+        if count.adjusted < target { lo = size + 1 } else { hi = size - 1 }
+    }
+    fail ClaudeFailure.Local
+}
+
+test "Claude restored input passes at each exact ceiling and refuses one token above" {
+    provide { std.tasks.PoolTasks } {
+        let valid = with_claude_counter { counter, stop =>
+            for model in [ClaudeScope { model: "opus[1m]", epoch: "fixture-epoch" }, claude_fixture_scope()] {
+                let .Ok(p) = try claude_project(claude_fixture_history(), model, "rules") else { return false }
+                let cap = claude_input_ceiling(model.model)
+                let .Ok(at) = try claude_exact_restored_count(counter, p, stop, cap) else { return false }
+                let .Ok(over) = try claude_exact_restored_count(counter, p, stop, cap + 1) else { return false }
+                if (try claude_fit_restored(at.adjusted, model.model)).is_err() { return false }
+                if !((try claude_fit_restored(over.adjusted, model.model)) is .Err(.ContextOversized)) { return false }
+            }
+            true
+        }
+        assert valid
+    }
+}
+
+
+test "Claude relay counts only restored model fields and their content blocks" {
+    let p = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
+    let prompt = anthropic_messages.text_block(CLAUDE_PLACEHOLDER)
+    let reminder = anthropic_messages.text_block("<system-reminder>fixture notice</system-reminder>")
+    let stub = "[{\"role\":\"system\",\"content\":\"fixture system row\"},{\"role\":\"user\",\"content\":[$prompt,$reminder]}]"
+    let body = claude_fixture_native(p, stub, "[${anthropic_messages.text_block("fixture system field")}]")
+    let (restored, input) = claude_restore_body(body, p)?
+    let (_, with_metadata) = claude_restore_body(body.replace("\"stream\":true", "\"stream\":true,\"metadata\":{\"test\":\"ignore me\"}"), p)?
+    let parsed = claude_json(restored)?
+    assert input.blocks == 4 && with_metadata.blocks == 4
+    assert input.segments == [claude_field(parsed, "messages").encode(), claude_field(parsed, "tools").encode(), claude_field(parsed, "system").encode()]
+    assert input.segments == with_metadata.segments
+}
+
+test "Claude unavailable relay estimate never exchanges and is not a size error" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let counter = Counter.new()
+        defer Counter.release(move counter)
+        counter.close()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), 0) })
+        defer std.sync.Shared.release_mutex(move state)
+        let captured = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move captured)
+        let model = claude_fixture_scope()
+        let p = claude_project(claude_fixture_history(), model, "rules")?
+        let result = provide { ClaudeCountRetry(captured) } {
+            try claude_test_admit(counter, p, model, claude_fixture_native(p, CLAUDE_STUB), state, stop.token())
+        }
+        assert result is .Err(.CountUnavailable) && captured.with_mutex({ mut bodies => bodies.is_empty() })
+        let unavailable = ClaudeOutcome { failure: .Some(.CountUnavailable) }
+        let too_large_response = ClaudeOutcome { failure: .Some(.Oversized) }
+        assert (try claude_complete(move unavailable, { => false }, stop.token())) is .Err(.Failed { message }) && message == CLAUDE_COUNT_UNAVAILABLE
+        assert (try claude_complete(move too_large_response, { => false }, stop.token())) is .Err(.Failed { message }) && !message.contains("estimate")
+    }
+}

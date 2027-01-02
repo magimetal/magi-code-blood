@@ -7,7 +7,7 @@ priv const CLAUDE_UPSTREAM: str = "https://api.anthropic.com/v1/messages"
 priv struct ClaudeHeader { pub name: str, pub value: str }
 priv struct ClaudeHead { pub length: u64, pub beta: bool, pub headers: Vec<ClaudeHeader> }
 priv struct ClaudeAdmission { pub used: bool = false }
-priv struct ClaudeRequest { pub head: ClaudeHead, pub body: str, pub blocks: u64 = 0 }
+priv struct ClaudeRequest { pub head: ClaudeHead, pub body: str }
 
 /// The caller supplies exactly one complete CRLF-delimited head and an actual local port.
 priv fn claude_claim(mut a: ClaudeAdmission, raw: str, route: str, port: u16) -> Option<ClaudeHead> fails { ClaudeFailure } {
@@ -115,7 +115,7 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
 }
 
 /// One literal prompt, plus the original CLI's system messages and reminders.
-priv fn claude_restore_body(body: str, projection: ClaudeProjection) -> (str, u64) fails { ClaudeFailure } {
+priv fn claude_restore_body(body: str, projection: ClaudeProjection) -> (str, ClaudeCountInput) fails { ClaudeFailure } {
     if body.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
     let source = claude_json(body)?
     if !claude_unique(source, 0) || claude_text(source, "model") != projection.wire_model ||
@@ -130,7 +130,10 @@ priv fn claude_restore_body(body: str, projection: ClaudeProjection) -> (str, u6
     let .List { items } = claude_field(source, "messages") else { fail ClaudeFailure.BadRequest }
     let reminders: Vec<str> = []
     let systems: Vec<str> = []
-    let system_blocks = claude_system_blocks(claude_field(source, "system"))
+    let provided: Option<std.json.Value> = try source.get("system")
+    let has_system = provided.is_some()
+    let system = provided ?? .Null
+    let system_blocks = claude_system_blocks(system)
     let found = false
     for i in 0..items.len() {
         let msg = items[i]
@@ -157,7 +160,7 @@ priv fn claude_restore_body(body: str, projection: ClaudeProjection) -> (str, u6
     }
     if !found { fail ClaudeFailure.BadRequest }
     let messages = projection.messages.clone()
-    let count = claude_cache_count(claude_field(source, "system")) + claude_cache_count(tools)
+    let count = claude_cache_count(system) + claude_cache_count(tools)
     for system in systems { count += claude_cache_count(claude_json(system)?) }
     for reminder in reminders { count += claude_cache_count(claude_json(reminder)?) }
     for message in messages {
@@ -178,11 +181,15 @@ priv fn claude_restore_body(body: str, projection: ClaudeProjection) -> (str, u6
     if systems.len() != 0 { restored = "${restored[0..restored.len() - 1]},${std.text.join(systems, ",")}]" }
     let result = claude_put(source, "messages", restored)?
     if result.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
-    (result, claude_blocks(messages) + system_blocks)
+    // These are the same encoded values placed in the restored body. Count
+    // only model input fields, never headers or other top-level metadata.
+    let segments: Vec<str> = [move restored, tools.encode()]
+    if has_system { segments.push(system.encode()) }
+    (result, ClaudeCountInput { segments: move segments, blocks: claude_blocks(messages) + system_blocks })
 }
 
-priv fn claude_admitted(head: ClaudeHead, body: str, projection: ClaudeProjection) -> ClaudeRequest fails { ClaudeFailure } {
+priv fn claude_admitted(head: ClaudeHead, body: str, projection: ClaudeProjection) -> (ClaudeRequest, ClaudeCountInput) fails { ClaudeFailure } {
     if head.length != body.len() { fail ClaudeFailure.BadRequest }
-    let (restored, blocks) = claude_restore_body(body, projection)?
-    ClaudeRequest { head: head.clone(), body: move restored, blocks }
+    let (restored, count_input) = claude_restore_body(body, projection)?
+    (ClaudeRequest { head: head.clone(), body: move restored }, move count_input)
 }

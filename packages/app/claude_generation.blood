@@ -157,7 +157,10 @@ priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.
             let now = std.sys.Clock.now()
             if done.is_none() {
                 done = child.try_wait() catch { _ => fail ClaudeFailure.Process }
-                if done.is_some() { tail = now.saturating_add(250_000_000) }
+                if done.is_some() {
+                    state.with_mutex { mut g => g.native_exited = true }
+                    tail = now.saturating_add(250_000_000)
+                }
             }
             if at < chunk.len() {
                 let lines: Vec<ClaudeLine> = []

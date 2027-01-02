@@ -48,6 +48,7 @@ priv struct ClaudeRelayState {
     pub admission: ClaudeAdmission = ClaudeAdmission {},
     pub result: Option<ClaudeSse> = .None,
     pub failure: Option<ClaudeFailure> = .None,
+    pub native_exited: bool = false,
     pub pending_text: str = "",
 }
 
@@ -221,6 +222,16 @@ priv fn claude_reject(move fd: std.os.Fd, used: bool) needs { std.sys.Net } {
     let _ = try std.sys.Net.send_from(fd, data, 0)
 }
 
+// The supervisor owns the process and publishes its exit. Only pending
+// admission checks this flag; finished exchanges may still be collected.
+priv fn claude_admission_interrupted(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken)
+    -> Option<ClaudeFailure> needs { std.sys.Clock, std.tasks.Tasks } {
+    if (try claude_check(relay, cancel)) is .Err(reason) { return .Some(reason) }
+    relay.with_mutex { mut g =>
+        if g.failure.is_some() { g.failure } else if g.native_exited { .Some(ClaudeFailure.Finish) } else { .None }
+    }
+}
+
 priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64, head: ClaudeHead,
     projection: ClaudeProjection, scope: ClaudeScope, counter: Counter, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
     body_deadline: u64, cancel: std.tasks.CancelToken)
@@ -232,13 +243,15 @@ priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64,
         let n = claude_recv(fd, mut input, room, body_deadline, cancel)?
         if n == 0 { fail ClaudeFailure.BadRequest }
     }
+    if claude_admission_interrupted(relay, cancel) is .Some(reason) { fail reason }
     let body = std.text.from_utf8_slice(input.view_of()[end..]) ?? fail ClaudeFailure.BadRequest
     input.clear()
-    let request = claude_admitted(head, body, projection)?
-    // Count the restored body, including CLI additions, before any upstream
-    // exchange. Transport retries reuse this exact body and this check.
-    let cost = claude_estimate(counter, ClaudeCountInput { segments: [request.body.clone()], blocks: request.blocks }, cancel)?
-    if (try claude_fit(cost.adjusted, scope.model)).is_err() { fail ClaudeFailure.ContextOversized }
+    let (request, count_input) = claude_admitted(head, body, projection)?
+    // Count the restored input fields once before any exchange. Retries are
+    // confined to claude_exchange and reuse this exact checked request.
+    let cost = claude_estimate_until(counter, move count_input, { => claude_admission_interrupted(relay, cancel) })?
+    claude_fit_restored(cost.adjusted, scope.model)?
+    if claude_admission_interrupted(relay, cancel) is .Some(reason) { fail reason }
     let complete = claude_exchange(request, scope, relay, cancel, { _ =>
         claude_send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", relay, cancel)
     }, { part => claude_chunk(fd, part, relay, cancel) })?

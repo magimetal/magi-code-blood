@@ -53,7 +53,12 @@ priv fn claude_count(t: magi_tokenizer.Tokenizer, input: ClaudeCountInput, stopp
 
 priv fn claude_estimate(counter: Counter, move input: ClaudeCountInput, stop: std.tasks.CancelToken) -> ClaudeCount
     needs { std.tasks.Tasks } fails { ClaudeFailure } {
-    if stop.is_cancelled() { fail ClaudeFailure.Cancelled }
+    claude_estimate_until(counter, move input, { => if stop.is_cancelled() { .Some(ClaudeFailure.Cancelled) } else { .None } })?
+}
+
+priv fn claude_estimate_until(counter: Counter, move input: ClaudeCountInput, interrupted: || -> Option<ClaudeFailure>)
+    -> ClaudeCount fails { ClaudeFailure } {
+    if interrupted() is .Some(reason) { fail reason }
     let answer = std.sync.Channel.new<Option<ClaudeCount>>(1)
     defer std.sync.Channel.release(move answer)
     defer answer.close()
@@ -73,27 +78,31 @@ priv fn claude_estimate(counter: Counter, move input: ClaudeCountInput, stop: st
         if counter.claude_jobs.try_recv() is .Ok(job) { dispose_claude_job(move job) }
         fail ClaudeFailure.CountUnavailable
     }
-    // Claude has a private one-shot reply. Stop signals the worker and then
-    // consumes its acknowledgement; no later request can see an old result.
+    // Claude has a private one-shot reply. On interruption, signal the worker
+    // and consume its acknowledgement. No later count can read an old result.
     loop {
-        if stop.is_cancelled() {
+        if interrupted() is .Some(reason) {
             signal.cancel()
             let _ = answer.recv() ?? .None
-            fail ClaudeFailure.Cancelled
+            fail reason
         }
         match answer.recv_timeout(1_000_000) {
             .Ok(count) => {
-                if stop.is_cancelled() { fail ClaudeFailure.Cancelled }
+                if interrupted() is .Some(reason) { fail reason }
                 return count ?? fail ClaudeFailure.CountUnavailable
             }
             .Err(.Timeout) => {}
-            .Err(.Closed) => fail if stop.is_cancelled() { ClaudeFailure.Cancelled } else { ClaudeFailure.CountUnavailable }
+            .Err(.Closed) => fail (interrupted() ?? ClaudeFailure.CountUnavailable)
         }
     }
 }
 
 priv fn claude_fit(adjusted: u64, model: str) fails { ClaudeFailure } {
     if adjusted > claude_input_ceiling(model) { fail ClaudeFailure.Oversized }
+}
+
+priv fn claude_fit_restored(adjusted: u64, model: str) fails { ClaudeFailure } {
+    if (try claude_fit(adjusted, model)).is_err() { fail ClaudeFailure.ContextOversized }
 }
 
 priv fn claude_preflight(counter: Counter, history: [magi.core.Event], scope: ClaudeScope, rules: str, stop: std.tasks.CancelToken)

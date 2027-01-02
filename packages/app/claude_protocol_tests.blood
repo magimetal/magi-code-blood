@@ -146,7 +146,7 @@ test "Claude fixture claims exactly one request and never uses unexpected histor
     let .Some(head) = claude_claim(mut a, raw, "/admit/fixture", 9001)? else { assert false; return }
     assert head.beta && head.headers.len() == 1
     assert head.headers[0].value == "fixture sentinel"
-    let req = claude_admitted(head, body, projection)?
+    let (req, _) = claude_admitted(head, body, projection)?
     assert req.body.contains("fixture prompt") && req.body.contains("\"ttl\":\"1h\"")
     assert !req.body.contains(CLAUDE_PLACEHOLDER)
     assert (try claude_claim(mut a, raw, "/admit/fixture", 9001)) is .Err(.AdmissionUsed)
