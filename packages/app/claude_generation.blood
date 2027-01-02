@@ -19,7 +19,7 @@ priv fn claude_readiness(run: ClaudeRun, stop: std.tasks.CancelToken) -> ClaudeA
 
 priv fn claude_readiness_present(run: ClaudeRun, present: bool, stop: std.tasks.CancelToken) -> ClaudeAccount
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
-    let cmd = claude_command(run.launcher, run.cli, run.cwd, ["auth", "status", "--json"])?
+    let cmd = claude_command(run.launcher, run.cli, run.cwd)?
     claude_probe(cmd, present, stop)?
 }
 
@@ -78,14 +78,13 @@ priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection,
         let route = "/admit/${claude_nonce()?}"
         let base = "http://127.0.0.1:$port$route"
         let args = claude_argv(run.launcher, files, run.scope.model, run.effort)
-        let cmd = claude_command(run.launcher, run.cli, run.cwd, args, files.root)?
+        let cmd = claude_command(run.launcher, run.cli, run.cwd, args, .Some(files.root.clone()))?
         claude_check(state, stop)?
         let child = claude_spawn(cmd, true)?
         errdefer std.sys.IoChild.abort(move child)
         let pid = child.pid()
         owner = if pid > 1 && pid <= 2_147_483_647 { .Spawned { pgid: pid.to_i32() } } else { .SpawnedUnknown }
-        child.write_all(std.bytes.of_str(base)) catch { _ => fail ClaudeFailure.Process }
-        child.close_stdin()
+        claude_send_bootstrap(mut child, base)?
         (std.os.into_raw(move listener), port, route, move child)
     }
     let (fd, port, route, child) = move raw

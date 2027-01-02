@@ -62,10 +62,12 @@ The launcher filters both child environments by name. It removes API-key
 and alternate-backend overrides, custom endpoints and headers, and proxy
 variables. The bypass list names only loopback. The parent sends the relay
 base URL over the generation launcher's stdin pipe, then closes the pipe.
-The launcher validates that record and sets the base URL in the fake CLI
-environment, not its arguments. It does not change the parent environment
-or read CLI settings files. The code checks setup-token presence by name,
-not value.
+The launcher has distinct probe and generation modes. It registers the
+generation process group before reading to EOF, and refuses invalid or
+missing records before exec. The base URL is in the fake CLI environment,
+not its arguments. A process running as the same user can still read it.
+The launcher does not change the parent environment or read CLI settings
+files. The code checks setup-token presence by name, not value.
 The journeys use synthetic stored accounts only. Authorization is
 request-scoped. Do not log it or include it in fixture receipts.
 
@@ -90,10 +92,14 @@ inputs can contain instructions, not headers or credentials. The Messages
 codec and MCP core need no capabilities. MCP stdio adds only Stdio. None of
 this enables the route in a shipping app.
 
-Run the driver assertion check without either adapter:
+Run the driver assertion check without either adapter. To exercise the exec
+wrapper with a fake CLI and no network, build the private fixture and run
+the bootstrap check:
 
 ~~~sh
 python3 -I -B scripts/check-claude-journeys.py --self-check
+./dev build interactive
+python3 -I -B scripts/check-claude-bootstrap.py
 ~~~
 
 The runtime driver needs a private interactive build, an empty disposable

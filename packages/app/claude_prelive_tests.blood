@@ -8,8 +8,8 @@ test "Claude prelive refuses an empty request head without claiming admission" {
 
 test "Claude prelive launcher arguments carry no relay endpoint" {
     let cmd = claude_command("/fixture/launcher", "/fixture/m16-fake-cli", "/fixture",
-        ["-p", CLAUDE_PLACEHOLDER], "/fixture/slot")?
-    assert cmd.args == [CLAUDE_EXEC_ARG, "/fixture/m16-fake-cli", "/fixture/slot", "-p", CLAUDE_PLACEHOLDER]
+        ["-p", CLAUDE_PLACEHOLDER], .Some("/fixture/slot"))?
+    assert cmd.args == [CLAUDE_EXEC_ARG, "/fixture/m16-fake-cli", CLAUDE_GENERATE_MODE, "/fixture/slot", "-p", CLAUDE_PLACEHOLDER]
     for arg in cmd.args { assert !arg.contains("127.0.0.1") && !arg.contains("synthetic-nonce") }
 }
 
@@ -22,6 +22,22 @@ test "Claude prelive bootstrap accepts only a bounded loopback relay record" {
             std.sys.Stdio.Capture.feed_text(invalid)
             assert (try claude_bootstrap()) is .Err(.Process)
         }
+    }
+}
+
+test "Claude prelive bootstrap reports a closed pipe as a process failure" {
+    provide { std.sys.SystemProcess, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exec 0<&-; printf ready; exec /bin/sleep 5"]
+        cmd.env = .Some([])
+        let child = claude_spawn(cmd, true)?
+        defer std.sys.IoChild.abort(move child)
+        let output = std.bytes.Bytes.new()
+        while output.len() < 5 {
+            if child.read_stdout_within(mut output, 1_000_000_000)? == 0 { break }
+        }
+        assert output.to_str()? == "ready"
+        assert (try claude_send_bootstrap(mut child, "synthetic payload")) is .Err(.Process)
     }
 }
 
