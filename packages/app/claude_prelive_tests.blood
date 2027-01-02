@@ -62,10 +62,6 @@ test "private Claude refuses a good reply when the final billing check fails" {
         defer std.tasks.CancelSource.close(move source)
         let engine = Engine.new()
         defer Engine.release(move engine)
-        let signals = std.sync.Channel.unbounded<magi.core.Signal>()
-        defer std.sync.Channel.release(move signals)
-        let out = signals.sink()
-        defer std.sync.Sink.release(move out)
         let admitted = ClaudeFixtureAdmission { live_labels: true, account: .Stored { email: "fixture@example.invalid", org: "" },
             run: ClaudeRun { launcher: "/fixture/app", cli: "/fixture/claude", cwd: "/fixture/work", temp_parent: "/fixture/state",
                 scope: claude_fixture_scope(), effort: "high", budget: "/fixture/budget" } }
@@ -77,9 +73,9 @@ test "private Claude refuses a good reply when the final billing check fails" {
         let result = try claude_complete(move outcome, { => claude_pin_result(admitted, engine.gate, probe) }, source.token())
         assert result is .Err(.Partial { text: "visible", message }) && message == .Some(CLAUDE_AUTHORITY_LOST)
         assert claude_fixture_retired(engine.gate)
-        claude_provider_view(engine, admitted, 0, out)
-        let signal = signals.try_recv()?
-        assert signal is .Provider { view, .. } && view.billing == "Unavailable" &&
+        let view = magi.core.ProviderView { billing: "Unavailable", blocked: claude_retired_problem(engine) }
+        claude_provider_labels(mut view, admitted)
+        assert view.billing == "Unavailable" &&
             view.blocked == "Claude CLI did not report a first-party subscription sign-in."
     }
 }

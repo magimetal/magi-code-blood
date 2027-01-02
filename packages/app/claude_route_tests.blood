@@ -94,3 +94,112 @@ test "Claude reopening history requires restart rather than a same-process new s
         }
     }
 }
+
+priv fn claude_route_work(case: str) needs { Machine, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let temp = std.test.TempDir.with_prefix("magi-claude-view")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let (setup, run) = claude_route_fixture(temp.path(), SIGNED_IN_STATUS)?
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let writes = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move writes)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork {
+            provide { UnavailableClaudeUpstream, OpeningWriteFault(if case == "save" { 1 } else { 0 }, writes) } {
+                serve_admitted_claude(e, setup, out, run, false, true)
+            }
+        }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .Provider { view, .. } && view.blocked.is_empty() }).is_some()
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        if case == "save" {
+            e.send(.Send { text: "refuse first opening write" })
+            assert recovery_signal(ch, mut stage, { s => s is .Unsaved { .. } }).is_some()
+            let _ = stage.scene.submit("/save", e)
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", storage_only: true, .. } }).is_some()
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
+            assert stage.scene.provider.blocked.is_empty()
+        } else if case == "save-provider" {
+            stage.write("/provider ")
+            assert stage.press(e, ui.tokens.KEY_ENTER, 0) == .Stay
+            let _ = stage.press(e, 's', ui.tokens.MOD_CTRL)
+            assert stage.settings.confirm
+            let _ = stage.press(e, 'y', ui.tokens.MOD_CTRL)
+            let reply = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert reply is .Some(.Provider { view, error, .. }) && view.blocked.is_empty() && !error.is_empty() &&
+                !error.contains("not available in this build")
+        } else if case == "open" {
+            let origin = stage.scene.state.id.clone()
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
+            e.send(.Send { text: "refuse the first prompt" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "refuse the first prompt" } }).is_some()
+            let _ = stage.scene.submit("/new", e)
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
+            assert !stage.scene.provider.blocked.is_empty()
+            stage.scene.requested += 1
+            e.send(.Open { id: origin.clone() })
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
+            assert stage.scene.state.id == origin && stage.scene.provider.blocked.is_empty()
+        } else if case == "permissions" {
+            // Replace the authority settings as an independent writer would.
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
+            e.send(.Send { text: "permission race" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "permission race" } }).is_some()
+            let reply = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert reply is .Some(.Problem { text }) && text.starts_with("Permissions or execution changed")
+            assert stage.scene.provider.blocked.is_empty()
+        } else {
+            for command in ["/login", "/logout", "/model", "/effort", "/fast", "/ultrafast"] {
+                let _ = stage.scene.submit(command, e)
+                let reply = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+                assert reply is .Some(.Problem { text }) && !text.contains("not available in this build")
+                assert stage.scene.provider.blocked.is_empty()
+                stage.scene.picking = .Nothing
+            }
+            let _ = stage.scene.submit("/continue", e)
+            assert stage.scene.sharing.is_none() && stage.scene.provider.blocked.is_empty()
+            assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text == CLAUDE_NO_CONTINUE })
+        }
+        // The fake launcher refuses generation; reaching the journaled turn proves
+        // the UI and pre-send authority gate agreed without upstream traffic.
+        e.send(.Send { text: "deliberate next Send" })
+        assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "deliberate next Send" } } }).is_some()
+    }
+}
+
+test "Claude provider view stays admitted after session save recovery" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save")? }
+}
+
+test "Claude provider view stays admitted after unsuccessful provider save" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("save-provider")? }
+}
+
+test "Claude provider view restores admission on opening an empty desk" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("open")? }
+}
+
+test "Claude provider view reports real external permissions conflict" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("permissions")? }
+}
+
+test "Claude provider view remains accurate through non-Claude slash commands" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("commands")? }
+}

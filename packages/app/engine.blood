@@ -497,9 +497,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     desk.show_choice(out)
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
-    if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) && claude_fixture_matches(admitted, desk.choice) {
-        claude_provider_view(e, admitted, settings.provider.version, out)
-    } else { provider_changed(e, setup, settings.provider, mut desk, controls, out) }
+    provider_changed(e, setup, settings.provider, mut desk, controls, activation, out)
     if settings.provider.active == .Codex && !setup.client.allow_loopback {
         let notice = codex.live_notice()
         if !notice.is_empty() { tell(out, .Problem { text: move notice }) }
@@ -576,7 +574,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Continue { session, generation } => {
                 let .Some(source) = e.begin() else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .Continue)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .Continue, activation.is_some())
                 let text = if session != desk.id || !desk.has_history() || !desk.pending.is_empty() {
                     "No matching saved history. Review the current session."
                 } else if !problem.is_empty() {
@@ -651,7 +649,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         let refresh_provider = should_refresh_provider(settings.provider, latest.provider)
                         settings = latest.clone()
                         if refresh_provider {
-                            provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired, !provider_switched)
+                            provider_changed(e, setup, settings.provider, mut desk, controls, activation, out, "", false, desk.route_retired, !provider_switched)
                         }
                         if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                         tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
@@ -666,20 +664,21 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
                     let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
-                        if claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
+                        if activation.is_none() && claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
                         else if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
                         else { "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending." }
                     } else { CONFLICT.clone() }
                     tell(out, .Problem { text: message })
                     continue
                 }
-                let fixture: Option<ClaudeFixtureAdmission> = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) &&
-                    claude_fixture_matches(admitted, desk.choice) && !desk.route_retired { .Some(admitted.clone()) } else { .None }
-                if fixture.is_none() && claude_route_blocked(settings.provider, desk.choice) {
+                let fixture: Option<ClaudeFixtureAdmission> = if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) { .Some(admitted.clone()) } else { .None }
+                let claude_blocked = if fixture is .Some(admitted) { claude_desk_problem(e, desk, admitted) }
+                    else if claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
+                    else { "" }
+                if !claude_blocked.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    let notice = opened_history_notice(desk.choice, settings.provider, activation.is_some() && desk.has_history())
-                    tell(out, .Problem { text: notice })
+                    tell(out, .Problem { text: claude_blocked })
                     continue
                 }
                 let local = settings.provider.active == .Compatible
@@ -689,7 +688,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         let problem = pin_key(e, setup, settings, mut desk, out)
                         if !problem.is_empty() {
                             if desk.route_retired { e.retire_provider(settings.provider.active, out) }
-                            provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired)
+                            provider_changed(e, setup, settings.provider, mut desk, controls, .None, out, "", false, desk.route_retired)
                             problem
                         } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
                     } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
@@ -701,11 +700,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                             desk.route_retired = true
                             desk.included = .None
                             e.retire_provider(settings.provider.active, out)
-                            if admitted.live_labels { claude_provider_view(e, admitted, settings.provider.version, out) }
+                            provider_changed(e, setup, settings.provider, mut desk, controls, activation, out)
                         }
                         CLAUDE_AUTHORITY_LOST
                     }
-                    else if desk.has_history() && desk.authorized != generation { CLAUDE_HISTORY_LOCAL }
                     else { "" }
                 }
                 else if local {
@@ -758,7 +756,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .Revoke => tell(out, .Grants { list: [] })
             .Configure { section, .. } => {
                 let error = configure(setup, desk.cwd, mut settings, mut controls, command, desk.choice.model)
-                if settings.provider.active == .Compatible { provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, desk.route_retired) }
+                if settings.provider.active == .Compatible { provider_changed(e, setup, settings.provider, mut desk, controls, .None, out, "", false, desk.route_retired) }
                 if section == .Permissions || section == .Execution { tell(out, .Grants { list: [] }) }
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
@@ -811,13 +809,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if refresh_destination {
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                     controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
-                    provider_changed(e, setup, settings.provider, mut desk, controls, out)
+                    provider_changed(e, setup, settings.provider, mut desk, controls, activation, out)
                     tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
                     e.gate.with_mutex { mut g => g.grants.clear() }
                     tell(out, .Grants { list: [] })
                 } else if changed {
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
-                    provider_changed(e, setup, settings.provider, mut desk, controls, out)
+                    provider_changed(e, setup, settings.provider, mut desk, controls, activation, out)
                     if command is .Open { .. } { tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false }) }
                 }
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
@@ -845,7 +843,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
                     else if active == "compatible" && !key_name.is_empty() &&
                         !review_matches(e, setup, desk.cwd, key_name, key_source, reviewed, out) { "Key source or value changed. Review again; nothing saved." }
-                    else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
+                    else if activation.is_some() && before.active == .ClaudeSubscription && claude_route_name(active) {
+                        "This private Claude route cannot be saved from /provider. Current route unchanged."
+                    } else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
                 if error.is_empty() && before != settings.provider {
                     desk.authorized = 0
                     desk.route_retired = true
@@ -854,12 +854,12 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     e.retire_provider(settings.provider.active, out)
                     if settings.provider.active == .Codex { let _ = e.sync_login(setup.client, true, out) }
                 }
-                provider_changed(e, setup, settings.provider, mut desk, controls, out, error, true, desk.route_retired)
+                provider_changed(e, setup, settings.provider, mut desk, controls, activation, out, error, true, desk.route_retired)
             }
             .Speed { speed, toggle } => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .Speed)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .Speed, activation.is_some())
                 let text = if !problem.is_empty() { move problem }
                     else { e.set_speed(setup, desk.choice, mut settings, speed, toggle, source.token(), out) }
                 e.rest()
@@ -868,7 +868,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .SignIn => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .SignIn)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .SignIn, activation.is_some())
                 if !problem.is_empty() { e.rest(); tell(out, .Problem { text: problem.clone() }); continue }
                 sign_in(setup, source.token(), out)
                 // Clear the browser URL even when sign-in was cancelled.
@@ -878,7 +878,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 e.rest()
             }
             .SignOut { generation } => {
-                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .SignOut)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .SignOut, activation.is_some())
                 if !problem.is_empty() { tell(out, .Problem { text: problem.clone() }); continue }
                 let target = e.gate.with_mutex { mut g => g.logouts.remove(generation) }
                 let result: Result<(), codex.Failure> = if target is .Some(pin) { try setup.client.sign_out_if(pin) }
@@ -901,7 +901,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
             .ListModels => {
                 let .Some(source) = e.begin(.Global) else { continue }
                 defer std.tasks.CancelSource.close(move source)
-                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .ListModels)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, .ListModels, activation.is_some())
                 if !problem.is_empty() { e.rest(); tell(out, .Problem { text: problem.clone() }); continue }
                 let discovery = try e.ask_offers(setup, source.token(), out)
                 let _ = e.sync_login(setup.client, false, out)
@@ -949,7 +949,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     continue
                 }
                 let operation: ProviderCommand = if command is .Use { .. } { .Use } else { .SetEffort }
-                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, operation)
+                let problem = provider_command_problem(setup, settings, desk.choice, desk.route_retired, operation, activation.is_some())
                 if !problem.is_empty() { tell(out, .Problem { text: problem.clone() }); continue }
                 let unchecked = ""
                 let offered = !source.is_cancelled() && (reset || e.is_offered(setup, wanted, source.token(), out, mut unchecked))
@@ -1224,11 +1224,11 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         finished.cancel()
         std.tasks.Task.join_ok(move timer)
     }
-    if fixture is .Some(admitted) && admitted.live_labels && claude_fixture_retired(e.gate) && !desk.route_retired {
+    if fixture.is_some() && claude_fixture_retired(e.gate) && !desk.route_retired {
         desk.route_retired = true
         desk.authorized = 0
         e.retire_provider(settings.provider.active, out)
-        claude_provider_view(e, admitted, settings.provider.version, out)
+        provider_changed(e, setup, settings.provider, mut desk, controls, fixture, out)
     }
     if e.gate.with_mutex({ mut g => g.key_invalidated }) {
         desk.route_retired = true
@@ -1236,7 +1236,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         desk.authorized = 0
         desk.included = .None
         e.retire_provider(settings.provider.active, out)
-        provider_changed(e, setup, settings.provider, mut desk, controls, out, "", false, true)
+        provider_changed(e, setup, settings.provider, mut desk, controls, .None, out, "", false, true)
         tell(out, .Problem { text: "The compatible key or its source changed. Use /new." })
     }
 }

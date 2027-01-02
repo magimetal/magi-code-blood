@@ -13,21 +13,19 @@ priv fn claude_readiness_problem(problem: ClaudeFailure) -> str {
     }
 }
 
-priv fn claude_provider_view(e: Engine, admitted: ClaudeFixtureAdmission, version: u64, out: std.sync.Sink<magi.core.Signal>) {
-    let blocked = e.gate.with_mutex { mut g =>
+priv fn claude_retired_problem(e: Engine) -> str {
+    e.gate.with_mutex { mut g =>
         if !g.claude_retired { "" }
         else if g.claude_problem.is_empty() { CLAUDE_AUTHORITY_LOST.clone() }
         else { g.claude_problem.clone() }
     }
-    let destination = if !admitted.live_labels { claude_account_label(admitted.account) }
-        else if blocked.is_empty() { "api.anthropic.com · ${claude_auth_method(admitted.account)}" }
-        else { "api.anthropic.com" }
-    let billing = if !admitted.live_labels { "Fixture only; no provider billing" }
-        else if !blocked.is_empty() { "Unavailable" }
-        else { "Claude subscription (CLI-reported sign-in; charges not verified)" }
-    tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
-        model: admitted.run.scope.model.clone(), generation: e.generation(), version,
-        destination, billing, blocked }, error: "", ack: false })
+}
+
+priv fn claude_provider_labels(mut view: magi.core.ProviderView, admitted: ClaudeFixtureAdmission) {
+    if !view.blocked.is_empty() { return }
+    view.destination = if admitted.live_labels { "api.anthropic.com · ${claude_auth_method(admitted.account)}" } else { claude_account_label(admitted.account) }
+    view.billing = if admitted.live_labels { "Claude subscription (CLI-reported sign-in; charges not verified)" }
+        else { "Fixture only; no provider billing" }
 }
 
 priv fn claude_auth_method(account: ClaudeAccount) -> str {

@@ -292,16 +292,6 @@ class Adapter:
         # The observer omits provider/confirm when the sheet closes.
         self.step('Provider sheet closed', b'\x1b', provider=None, confirm=None, picker='false', review=0)
 
-    def cancel_consent(self, mode):
-        start = len(self.stdout)
-        self.send(b'\x1b')
-        if mode == 'terminal':
-            # consent:true is a historical notice, not a live question flag.
-            self.until('history consent cancelled', lambda: b'History stays local. Nothing sent.' in
-                       re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', self.stdout[start:]))
-        # The Desktop feeder posts each scalar as a distinct event; it cannot
-        # merge Escape with the next byte, and it has no transcript stdout.
-
     def expect_relay_close(self):
         active = [group for group in group_ids(self.root) if not gone(group)]
         check(len(active) == 1, 'expected one active generation before relay closes')
@@ -474,7 +464,7 @@ def flow(root, cmd, pool, codex, claude, mode):
         # The picker closes before the worker acknowledges Open. The blocked
         # whisper appears only after the destination and its Provider view arrive.
         ctl.step('reload journal without dispatch', b'\r', picker='false', continuation='true', answer='true',
-                 output=35, unavailable='true')
+                 output=35, unavailable='true', history_restart='true')
         check(journals(root) == {old: saved} and len(claude.seen) == 5, 'reload replayed or duplicated history')
         check(set(root.rglob('*.jsonl')) == {old}, 'second transcript created')
         open_provider(ctl)
@@ -562,8 +552,7 @@ def switch_account(root, cmd, pool, codex, claude, mode, during_review):
             ctl.step('restore rejected old queued text', b'/restore \r', draft='queued')
             ctl.step('clear checked recovery', b'\x03', draft='empty')
         else:
-            ctl.step('old history-sharing question', b'\x10', consent='true')
-            ctl.cancel_consent(mode)
+            ctl.step('Claude history-sharing refused', b'\x10', claude_continue_refused='true', consent=None)
             account(root, 'b')
             ctl.step('new send rejected on old desk', b'M16 before send\r', authority_lost='true', waiting=0, running='false')
             ctl.step('restore exactly the rejected draft', b'/restore \r', draft='before-send')

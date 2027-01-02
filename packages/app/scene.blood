@@ -298,6 +298,10 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
                     s.state.receive(.Problem { text: s.provider.blocked.clone() })
                     return .Stay
                 }
+                if s.provider.active == CLAUDE_SUBSCRIPTION_ROUTE {
+                    s.state.receive(.Problem { text: CLAUDE_NO_CONTINUE })
+                    return .Stay
+                }
                 if s.provider.compatible_read_only {
                     s.state.receive(.Problem { text: "Reopened keyed sessions are read-only. Use /new before sending." })
                     return .Stay
