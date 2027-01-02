@@ -90,6 +90,7 @@ priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial
     if st.blocks.is_empty() { row.push(" empty:true") }
     for block in st.blocks {
         if block is .Notice { text } {
+            if text.starts_with("Send was stopped during the Claude sign-in check.") { row.push(" send-stopped:true") }
             if text.starts_with("Claude CLI is signed out.") { row.push(" startup-send-refused:true") }
             if text.starts_with("Prompt not sent. Claude subscription is not available") { row.push(" startup-blocked:true") }
             if text.starts_with("Claude account changed or could not be verified.") { row.push(" authority-lost:true") }

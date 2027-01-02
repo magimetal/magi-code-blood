@@ -732,6 +732,27 @@ def budgeted_failure(root, cmd, pool, codex, claude, mode):
         no_fallback(codex)
 
 
+def stopped_status(root, cmd, pool, codex, claude, mode):
+    set_replies(claude, Answer(CONTINUE, lambda p: user_only(p, 'M16 deliberate follow-up')))
+    with adapter(root, cmd, pool, codex, claude, mode, 'stopped-status', budgeted=True) as ctl:
+        ctl.step('verified before holding status', claude_ready='true')
+        (root/'hold-status').touch(exist_ok=False)
+        ctl.send(b'M16 before send\r')
+        ctl.until('pre-send status command held', lambda: len(list((root/'witness').glob('*.held-status'))) == 1)
+        ctl.send(b'\x1b')
+        ctl.step('Stop processed before releasing the fake status', send_stopped='true', waiting=0,
+                 running='false', authority_lost=None)
+        (root/'release-status').touch(exist_ok=False)
+        ctl.quiet('Stop must not send or replay', lambda: not claude.connections and not group_ids(root), .25)
+        ctl.step('deliberate next send works without a restart', b'M16 deliberate follow-up\r',
+                 continuation='true', done='true', waiting=0, running='false', authority_lost=None)
+        check(len(claude.seen) == 1, 'expected exactly one deliberate request')
+        raw, = journals(root).values()
+        check(b'M16 before send' not in raw, 'stopped prompt was journaled')
+        check_cleanup(root, pool)
+        no_fallback(codex)
+
+
 def signed_out_startup(root, cmd, pool, codex, claude, mode):
     account(root, 'signed-out')
     with adapter(root, cmd, pool, codex, claude, mode, 'signed-out-startup', budgeted=True) as ctl:
@@ -748,7 +769,7 @@ def signed_out_startup(root, cmd, pool, codex, claude, mode):
 
 
 CASES = {
-    'signed-out-startup': (1, signed_out_startup),
+    'signed-out-startup': (1, signed_out_startup), 'stopped-status': (1, stopped_status),
     'flow': (7, flow), 'blocked': (1, blocked), 'rehearsal': (7, rehearsal),
     'budgeted-account-change': (2, budgeted_account_change),
     'budgeted-limit': (3, budgeted_limit), 'budgeted-failure': (2, budgeted_failure),

@@ -203,3 +203,46 @@ test "Claude provider view remains accurate through non-Claude slash commands" {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
         std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("commands")? }
 }
+
+priv const HELD_STATUS: str = r#"if [ -f hold-status ]; then
+    : > status-entered
+    while [ ! -f release-status ]; do /bin/sleep .02; done
+fi
+"#
+
+test "Claude Stop during pre-send sign-in leaves the next deliberate Send admitted" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-stop-send")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = "[ \"$1\" = --claude-exec ] && [ \"$3\" = probe ] || exit 125\n"
+        let (setup, run) = claude_route_fixture(root, SIGNED_IN_STATUS.replace(guard, "$guard$HELD_STATUS"))?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let stage = Stage.new(1, 0)
+        scope {
+            let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+            defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+            std.sys.write_text("$root/hold-status", "")?
+            stage.write("stop this prompt")
+            let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+            assert std.test.wait_until(std.time.seconds(3)) { std.sys.Fs.exists("$root/status-entered")? }?
+            let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0)
+            std.sys.write_text("$root/release-status", "")?
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stop this prompt" } }).is_some()
+            let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert notice is .Some(.Problem { text }) && text.starts_with("Send was stopped") && !text.contains("Restart")
+            assert !claude_fixture_retired(e.gate) && stage.scene.provider.blocked.is_empty()
+            stage.write("send this on purpose")
+            let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+            assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "send this on purpose" } } }).is_some()
+        }
+    }
+}

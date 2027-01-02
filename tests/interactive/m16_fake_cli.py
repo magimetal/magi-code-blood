@@ -8,6 +8,7 @@ import select
 import stat
 import subprocess
 import sys
+import time
 import traceback
 from urllib.parse import urlsplit
 
@@ -52,6 +53,13 @@ if sys.argv[1:] == ["auth", "status", "--json"]:
     account = (root / "account").read_text(encoding="ascii")
     assert account in ("a", "b", "signed-out")
     marker(phase / f"{pid}.probe.json", {"account": account})
+    hold = root / "hold-status"
+    if hold.is_file():
+        hold.rename(phase / f"{pid}.held-status")
+        deadline = time.monotonic() + 6
+        while not (root / "release-status").is_file():
+            assert time.monotonic() < deadline, "status release deadline"
+            time.sleep(.02)
     if account == "signed-out":
         emit({"loggedIn": False})
         raise SystemExit(1)

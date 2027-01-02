@@ -401,6 +401,8 @@ fn Engine.claude_startup_problem(e: Engine) -> str {
 
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
+priv const CLAUDE_SEND_STOPPED: str = "Send was stopped during the Claude sign-in check. Nothing sent. Use /restore to review the prompt, then send again when ready."
+
 priv const CLAUDE_HISTORY_LOCAL: str = "This history stays local. Restart the app and start a fresh session to send with Claude."
 
 priv fn opened_history_notice(choice: Choice, provider: ProviderSettings, private_claude: bool = false) -> str {
@@ -702,7 +704,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                             e.retire_provider(settings.provider.active, out)
                             provider_changed(e, setup, settings.provider, mut desk, controls, activation, out)
                         }
-                        CLAUDE_AUTHORITY_LOST
+                        if source.is_cancelled() && e.gate.with_mutex({ mut g => !g.claude_retired && g.interrupted == .Cancelled }) { CLAUDE_SEND_STOPPED }
+                        else { CLAUDE_AUTHORITY_LOST }
                     }
                     else { "" }
                 }
@@ -719,6 +722,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if !reason.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
+                    if reason == CLAUDE_SEND_STOPPED {
+                        tell(out, .Problem { text: reason })
+                        continue
+                    }
                     let recovery = if reason == CLAUDE_AUTHORITY_LOST || reason == CLAUDE_HISTORY_LOCAL { "Prompt stayed here. Use /restore before quitting to recover and copy it." }
                         else { "Prompt stayed here. Use /restore to review or /new to start fresh." }
                     tell(out, .Problem { text: "$reason $recovery" })
