@@ -805,7 +805,8 @@ def codex_recovery_permissions(root, cmd, pool, codex, claude, mode, lane):
             ctl.step('stale save refused with the repaired version', b'\x19', provider='true', confirm='false',
                      save_conflict='true', settings_unreadable='true')
             check(json.loads(settings.read_text())['provider'] == changed['provider'], 'stale save changed the repaired file')
-            ctl.step('review deliberate retry', b'\x13', provider='true', confirm='true', propose_codex='true')
+            ctl.step('discard stale draft and review deliberate retry', b'\x0b\r\x13',
+                     provider='true', confirm='true', propose_codex='true')
         ctl.step('saved Codex after outside settings update', b'\x19', **saved)
         f = LEGACY['F']
         call = f['stream'](f['call']('recovered-read', "return read('src.txt')"), f['completed']())
