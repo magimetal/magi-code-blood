@@ -65,8 +65,11 @@ not an old-format export. Keep the original intact. Do not strip unknown lines.
 The app checks the committed JSONL, session ID, absolute project path and single
 opening record before trimming an unterminated tail. A malformed committed line
 or conflicting header blocks opening. If a save fails while running, keep the app
-open and use `/save` after correcting the storage problem. It checks the prefix and
-retries storage only. Pending memory does not survive process death.
+open and check the transcript. When the app offers `/save`, correct the storage
+problem and retry. The app checks the journal and retries storage only. If the app
+cannot verify the journal after a failed opening write and refuses retries, use
+`/restore` and copy the prompt before `/abandon`. Pending memory does not survive
+process death.
 
 An intent alone cannot prove completion. A newline-terminated host outcome stays
 recorded even when the script result is missing. Reopening adds only missing

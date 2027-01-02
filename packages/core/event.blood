@@ -156,7 +156,7 @@ pub enum Signal {
     Rejected { prompt: str },
     /// First step rejected locally or refused by provider. Never auto-submit.
     Recover { session: str, turn: u64, prompt: str },
-    Unsaved { text: str },
+    Unsaved { text: str, save_blocked: bool = false },
     /// `url` is the page to open while a sign-in waits, or empty.
     Account { signed_in: bool, url: str, generation: u64 = 0, hint: str = "" },
     Sessions { list: Vec<Saved> },

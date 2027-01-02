@@ -60,7 +60,7 @@ priv fn publish_opening(path: str, events: [magi.core.Event]) -> bool needs { st
 }
 
 priv fn branch_from(setup: Setup, desk: Desk, id: str, token: str, cut: magi.core.Cut, mut lease: Option<std.os.Fd>, cancel: std.tasks.CancelToken) -> (Desk, bool) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { LocalError } {
-    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
+    if !desk.pending.is_empty() { fail LocalError { text: desk.pending_guidance() } }
     let parent: Option<std.os.Fd> = .None
     defer release_lease(move parent)
     if id != desk.id || !desk.saved {
@@ -284,7 +284,7 @@ priv fn inspect_local(setup: Setup, desk: Desk, id: str, version: str, cancel: s
 }
 
 priv fn remove_local(setup: Setup, desk: Desk, id: str, token: str, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks } fails { LocalError } {
-    if !desk.pending.is_empty() { fail LocalError { text: "Use /save or /abandon first." } }
+    if !desk.pending.is_empty() { fail LocalError { text: desk.pending_guidance() } }
     if id == desk.id { fail LocalError { text: "Active session. Switch away first." } }
     let .Ok(fd) = try claim(setup, id, false) else { fail LocalError { text: BUSY.clone() } }
     defer std.sys.Fs.close_quiet(move fd)

@@ -234,6 +234,8 @@ test "a switch rejects pending prompts and choices but does not cancel sign-in" 
 
 priv enum OpeningRecovery { Reconcile, Publish, Unverified }
 
+priv const OPENING_ABANDON: str = "Use /restore and copy the prompt before /abandon."
+
 /// The session on the screen.
 priv struct Desk {
     priv history: Vec<magi.core.Event>
@@ -827,7 +829,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let before = settings.provider.clone()
                 let reviewed = std.mem.take(mut reviewed_key)
                 let error = if source.is_cancelled() { "Stopped. Route unchanged." }
-                    else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
+                    else if !desk.pending.is_empty() { desk.pending_guidance() }
                     else if active == "compatible" && !key_name.is_empty() &&
                         !review_matches(e, setup, desk.cwd, key_name, key_source, reviewed, out) { "Key source or value changed. Review again; nothing saved." }
                     else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
@@ -926,7 +928,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 defer std.tasks.CancelSource.close(move source)
                 defer e.rest()
                 if !desk.pending.is_empty() {
-                    tell(out, .Problem { text: "Unsaved work. Use /save or /abandon first." })
+                    tell(out, .Problem { text: "Unsaved work. ${desk.pending_guidance()}" })
                     continue
                 }
                 if wanted.model.is_empty() {
@@ -1053,17 +1055,26 @@ priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.F
     d.save(setup)?
 }
 
+fn Desk.pending_guidance(d: Desk) -> str {
+    if d.opening_recovery is .Unverified { OPENING_ABANDON.clone() }
+    else { "Use /save or /abandon first." }
+}
+
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
     let path = magi.core.session_path(setup.sessions(), d.id)
     if d.opening_recovery is .Unverified {
-        fail magi.core.SaveError { message: "Cannot verify journal after the failed write: $path. Use /abandon." }
+        fail magi.core.SaveError { message: "Cannot verify journal after the failed write: $path. $OPENING_ABANDON" }
     }
-    if d.opening_recovery is .Publish {
+    let publish = if d.opening_recovery is .Publish || (!d.saved && d.history.is_empty() && !d.pending.is_empty()) {
         match (try std.sys.Fs.lstat(path)) {
-            .Ok(_) => fail magi.core.SaveError { message: "Journal already exists: $path" }
-            .Err(error) if error.kind is .NotFound => {}
+            .Ok(_) if d.opening_recovery is .Publish => fail magi.core.SaveError { message: "Journal already exists: $path" }
+            .Ok(info) if info.kind is .File => false
+            .Ok(_) => fail magi.core.SaveError { message: "Journal is not a regular file: $path" }
+            .Err(error) if error.kind is .NotFound => true
             .Err(_) => fail magi.core.SaveError { message: "Cannot check journal destination: $path" }
         }
+    } else { false }
+    if publish {
         // A failed directory sync after publication is not an unsaved opening.
         let _ = publish_opening(path, d.pending)?
         d.opening_recovery = .Reconcile
@@ -1092,7 +1103,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
                 .Ok(latest) => d = Desk.fresh(setup.cwd, starting(latest))
                 .Err(_) => error = CONFLICT.clone()
             }
-            _ => error = "Unsaved work. Use /save or /abandon."
+            _ => error = "Unsaved work. ${d.pending_guidance()}"
         }
     } else {
         match command {
@@ -1145,8 +1156,9 @@ fn Desk.execute(mut d: Desk, engine: Engine, path: str, text: str, mut meter: ma
         }
         if rejected { tell(out, .Rejected { prompt: text.clone() }) }
         let message = "Unsaved: ${error.message}."
-        if d.opening_recovery is .Unverified {
-            message.push(" Cannot verify journal after the failed write. Use /abandon to discard pending work.")
+        let save_blocked = d.opening_recovery is .Unverified
+        if save_blocked {
+            message.push(" Cannot verify journal after the failed write. $OPENING_ABANDON")
         } else {
             message.push(" /save retries storage only; /abandon discards pending work.")
         }
@@ -1154,7 +1166,7 @@ fn Desk.execute(mut d: Desk, engine: Engine, path: str, text: str, mut meter: ma
         for event in d.pending {
             if event is .Returned { output, .. } { message.push("\nUnsaved result: $output") }
         }
-        tell(out, .Unsaved { text: message })
+        tell(out, .Unsaved { text: message, save_blocked })
     }
 }
 

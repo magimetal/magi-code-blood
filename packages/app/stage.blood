@@ -201,6 +201,7 @@ pub fn Stage.new(seed: u64, drips: u64, prompt: str = "") -> Stage {
 
 /// Settings acknowledgements never become durable session events.
 pub fn Stage.hear(mut s: Stage, beat: Beat) {
+    let save_blocked = s.scene.save_blocked
     if beat is .Signal { signal } {
         if s.startup.armed { s.startup.observe(signal, s.scene) }
         if signal is .Destination { serial, storage_only, .. } {
@@ -336,6 +337,7 @@ pub fn Stage.hear(mut s: Stage, beat: Beat) {
         }
         _ => s.scene.hear(beat)
     }
+    if save_blocked != s.scene.save_blocked { s.refresh_slash() }
 }
 
 fn Stage.press_settings(mut s: Stage, engine: Engine, code: u32, mods: u8) {
@@ -463,7 +465,7 @@ priv fn Stage.refresh_slash(mut s: Stage) {
         return
     }
     for help in slash_commands() {
-        if help.name.starts_with(prefix) { s.slash.matches.push(help.clone()) }
+        if help.name.starts_with(prefix) && !(s.scene.save_blocked && help.name == "/save") { s.slash.matches.push(help.clone()) }
     }
 }
 
