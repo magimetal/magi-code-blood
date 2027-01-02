@@ -1,0 +1,68 @@
+namespace magi.app
+
+// A fake launcher reads the owned pipe and posts the placeholder to loopback.
+// curl reads no configuration, follows no redirects, and has no upstream URL.
+priv const CLAUDE_GENERATION_SHIM: str = r#"#!/bin/sh
+set -eu
+[ "$1" = --claude-exec ] && [ "$3" = generate ] || exit 125
+base=$(/bin/cat)
+rest=${base#http://127.0.0.1:}
+port=${rest%%/*}
+nonce=${rest#*/admit/}
+case "$port" in ''|*[!0-9]*) exit 125;; esac
+case "$nonce" in ''|*[!0-9a-f]*) exit 125;; esac
+[ "${#nonce}" -eq 32 ] && [ "$base" = "http://127.0.0.1:$port/admit/$nonce" ] || exit 125
+/usr/bin/env -i HOME="$PWD/home" MAGI_CODE_BLOOD_HOME="$PWD/state" \
+    /usr/bin/curl --disable --noproxy '*' --proto '=http' --silent --fail --max-time 5 \
+    --header 'Authorization: fixture credential' --header 'Expect:' --data-binary @request.json \
+    --output /dev/null --config - <<EOF
+url = "$base/v1/messages?beta=true"
+EOF
+/bin/cat native.jsonl
+exit "$(/bin/cat exit-code)"
+"#
+
+test "Claude generation returns all shown text on success with or without a tool" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-generation")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Fs.make_dir_all("$root/state")?
+        let launcher = "$root/fake-launcher"
+        std.sys.write_text(launcher, CLAUDE_GENERATION_SHIM)?
+        {
+            let fd = std.sys.Fs.open(launcher, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), 0o700)?
+        }
+        let scope = claude_fixture_scope()
+        let projection = claude_project(claude_fixture_history(), scope, "rules")?
+        std.sys.write_text("$root/request.json", claude_fixture_native(projection, CLAUDE_STUB))?
+        for tool in [false, true] {
+            let result = if tool { r#"{"type":"result","subtype":"error_max_turns","is_error":true}"# }
+                else { r#"{"type":"result","subtype":"success","is_error":false}"# }
+            let stop_record = r#"{"type":"stream_event","event":{"type":"message_stop"}}"#
+            let assistant = r#"{"type":"assistant","message":{"id":"fixture"}}"#
+            std.sys.write_text("$root/native.jsonl", "$stop_record\n$assistant\n$result\n")?
+            std.sys.write_text("$root/exit-code", if tool { "1" } else { "0" })?
+            let run = ClaudeRun { launcher: launcher.clone(), cli: "$root/m16-fake-cli", cwd: root.clone(),
+                temp_parent: "$root/state", scope: scope.clone(), effort: "", deadline: std.sys.Clock.now() + 8_000_000_000 }
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let sequence = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move sequence)
+            let shown = ""
+            let outcome = provide { ClaudeFixture(sequence, if tool { "generation-tool" } else { "generation" }), ClaudeFixtureUpstream } {
+                claude_generate(run, projection, source.token(), { text => shown.push(text) })
+            }
+            assert outcome.failure.is_none() && sequence.with_mutex({ mut n => n }) == 1
+            assert shown == "fixture answer 界" && outcome.partial == shown
+            let .Some(reply) = outcome.reply else { assert false; return }
+            assert reply.events[0] is .Said { role: .Assistant, text: "fixture answer 界" }
+            if tool { assert reply.events[1] is .Called { id: "tool_1", name: "code_mode", .. } }
+            else { assert reply.events.len() == 2 }
+        }
+    }
+}

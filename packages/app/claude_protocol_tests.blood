@@ -48,7 +48,14 @@ priv layer ClaudeFixtureUpstream: ClaudeUpstream needs { ClaudeFixtureWire, std.
     fn exchange(request: ClaudeRequest, deadline: u64, cancel: std.tasks.CancelToken, frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire {
         let n = ClaudeFixtureWire.attempt()
         let m = ClaudeFixtureWire.mode()
-        if request.body != "synthetic projected bytes" || !request.head.beta || request.head.headers[0].value != "fixture credential" { return .Terminal }
+        let generation = m == "generation" || m == "generation-tool"
+        let body_ok = if m == "relay" || generation { request.body.contains("fixture prompt") && !request.body.contains(CLAUDE_PLACEHOLDER) }
+            else { request.body == "synthetic projected bytes" }
+        let authorized = false
+        for header in request.head.headers {
+            if header.name == "authorization" && header.value == "fixture credential" { authorized = true }
+        }
+        if !body_ok || !request.head.beta || !authorized || (!generation && request.head.headers.len() != 1) { return .Terminal }
         if m == "trust" { return .Trust }
         if m == "stop" { cancel.cancel(); return .Transient }
         if m == "retry" && n <= 2 { return .Transient }
@@ -57,10 +64,14 @@ priv layer ClaudeFixtureUpstream: ClaudeUpstream needs { ClaudeFixtureWire, std.
         if !frame(.Some(200), empty) || m == "post-head" { return .Transient }
         for data in [CLAUDE_FIXTURE_START,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"fixture answer"}}"#,
+            if m == "stream" || generation { r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" 界"}}"# } else { "" },
             r#"{"type":"content_block_stop","index":0}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            if m == "generation-tool" { r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_1","name":"mcp__magi__code_mode","input":{"code":"1"}}}"# } else { "" },
+            if m == "generation-tool" { r#"{"type":"content_block_stop","index":1}"# } else { "" },
+            if m == "generation-tool" { r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"# }
+                else { r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"# },
             CLAUDE_FIXTURE_STOP] {
-            if !frame(.None, std.bytes.of_str("data: $data\n\n")) { return .Terminal }
+            if !data.is_empty() && !frame(.None, std.bytes.of_str("data: $data\n\n")) { return .Terminal }
         }
         .Complete
     }
@@ -89,7 +100,8 @@ test "Claude fixture retries only a pre-header transport failure" {
             match mode {
                 "retry" => {
                     let .Ok(s) = result else { assert false; return }
-                    assert s.stream.stopped && s.stream.partial == "fixture answer"
+                    assert s.stream.stopped && s.stream.partial.is_empty()
+                    assert relay.with_mutex({ mut g => g.pending_text == "fixture answer" })
                     assert seq.with_mutex({ mut n => n }) == 3
                     assert std.sys.Clock.Test.reading() >= 3_000_000_000
                 }
@@ -124,7 +136,7 @@ test "Claude fixture frames fake CLI output without an unbounded native queue" {
 }
 
 test "Claude fixture claims exactly one request and never uses unexpected history" {
-    let projection = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules", 12)?
+    let projection = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
     let body = claude_fixture_native(projection, CLAUDE_STUB, "[]")
     let len = body.len()
     let a = ClaudeAdmission {}
@@ -143,7 +155,7 @@ test "Claude fixture claims exactly one request and never uses unexpected histor
 }
 
 test "Claude fixture preserves managed messages and four cache breakpoints" {
-    let p = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules", 12)?
+    let p = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
     let system = r#"[{"type":"text","text":"1","cache_control":{"type":"ephemeral"}},{"type":"text","text":"2","cache_control":{"type":"ephemeral"}},{"type":"text","text":"3","cache_control":{"type":"ephemeral"}}]"#
     let base = r#"[{"role":"system","content":"managed"},{"role":"user","content":[{"type":"text","text":"<system-reminder>managed</system-reminder>","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Continue the supplied conversation."}]}]"#
     let rebuilt = claude_restore(claude_fixture_native(p, base, system), p)?
@@ -182,13 +194,13 @@ test "Claude fixture keeps ordered signed thinking only for its live scope" {
     let history = claude_fixture_history()
     for event in reply.events { history.push(event.clone()) }
     history.push(.Returned { id: "tool_1", output: "fixture result", ok: true })
-    let p = claude_project(history, scope, "rules", 100)?
+    let p = claude_project(history, scope, "rules")?
     let wire = anthropic_messages.messages_body(p.messages)
     assert (wire.find("c2ln") ?? 1000) < (wire.find("ZGF0YQ==") ?? 0)
     assert (wire.find("ZGF0YQ==") ?? 1000) < (wire.find("tool_use") ?? 0)
     assert !wire.contains("damaged")
     for other in [ClaudeScope { model: scope.model.clone(), epoch: "new-epoch" }, ClaudeScope { model: "claude-sonnet-5", epoch: scope.epoch.clone() }] {
-        let scratch = claude_project(history, other, "rules", 100)?
+        let scratch = claude_project(history, other, "rules")?
         assert !anthropic_messages.messages_body(scratch.messages).contains("c2ln")
         assert !anthropic_messages.messages_body(scratch.messages).contains("ZGF0YQ==")
     }
@@ -239,7 +251,6 @@ test "Claude fixture separates billing and environment" {
         let key = std.text.from_utf8_slice(entry.key.view_of())?
         assert key != "ANTHROPIC_API_KEY" && key != "HTTPS_PROXY"
     }
-    assert (try claude_project(claude_fixture_history(), claude_fixture_scope(), "rules", 1_000_001)) is .Err(.Oversized)
     assert claude_input_ceiling("opus[1m]") == 202_000
 }
 

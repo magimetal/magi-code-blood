@@ -705,7 +705,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if !reason.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    tell(out, .Problem { text: "$reason Prompt stayed here. Use /restore to review or /new to start fresh." })
+                    let recovery = if reason == CLAUDE_AUTHORITY_LOST { "Prompt stayed here. Use /restore before quitting to recover and copy it." }
+                        else { "Prompt stayed here. Use /restore to review or /new to start fresh." }
+                    tell(out, .Problem { text: "$reason $recovery" })
                     continue
                 }
                 Observer.mark(.Rules, 0)
@@ -1105,6 +1107,7 @@ fn Desk.change(mut d: Desk, setup: Setup, command: Command, serial: u64, out: st
 
 fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Meter, cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Model, magi.core.Tools, magi.core.Journal, std.tasks.Tasks, std.sys.Clock } {
     if !d.pending.is_empty() { tell(out, .Rejected { prompt: text.clone() }); return }
+    let claude = claude_route_name(d.choice.profile)
     let start = d.history.len()
     let result = try {
         if !d.saved {
@@ -1113,6 +1116,9 @@ fn Desk.execute(mut d: Desk, engine: Engine, text: str, mut meter: magi.core.Met
         }
         magi.core.run_guarded(mut d.history, mut d.pending, text, cancel, out, mut meter, { end =>
             if end == .Cancelled && engine.gate.with_mutex({ mut g => g.interrupted == .AccountChanged }) {
+                if claude && claude_fixture_retired(engine.gate) {
+                    return .Failed { message: "$CLAUDE_AUTHORITY_LOST Check any completed effects before continuing." }
+                }
                 return .Failed { message: "Signed-in account changed. Work stopped. Check completed effects before continuing." }
             }
             end.clone()
@@ -1186,7 +1192,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 if fixture is .Some(admitted) {
                     let current = admitted.clone()
                     current.run.deadline = deadline ?? 0
-                    provide { ClaudeFixtureModel(current, rules, claude_fixture_input(desk.history, text, rules), e.gate) } {
+                    provide { ClaudeFixtureModel(current, rules, e.gate) } {
                         desk.execute(e, text, mut meter, cancel, out)
                     }
                 } else if compatible {

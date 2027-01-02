@@ -95,9 +95,8 @@ priv fn claude_wire_model(model: str) -> str {
     if model.ends_with("[1m]") { model[0..model.len() - 4].clone() } else { model.clone() }
 }
 
-/// Caller supplies the host compaction view and its input estimate.
-priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: str, estimated_input: u64) -> ClaudeProjection fails { ClaudeFailure } {
-    if estimated_input > claude_input_ceiling(scope.model) { fail ClaudeFailure.Oversized }
+/// Project the current request, including any tool results recorded this turn.
+priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: str) -> ClaudeProjection fails { ClaudeFailure } {
     if scope.model.is_empty() || scope.epoch.is_empty() { fail ClaudeFailure.History }
     let messages: Vec<anthropic_messages.Message> = []
     let awaiting = ""
@@ -156,6 +155,11 @@ priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: st
     let name = magi.tools.TOOL_NAME
     let tools = "[{\"name\":\"$CLAUDE_TOOL\",\"description\":$description,\"input_schema\":$schema}]"
     let inventory = "[{\"name\":\"$name\",\"description\":$description,\"inputSchema\":$schema}]"
-    if anthropic_messages.messages_body(messages).len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    let message_bytes = anthropic_messages.messages_body(messages).len()
+    if message_bytes > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    // Conservative local proxy: one unit per projected byte, not a provider
+    // token count. Journal metadata and display-only text are not projected.
+    let estimate = message_bytes.saturating_add(system.len()).saturating_add(tools.len())
+    if estimate > claude_input_ceiling(scope.model) { fail ClaudeFailure.Oversized }
     ClaudeProjection { messages, system, tools, inventory, wire_model: claude_wire_model(scope.model) }
 }

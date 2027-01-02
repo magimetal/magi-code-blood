@@ -13,6 +13,36 @@ priv fn m16_root() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     .Some(root)
 }
 
+// Noninteractive check: hold the wrapper's stdin writer open while Blood
+// starts a second process, then prove only the parent holds a writer.
+priv fn m16_bootstrap_eof(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("EXPECTED_BASE") ?? fail std.sys.io(.Invalid, "missing synthetic bootstrap")
+    let slot = "$root/state/concurrent-child"
+    let launch = std.sys.command("$root/interactive")
+    launch.args = ["--claude-exec", "$root/m16-fake-cli", "generate", slot.clone(), "-p", "synthetic"]
+    let wrapper = std.sys.spawn_io(launch, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move wrapper)
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while !std.sys.Fs.exists("$slot/group-v1")? {
+        if std.sys.Clock.now() >= until || wrapper.try_wait()?.is_some() { fail std.sys.io(.TimedOut, "wrapper stdin wait") }
+        std.tasks.fiber_sleep(10_000_000)
+    }
+    let hold = std.sys.command("/bin/sleep")
+    hold.args = ["15"]
+    hold.env = .Some([])
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    // Stay in the test supervisor's group so its outer timeout can stop us.
+    opts.own_group = false
+    let sibling = std.sys.spawn_io(hold, opts)?
+    defer std.sys.IoChild.abort(move sibling)
+    wrapper.write_all(std.bytes.of_str(base))?
+    wrapper.close_stdin()
+    if wrapper.wait_within(2_000_000_000)? != .Some(.Code { code: 0 }) || sibling.try_wait()?.is_some() {
+        fail std.sys.io(.Invalid, "wrapper did not reach EOF while the second child was alive")
+    }
+}
+
 priv layer M16Session(config: magi.app.ClaudeFixtureConfig, blocked: bool): magi.app.SessionTask needs {
     magi.app.Observer, std.os.Libc, std.sys.ProcSys, std.sys.Net, magi.app.Browser, codex.Secure,
     std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks
