@@ -24,6 +24,7 @@ priv struct Gate {
     priv key_request: u64 = 0
     priv key_invalidated: bool = false
     priv claude_retired: bool = false
+    priv claude_problem: str = ""
     priv key_name: str = ""
     priv key_answer: Option<std.sync.Sink<Option<str>>> = .None
     priv readiness: Option<codex.SignIn> = .None
@@ -440,7 +441,7 @@ pub fn Engine.serve(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     provide { UnavailableClaudeUpstream } { serve_composed(e, setup, out, .None) }
 }
 
-/// The shipping graph supplies no activation. Only an explicit fixture can pass one.
+/// The shipping graph supplies no activation. Only private compositions pass one.
 priv fn serve_composed(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, activation: Option<ClaudeFixtureAdmission>)
     -> bool needs { Machine, ClaudeUpstream } {
     let counter = Counter.new()
@@ -489,9 +490,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
     tell(out, .Switched { events: desk.history.clone() })
     if settings.provider.active == .ClaudeSubscription && activation is .Some(admitted) && claude_fixture_matches(admitted, desk.choice) {
-        tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
-            model: desk.choice.model.clone(), generation: e.generation(), version: settings.provider.version,
-            destination: claude_account_label(admitted.account), billing: "Fixture only; no provider billing" }, error: "", ack: false })
+        claude_provider_view(e, admitted, settings.provider.version, out)
     } else { provider_changed(e, setup, settings.provider, mut desk, controls, out) }
     if settings.provider.active == .Codex && !setup.client.allow_loopback {
         let notice = codex.live_notice()
@@ -686,10 +685,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                             desk.route_retired = true
                             desk.included = .None
                             e.retire_provider(settings.provider.active, out)
+                            if admitted.live_labels { claude_provider_view(e, admitted, settings.provider.version, out) }
                         }
                         CLAUDE_AUTHORITY_LOST
                     }
-                    else if desk.has_history() && desk.authorized != generation { "Use /new before sending fixture history under a different authority." }
+                    else if desk.has_history() && desk.authorized != generation { "Use a fresh session before sending Claude history under a different authority." }
                     else { "" }
                 }
                 else if local {
@@ -1207,6 +1207,12 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
         }
         finished.cancel()
         std.tasks.Task.join_ok(move timer)
+    }
+    if fixture is .Some(admitted) && admitted.live_labels && claude_fixture_retired(e.gate) && !desk.route_retired {
+        desk.route_retired = true
+        desk.authorized = 0
+        e.retire_provider(settings.provider.active, out)
+        claude_provider_view(e, admitted, settings.provider.version, out)
     }
     if e.gate.with_mutex({ mut g => g.key_invalidated }) {
         desk.route_retired = true

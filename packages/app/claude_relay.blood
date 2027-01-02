@@ -34,9 +34,9 @@ priv fn ClaudeTime.progress(mut t: ClaudeTime, now: u64, complete: bool) {
 
 /// Retryable means a known transient transport failure, not merely no HTTP status.
 @derive(Copy, Eq)
-priv enum ClaudeWire { Complete, Transient, Terminal, Trust }
+priv enum ClaudeWire { Complete, Transient, Terminal, Trust, Budget }
 
-/// The fixture implements this seam now. The verified adapter will own the dial,
+/// The verified adapter owns the dial,
 /// fixed URL, header/body framing and trust classification. It must not retry.
 priv shareable service ClaudeUpstream {
     fn exchange(request: ClaudeRequest, deadline: u64, cancel: std.tasks.CancelToken,
@@ -119,6 +119,7 @@ priv fn claude_exchange(request: ClaudeRequest, scope: ClaudeScope, relay: std.s
             return sse
         }
         if wire == .Trust { fail ClaudeFailure.Trust }
+        if wire == .Budget { fail ClaudeFailure.Budget }
         if got.is_some() || wire != .Transient || attempt == 2 { fail ClaudeFailure.Transport }
         claude_wait(relay, stop, (attempt + 1) * 1_000_000_000)?
     }

@@ -440,18 +440,22 @@ pub fn Stage.lay_settings(mut s: Stage, width: u64, height: u64) {
 
 priv fn Sheet.provider_rows(mut sheet: Sheet, p: SettingsPanel) {
     let d = p.provider_values()
-    sheet.note("Active · ${provider_label(p.provider.active)} · Global", .Text)
+    let current = if p.provider.active == CLAUDE_SUBSCRIPTION_ROUTE && p.provider.blocked.is_empty() { "Claude subscription" } else { provider_label(p.provider.active) }
+    sheet.note("Active · $current · Global", .Text)
     if !p.provider.model.is_empty() { sheet.note("Model: ${p.provider.model}") }
     if !p.provider.destination.is_empty() { sheet.note("Destination: ${p.provider.destination}") }
     if !p.provider.billing.is_empty() { sheet.note("Billing: ${p.provider.billing}") }
     if p.provider.active == "compatible" {
         sheet.note(if p.provider.blocked.is_empty() { "Ready to submit · not probed" } else { p.provider.blocked.clone() })
+    } else if p.provider.active == CLAUDE_SUBSCRIPTION_ROUTE {
+        sheet.note(if p.provider.blocked.is_empty() { "Ready · Claude CLI sign-in verified" } else { p.provider.blocked.clone() })
     }
     if p.provider.active == "compatible" && !p.provider.compatible_key_name.is_empty() {
         let source = if p.provider.compatible_key_source.is_empty() { "not available" } else { p.provider.compatible_key_source.clone() }
         sheet.note("Key: ${p.provider.compatible_key_name} · $source")
     }
-    let rows = ["Provider: ${provider_label(d.active)} (→ Choose)", "API base: ${d.base}", "Exact model: ${d.model}", "Key variable name: ${d.key_name}"]
+    let selected = if d.active == p.provider.active { current.clone() } else { provider_label(d.active) }
+    let rows = ["Provider: $selected (→ Choose)", "API base: ${d.base}", "Exact model: ${d.model}", "Key variable name: ${d.key_name}"]
     let n = if d.active == "compatible" { 4u64 } else { 1u64 }
     for i in 0..n {
         let row = Strip { focus: p.index == i }

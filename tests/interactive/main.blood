@@ -636,6 +636,11 @@ pub fn main() -> u8 {
             if std.sys.Env.arg(0) == .Some("m16-refuse") { return m16_refuse(root, false) }
             if std.sys.Env.arg(0) == .Some("m16-refuse-child") { return m16_refuse(root, true) }
         }
+        if claude_live_root() is .Some(root) {
+            let cli = std.sys.Env.var("MAGI_CLAUDE_LIVE_CLI") ?? ""
+            if magi.app.claude_live_worker(cli, "$root/budget") is .Some(status) { return status }
+            if std.sys.Env.arg(0) == .Some("claude-live") { return claude_live_run(root, cli) }
+        }
         if magi.app.worker() is .Some(status) { return status }
         std.sys.Process.ignore_sigpipe()
         let mode = std.sys.Env.arg(0) ?? ""

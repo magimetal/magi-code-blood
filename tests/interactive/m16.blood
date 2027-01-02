@@ -139,7 +139,7 @@ priv fn m16_run(root: str) -> u8 needs {
     let port = m16_port(2)
     let second = m16_port(3)
     let source = std.sys.Env.arg(4) ?? ""
-    if port == 0 || second == 0 || port == second || (source != "fixture" && source != "blocked") { return 64 }
+    if port == 0 || second == 0 || port == second || (source != "fixture" && source != "blocked" && source != "budgeted") { return 64 }
     let args = std.os.args()
     let .Ok(prompt) = try magi.app.launch_prompt(if args.len() > 5 { args.slice(5, args.len()) } else { [] }) else { return 64 }
     let .Ok(setup) = try magi.app.Setup.from_env() else { return 64 }
@@ -151,7 +151,7 @@ priv fn m16_run(root: str) -> u8 needs {
     std.sys.Process.ignore_sigpipe()
     let ca = "$root/fixture-ca.pem"
     let config = magi.app.ClaudeFixtureConfig { launcher: "$root/interactive", cli: "$root/m16-fake-cli",
-        model: "claude-m16-fixture", effort: "high", ca: ca.clone(), port: second }
+        model: "claude-m16-fixture", effort: "high", ca: ca.clone(), port: second, budget: if source == "budgeted" { "$root/budget" } else { "" } }
     let blocked = source == "blocked"
     let pool: Vec<u16> = []
     let raw = std.sys.Env.var("M16_RELAY_PORTS") ?? ""

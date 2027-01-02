@@ -1,0 +1,94 @@
+namespace magi.app
+
+priv const CLAUDE_LIVE_MODEL: str = "claude-sonnet-5"
+priv const CLAUDE_LIVE_EFFORT: str = "high"
+priv const CLAUDE_BUDGET_BLOCKED: str = "Private Claude run limit reached or counter unavailable. Further attempts may be refused."
+
+priv fn claude_readiness_problem(problem: ClaudeFailure) -> str {
+    match problem {
+        .SignedOut => "Claude CLI is signed out. Restart the app after signing in with Claude Code."
+        .Billing => "Claude CLI did not report a first-party subscription sign-in. Nothing sent."
+        .Budget => CLAUDE_BUDGET_BLOCKED.clone()
+        _ => "Claude CLI readiness could not be verified. Check the installed Claude Code and restart."
+    }
+}
+
+priv fn claude_provider_view(e: Engine, admitted: ClaudeFixtureAdmission, version: u64, out: std.sync.Sink<magi.core.Signal>) {
+    let blocked = e.gate.with_mutex { mut g =>
+        if !g.claude_retired { "" }
+        else if g.claude_problem.is_empty() { CLAUDE_AUTHORITY_LOST.clone() }
+        else { g.claude_problem.clone() }
+    }
+    let destination = if !admitted.live_labels { claude_account_label(admitted.account) }
+        else if blocked.is_empty() { "api.anthropic.com · ${claude_auth_method(admitted.account)}" }
+        else { "api.anthropic.com" }
+    let billing = if !admitted.live_labels { "Fixture only; no provider billing" }
+        else if !blocked.is_empty() { "Unavailable" }
+        else { "Claude subscription (CLI-reported sign-in; charges not verified)" }
+    tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
+        model: admitted.run.scope.model.clone(), generation: e.generation(), version,
+        destination, billing, blocked }, error: "", ack: false })
+}
+
+priv fn claude_auth_method(account: ClaudeAccount) -> str {
+    if account is .Stored { .. } { "claude.ai" } else { "oauth_token" }
+}
+
+priv fn claude_live_cli(cli: str) -> bool { cli.starts_with("/") && cli.ends_with("/claude") }
+
+/// Only the private integration launcher composes this route. The release
+/// session and release worker never call these entry points.
+pub fn Engine.serve_claude_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, launcher: str, cli: str, budget: str) -> bool
+    needs { Machine } {
+    if setup.client.allow_loopback || !claude_live_cli(cli) || !launcher.starts_with("/") || !budget.starts_with("/") ||
+        !((try checked_settings(setup)) is .Ok(settings) && settings.provider.active == .ClaudeSubscription) {
+        tell(out, .Problem { text: "Private Claude needs an explicit Claude route and private run directory." })
+        return false
+    }
+    let notice = codex.live_notice()
+    if !notice.is_empty() { tell(out, .Problem { text: notice }); return false }
+    let .Ok(epoch) = try claude_nonce() else { return false }
+    let run = ClaudeRun { launcher: launcher.clone(), cli: cli.clone(), cwd: setup.cwd.clone(), temp_parent: setup.home.clone(),
+        scope: ClaudeScope { model: CLAUDE_LIVE_MODEL.clone(), epoch }, effort: CLAUDE_LIVE_EFFORT.clone(), budget: budget.clone() }
+    // This check is for the stored sign-in on this Mac, not a setup token.
+    provide { ClaudeLiveHttps(budget), Quiet } { serve_admitted_claude(e, setup, out, run, false, true) }
+}
+
+pub fn claude_live_worker(cli: str, budget: str) -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
+    if std.sys.Env.arg(0) == .Some(CLAUDE_EXEC_ARG) && (!claude_live_cli(cli) || std.sys.Env.arg(1) != .Some(cli.clone())) { return .Some(125) }
+    claude_worker(budget)
+}
+
+/// Probe only: print a fixed auth-method label, never the CLI output.
+pub fn claude_live_probe(setup: Setup, launcher: str, cli: str, budget: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    if !claude_live_cli(cli) || !budget.starts_with("/") { return 64 }
+    let .Ok(cmd) = try claude_command(launcher, cli, setup.cwd) else { return 64 }
+    if !claude_spend(budget, true) { std.sys.Stdio.eprintln(CLAUDE_BUDGET_BLOCKED); return 1 }
+    let token = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move token)
+    let .Ok((raw, ok)) = try claude_probe_status(cmd, token.token()) else { return 1 }
+    let .Ok(doc) = try claude_json(raw) else { return 1 }
+    if !doc.is_object() || !claude_unique(doc, 0) { return 1 }
+    let label = match claude_field(doc, "loggedIn").as_bool() {
+        .Some(false) => "signed out",
+        .Some(true) if ok => match claude_text(doc, "authMethod") {
+            "claude.ai" => "claude.ai",
+            "oauth_token" => "oauth_token",
+            "api_key" => "api_key",
+            "third_party" => "third_party",
+            _ => "other",
+        },
+        _ => return 1,
+    }
+    std.sys.Stdio.eprintln("Claude auth method: $label")
+    0
+}
+
+test "private Claude readiness requires first-party stored sign-in" {
+    let status = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fixture@example.invalid"}"#
+    assert (try claude_account(status, false, true)) is .Ok(.Stored { .. })
+    assert (try claude_account(status.replace("firstParty", "bedrock"), false, true)) is .Err(.Billing)
+    assert (try claude_account(status.replace("claude.ai", "api_key"), false, true)) is .Err(.Billing)
+    assert (try claude_account(status.replace("true", "false"), false, true)) is .Err(.SignedOut)
+}

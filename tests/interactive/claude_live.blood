@@ -1,0 +1,49 @@
+namespace interactive
+
+priv layer ClaudeLiveSession(launcher: str, cli: str, budget: str): magi.app.SessionTask needs {
+    magi.app.Observer, magi.app.Browser, codex.Secure, std.os.Libc, std.sys.ProcSys,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks
+} {
+    fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
+        provide { codex.Verified(codex.SYSTEM_CA) } { engine.serve_claude_live(setup, out, launcher, cli, budget) }
+    }
+}
+
+/// Separate from the sandboxed fixture. Only this private binary interprets
+/// the launch environment. The app state and projects are disposable; the
+/// CLI keeps its normal HOME for the operator's existing sign-in.
+priv fn claude_live_root() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = std.sys.Env.var("MAGI_CLAUDE_LIVE_ROOT") ?? return .None
+    if !root.starts_with("/private/tmp/") || (try std.sys.Fs.resolve(root)) != .Ok(root.clone()) ||
+        (try std.sys.Process.self_path()) != .Ok("$root/interactive") ||
+        (try std.sys.Fs.resolve("$root/budget")) != .Ok("$root/budget") { return .None }
+    .Some(root)
+}
+
+priv fn claude_live_run(root: str, cli: str) -> u8 needs {
+    std.os.Libc, std.os.ExitCleanup, magi.app.Browser, codex.Secure, std.sys.ProcSys,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random,
+    std.tasks.Tasks, ui.WindowHost, magi.desktop.adapter.WakeSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+} {
+    let mode = std.sys.Env.arg(1) ?? ""
+    if (mode != "terminal" && mode != "desktop" && mode != "probe") || std.sys.Env.arg(2).is_some() { return 64 }
+    if !cli.starts_with("/") || !cli.ends_with("/claude") || !(std.sys.Fs.exists(cli) ?? false) {
+        std.sys.Stdio.eprintln("Private Claude needs the absolute path of the installed claude executable.")
+        return 64
+    }
+    let .Ok(setup) = try magi.app.Setup.from_env() else { return 64 }
+    let desired = if mode == "probe" { "terminal" } else { mode.clone() }
+    if setup.cwd != "$root/$desired-work" || setup.home != "$root/$desired-state" { return 64 }
+    let launcher = "$root/interactive"
+    let budget = "$root/budget"
+    std.sys.Process.ignore_sigpipe()
+    if mode == "probe" { return magi.app.claude_live_probe(setup, launcher, cli, budget) }
+    setup.open_browser = false
+    setup.user_home = "$root/app-home"
+    provide { magi.app.Quiet, ClaudeLiveSession(launcher, cli, budget) } {
+        if mode == "terminal" { return magi.tui.adapter.run(setup, "", { _ => () }) }
+        let runner = ui.app.Runner.open<ui.app.Main, magi.desktop.adapter.Msg>()
+        defer runner.close()
+        return magi.desktop.adapter.run(setup, "", mut runner, { _ => () }, { _ => () })
+    }
+}

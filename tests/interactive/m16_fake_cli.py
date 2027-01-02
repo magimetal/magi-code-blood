@@ -50,9 +50,13 @@ assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "127.0.0.1,localhost"
 if sys.argv[1:] == ["auth", "status", "--json"]:
     assert "ANTHROPIC_BASE_URL" not in os.environ
     account = (root / "account").read_text(encoding="ascii")
-    assert account in ("a", "b")
+    assert account in ("a", "b", "signed-out")
     marker(phase / f"{pid}.probe.json", {"account": account})
-    emit({"loggedIn": True, "authMethod": "claude.ai", "email": f"m16-{account}@example.invalid"})
+    if account == "signed-out":
+        emit({"loggedIn": False})
+        raise SystemExit(1)
+    emit({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+          "email": f"m16-{account}@example.invalid"})
     raise SystemExit(0)
 if sys.argv[1:3] != ["-p", "Continue the supplied conversation."]:
     raise SystemExit(125)
@@ -125,6 +129,11 @@ try:
     assert response.status == 200
     wire = response.read(1_048_577)
     assert len(wire) <= 1_048_576
+except (http.client.IncompleteRead, http.client.RemoteDisconnected):
+    # Stop can close the relay before the process-group signal arrives.
+    if not (phase / f"{pid}.expect-stop").exists():
+        raise
+    raise SystemExit(2)
 finally:
     conn.close()
 records = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith(b"data: ")]

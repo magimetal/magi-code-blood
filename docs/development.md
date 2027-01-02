@@ -132,11 +132,21 @@ The account-loss message now asks the user to restart the app and start a
 fresh session. Unsent drafts remain in memory. Use `/restore` and copy any
 text you want to keep before quitting. Restart does not send it.
 
-Before the live check, confirm the selected CLI version's exact `is_error`
-value for `error_max_turns`, whether thinking and a tool arrive in separate
-assistant records, and which environment overrides affect readiness and
-generation. Synthetic tests record the current behavior; they cannot
-settle CLI compatibility, managed policy, or billing.
+The unshipped interactive target also has a separate `claude-live` composition
+for #32. It requires an explicit Claude route in disposable app state, an
+absolute installed CLI path and a shared run directory. The fixed model and
+effort are `claude-sonnet-5` and `high`. The app uses the existing Claude Code
+sign-in, requires first-party subscription status, and forwards to the fixed
+Anthropic Messages endpoint through the verified connector with system PEM
+roots. The billing label describes sign-in, not charges. This entry point is
+not part of either release app.
+
+Both adapters and the probe share one budget: six Messages attempts and 42
+status invocations. Empty directories reserve attempts before the POST or
+probe starts; do not remove them during a run. A reserved attempt can fail
+before sending. This mode does not retry an upstream failure. The fixture
+driver's `rehearsal` case checks the same accounting with a fake CLI and the
+loopback upstream. This is not evidence of live compatibility or billing.
 
 ### Full reproduction and diagnosis
 

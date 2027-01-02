@@ -10,7 +10,7 @@ priv const CLAUDE_TOOL: str = "mcp__magi__code_mode"
 priv enum ClaudeFailure {
     History, Oversized, ContextOversized, CountUnavailable, BadRequest, AdmissionUsed, NoAdmission, BadStream, Refusal, Finish, Tool,
     MissingCli, IncompatibleCli, SignedOut, Billing, Account, Process, Local, StorageFull, InputTooLarge, Transport, Trust,
-    Http { status: u16 }, Startup, Idle, Grace, Deadline, Cancelled,
+    Http { status: u16 }, Budget, Startup, Idle, Grace, Deadline, Cancelled,
 }
 
 /// An application-issued epoch, not a credential or a saved session grant.

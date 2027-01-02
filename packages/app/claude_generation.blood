@@ -8,19 +8,22 @@ priv struct ClaudeRun {
     pub scope: ClaudeScope,
     pub effort: str,
     pub deadline: u64 = 0,
+    pub budget: str = "",
 }
 
 /// The parent only checks whether the setup-token name exists. Native exec's
 /// environment handling is opaque and does not use the token as identity.
 priv fn claude_readiness(run: ClaudeRun, stop: std.tasks.CancelToken) -> ClaudeAccount
-    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     claude_readiness_present(run, claude_has_setup_token(std.sys.Env.vars_bytes()), stop)?
 }
 
 priv fn claude_readiness_present(run: ClaudeRun, present: bool, stop: std.tasks.CancelToken) -> ClaudeAccount
-    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let cmd = claude_command(run.launcher, run.cli, run.cwd)?
-    claude_probe(cmd, present, stop)?
+    if stop.is_cancelled() { fail ClaudeFailure.Cancelled }
+    if !claude_spend(run.budget, true) { fail ClaudeFailure.Budget }
+    claude_probe(cmd, present, stop, !run.budget.is_empty())?
 }
 
 priv struct ClaudeOutcome {
@@ -29,8 +32,7 @@ priv struct ClaudeOutcome {
     pub partial: str = "",
 }
 
-/// Fixture-only. Never install a live upstream here. The eventual caller owns
-/// epoch verification around readiness, acceptance and approval.
+/// The composing caller owns epoch verification around readiness, acceptance and approval.
 priv fn claude_generate(run: ClaudeRun, projection: ClaudeProjection, counter: Counter, stop: std.tasks.CancelToken,
     text: |str| -> ()) -> ClaudeOutcome
     needs { ClaudeUpstream, Observer, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
@@ -140,6 +142,7 @@ priv fn claude_native_failure(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayS
     match refusal {
         .Some(.ContextOversized) => .ContextOversized
         .Some(.CountUnavailable) => .CountUnavailable
+        .Some(.Budget) => .Budget
         _ => later
     }
 }
