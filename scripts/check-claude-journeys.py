@@ -302,7 +302,13 @@ class Adapter:
         # The Desktop feeder posts each scalar as a distinct event; it cannot
         # merge Escape with the next byte, and it has no transcript stdout.
 
+    def expect_relay_close(self):
+        active = [group for group in group_ids(self.root) if not gone(group)]
+        check(len(active) == 1, 'expected one active generation before relay closes')
+        (self.root/'witness'/f'{active[0]}.expect-close').touch(exist_ok=False)
+
     def stop(self):
+        self.expect_relay_close()
         # Ctrl-C clears a nonempty prompt; Escape stops without clearing it.
         self.step('Stop to idle with draft', b'\x1b', draft='held', caret=14, running='false', waiting=0, stopped='true')
 
@@ -344,9 +350,9 @@ def guard(root, codex, claude, pool, trap):
 
 
 @contextlib.contextmanager
-def adapter(root, cmd, pool, codex, claude, mode, label, prompt=None, blocked=False):
+def adapter(root, cmd, pool, codex, claude, mode, label, prompt=None, blocked=False, budgeted=False):
     args = cmd + ['m16', mode, str(codex.server_address[1]), str(claude.server_address[1]),
-                  'blocked' if blocked else 'fixture']
+                  'blocked' if blocked else 'budgeted' if budgeted else 'fixture']
     if prompt is not None:
         args += ['--prompt', prompt]
     master, slave = pty.openpty() if mode == 'terminal' else (None, None)
@@ -607,8 +613,137 @@ def blocked(root, cmd, pool, codex, claude, mode):
         ctl.step('clear checked draft before closing', b'\x03', draft='empty')
 
 
+def status_calls(root):
+    return len(list((root/'budget').glob('status-*')))
+
+
+def hold_review(ctl, root, switch=False):
+    before = status_calls(root)
+    if switch:
+        ctl.quiet('status calls increased before account switch', lambda: status_calls(root) == before, .25)
+        account(root, 'b')
+    ctl.quiet('status calls increased while review was open', lambda: status_calls(root) == before, 3.1)
+    check(ctl.frame(edit='true', running='true') and proof_location(root).read_bytes() == b'old',
+          'review did not stay open without dispatch')
+
+
+def probe_records(root):
+    return {p.name: json.loads(p.read_text())['account'] for p in (root/'witness').glob('*.probe.json')}
+
+
+def rehearsal(root, cmd, pool, codex, claude, mode):
+    first = Answer('stream', lambda p: user_only(p, FIRST))
+    interrupted = Answer('stop', lambda p: last_prompt(p, 'M16 interrupt'))
+    follow = Answer(CONTINUE, lambda p: last_prompt(p, 'M16 follow-up') and
+                    ('assistant', dict(type='text', text=START)) not in message_items(p))
+    set_replies(claude, first, interrupted, follow,
+                Answer('allow', lambda p: last_prompt(p, 'M16 approve')),
+                Answer(CONTINUE, continued('allow', False)))
+    with adapter(root, cmd, pool, codex, claude, mode, 'rehearsal', budgeted=True) as ctl:
+        startup = status_calls(root)
+        check(startup == 1 and not claude.seen, 'unexpected startup attempts')
+        ctl.send(FIRST.encode() + b'\r')
+        ctl.until('text streams before completion', lambda: first.ready.is_set() and ctl.frame(live='true'))
+        first.release.set()
+        ctl.step('text completed', answer='true', running='false')
+        text = status_calls(root)
+        ctl.send(b'M16 interrupt\r')
+        ctl.until('interruptible text streams', lambda: interrupted.ready.is_set() and ctl.frame(live='true', running='true'))
+        ctl.step('Stop with draft', b'M16 hold draft', draft='held', running='true')
+        ctl.stop()
+        interrupted.release.set()
+        ctl.step('partial is display-only', partial='true')
+        check_cleanup(root, pool)
+        check(len(claude.seen) == 2, 'Stop repeated a request')
+        stopped_at = status_calls(root)
+        ctl.step('clear draft before explicit follow-up', b'\x03', draft='empty')
+        ctl.step('follow-up completed', b'M16 follow-up\r', continuation='true', done='true', running='false')
+        followed = status_calls(root)
+        review(ctl, root, b'M16 approve\r')
+        hold_review(ctl, root)
+        ctl.step('approved edit completed', APPROVE, running='false', waiting=0, output=28)
+        check(proof_location(root).read_bytes() == b'new', 'approved edit did not run')
+        tool = status_calls(root)
+        before_signout = probe_records(root)
+        account(root, 'signed-out')
+        ctl.step('signed-out send refused', b'M16 before send\r', authority_lost='true', waiting=0, running='false')
+        fresh = probe_records(root)
+        check([fresh[p] for p in fresh.keys() - before_signout.keys()] == ['signed-out'],
+              'signed-out refusal lacked a new signed-out CLI record')
+        ctl.step('signed-out draft recovered', b'/restore \r', draft='before-send')
+        ctl.step('clear checked draft', b'\x03', draft='empty')
+        raw, = journals(root).values()
+        check([e['id'] for e in events(raw, 'Called')] == ['allow'] and
+              [(e['call_id'], e['status']) for e in events(raw, 'ToolOutcome')] == [('allow', 'Completed')],
+              'expected one authoritative tool dispatch')
+        check([e.get('partial', '') for e in events(raw, 'TurnEnded') if e['end'] == 'Cancelled'] == [START],
+              'Stop did not keep only display text')
+        check(b'M16 before send' not in raw and len(claude.seen) == len(group_ids(root)) == 5,
+              'signed-out send dispatched, or unexpected replay')
+        check_cleanup(root, pool)
+        no_fallback(codex)
+        check(set(root.rglob('*.jsonl')) == set(journals(root)), 'second transcript created')
+        sent = len(list((root/'budget').glob('messages-*')))
+        status = status_calls(root)
+        check(sent == len(claude.seen) and status == len(witnesses(root, 'probe')) and 0 < status <= 42,
+              'run budget does not match actual attempts')
+        print(f'{mode} rehearsal: {sent} synthetic Messages attempts, {status} synthetic status invocations '
+              f'(startup {startup}, text {text-startup}, Stop {stopped_at-text}, follow-up {followed-stopped_at}, '
+              f'tool {tool-followed}, signed-out {status-tool})', flush=True)
+
+
+def budgeted_account_change(root, cmd, pool, codex, claude, mode):
+    set_replies(claude, Answer('allow', lambda p: user_only(p, 'M16 approve')))
+    with adapter(root, cmd, pool, codex, claude, mode, 'budgeted-account-change', budgeted=True) as ctl:
+        review(ctl, root, b'M16 approve\r')
+        old = probe_records(root)
+        hold_review(ctl, root, switch=True)
+        ctl.step('changed account refused after approval', APPROVE, running='false', waiting=0, review=0)
+        new = probe_records(root)
+        raw, = journals(root).values()
+        check([new[p] for p in new.keys() - old.keys()] == ['b'] and
+              [r['status'] for r in events(raw, 'ToolOutcome')] == ['AccountChanged'],
+              'approval was not refused by a fresh account check')
+        check(proof_location(root).read_bytes() == b'old' and len(claude.seen) == 1,
+              'changed account executed edit or continued the turn')
+        check_cleanup(root, pool)
+        no_fallback(codex)
+
+
+def budgeted_limit(root, cmd, pool, codex, claude, mode):
+    for i in range(5):
+        (root/'budget'/f'messages-{i}').mkdir()
+    set_replies(claude, Answer(CONTINUE, lambda p: user_only(p, FIRST)))
+    with adapter(root, cmd, pool, codex, claude, mode, 'budgeted-limit', budgeted=True) as ctl:
+        ctl.step('sixth attempt completed', FIRST.encode() + b'\r', running='false', done='true', continuation='true')
+        check((root/'budget'/'messages-5').is_dir() and len(claude.seen) == 1, 'sixth attempt not charged and sent')
+        (root/'witness'/'expect-budget-close').touch()
+        ctl.step('seventh attempt refused', b'M16 excess\r', running='false', budget_refused='true')
+        check(len(claude.seen) == claude.connections == 1 and len(group_ids(root)) == 2 and
+              len(list((root/'budget').glob('messages-*'))) == 6, 'seventh attempt reached the upstream')
+        check_cleanup(root, pool)
+        no_fallback(codex)
+
+
+def budgeted_failure(root, cmd, pool, codex, claude, mode):
+    failure = Answer('reset', lambda p: user_only(p, FIRST))
+    set_replies(claude, failure)
+    with adapter(root, cmd, pool, codex, claude, mode, 'budgeted-failure', budgeted=True) as ctl:
+        ctl.send(FIRST.encode() + b'\r')
+        ctl.until('budgeted request received', lambda: failure.ready.is_set() and ctl.frame(running='true'))
+        ctl.expect_relay_close()
+        failure.release.set()
+        ctl.step('budgeted transport failure settled', running='false', generation_failed='true')
+        ctl.quiet('budgeted failure retried', lambda: len(claude.seen) == claude.connections == 1 and not claude.failed)
+        check(len(list((root/'budget').glob('messages-*'))) == len(group_ids(root)) == 1, 'failed attempt miscounted')
+        check_cleanup(root, pool)
+        no_fallback(codex)
+
+
 CASES = {
-    'flow': (7, flow), 'blocked': (1, blocked),
+    'flow': (7, flow), 'blocked': (1, blocked), 'rehearsal': (7, rehearsal),
+    'budgeted-account-change': (2, budgeted_account_change),
+    'budgeted-limit': (3, budgeted_limit), 'budgeted-failure': (2, budgeted_failure),
     'generation': (3, lambda *args: stopped(*args, 'generation')),
     'retry': (3, lambda *args: stopped(*args, 'retry')),
     'retry-control': (3, lambda *args: stopped(*args, 'retry-control')),
@@ -621,7 +756,7 @@ def run_case(base, binary, python, mode, name):
     count, case = CASES[name]
     root = base / f'{mode}-{name}'
     root.mkdir(mode=0o700)
-    for sub in ('home', 'state', 'work', 'tmp', 'witness'):
+    for sub in ('home', 'state', 'work', 'tmp', 'witness', 'budget'):
         (root/sub).mkdir(mode=0o700)
     shutil.copy2(binary, root/'interactive')
     check(hashlib.sha256((root/'interactive').read_bytes()).digest() == hashlib.sha256(binary.read_bytes()).digest(),

@@ -19,12 +19,13 @@ priv fn claude_has_setup_token(entries: [std.sys.EnvEntryBytes]) -> bool {
     false
 }
 
-priv fn claude_account(status: str, setup_token_present: bool) -> ClaudeAccount fails { ClaudeFailure } {
+priv fn claude_account(status: str, setup_token_present: bool, first_party: bool = false) -> ClaudeAccount fails { ClaudeFailure } {
     if status.len() > CLAUDE_PROBE_LIMIT { fail ClaudeFailure.IncompatibleCli }
     let v = claude_json(status) catch { _ => fail ClaudeFailure.IncompatibleCli }
     if !v.is_object() || !claude_unique(v, 0) { fail ClaudeFailure.IncompatibleCli }
     let logged_in = claude_field(v, "loggedIn").as_bool() ?? fail ClaudeFailure.IncompatibleCli
     if !logged_in { fail ClaudeFailure.SignedOut }
+    if first_party && claude_text(v, "apiProvider") != "firstParty" { fail ClaudeFailure.Billing }
     match claude_text(v, "authMethod") {
         "claude.ai" => {
             let email = claude_text(v, "email").trim()
@@ -91,8 +92,15 @@ priv fn claude_files(dir: std.os.DirFd, path: str, projection: ClaudeProjection)
     ClaudeFiles { root: path.clone(), system: "$path/system.md", settings: "$path/settings.json", manifest: "$path/tools.json" }
 }
 
-priv fn claude_argv(launcher: str, files: ClaudeFiles, model: str, effort: str) -> Vec<str> {
-    let mcp = "{\"mcpServers\":{\"magi\":{\"command\":${claude_quote(launcher)},\"args\":[\"$CLAUDE_INERT_ARG\",${claude_quote(files.manifest)}]}}}"
+priv fn claude_argv(launcher: str, files: ClaudeFiles, model: str, effort: str, mcp_env: [(str, str)] = []) -> Vec<str> {
+    let entries = ""
+    for pair in mcp_env {
+        let (name, value) = pair
+        if !entries.is_empty() { entries.push(",") }
+        entries.push("${claude_quote(name)}:${claude_quote(value)}")
+    }
+    let env = if entries.is_empty() { "" } else { ",\"env\":{$entries}" }
+    let mcp = "{\"mcpServers\":{\"magi\":{\"command\":${claude_quote(launcher)},\"args\":[\"$CLAUDE_INERT_ARG\",${claude_quote(files.manifest)}]$env}}}"
     let args: Vec<str> = ["-p", CLAUDE_PLACEHOLDER, "--model", model.clone(),
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--thinking-display", "summarized", "--tools", "", "--system-prompt-file", files.system.clone(),
@@ -200,11 +208,12 @@ priv fn claude_inventory_session(inventory: str) -> mcp.Session fails { ClaudeFa
     mcp.Session.new(move config, move catalog) catch { _ => fail ClaudeFailure.BadRequest }
 }
 
-priv fn claude_inventory_run(mut session: mcp.Session) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { ClaudeFailure } {
+priv fn claude_inventory_run(mut session: mcp.Session, observed: |mcp.Version| -> ()) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { ClaudeFailure } {
     let runner = mcp.stdio.Runner.new()
     loop {
         let next = runner.next(mut session) catch { _ => fail ClaudeFailure.Process }
         let .Some(event) = next else { break }
+        if event is .Initialized { version, .. } { observed(version) }
         if event is .CallTool { call } {
             let denied = mcp.Tool.Result.error("Denied: only Magi executes tools.")
             if session.reply_tool(call.id, move denied) != .Queued { fail ClaudeFailure.Process }
@@ -213,20 +222,25 @@ priv fn claude_inventory_run(mut session: mcp.Session) -> mcp.stdio.StopReason n
     runner.stop_reason()
 }
 
-priv fn claude_inventory(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { ClaudeFailure } {
+priv fn claude_inventory(path: str, evidence: str) needs { std.sys.Fs, std.sys.Stdio } fails { ClaudeFailure } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CLAUDE_LINE_BYTES) catch { _ => fail ClaudeFailure.Local }
     let inventory = bytes.to_str() ?? fail ClaudeFailure.BadRequest
     let session = claude_inventory_session(inventory)?
-    let _ = claude_inventory_run(mut session)?
+    let _ = claude_inventory_run(mut session, { version =>
+        if !evidence.is_empty() {
+            let kind = if version.to_str() == "2025-11-25" { "mcp-2025-11-25" } else { "mcp-other" }
+            let _ = claude_reserve_counter(evidence, kind, CLAUDE_LIVE_REQUESTS)
+        }
+    })?
 }
 
-/// Deliberately not called by either app entry point in the fixture-only phase.
-priv fn claude_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
+/// Not called by either release entry point.
+priv fn claude_worker(evidence: str = "") -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
     let arg = std.sys.Env.arg(0) ?? return .None
     if arg == CLAUDE_EXEC_ARG { return .Some(claude_exec_worker()) }
     if arg != CLAUDE_INERT_ARG { return .None }
     let path = std.sys.Env.arg(1) ?? return .Some(125)
-    .Some(if (try claude_inventory(path)).is_ok() { 0 } else { 125 })
+    .Some(if (try claude_inventory(path, evidence)).is_ok() { 0 } else { 125 })
 }
 
 priv fn claude_spawn(cmd: std.sys.Command, bootstrap: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { ClaudeFailure } {
@@ -242,7 +256,15 @@ priv fn claude_send_bootstrap(mut child: std.sys.IoChild, base: str) needs { std
     child.close_stdin()
 }
 
-priv fn claude_probe(cmd: std.sys.Command, setup_token_present: bool, cancel: std.tasks.CancelToken) -> ClaudeAccount
+priv fn claude_probe(cmd: std.sys.Command, setup_token_present: bool, cancel: std.tasks.CancelToken, first_party: bool = false) -> ClaudeAccount
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let (status, ok) = claude_probe_status(cmd, cancel)?
+    let account = claude_account(status, setup_token_present, first_party)?
+    if !ok { fail ClaudeFailure.IncompatibleCli }
+    account
+}
+
+priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken) -> (str, bool)
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let child = claude_spawn(cmd)?
     defer std.sys.IoChild.abort(move child)
@@ -271,7 +293,5 @@ priv fn claude_probe(cmd: std.sys.Command, setup_token_present: bool, cancel: st
         if eof { let _ = cancel.wait_timeout(CLAUDE_POLL_NS) }
     }
     let status = bytes.to_str() ?? fail ClaudeFailure.IncompatibleCli
-    let account = claude_account(status, setup_token_present)?
-    if done != .Some(.Code { code: 0 }) { fail ClaudeFailure.IncompatibleCli }
-    account
+    (move status, done == .Some(.Code { code: 0 }))
 }

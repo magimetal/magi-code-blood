@@ -1,0 +1,40 @@
+namespace magi.app
+
+/// Shared by the two private adapters and the probe. Only empty directories
+/// are written. An atomic mkdir reserves an attempt even across processes.
+priv const CLAUDE_LIVE_REQUESTS: u64 = 6
+priv const CLAUDE_LIVE_STATUS: u64 = 42
+
+priv fn claude_spend(root: str, status: bool) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return true }
+    let kind = if status { "status" } else { "messages" }
+    let limit = if status { CLAUDE_LIVE_STATUS } else { CLAUDE_LIVE_REQUESTS }
+    claude_reserve_counter(root, kind, limit)
+}
+
+priv fn claude_messages_full(root: str) -> bool needs { std.sys.Fs } {
+    !root.is_empty() && (std.sys.Fs.exists("$root/messages-${CLAUDE_LIVE_REQUESTS - 1}") ?? true)
+}
+
+priv fn claude_reserve_counter(root: str, kind: str, limit: u64) -> bool needs { std.sys.Fs } {
+    for i in 0..limit {
+        match (try std.sys.Fs.create_dir_mode("$root/$kind-$i", 0o700)) {
+            .Ok(_) => return true
+            .Err(e) if e.kind == .Exists => {}
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+test "private Claude run shares independent request and status ceilings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/budget")?
+        for _ in 0..CLAUDE_LIVE_REQUESTS { assert claude_spend("/budget", false) }
+        assert claude_messages_full("/budget") && !claude_spend("/budget", false)
+        for _ in 0..CLAUDE_LIVE_STATUS { assert claude_spend("/budget", true) }
+        assert !claude_spend("/budget", true)
+        assert !claude_spend("/missing", false)
+        assert claude_spend("", false)
+    }
+}

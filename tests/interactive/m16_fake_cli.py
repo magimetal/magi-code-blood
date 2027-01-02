@@ -50,9 +50,13 @@ assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "127.0.0.1,localhost"
 if sys.argv[1:] == ["auth", "status", "--json"]:
     assert "ANTHROPIC_BASE_URL" not in os.environ
     account = (root / "account").read_text(encoding="ascii")
-    assert account in ("a", "b")
+    assert account in ("a", "b", "signed-out")
     marker(phase / f"{pid}.probe.json", {"account": account})
-    emit({"loggedIn": True, "authMethod": "claude.ai", "email": f"m16-{account}@example.invalid"})
+    if account == "signed-out":
+        emit({"loggedIn": False})
+        raise SystemExit(1)
+    emit({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+          "email": f"m16-{account}@example.invalid"})
     raise SystemExit(0)
 if sys.argv[1:3] != ["-p", "Continue the supplied conversation."]:
     raise SystemExit(125)
@@ -78,7 +82,11 @@ for path in files:
     assert stat.S_ISREG(status.st_mode) and status.st_nlink == 1 and stat.S_IMODE(status.st_mode) == 0o600
 
 # Keep the inventory pipe open after CLI exit to verify group cleanup.
-inventory = subprocess.Popen([mcp["command"], *mcp["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+inventory_env = {"PATH": "/usr/bin:/bin", **mcp.get("env", {})}
+assert mcp.get("env") == {"M16_JOURNEY_ROOT": str(root), "HOME": str(root / "home"),
+                          "MAGI_CODE_BLOOD_HOME": str(root / "state")}
+inventory = subprocess.Popen([mcp["command"], *mcp["args"]], env=inventory_env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 assert inventory.stdin is not None and inventory.stdout is not None
 
 
@@ -125,6 +133,11 @@ try:
     assert response.status == 200
     wire = response.read(1_048_577)
     assert len(wire) <= 1_048_576
+except (http.client.IncompleteRead, http.client.RemoteDisconnected):
+    # The driver expects EOF only for deliberate Stop or budget refusals.
+    if not ((phase / f"{pid}.expect-close").exists() or (phase / "expect-budget-close").exists()):
+        raise
+    raise SystemExit(2)
 finally:
     conn.close()
 records = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith(b"data: ")]
