@@ -38,15 +38,21 @@ priv fn claude_live_cli(cli: str) -> bool { cli.starts_with("/") && cli.ends_wit
 /// session and release worker never call these entry points.
 pub fn Engine.serve_claude_live(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, launcher: str, cli: str, budget: str) -> bool
     needs { Machine } {
-    if setup.client.allow_loopback || !claude_live_cli(cli) || !launcher.starts_with("/") || !budget.starts_with("/") ||
-        !((try checked_settings(setup)) is .Ok(settings) && settings.provider.active == .ClaudeSubscription) {
-        tell(out, .Problem { text: "Private Claude needs an explicit Claude route and private run directory." })
-        return false
+    if setup.client.allow_loopback || !claude_live_cli(cli) || !launcher.starts_with("/") || !budget.starts_with("/") {
+        return refuse_claude_startup(e, setup, out, "Private Claude needs a valid CLI and private run directory. Restart after correcting the launch configuration.")
+    }
+    let .Ok(settings) = try checked_settings(setup) else {
+        return refuse_claude_startup(e, setup, out, "Claude settings could not be read. Check settings and restart the app.")
+    }
+    if settings.provider.active != .ClaudeSubscription {
+        return refuse_claude_startup(e, setup, out, "Private Claude needs an explicit Claude route. Check settings and restart the app.")
     }
     let notice = codex.live_notice()
-    if !notice.is_empty() { tell(out, .Problem { text: notice }); return false }
-    let .Ok(root) = try std.path.parent(budget) else { return false }
-    let .Ok(epoch) = try claude_nonce() else { return false }
+    if !notice.is_empty() { return refuse_claude_startup(e, setup, out, notice) }
+    let .Ok(root) = try std.path.parent(budget) else {
+        return refuse_claude_startup(e, setup, out, "Cannot find the private run directory's parent. Check the launch configuration and restart.")
+    }
+    let .Ok(epoch) = try claude_nonce() else { return refuse_claude_startup(e, setup, out, CLAUDE_STARTUP_IDENTITY) }
     let run = ClaudeRun { launcher: launcher.clone(), cli: cli.clone(), cwd: setup.cwd.clone(), temp_parent: setup.home.clone(),
         scope: ClaudeScope { model: CLAUDE_LIVE_MODEL.clone(), epoch }, effort: CLAUDE_LIVE_EFFORT.clone(), budget: budget.clone(),
         mcp_env: [("MAGI_CLAUDE_LIVE_ROOT", root), ("MAGI_CLAUDE_LIVE_CLI", cli.clone())] }

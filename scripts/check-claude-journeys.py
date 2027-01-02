@@ -768,7 +768,39 @@ def signed_out_startup(root, cmd, pool, codex, claude, mode):
             ctl.step('clear asserted draft to type Quit', b'\x03', draft='empty')
 
 
+def codex_after_refusal(root, cmd, pool, codex, claude, mode):
+    account(root, 'signed-out')
+    with adapter(root, cmd, pool, codex, claude, mode, 'codex-after-refusal', budgeted=True) as ctl:
+        ctl.step('Claude startup refused', signed_out='true')
+        open_provider(ctl)
+        ctl.step('review explicit Codex route', b'\r\x13', provider='true', confirm='true', propose_codex='true')
+        ctl.step('save Codex and clear the Claude refusal', b'\x19', provider=None, confirm=None,
+                 picker='false', signed_out=None)
+        set_replies(codex, (LEGACY['REPLY'], LEGACY['F']['FINAL']))
+        ctl.step('send on Codex without restarting', b'M16 Codex after refusal\r', running='false', waiting=0, done='true')
+        check([route for route, _ in codex.seen] == [LEGACY['REPLY']] and codex.connections == 1,
+              'expected one explicit Codex request')
+        check(b'M16 Codex after refusal' in codex.seen[0][1], 'wrong Codex prompt')
+        # The release-safe Provider sheet cannot save Claude. Simulate an external
+        # selection by restoring the private route setting, then open a new desk.
+        settings = root/'state/settings.json'
+        updated = json.loads(settings.read_text())
+        updated['provider']['active'] = 'ClaudeSubscription'
+        updated['provider']['version'] += 1
+        next_settings = settings.with_suffix('.next')
+        next_settings.write_text(json.dumps(updated))
+        next_settings.replace(settings)
+        ctl.step('startup reason returns on Claude', b'/new \r', desk=2, signed_out='true')
+        ctl.step('later Claude Send keeps its draft', b'M16 hold draft\r', draft='held',
+                 startup_send_refused='true', waiting=0, running='false')
+        check(list(probe_records(root).values()) == ['signed-out'] and not claude.connections and not group_ids(root),
+              'refusal started a Claude process or generation')
+        if mode == 'terminal':
+            ctl.step('clear asserted draft to type Quit', b'\x03', draft='empty')
+
+
 CASES = {
+    'codex-after-refusal': (1, codex_after_refusal),
     'signed-out-startup': (1, signed_out_startup), 'stopped-status': (1, stopped_status),
     'flow': (7, flow), 'blocked': (1, blocked), 'rehearsal': (7, rehearsal),
     'budgeted-account-change': (2, budgeted_account_change),

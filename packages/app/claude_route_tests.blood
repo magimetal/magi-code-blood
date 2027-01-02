@@ -210,39 +210,114 @@ priv const HELD_STATUS: str = r#"if [ -f hold-status ]; then
 fi
 "#
 
+priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstream } fails { std.sys.IoError, std.os.Errno } {
+    let temp = std.test.TempDir.with_prefix("magi-claude-stop-send")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let guard = "[ \"$1\" = --claude-exec ] && [ \"$3\" = probe ] || exit 125\n"
+    let (setup, run) = claude_route_fixture(root, SIGNED_IN_STATUS.replace(guard, "$guard$HELD_STATUS"))?
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+        defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+        assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        std.sys.write_text("$root/hold-status", "")?
+        stage.write("stop this prompt")
+        let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+        assert std.test.wait_until(std.time.seconds(3)) { std.sys.Fs.exists("$root/status-entered")? }?
+        if lane == "new" { e.send(.New) }
+        else if lane == "open" { e.send(.Open { id: "local" }) }
+        else if lane == "permissions" {
+            e.send(.Configure { scope: .Session, draft: magi.core.Overrides {}, revision: 1, section: .Permissions })
+        } else { let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0) }
+        std.sys.write_text("$root/release-status", "")?
+        assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stop this prompt" } }).is_some()
+        let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+        let expected = match lane {
+            "new" | "open" => "Send did not run because the session changed."
+            "permissions" => "Send did not run because permissions or execution changed."
+            _ => "Send was stopped"
+        }
+        assert notice is .Some(.Problem { text }) && text.starts_with(expected) && !text.contains("Restart")
+        assert !claude_fixture_retired(e.gate) && stage.scene.provider.blocked.is_empty()
+        if !lane.is_empty() { return }
+        stage.write("send this on purpose")
+        let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
+        assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "send this on purpose" } } }).is_some()
+    }
+}
+
 test "Claude Stop during pre-send sign-in leaves the next deliberate Send admitted" {
     provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
         std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
-        let temp = std.test.TempDir.with_prefix("magi-claude-stop-send")?
-        defer std.test.TempDir.close_quiet(move temp)
-        let root = temp.path()
-        let guard = "[ \"$1\" = --claude-exec ] && [ \"$3\" = probe ] || exit 125\n"
-        let (setup, run) = claude_route_fixture(root, SIGNED_IN_STATUS.replace(guard, "$guard$HELD_STATUS"))?
-        let e = Engine.new()
-        defer Engine.release(move e)
-        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
-        defer std.sync.Channel.release(move ch)
-        let out = ch.sink()
-        defer std.sync.Sink.release(move out)
-        let stage = Stage.new(1, 0)
-        scope {
-            let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
-            defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
-            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
-            std.sys.write_text("$root/hold-status", "")?
-            stage.write("stop this prompt")
-            let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
-            assert std.test.wait_until(std.time.seconds(3)) { std.sys.Fs.exists("$root/status-entered")? }?
-            let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0)
-            std.sys.write_text("$root/release-status", "")?
-            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stop this prompt" } }).is_some()
-            let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
-            assert notice is .Some(.Problem { text }) && text.starts_with("Send was stopped") && !text.contains("Restart")
-            assert !claude_fixture_retired(e.gate) && stage.scene.provider.blocked.is_empty()
-            stage.write("send this on purpose")
-            let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
-            assert recovery_signal(ch, mut stage, { s => s is .Fact { event: .Said { role: .User, text: "send this on purpose" } } }).is_some()
+        claude_held_status("")?
+    }
+}
+
+test "Claude interrupted pre-send status explains session and permissions changes" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        for lane in ["new", "open", "permissions"] { claude_held_status(lane)? }
+    }
+}
+
+priv layer NoClaudeNonce: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+priv fn claude_bad_startup(lane: str) needs { Machine, std.sys.Env } fails { std.sys.IoError } {
+    let setup = Setup { home: "/state", user_home: "/home", cwd: "/project",
+        client: codex.Client { store: "/state/auth.json", allow_loopback: lane.starts_with("fixture") } }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.Fs.make_dir_all(setup.user_home)?
+    std.sys.Fs.make_dir_all(setup.cwd)?
+    if lane == "unreadable" { std.sys.Fs.make_dir_all(setup.settings())? }
+    if lane == "codex" { std.sys.write_text(setup.settings(), r#"{"provider":{"active":"Codex"}}"#)? }
+    if lane == "nonce" || lane == "parent" || lane.starts_with("fixture") { std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"}}"#)? }
+    let e = Engine.new()
+    defer Engine.release(move e)
+    let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let stage = Stage.new(1, 0)
+    scope {
+        let worker = fork {
+            if lane.starts_with("fixture") {
+                let cli = if lane == "fixture-nonce" { "/unused/m16-fake-cli" } else { "/unused/fake" }
+                e.serve_claude_fixture(setup, out, ClaudeFixtureConfig { launcher: "/unused/launcher", cli,
+                    model: "fixture", effort: "high", ca: "unused", port: 49155 })
+            } else {
+                let budget = if lane == "parent" { "/" } else { "/state/budget" }
+                e.serve_claude_live(setup, out, "/unused/launcher", "/unused/claude", budget)
+            }
         }
+        defer { e.close(); let _ = std.tasks.Task.join_ok(move worker) }
+        let expected = if lane == "unreadable" { "settings could not be read" } else if lane.ends_with("nonce") { "run identity" }
+            else if lane == "parent" { "run directory's parent" }
+            else if lane == "fixture" { "fixture configuration" } else { "explicit Claude route" }
+        assert recovery_signal(ch, mut stage, { s => s is .Provider { view, .. } && view.blocked.contains(expected) }).is_some()
+        stage.write("keep the refused draft")
+        assert stage.press(e, ui.tokens.KEY_ENTER, 0) == .Stay
+        assert stage.input.text() == "keep the refused draft" && stage.scene.waiting == 0
+        assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text.contains(expected) })
+        assert stage.scene.quit(e) == .Quit
+        assert std.sys.Fs.list(setup.sessions())?.is_empty() && !std.sys.Fs.exists("/state/budget")?
+    }
+}
+
+test "private Claude preflight refusals report the reason, preserve Send and allow Quit" {
+    for lane in ["codex", "missing", "unreadable", "parent", "nonce", "fixture", "fixture-nonce"] {
+        provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, NoClaudeNonce, std.sys.Env.Empty,
+            std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } { claude_bad_startup(lane)? }
     }
 }

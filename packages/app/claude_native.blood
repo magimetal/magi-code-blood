@@ -298,16 +298,24 @@ priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken)
     let eof = false
     let done: Option<std.sys.Exit> = .None
     while true {
-        if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
         let now = std.sys.Clock.now()
-        if now >= tail { fail ClaudeFailure.Startup }
+        if now >= tail {
+            if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
+            fail ClaudeFailure.Startup
+        }
         if done.is_none() {
             done = child.try_wait() catch { _ => fail ClaudeFailure.Process }
             if done.is_some() { tail = std.num.min(deadline, now.saturating_add(250_000_000)) }
         }
+        // After exit, collect bytes already in the pipe. Stop never waits on
+        // a live CLI or keeps waiting on a pipe that another process holds open.
+        if cancel.is_cancelled() && done.is_none() { fail ClaudeFailure.Cancelled }
         if !eof {
             let n = child.read_stdout_within(mut bytes, CLAUDE_POLL_NS) catch {
-                std.sys.IoError { kind: .TimedOut, .. } => continue
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
+                    continue
+                }
                 _ => fail ClaudeFailure.Process
             }
             if bytes.len() > CLAUDE_PROBE_LIMIT { fail ClaudeFailure.IncompatibleCli }

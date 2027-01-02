@@ -396,7 +396,7 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
 }
 
 fn Engine.claude_startup_problem(e: Engine) -> str {
-    e.gate.with_mutex { mut g => g.claude_startup_problem.clone() }
+    e.gate.with_mutex { mut g => if g.provider == .ClaudeSubscription { g.claude_startup_problem.clone() } else { "" } }
 }
 
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
@@ -480,6 +480,10 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
         tell(out, .Problem { text: CONFLICT.clone() })
         Settings {}
     } }
+    // A refused private launch must not select a different route implicitly,
+    // even when the settings file is unreadable or names another route.
+    let refused_launch = !e.claude_startup_problem().is_empty()
+    if refused_launch { settings.provider.active = .ClaudeSubscription }
     e.gate.with_mutex { mut g => g.provider = settings.provider.active }
     let controls = resolve(setup, settings, setup.cwd, 1)
     if activation.is_some() { claude_sweep(setup.home) }
@@ -696,16 +700,22 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     } else { compatible_problem(settings.provider, desk.choice, controls, setup.client.allow_loopback) }
                 let reason = if !blocked.is_empty() { blocked }
                 else if fixture is .Some(admitted) {
-                    if generation != e.generation() || !claude_fixture_authority(admitted, e.gate, source.token()) {
+                    if generation != e.generation() || !claude_fixture_authority(admitted, e.gate, source.token()) || source.is_cancelled() {
                         if claude_fixture_retired(e.gate) {
                             desk.authorized = 0
                             desk.route_retired = true
                             desk.included = .None
                             e.retire_provider(settings.provider.active, out)
                             provider_changed(e, setup, settings.provider, mut desk, controls, activation, out)
-                        }
-                        if source.is_cancelled() && e.gate.with_mutex({ mut g => !g.claude_retired && g.interrupted == .Cancelled }) { CLAUDE_SEND_STOPPED }
-                        else { CLAUDE_AUTHORITY_LOST }
+                            CLAUDE_AUTHORITY_LOST
+                        } else if source.is_cancelled() {
+                            match e.gate.with_mutex({ mut g => g.interrupted }) {
+                                .Cancelled => CLAUDE_SEND_STOPPED
+                                .Switched => "Send did not run because the session changed. Nothing sent."
+                                .Invalidated => "Send did not run because permissions or execution changed. Nothing sent. Use /restore to review the prompt."
+                                _ => "Send did not run. Nothing sent."
+                            }
+                        } else { "Send did not run because the destination changed. Nothing sent. Review the destination before sending again." }
                     }
                     else { "" }
                 }
@@ -722,7 +732,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if !reason.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    if reason == CLAUDE_SEND_STOPPED {
+                    if fixture.is_some() && reason != CLAUDE_AUTHORITY_LOST {
                         tell(out, .Problem { text: reason })
                         continue
                     }
@@ -803,6 +813,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 let refresh_destination = changed && !(command is .Save) && (desk.id != before || !(command is .Open { .. }))
                 if refresh_destination {
                     if (try checked_settings(setup)) is .Ok(latest) {
+                        if refused_launch { latest.provider.active = .ClaudeSubscription }
                         if latest != settings {
                             if latest.provider != settings.provider { desk.authorized = 0; e.retire_provider(latest.provider.active, out) }
                             settings = latest.clone()
@@ -852,10 +863,27 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         !review_matches(e, setup, desk.cwd, key_name, key_source, reviewed, out) { "Key source or value changed. Review again; nothing saved." }
                     else if activation.is_some() && before.active == .ClaudeSubscription && claude_route_name(active) {
                         "This private Claude route cannot be saved from /provider. Current route unchanged."
+                    } else if refused_launch {
+                        // Use the disk baseline, not the refusal overlay, for an explicit save.
+                        let actual: Option<Settings> = try checked_settings(setup)
+                        if actual is .Some(saved) {
+                            let next = saved.clone()
+                            let problem = save_provider(setup, mut next, active, base, model, key_name, expected)
+                            if problem.is_empty() { settings = move next; refused_launch = false }
+                            problem
+                        } else { CONFLICT.clone() }
                     } else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
                 if error.is_empty() && before != settings.provider {
                     desk.authorized = 0
                     desk.route_retired = true
+                    if before.active == .ClaudeSubscription && !e.claude_startup_problem().is_empty() && !desk.saved && !desk.has_history() {
+                        // No journal was bound on a refused Send. Rebind only this unused opening.
+                        desk.choice = starting(settings)
+                        desk.history = [desk.history[0].clone(), selection_event(desk.choice)]
+                        if !desk.choice.profile.is_empty() { desk.history.push(.Route { profile: desk.choice.profile.clone() }) }
+                        desk.route_retired = false
+                        desk.show_choice(out)
+                    }
                     desk.key = .None
                     desk.included = .None
                     e.retire_provider(settings.provider.active, out)
