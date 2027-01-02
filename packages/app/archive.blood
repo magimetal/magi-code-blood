@@ -12,10 +12,12 @@ priv layer LocalDisk: Publication needs { std.sys.Fs } {
 
 /// Stage a complete journal under a private name while its lease is held.
 priv fn stage_journal(path: str, events: [magi.core.Event], stopped: () -> bool) -> str needs { std.sys.Fs, Publication } fails { std.sys.IoError } {
-    let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    // A fresh session's .jsonl.lock leaf is 33 bytes. With up to seven PID
-    // digits and twenty nonce digits, the staging leaf is at most 33 too.
-    let temp = std.path.join(std.path.parent(path) ?? ".", ".$pid.$nonce.tmp")
+    let (_, nonce) = std.sys.Fs.temp_seed(path)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(nonce)
+    let hex = std.enc.hex_str(bytes.view_of())
+    // The staging leaf is 21 bytes. Create-new refuses a name already in use.
+    let temp = std.path.join(std.path.parent(path) ?? ".", ".$hex.tmp")
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
     errdefer { let _ = try std.sys.Fs.remove(temp) }
     {
@@ -178,26 +180,29 @@ priv layer OpeningPathLimit(limit: u64): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "the first opening fits a path budget the size of the session lease" {
-    provide { std.sys.MemFs } {
-        let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
-        std.sys.Fs.make_dir_all(setup.sessions())?
-        let id = "1735689600000-deadbeef"
-        let path = magi.core.session_path(setup.sessions(), id)
-        let lease = claim(setup, id, true)?
-        defer std.sys.Fs.close_quiet(move lease)
-        let events: Vec<magi.core.Event> = [.Opened { id, cwd: setup.cwd.clone(), at_ms: 1 },
-            .Selected { model: "fixture", effort: "" }, .Route { profile: "compatible:fixture" }]
-        provide { OpeningPathLimit(path.len() + 5) } {
-            let _ = publish_opening(path, events)?
-            let loaded = magi.core.load_session(path)?
-            assert !loaded.torn && loaded.events == events
-            assert std.sys.Fs.list(setup.sessions())?.len() == 2
+    for id in ["1735689600000-deadbeef", "1735689600000-0"] {
+        provide { std.sys.MemFs } {
+            let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
+            std.sys.Fs.make_dir_all(setup.sessions())?
+            let path = magi.core.session_path(setup.sessions(), id)
+            let lease = claim(setup, id, true)?
+            defer std.sys.Fs.close_quiet(move lease)
+            let events: Vec<magi.core.Event> = [.Opened { id: id.clone(), cwd: setup.cwd.clone(), at_ms: 1 },
+                .Selected { model: "fixture", effort: "" }, .Route { profile: "compatible:fixture" }]
+            provide { OpeningPathLimit(path.len() + 5) } {
+                let _ = publish_opening(path, events)?
+                let loaded = magi.core.load_session(path)?
+                assert !loaded.torn && loaded.events == events
+                assert std.sys.Fs.list(setup.sessions())?.len() == 2
 
-            std.sys.Fs.remove(path)?
-            let stage = std.path.join(setup.sessions(), ".4194303.18446744073709551615.tmp")
-            std.sys.write_text(stage, "keep me")?
-            assert (try publish_opening(path, events)).is_err()
-            assert std.sys.Fs.read_text(stage)? == "keep me" && !std.sys.Fs.exists(path)?
+                if id == "1735689600000-0" {
+                    std.sys.Fs.remove(path)?
+                    let stage = std.path.join(setup.sessions(), ".ffffffffffffffff.tmp")
+                    std.sys.write_text(stage, "keep me")?
+                    assert (try publish_opening(path, events)).is_err()
+                    assert std.sys.Fs.read_text(stage)? == "keep me" && !std.sys.Fs.exists(path)?
+                }
+            }
         }
     }
 }
