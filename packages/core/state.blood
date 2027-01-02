@@ -183,10 +183,14 @@ pub fn State.apply(mut s: State, event: Event) {
             s.cached_tokens = cached
             s.output_tokens = s.output_tokens.saturating_add(output)
         }
-        .TurnEnded { end } => {
+        .TurnEnded { end, partial } => {
             s.running = false
             s.live_text = ""
             s.live_thought = ""
+            if end != .Done && !partial.is_empty() {
+                s.blocks.push(.Notice { text: "Partial response (not sent back)." })
+                s.blocks.push(.Assistant { text: partial.clone() })
+            }
             match end {
                 .Done => {}
                 .Cancelled => s.blocks.push(.Notice { text: "Turn stopped." })

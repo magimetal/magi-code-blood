@@ -1,0 +1,200 @@
+namespace anthropic_messages
+
+priv struct PendingBlock {
+    pub kind: str,
+    pub text: str = "",
+    pub signature: str = "",
+    pub opaque: str = "",
+    pub id: str = "",
+    pub name: str = "",
+    pub args: str = "",
+    pub initial: str = "",
+}
+
+priv const TOOL_INPUT_BYTES: u64 = 1024 * 1024
+priv const EVENT_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum Failure { BadStream, Tool, Oversized, Refusal, Finish }
+
+/// This is wire data, not a release decision. Private blocks must not be displayed.
+pub enum Step {
+    Quiet, Progress, TextDelta { text: str }, ToolStart { name: str },
+    TextBlock { text: str }, PrivateBlock { json: str }, ToolBlock { id: str, name: str, input: str }, Done,
+}
+
+@derive(Copy)
+pub struct Usage { pub input: u64, pub cached: u64, pub output: u64 }
+pub struct Summary { pub id: str, pub stop: str, pub usage: Usage }
+
+pub struct Stream {
+    priv message_id: str = "",
+    priv next: u64 = 0,
+    priv block: Option<PendingBlock> = .None,
+    priv stop: str = "",
+    priv stopped: bool = false,
+    priv input: u64 = 0,
+    priv cached: u64 = 0,
+    priv output: u64 = 0,
+    priv has_tool: bool = false,
+}
+
+pub fn Stream.new() -> Stream { Stream {} }
+
+pub fn Stream.summary(s: Stream) -> Summary fails { Failure } {
+    if !s.stopped { fail Failure.Finish }
+    Summary { id: s.message_id.clone(), stop: s.stop.clone(), usage: Usage { input: s.input, cached: s.cached, output: s.output } }
+}
+
+/// Push one complete SSE event. The caller owns framing, total bytes, time and EOF.
+pub fn Stream.push(mut s: Stream, data: str, event: str = "message") -> Step fails { Failure } {
+    if data.len() > EVENT_BYTES { fail Failure.Oversized }
+    if data.is_empty() { return .Quiet }
+    let doc = std.json.Value.parse(data) catch { _ => fail Failure.BadStream }
+    if event != "message" && event != text(doc, "type") { fail Failure.BadStream }
+    s.accept(doc)?
+}
+
+priv fn amount(doc: std.json.Value, key: str) -> u64 fails { Failure } {
+    field(doc, key).as_u64() ?? fail Failure.BadStream
+}
+
+priv fn cache_amount(usage: std.json.Value, key: str) -> u64 fails { Failure } {
+    let value = field(usage, key)
+    if value.is_null() { return 0 }
+    value.as_u64() ?? fail Failure.BadStream
+}
+
+priv fn Stream.accept(mut s: Stream, doc: std.json.Value) -> Step fails { Failure } {
+    if !unique(doc, 0) || s.stopped { fail Failure.BadStream }
+    let kind = text(doc, "type")
+    if kind == "ping" { return .Quiet }
+    if kind == "error" { fail Failure.BadStream }
+    if kind == "message_start" {
+        if !s.message_id.is_empty() { fail Failure.BadStream }
+        let message = field(doc, "message")
+        let id = text(message, "id")
+        let content = field(message, "content")
+        if id.is_empty() || !content.is_array() || content.len() != 0 || text(message, "role") != "assistant" { fail Failure.BadStream }
+        let usage = field(message, "usage")
+        let uncached = amount(usage, "input_tokens")?
+        let cached = cache_amount(usage, "cache_read_input_tokens")?
+        let written = cache_amount(usage, "cache_creation_input_tokens")?
+        s.message_id = id
+        s.cached = cached
+        s.input = uncached.saturating_add(written).saturating_add(cached)
+        return .Quiet
+    }
+    if s.message_id.is_empty() { fail Failure.BadStream }
+    match kind {
+        "content_block_start" => {
+            if s.block.is_some() || !s.stop.is_empty() || amount(doc, "index")? != s.next { fail Failure.BadStream }
+            let v = field(doc, "content_block")
+            let ty = text(v, "type")
+            let block = PendingBlock { kind: ty.clone() }
+            match ty {
+                "text" => {
+                    block.text = field(v, "text").as_str() ?? fail Failure.BadStream
+                }
+                "thinking" => {
+                    block.text = field(v, "thinking").as_str() ?? fail Failure.BadStream
+                    block.signature = text(v, "signature")
+                }
+                "redacted_thinking" => { block.opaque = text(v, "data") }
+                "tool_use" => {
+                    block.name = text(v, "name")
+                    block.id = text(v, "id")
+                    let initial = field(v, "input")
+                    if block.name.is_empty() || block.id.is_empty() || !initial.is_object() { fail Failure.Tool }
+                    if initial.len() != 0 { block.initial = initial.encode() }
+                    s.has_tool = true
+                }
+                _ => fail Failure.BadStream
+            }
+            let step: Step = match ty {
+                "text" if !block.text.is_empty() => .TextDelta { text: block.text.clone() }
+                "tool_use" => .ToolStart { name: block.name.clone() }
+                _ if !block.text.is_empty() || !block.opaque.is_empty() => .Progress
+                _ => .Quiet
+            }
+            s.block = .Some(block)
+            step
+        }
+        "content_block_delta" => {
+            if amount(doc, "index")? != s.next { fail Failure.BadStream }
+            let .Some(block) = std.mem.take(mut s.block) else { fail Failure.BadStream }
+            let delta = field(doc, "delta")
+            let ty = text(delta, "type")
+            let delta_text = ""
+            match (block.kind, ty) {
+                ("text", "text_delta") => {
+                    delta_text = field(delta, "text").as_str() ?? fail Failure.BadStream
+                    block.text.push(delta_text)
+                }
+                ("thinking", "thinking_delta") => {
+                    if !block.signature.is_empty() { fail Failure.BadStream }
+                    delta_text = field(delta, "thinking").as_str() ?? fail Failure.BadStream
+                    block.text.push(delta_text)
+                }
+                ("thinking", "signature_delta") => {
+                    delta_text = field(delta, "signature").as_str() ?? fail Failure.BadStream
+                    block.signature.push(delta_text)
+                }
+                ("tool_use", "input_json_delta") => {
+                    if !block.initial.is_empty() { fail Failure.Tool }
+                    delta_text = field(delta, "partial_json").as_str() ?? fail Failure.BadStream
+                    block.args.push(delta_text)
+                    if block.args.len() > TOOL_INPUT_BYTES { fail Failure.Oversized }
+                }
+                _ => fail Failure.BadStream
+            }
+            let is_text = block.kind == "text"
+            s.block = .Some(block)
+            if delta_text.is_empty() { .Quiet }
+            else if is_text { .TextDelta { text: delta_text } }
+            else { .Progress }
+        }
+        "content_block_stop" => {
+            if amount(doc, "index")? != s.next { fail Failure.BadStream }
+            let .Some(block) = std.mem.take(mut s.block) else { fail Failure.BadStream }
+            s.next += 1
+            match block.kind {
+                "text" => {
+                    if block.text.is_empty() { .Quiet } else { .TextBlock { text: block.text.clone() } }
+                }
+                "thinking" | "redacted_thinking" => {
+                    let record = if block.kind == "thinking" {
+                        "{\"type\":\"thinking\",\"thinking\":${quote(block.text)},\"signature\":${quote(block.signature)}}"
+                    } else { "{\"type\":\"redacted_thinking\",\"data\":${quote(block.opaque)}}" }
+                    let parsed = std.json.Value.parse(record) catch { _ => fail Failure.BadStream }
+                    if thinking_valid(parsed) { .PrivateBlock { json: record } } else { .Quiet }
+                }
+                "tool_use" => {
+                    let args = if block.initial.is_empty() { block.args.clone() } else { block.initial.clone() }
+                    let parsed = std.json.Value.parse(args) catch { _ => fail Failure.Tool }
+                    if !parsed.is_object() { fail Failure.Tool }
+                    .ToolBlock { id: block.id.clone(), name: block.name.clone(), input: args }
+                }
+                _ => fail Failure.BadStream
+            }
+        }
+        "message_delta" => {
+            if s.block.is_some() || !s.stop.is_empty() { fail Failure.BadStream }
+            let reason = text(field(doc, "delta"), "stop_reason")
+            if reason == "refusal" { fail Failure.Refusal }
+            if s.has_tool && reason != "tool_use" || !s.has_tool && reason != "end_turn" && reason != "stop_sequence" { fail Failure.Finish }
+            let usage = field(doc, "usage")
+            let _ = cache_amount(usage, "cache_read_input_tokens")?
+            let _ = cache_amount(usage, "cache_creation_input_tokens")?
+            s.output = amount(usage, "output_tokens")?
+            s.stop = reason
+            .Quiet
+        }
+        "message_stop" => {
+            if s.stop.is_empty() || s.block.is_some() || s.next == 0 { fail Failure.Finish }
+            s.stopped = true
+            .Done
+        }
+        _ => fail Failure.BadStream
+    }
+}

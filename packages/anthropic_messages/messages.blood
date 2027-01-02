@@ -1,0 +1,70 @@
+namespace anthropic_messages
+
+/// JSON objects retain duplicate keys in Blood. Do not accept ambiguous fields.
+priv fn unique(value: std.json.Value, depth: u64) -> bool {
+    if depth >= 48 { return false }
+    match value {
+        .Object { keys, values } => {
+            let seen: Map<str, bool> = Map.new()
+            if keys.len() > 128 { return false }
+            for i in 0..keys.len() {
+                if seen.get_cloned(keys[i]).is_some() || !unique(values[i], depth + 1) { return false }
+                seen.insert(keys[i].clone(), true)
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() { if !unique(items[i], depth + 1) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn text(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+priv fn opaque(value: str) -> bool {
+    !value.is_empty() && (try std.enc.base64_decode_vec(std.bytes.of_str(value), .Standard)) is .Ok(_)
+}
+
+pub fn thinking_valid(block: std.json.Value) -> bool {
+    if !unique(block, 0) { return false }
+    match text(block, "type") {
+        "thinking" => field(block, "thinking").is_str() && opaque(text(block, "signature")),
+        "redacted_thinking" => opaque(text(block, "data")),
+        _ => false
+    }
+}
+
+/// One row of ordered, already encoded blocks. Using the encoded block fragments
+/// also lets callers preserve opaque fields in an existing request.
+@derive(Copy, Eq)
+pub enum Role { User, Assistant }
+
+pub struct Message { pub role: Role, pub blocks: Vec<str> = [] }
+
+pub fn messages_body(messages: [Message]) -> str {
+    let rows: Vec<str> = []
+    for message in messages {
+        let role = if message.role == .User { "user" } else { "assistant" }
+        let content = std.text.join(message.blocks, ",")
+        rows.push("{\"role\":\"$role\",\"content\":[$content]}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+pub fn text_block(value: str) -> str {
+    "{\"type\":\"text\",\"text\":${quote(value)}}"
+}
+
+/// The caller supplies the already validated tool input object's JSON verbatim.
+pub fn tool_use_block(id: str, name: str, input: str) -> str {
+    "{\"type\":\"tool_use\",\"id\":${quote(id)},\"name\":${quote(name)},\"input\":$input}"
+}
+
+pub fn tool_result_block(id: str, output: str, ok: bool) -> str {
+    let error = if ok { "false" } else { "true" }
+    "{\"type\":\"tool_result\",\"tool_use_id\":${quote(id)},\"content\":${quote(output)},\"is_error\":$error}"
+}

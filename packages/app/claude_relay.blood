@@ -1,0 +1,254 @@
+namespace magi.app
+
+priv const CLAUDE_HARD_NS: u64 = 1_800_000_000_000
+
+priv struct ClaudeTime {
+    pub startup: u64,
+    pub overall: u64,
+    pub idle: u64 = 0,
+    pub grace: u64 = 0,
+}
+
+priv fn claude_time(now: u64, turn_deadline: u64) -> ClaudeTime {
+    let overall = now.saturating_add(CLAUDE_HARD_NS)
+    if turn_deadline != 0 { overall = std.num.min(overall, turn_deadline) }
+    ClaudeTime { startup: now.saturating_add(CLAUDE_FIVE_MINUTES), overall }
+}
+
+priv fn ClaudeTime.check(t: ClaudeTime, now: u64) fails { ClaudeFailure } {
+    if now >= t.overall { fail ClaudeFailure.Deadline }
+    if t.grace != 0 {
+        if now >= t.grace { fail ClaudeFailure.Grace }
+    } else if t.idle != 0 {
+        if now >= t.idle { fail ClaudeFailure.Idle }
+    } else if now >= t.startup { fail ClaudeFailure.Startup }
+}
+
+priv fn ClaudeTime.progress(mut t: ClaudeTime, now: u64, complete: bool) {
+    if t.grace != 0 { return }
+    if complete { t.grace = now.saturating_add(CLAUDE_FIVE_MINUTES) }
+    else { t.idle = now.saturating_add(CLAUDE_FIVE_MINUTES) }
+}
+
+/// Retryable means a known transient transport failure, not merely no HTTP status.
+@derive(Copy, Eq)
+priv enum ClaudeWire { Complete, Transient, Terminal, Trust }
+
+/// The fixture implements this seam now. The verified adapter will own the dial,
+/// fixed URL, header/body framing and trust classification. It must not retry.
+priv shareable service ClaudeUpstream {
+    fn exchange(request: ClaudeRequest, deadline: u64, cancel: std.tasks.CancelToken,
+        frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire;
+}
+
+priv struct ClaudeRelayState {
+    pub time: ClaudeTime,
+    pub admission: ClaudeAdmission = ClaudeAdmission {},
+    pub result: Option<ClaudeSse> = .None,
+    pub failure: Option<ClaudeFailure> = .None,
+    pub partial: str = "",
+}
+
+
+priv fn claude_check(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
+    let now = std.sys.Clock.now()
+    let t = relay.with_mutex { mut g => g.time.clone() }
+    t.check(now)?
+}
+
+priv fn claude_wait(relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken, duration: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let until = std.sys.Clock.now().saturating_add(duration)
+    while std.sys.Clock.now() < until {
+        claude_check(relay, cancel)?
+        let left = until.saturating_sub(std.sys.Clock.now())
+        let _ = cancel.wait_timeout(std.num.min(CLAUDE_POLL_NS, left))
+    }
+    claude_check(relay, cancel)?
+}
+
+priv fn claude_exchange(request: ClaudeRequest, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken,
+    head: |u16| -> bool, chunk: |[u8]| -> bool) -> ClaudeSse
+    needs { ClaudeUpstream, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let sse = claude_sse(scope)
+    let overall = relay.with_mutex { mut g => g.time.overall }
+    for attempt in 0..3 {
+        claude_check(relay, cancel)?
+        let got: Option<u16> = .None
+        let failure: Option<ClaudeFailure> = .None
+        let wire = ClaudeUpstream.exchange(request, overall, cancel, { incoming, bytes =>
+            if incoming is .Some(status) {
+                if got.is_some() || failure.is_some() || bytes.len != 0 { failure = .Some(.BadStream); return false }
+                got = .Some(status)
+                if status != 200 { failure = .Some(.Http { status }); return false }
+                if !head(status) { failure = .Some(.Local); return false }
+                return true
+            }
+            if got != .Some(200) || failure.is_some() { failure = .Some(.BadStream); return false }
+            let parsed = try claude_feed(mut sse, bytes)
+            let now = std.sys.Clock.now()
+            relay.with_mutex { mut g =>
+                if sse.stream.partial.len() > g.partial.len() { g.partial = sse.stream.partial.clone() }
+                if sse.stream.stopped { g.time.progress(now, true) }
+                else if parsed == .Ok(true) { g.time.progress(now, false) }
+            }
+            if parsed is .Err(err) { failure = .Some(err); return false }
+            if !chunk(bytes) { failure = .Some(.Local); return false }
+            true
+        })
+        if failure is .Some(err) { fail err }
+        claude_check(relay, cancel)?
+        if wire == .Complete {
+            if got != .Some(200) || !sse.stream.stopped || sse.frame_bytes != 0 { fail ClaudeFailure.Finish }
+            return sse
+        }
+        if wire == .Trust { fail ClaudeFailure.Trust }
+        if got.is_some() || wire != .Transient || attempt == 2 { fail ClaudeFailure.Transport }
+        claude_wait(relay, cancel, (attempt + 1) * 1_000_000_000)?
+    }
+    fail ClaudeFailure.Transport
+}
+
+priv fn claude_listen() -> std.os.Fd needs { std.sys.Net } fails { ClaudeFailure } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0 }
+    let opts = std.sys.ListenOptions { reuse_addr: false, backlog: 8 }
+    let listener = std.sys.Net.listen(addr, opts) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => fail ClaudeFailure.Local }
+    return move listener
+}
+
+priv fn claude_recv(fd: std.os.Fd, mut into: std.bytes.Bytes, limit: u64, until: u64, cancel: std.tasks.CancelToken)
+    -> u64 needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    while !cancel.is_cancelled() && std.sys.Clock.now() < until {
+        let n = try std.sys.Net.recv_upto(fd, mut into, limit)
+        match n {
+            .Ok(count) => return count
+            .Err(e) if e.kind is .WouldBlock => { let _ = cancel.wait_timeout(CLAUDE_POLL_NS) }
+            _ => fail ClaudeFailure.Local
+        }
+    }
+    fail if cancel.is_cancelled() { ClaudeFailure.Cancelled } else { ClaudeFailure.Local }
+}
+
+priv fn claude_send(fd: std.os.Fd, data: std.bytes.Bytes, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let offset = 0u64
+    while offset < data.len() {
+        if (try claude_check(relay, cancel)).is_err() { return false }
+        match try std.sys.Net.send_from(fd, data, offset) {
+            .Ok(n) if n > 0 => offset += n
+            .Err(e) if e.kind is .WouldBlock => { let _ = cancel.wait_timeout(CLAUDE_POLL_NS) }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn claude_send_text(fd: std.os.Fd, text: str, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    claude_send(fd, data, relay, cancel)
+}
+
+priv fn claude_chunk(fd: std.os.Fd, bytes: [u8], relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, cancel: std.tasks.CancelToken)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if bytes.len == 0 { return true }
+    let data = std.bytes.Bytes.new()
+    data.push_hex(bytes.len, 0, .Lower)
+    data.push_str("\r\n")
+    data.push_bytes(bytes)
+    data.push_str("\r\n")
+    claude_send(fd, data, relay, cancel)
+}
+
+priv fn claude_connection(fd: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
+    scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let time = relay.with_mutex { mut g => g.time.clone() }
+    let head_limit = std.num.min(start.saturating_add(15_000_000_000), time.overall)
+    let input = std.bytes.Bytes.new()
+    let end = 0u64
+    let scanned = 0u64
+    while input.len() < CLAUDE_HEAD_BYTES {
+        let room = std.num.min(4096, CLAUDE_HEAD_BYTES - input.len())
+        let .Ok(n) = try claude_recv(fd, mut input, room, head_limit, cancel) else { return }
+        if n == 0 { return }
+        while scanned + 3 < input.len() {
+            let b = input.view_of()
+            if b[scanned] == 13 && b[scanned+1] == 10 && b[scanned+2] == 13 && b[scanned+3] == 10 { end = scanned + 4; break }
+            scanned += 1
+        }
+        if end != 0 { break }
+    }
+    if end == 0 { return }
+    let .Ok(raw) = try std.text.from_utf8_slice(input.view_of()[..end]) else { return }
+    let decision = relay.with_mutex { mut g => try claude_claim(mut g.admission, raw, route, port) }
+    match decision {
+        .Ok(.None) => { let _ = claude_send_text(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", relay, cancel) }
+        .Err(.AdmissionUsed) => { let _ = claude_send_text(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 24\r\nConnection: close\r\n\r\nMODEL_ADMISSION_CONSUMED", relay, cancel) }
+        .Err(err) => { relay.with_mutex { mut g => g.failure = .Some(err) } }
+        .Ok(.Some(head)) => {
+            let result = try claude_admission_io(fd, mut input, end, head, projection, scope, relay, time, cancel)
+            relay.with_mutex { mut g =>
+                match move result {
+                    .Ok(sse) => g.result = .Some(sse)
+                    .Err(err) => g.failure = .Some(err)
+                }
+            }
+        }
+    }
+}
+
+priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64, head: ClaudeHead,
+    projection: ClaudeProjection, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, time: ClaudeTime, cancel: std.tasks.CancelToken)
+    -> ClaudeSse needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let target = end + head.length
+    if input.len() > target { fail ClaudeFailure.BadRequest }
+    while input.len() < target {
+        let room = std.num.min(16_384, target - input.len())
+        let n = claude_recv(fd, mut input, room, std.num.min(time.startup, time.overall), cancel)?
+        if n == 0 { fail ClaudeFailure.BadRequest }
+    }
+    let body = std.text.from_utf8_slice(input.view_of()[end..]) ?? fail ClaudeFailure.BadRequest
+    input.clear()
+    let request = claude_admitted(head, body, projection)?
+    let complete = claude_exchange(request, scope, relay, cancel, { _ =>
+        claude_send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", relay, cancel)
+    }, { part => claude_chunk(fd, part, relay, cancel) })?
+    if !claude_send_text(fd, "0\r\n\r\n", relay, cancel) { fail ClaudeFailure.Local }
+    complete
+}
+
+priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
+    scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !cancel.is_cancelled() && (try claude_check(relay, cancel)).is_ok() {
+            while workers.len_linear() > 0 {
+                let top = workers.len_linear() - 1
+                if !workers.view_linear()[top].is_finished() { break }
+                let .Ok(task) = try workers.pop_linear() else { break }
+                std.tasks.Task.join_ok(move task)
+            }
+            if workers.len_linear() == 8 { let _ = cancel.wait_timeout(CLAUDE_POLL_NS); continue }
+            let socket = std.sys.Net.accept_nonblocking(listener) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { let _ = cancel.wait_timeout(CLAUDE_POLL_NS); continue }
+                std.sys.IoError { .. } => { relay.with_mutex { mut g => g.failure = .Some(.Local) }; break }
+            }
+            let raw = std.os.into_raw(move socket)
+            let task = fork {
+                let owned = std.os.from_raw(raw)
+                let state = relay.share()
+                defer std.sync.Shared.release_mutex(move state)
+                defer std.sys.Net.close_quiet(move owned)
+                claude_connection(owned, state, route, port, projection, scope, cancel)
+            }
+            workers.push_linear(move task)
+        }
+        workers.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+}

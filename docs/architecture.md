@@ -17,6 +17,7 @@ magi-code: Blood Edition is a ground-up remake of [magi-code](https://magi-code.
 | `packages/core` | Events, state, agent loop, sessions | No |
 | [`codex`](https://github.com/magimetal/blood-codex/blob/f3afbecbcad0487d8f0780136ec7465242016ea8/README.md) | ChatGPT subscription login, token refresh, Responses streaming | Yes |
 | [`codemode`](https://github.com/magimetal/blood-codemode/blob/9f38ffceb8a797effa4b86b6707c29f8beefd2b7/packages/codemode/README.md) | Runs JavaScript in a child process with host functions | Yes |
+| [`anthropic_messages`](../packages/anthropic_messages/README.md) | Messages request blocks and complete SSE event decoding, with caller-owned transport | Yes |
 | [`openai_compat`](../packages/openai_compat/README.md) | Streaming Chat Completions request and reply types, with caller-owned transport | Yes |
 | `packages/tools` | `read`, `edit`, `write`, `bash` for scripts | No |
 | [`gore`](https://github.com/magimetal/blood-gore/blob/0d6a828592dc9c4926f18b42be5609fa3053926f/README.md) | Blood simulation, and a painter that turns it into pixels | Yes |
@@ -102,6 +103,8 @@ One event per line. State is rebuilt by replaying events through the same reduce
 Opening a session validates the first record, identifier and absolute directory. Missing call results get an unsuccessful interruption record with unknown completion before any further requests. Recovery never replays side effects. Exactly-once dispatch applies only to accepted calls within a provider retry, not across crashes or independent requests.
 
 The desk takes its starting model and effort from settings once. Its first write includes a local `Selected` event. A verified Open adds one to a legacy journal after recovery. Forks take the last pair in the selected prefix, or the current default if that prefix has none. They write one initial choice. These records never become provider items and don't count as history for consent. The worker resolves speed and sign-in separately for each turn.
+
+Outside a normal first turn, saving a new desk with no journal publishes the complete opening atomically under its lease by renaming only after rechecking that the destination is absent, as Fork does. The rename can replace a file created after that check by a program that ignores the lease; a normal first turn still appends its opening one event at a time.
 
 A deliberate choice takes the settings lock, checks the previous settings and extensions, then commits the session choice under the journal lease before publishing the new default. These files aren't one atomic transaction. A failed journal write leaves the default alone. If settings publication fails after the journal commits, the worker reports the saved session choice and warns about the default.
 

@@ -1,0 +1,199 @@
+namespace magi.app
+
+priv struct ClaudeRun {
+    pub launcher: str,
+    pub cli: str,
+    pub cwd: str,
+    pub temp_parent: str,
+    pub scope: ClaudeScope,
+    pub effort: str,
+    pub deadline: u64 = 0,
+}
+
+/// The parent only checks whether the setup-token name exists. Native exec's
+/// environment handling is opaque and does not use the token as identity.
+priv fn claude_readiness(run: ClaudeRun, stop: std.tasks.CancelToken) -> ClaudeAccount
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    claude_readiness_present(run, claude_has_setup_token(std.sys.Env.vars_bytes()), stop)?
+}
+
+priv fn claude_readiness_present(run: ClaudeRun, present: bool, stop: std.tasks.CancelToken) -> ClaudeAccount
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let cmd = claude_command(run.launcher, run.cli, run.cwd, "", ["auth", "status", "--json"])?
+    claude_probe(cmd, present, stop)?
+}
+
+priv struct ClaudeOutcome {
+    pub reply: Option<magi.core.Reply> = .None,
+    pub failure: Option<ClaudeFailure> = .None,
+    pub partial: str = "",
+}
+
+/// Fixture-only. Never install a live upstream here. The eventual caller owns
+/// epoch verification around readiness, acceptance and approval.
+priv fn claude_generate(run: ClaudeRun, projection: ClaudeProjection, stop: std.tasks.CancelToken,
+    text: |str| -> ()) -> ClaudeOutcome
+    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let time = claude_time(std.sys.Clock.now(), run.deadline)
+    let state = std.sync.Shared.new_mutex(ClaudeRelayState { time })
+    defer std.sync.Shared.release_mutex(move state)
+    let result = try claude_run_native(run, projection, state, stop, text)
+    match move result {
+        .Ok(reply) => ClaudeOutcome { reply: .Some(reply) }
+        .Err(err) => ClaudeOutcome { failure: .Some(err), partial: state.with_mutex { mut g => g.partial.clone() } }
+    }
+}
+
+priv fn claude_run_native(run: ClaudeRun, projection: ClaudeProjection,
+    state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
+    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    claude_check(state, stop)?
+    claude_input_size(projection.system.len())?
+    let uid = std.os.current_euid() ?? fail ClaudeFailure.Local
+    let root = claude_open_root(run.temp_parent, uid)?
+    defer std.os.DirFd.close_quiet(move root)
+    let (name, dir, lease) = move claude_reserve(root, uid, stop)?
+    defer std.os.DirFd.close_quiet(move dir)
+    defer std.sys.Fs.close_quiet(move lease)
+    let owner: ClaudeSlotOwner = .NeverSpawned
+    let path = std.path.join(std.path.join(run.temp_parent, CLAUDE_SLOT_ROOT), name)
+    let result = try claude_run_reserved(run, projection, state, stop, text, dir, path, mut owner)
+    claude_finish_slot(root, dir, name, uid, owner, stop)
+    match move result { .Ok(reply) => reply, .Err(err) => fail err }
+}
+
+priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection,
+    state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken,
+    text: |str| -> (), dir: std.os.DirFd, path: str, mut owner: ClaudeSlotOwner) -> magi.core.Reply
+    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let files = claude_files(dir, path, projection)?
+    let listener = claude_listen()?
+    let raw = {
+        errdefer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { _ => fail ClaudeFailure.Local }
+        let route = "/admit/${claude_nonce()?}"
+        let base = "http://127.0.0.1:$port$route"
+        let args = claude_argv(run.launcher, files, run.scope.model, run.effort)
+        let cmd = claude_command(run.launcher, run.cli, run.cwd, base, args, files.root)?
+        claude_check(state, stop)?
+        let child = claude_spawn(cmd)?
+        let pid = child.pid()
+        owner = if pid > 1 && pid <= 2_147_483_647 { .Spawned { pgid: pid.to_i32() } } else { .SpawnedUnknown }
+        (std.os.into_raw(move listener), port, route, move child)
+    }
+    let (fd, port, route, child) = move raw
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let ticket = cancel.token()
+    scope {
+        let relay = fork {
+            let shared = state.share()
+            defer std.sync.Shared.release_mutex(move shared)
+            claude_serve(std.os.from_raw(fd), shared, route, port, projection, run.scope, ticket)
+        }
+        let result = try claude_native_loop(move child, state, stop, text)
+        ticket.cancel()
+        std.tasks.Task.join_ok(move relay)
+        match move result { .Ok(reply) => reply, .Err(err) => fail err }
+    }
+}
+
+priv enum ClaudeLine { Record { line: str }, Eof }
+
+priv fn claude_frame(mut bytes: std.bytes.Bytes, chunk: std.bytes.Bytes, mut lines: Vec<ClaudeLine>, mut at: u64) fails { ClaudeFailure } {
+    let data = chunk.view_of()
+    while at < data.len && lines.len() < 16 {
+        let b = data[at]
+        at += 1
+        if b == 10 {
+            let line = bytes.to_str() ?? fail ClaudeFailure.IncompatibleCli
+            lines.push(.Record { line })
+            bytes.clear()
+        } else {
+            if bytes.len() >= CLAUDE_LINE_BYTES { fail ClaudeFailure.Oversized }
+            bytes.push_byte(b)
+        }
+    }
+}
+
+priv fn claude_native_loop(move child: std.sys.IoChild, state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
+    stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    defer std.sys.IoChild.abort(move child)
+    let screen = 0u64
+    let result = try claude_supervise(mut child, state, stop, text, mut screen)
+    // Preserve text parsed on the last read, even when that read ended in failure.
+    claude_publish(state, text, mut screen)
+    match move result { .Ok(reply) => reply, .Err(err) => fail err }
+}
+
+priv fn claude_publish(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, text: |str| -> (), mut screen: u64) {
+    let next = state.with_mutex { mut g =>
+        if screen >= g.partial.len() { "" } else { g.partial[screen..g.partial.len()].clone() }
+    }
+    if !next.is_empty() { text(next); screen += next.len() }
+}
+
+priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
+    stop: std.tasks.CancelToken, text: |str| -> (), mut screen: u64) -> magi.core.Reply
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    let native = ClaudeNative {}
+    let bytes = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let done: Option<std.sys.Exit> = .None
+    let tail = 0u64
+    let eof = false
+    let at = 0u64
+    scope {
+        let queue = std.sync.Channel.new<ClaudeLine>(16)
+        defer std.sync.Channel.release(move queue)
+        while true {
+            claude_publish(state, text, mut screen)
+            claude_check(state, stop)?
+            if state.with_mutex({ mut g => g.failure }) is .Some(err) { fail err }
+            let now = std.sys.Clock.now()
+            if done.is_none() {
+                done = child.try_wait() catch { _ => fail ClaudeFailure.Process }
+                if done.is_some() { tail = now.saturating_add(250_000_000) }
+            }
+            if at < chunk.len() {
+                let lines: Vec<ClaudeLine> = []
+                claude_frame(mut bytes, chunk, mut lines, mut at)?
+                for line in move lines { if queue.try_send(move line).is_err() { fail ClaudeFailure.Process } }
+            } else if !eof {
+                chunk.clear()
+                at = 0
+                let count = child.read_stdout_within(mut chunk, CLAUDE_POLL_NS) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => {
+                        if tail != 0 && now >= tail { fail ClaudeFailure.Finish }
+                        continue
+                    }
+                    _ => fail ClaudeFailure.Process
+                }
+                if count == 0 {
+                    if bytes.len() != 0 { fail ClaudeFailure.Finish }
+                    if queue.try_send(.Eof).is_err() { fail ClaudeFailure.Process }
+                }
+            }
+            while queue.try_recv() is .Ok(line) {
+                match line {
+                    .Record { line } => claude_native_record(mut native, line)?,
+                    .Eof => eof = true,
+                }
+            }
+            if done is .Some(exit) {
+                if eof {
+                    let sse = state.with_mutex { mut g => std.mem.take(mut g.result) }
+                    if sse is .Some(s) {
+                        let .Code { code } = exit else { fail ClaudeFailure.Finish }
+                        return claude_finish(s, native, code.to_u64())?
+                    }
+                    if !state.with_mutex({ mut g => g.admission.used }) { fail ClaudeFailure.NoAdmission }
+                }
+                if now >= tail { fail ClaudeFailure.Finish }
+            }
+            if eof { let _ = stop.wait_timeout(CLAUDE_POLL_NS) }
+        }
+    }
+    fail ClaudeFailure.Finish
+}

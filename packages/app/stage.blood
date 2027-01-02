@@ -69,6 +69,7 @@ priv fn read_skill_dirs(text: str) -> Result<Vec<str>, str> {
 priv struct Startup {
     priv armed: bool = false
     priv account: bool = false
+    priv claude: bool = false
     priv controls: bool = false
     priv compatible_destination: str = ""
     priv destination_painted: bool = false
@@ -115,6 +116,9 @@ pub fn Stage.take_over(mut s: Stage) { s.startup.armed = false; s.scene.startup_
 
 priv fn Startup.observe(mut p: Startup, signal: magi.core.Signal, scene: Scene) {
     match signal {
+        // Codex login may arrive before the new Provider view after a route change.
+        .Account { .. } if p.claude => p.armed = false
+        .Provider { view, .. } if p.claude && view.active != CLAUDE_SUBSCRIPTION_ROUTE => p.armed = false
         .Account { signed_in, generation, hint, .. } => {
             if generation == 0 || (p.account && generation != scene.generation) { p.problem = "Sign-in changed." }
             if !signed_in { p.problem = if hint.is_empty() { "Sign in with /login." } else { hint.clone() } }
@@ -125,6 +129,13 @@ priv fn Startup.observe(mut p: Startup, signal: magi.core.Signal, scene: Scene) 
             p.compatible_destination = view.destination.clone()
             if p.account && scene.generation != view.generation { p.problem = "Route changed." }
             if !view.blocked.is_empty() { p.problem = view.blocked.clone() }
+            p.account = true
+        }
+        .Provider { view, .. } if view.active == CLAUDE_SUBSCRIPTION_ROUTE => {
+            if p.account && scene.generation != view.generation { p.problem = "Route changed." }
+            if !view.blocked.is_empty() { p.problem = view.blocked.clone() }
+            p.compatible_destination = ""
+            p.claude = true
             p.account = true
         }
         .ControlsChanged { controls, error, .. } => {

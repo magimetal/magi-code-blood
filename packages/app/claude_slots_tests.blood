@@ -1,0 +1,89 @@
+namespace magi.app
+
+test "Claude slot cleanup requires a published group and the exclusive lease" {
+    let group = claude_slot_pid("pgid-v1:20001")
+    assert group == .Some(20001)
+    assert claude_slot_pid("").is_none()
+    assert claude_slot_pid("pgid-v1:").is_none()
+    assert claude_slot_pid("pgid-v1:-1").is_none()
+    assert claude_slot_pid("pgid-v1:1").is_none()
+    assert claude_slot_pid("pgid-v1:2147483648").is_none()
+    assert claude_slot_pid("pgid-v1:20001\n").is_none()
+    // Pending registration or live owner; neither is proof that the slot is unused.
+    assert !claude_stale(true, .None, .Some(std.os.ESRCH))
+    assert !claude_stale(false, group, .Some(std.os.ESRCH))
+    assert !claude_drop_allowed(.Stale, false, group, true)
+    assert !claude_drop_allowed(.Stale, true, .None, true)
+    assert !claude_drop_allowed(.Stale, true, group, false)
+    assert claude_drop_allowed(.Stale, true, group, true)
+    // Dead parent but live, reused, or not-yet-reaped group.
+    assert !claude_stale(true, group, .None)
+    assert !claude_stale(true, group, .Some(std.os.EPERM))
+    assert !claude_stale(true, group, .Some(std.os.EINVAL))
+    assert claude_stale(true, group, .Some(std.os.ESRCH))
+}
+
+test "Claude slot names and allowlist are closed and bounded" {
+    for i in 0..CLAUDE_SLOT_COUNT {
+        let name = claude_slot_name(i)?
+        assert name == "slot-$i"
+        assert !claude_slot_entry(name)
+    }
+    assert (try claude_slot_name(32)) is .Err(.StorageFull)
+    assert CLAUDE_SLOT_FULL.contains("Restart Magi") && CLAUDE_SLOT_FULL.contains("reboot") && CLAUDE_SLOT_FULL.contains("Nothing sent")
+    for n in SLOT_INPUT_NAMES { assert claude_slot_entry(n) }
+    for n in [SLOT_PENDING, "history.json", "../system.md", ".", "unknown"] { assert !claude_slot_entry(n) }
+    // Only exact regular 0600 modes qualify (owner and link count are checked
+    // separately from this host-independent stat fixture).
+    assert !claude_regular(std.sys.stat_of(0o120600, 0), 0)
+    assert !claude_regular(std.sys.stat_of(0o100640, 0), 0)
+    assert !claude_regular(std.sys.stat_of(0o40700, 0), 0)
+}
+
+test "Claude large projected history never becomes private scratch input" {
+    let text = "x".repeat(CLAUDE_REQUEST_BYTES - 4096)
+    let history: Vec<magi.core.Event> = [.Said { role: .User, text }]
+    let p = claude_project(history, claude_fixture_scope(), "fixed rules", 1)?
+    assert p.system.len() < CLAUDE_INPUT_BYTES && p.inventory.len() < CLAUDE_INPUT_BYTES
+    let body = claude_restore(claude_fixture_native(p, CLAUDE_STUB), p)?
+    assert body.len() > CLAUDE_REQUEST_BYTES - 4096 && body.len() <= CLAUDE_REQUEST_BYTES
+    assert !body.contains(CLAUDE_PLACEHOLDER)
+}
+
+test "Claude live owner can reclaim failed enrollment without a published group" {
+    let no_group: Option<i32> = .None
+    let group: Option<i32> = .Some(20001)
+    assert claude_drop_allowed(.NeverSpawned, true, no_group, false)
+    assert !claude_drop_allowed(.NeverSpawned, false, no_group, false)
+    assert !claude_drop_allowed(.NeverSpawned, true, group, false)
+    assert claude_drop_allowed(.Spawned { pgid: 20001 }, true, no_group, true)
+    assert claude_drop_allowed(.Spawned { pgid: 20001 }, true, group, true)
+    assert !claude_drop_allowed(.Spawned { pgid: 20001 }, true, no_group, false)
+    assert !claude_drop_allowed(.Spawned { pgid: 20001 }, true, .Some(20002), true)
+    assert !claude_drop_allowed(.SpawnedUnknown, true, no_group, true)
+}
+
+test "Claude private inputs enforce 1 MiB independently of relay bodies" {
+    claude_input_size(CLAUDE_INPUT_BYTES)?
+    assert (try claude_input_size(CLAUDE_INPUT_BYTES + 1)) is .Err(.InputTooLarge)
+    assert CLAUDE_INPUT_TOO_LARGE.contains("exceeds 1 MiB")
+}
+
+test "Claude failed enrollment rolls back the lease before the slot" {
+    let actions: Vec<str> = []
+    let invalid: Result<(), ClaudeFailure> = .Err(.Local)
+    let lease = try claude_enrollment(move invalid, { => actions.push("lease") })
+    let slot = try claude_enrollment(move lease, { => actions.push("slot") })
+    assert slot is .Err(.Local)
+    assert actions == ["lease", "slot"]
+
+    actions.clear()
+    let unopened: Result<(), ClaudeFailure> = .Err(.Local)
+    assert (try claude_enrollment(move unopened, { => actions.push("slot") })) is .Err(.Local)
+    assert actions == ["slot"]
+
+    actions.clear()
+    let valid: Result<u64, ClaudeFailure> = .Ok(7)
+    assert claude_enrollment(move valid, { => actions.push("slot") })? == 7
+    assert actions.is_empty()
+}

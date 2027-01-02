@@ -1,8 +1,12 @@
 namespace magi.app
 
 pub fn worker() -> Option<u8> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
-    if magi.tools.script_child() is .Some(status) { return .Some(status) }
     let arg = std.sys.Env.arg(0) ?? ""
+    if arg == CLAUDE_EXEC_ARG || arg == CLAUDE_INERT_ARG {
+        std.sys.Stdio.eprintln(CLAUDE_SUBSCRIPTION_BLOCKED)
+        return .Some(125)
+    }
+    if magi.tools.script_child() is .Some(status) { return .Some(status) }
     if arg == magi.tools.LAUNCH { return .Some(magi.tools.launch()) }
     if arg == magi.tools.FILE_WORKER { return .Some(magi.tools.file_worker()) }
     .None
@@ -69,7 +73,15 @@ priv fn checked_settings(setup: Setup) -> Settings needs { std.sys.Fs } fails { 
         .Err(e) => if e.kind is .NotFound { return Settings {} } else { fail e.clone() }
     }
     let text = raw.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
-    let settings = std.json.decode<Settings>(text) catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path) }
+    // A disabled route can be forged or written by a newer build. Do not decode it into a default Codex profile.
+    let decoded: Option<std.json.Value> = try claude_json(text)
+    let declared = claude_text(claude_field(decoded ?? .Null, "provider"), "active")
+    let normalized = text.clone()
+    if declared != "ClaudeSubscription" && claude_route_name(declared) && decoded is .Some(doc) {
+        let provider = claude_put(claude_field(doc, "provider"), "active", claude_quote("ClaudeSubscription")) catch { _ => fail std.sys.io(.Invalid, path) }
+        normalized = claude_put(doc, "provider", provider) catch { _ => fail std.sys.io(.Invalid, path) }
+    }
+    let settings = std.json.decode<Settings>(normalized) catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path) }
     if settings.model.is_empty() || !settings.global.valid() { fail std.sys.io(.Invalid, path) }
     if !valid_provider(settings.provider, setup.client.allow_loopback) { fail std.sys.io(.Invalid, path) }
     let seen: Vec<str> = []

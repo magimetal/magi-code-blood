@@ -294,3 +294,21 @@ test "expiry during intent append closes that ordinal before dispatch" {
         assert unanswered(history).is_empty() && history == load_session("/intent")?.events
     }
 }
+
+test "reconcile refuses invalid pending history before writing any bytes" {
+    provide { std.sys.MemFs, Journal.File("/journal") } {
+        let opening = Event.Opened { id: "journal", cwd: "/repo", at_ms: 1 }
+        let choice = Event.Selected { model: "fixture", effort: "" }
+        for partly_written in [false, true] {
+            std.sys.write_text("/journal", "")?
+            Journal.append(opening)?
+            if partly_written { Journal.append(choice)? }
+            let before = std.sys.Fs.read("/journal")?
+            let history: Vec<Event> = [opening.clone()]
+            let pending: Vec<Event> = [choice.clone(), Event.Selected { model: "", effort: "" }]
+            assert (try reconcile("/journal", mut history, mut pending)).is_err()
+            assert std.sys.Fs.read("/journal")? == before
+            assert history == [opening.clone()] && pending.len() == 2
+        }
+    }
+}

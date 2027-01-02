@@ -1,0 +1,150 @@
+namespace magi.app
+
+priv struct ClaudeStream {
+    pub scope: ClaudeScope,
+    pub wire: anthropic_messages.Stream,
+    pub stopped: bool = false,
+    pub has_tool: bool = false,
+    pub partial: str = "",
+    pub events: Vec<magi.core.Event> = [],
+}
+
+priv fn claude_wire_failure(err: anthropic_messages.Failure) -> ClaudeFailure {
+    match err {
+        .BadStream => .BadStream
+        .Tool => .Tool
+        .Oversized => .Oversized
+        .Refusal => .Refusal
+        .Finish => .Finish
+    }
+}
+
+priv fn claude_accept(mut s: ClaudeStream, data: str, event: str) -> bool fails { ClaudeFailure } {
+    let step = s.wire.push(data, event) catch { e => fail claude_wire_failure(e) }
+    match step {
+        .Quiet => false
+        .Progress => true
+        .TextDelta { text } => {
+            if !s.has_tool { s.partial.push(text) }
+            true
+        }
+        .ToolStart { name } => {
+            if s.has_tool || name != CLAUDE_TOOL { fail ClaudeFailure.Tool }
+            s.has_tool = true
+            true
+        }
+        .TextBlock { text } => {
+            s.events.push(.Said { role: .Assistant, text: text.clone() })
+            false
+        }
+        .PrivateBlock { json } => {
+            let block = claude_json(json) catch { _ => fail ClaudeFailure.BadStream }
+            if claude_text(block, "type") != "thinking" || !claude_text(block, "thinking").contains("<redacted") {
+                s.events.push(claude_kept(s.scope, json))
+            }
+            false
+        }
+        .ToolBlock { id, name, input } => {
+            let .Ok(args) = try claude_json(input) else { fail ClaudeFailure.Tool }
+            if name != CLAUDE_TOOL || !claude_args(args) { fail ClaudeFailure.Tool }
+            s.events.push(.Called { id: id.clone(), name: magi.tools.TOOL_NAME, args: input.clone() })
+            false
+        }
+        .Done => {
+            if s.events.len() == 0 { fail ClaudeFailure.Finish }
+            s.stopped = true
+            false
+        }
+    }
+}
+
+priv struct ClaudeSse {
+    pub parser: http.SseParser,
+    pub stream: ClaudeStream,
+    pub bytes: u64 = 0,
+    pub line_bytes: u64 = 0,
+    pub frame_bytes: u64 = 0,
+    pub boundaries: u64 = 0,
+    pub line_start: bool = true,
+    pub cr: bool = false,
+}
+
+priv fn claude_sse(scope: ClaudeScope) -> ClaudeSse {
+    ClaudeSse { parser: http.SseParser.new(), stream: ClaudeStream { scope: scope.clone(), wire: anthropic_messages.Stream.new() } }
+}
+
+priv fn claude_feed(mut s: ClaudeSse, bytes: [u8]) -> bool fails { ClaudeFailure } {
+    s.bytes = s.bytes.saturating_add(bytes.len())
+    if s.bytes > CLAUDE_RESPONSE_BYTES { fail ClaudeFailure.Oversized }
+    // Bound buffers before calling the generic parser. The relay expects CRLF or LF, not lone CR.
+    for b in bytes {
+        if s.cr && b != 10 { fail ClaudeFailure.BadStream }
+        s.cr = b == 13
+        s.frame_bytes += 1
+        if s.frame_bytes > 4 * CLAUDE_LINE_BYTES { fail ClaudeFailure.Oversized }
+        if b == 10 {
+            if s.line_start { s.frame_bytes = 0 }
+            s.line_bytes = 0
+            s.line_start = true
+        } else {
+            s.line_bytes += 1
+            if s.line_bytes > CLAUDE_LINE_BYTES { fail ClaudeFailure.Oversized }
+            if b != 13 { s.line_start = false }
+        }
+    }
+    let at = 0u64
+    let progress = false
+    while at < bytes.len() {
+        if (s.parser.step(bytes, mut at) catch { _ => fail ClaudeFailure.BadStream }) is .Some(event) {
+            let advanced = claude_accept(mut s.stream, event.data, event.event)?
+            progress = progress || advanced
+        }
+    }
+    progress
+}
+
+priv struct ClaudeNative {
+    pub assistant: str = "",
+    pub stopped: bool = false,
+    pub result: str = "",
+    pub error: bool = false,
+}
+
+priv fn claude_native_record(mut n: ClaudeNative, line: str) fails { ClaudeFailure } {
+    if line.len() > CLAUDE_LINE_BYTES { fail ClaudeFailure.Oversized }
+    let v = claude_json(line) catch { _ => fail ClaudeFailure.IncompatibleCli }
+    if !claude_unique(v, 0) || !v.is_object() { fail ClaudeFailure.IncompatibleCli }
+    match claude_text(v, "type") {
+        "assistant" => {
+            if !n.assistant.is_empty() || !n.result.is_empty() || !claude_field(v, "error").is_null() { fail ClaudeFailure.Finish }
+            let msg = claude_field(v, "message")
+            n.assistant = claude_text(msg, "id")
+            if n.assistant.is_empty() || !claude_field(msg, "error").is_null() { fail ClaudeFailure.Finish }
+        }
+        "stream_event" => {
+            if claude_text(claude_field(v, "event"), "type") == "message_stop" {
+                if n.stopped || !n.result.is_empty() { fail ClaudeFailure.Finish }
+                n.stopped = true
+            }
+        }
+        "result" => {
+            if !n.result.is_empty() || !n.stopped || n.assistant.is_empty() { fail ClaudeFailure.Finish }
+            n.result = claude_text(v, "subtype")
+            n.error = claude_field(v, "is_error").as_bool() ?? fail ClaudeFailure.Finish
+            if n.result.is_empty() { fail ClaudeFailure.Finish }
+        }
+        "system" | "user" | "rate_limit_event" => {}
+        _ => fail ClaudeFailure.IncompatibleCli
+    }
+}
+
+priv fn claude_finish(s: ClaudeSse, n: ClaudeNative, exit_code: u64) -> magi.core.Reply fails { ClaudeFailure } {
+    let summary = s.stream.wire.summary() catch { e => fail claude_wire_failure(e) }
+    if !s.stream.stopped || s.frame_bytes != 0 || n.assistant != summary.id || !n.stopped { fail ClaudeFailure.Finish }
+    if !(exit_code == 0 && n.result == "success" && !n.error || exit_code == 1 && n.result == "error_max_turns" && s.stream.has_tool) {
+        fail ClaudeFailure.Finish
+    }
+    let events = s.stream.events.clone()
+    events.push(.Used { input: summary.usage.input, cached: summary.usage.cached, output: summary.usage.output })
+    magi.core.Reply { events }
+}

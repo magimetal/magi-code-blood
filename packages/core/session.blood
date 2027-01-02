@@ -171,6 +171,13 @@ pub fn reconcile(path: str, mut history: Vec<Event>, mut pending: Vec<Event>) ne
             if disk[i] != history[i] { fail conflict.clone() }
         } else if disk[i] != pending[i - history.len()] { fail conflict.clone() }
     }
+    // The matching on-disk portion of pending is already represented in the
+    // intended journal. Validate the complete sequence before repairing or appending.
+    if !pending.is_empty() {
+        let complete = history.clone()
+        for event in pending { complete.push(event.clone()) }
+        if analyze(complete).issue.is_some() { fail SaveError { message: "Cannot reconcile inconsistent history." } }
+    }
     if found.torn && (try std.sys.Fs.write_atomic(path, bytes.view_of()[..committed_bytes(bytes)])) is .Err(_) {
         fail SaveError { message: "Cannot repair $path" }
     }

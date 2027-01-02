@@ -154,6 +154,36 @@ If another window changed only the starting default, magi-code rejects your firs
 
 If settings contain an empty model name, correct the name or remove the `model` field before opening a legacy session. If the session saved but the default didn't, the footer shows the session choice. `/save` retries journal storage only.
 
+### Claude subscription is unavailable
+
+The Claude subscription route is unavailable in both apps until the separate
+live check in [#32](https://github.com/magimetal/magi-code-blood/issues/32) is
+approved and passes. A saved Claude route can be recognized, but cannot send.
+Installing or signing in to a CLI does not enable it. Magi does not sign in to
+Claude or switch a Claude account for you.
+
+If the app refused a startup prompt from a saved Claude route, use `/restore`
+in the original session before quitting. This brings the unsent text back to
+the editor, one prompt at a time. Save a copy of the draft before switching.
+To send elsewhere, explicitly select Codex or OpenAI-compatible in **Provider**,
+confirm the change, and use `/new` as the old desk directs. You do not need to
+restart the app. Check the destination and billing label, then submit the
+text yourself. Old history stays local. Changing the route does
+not replay the prompt or fall back to API-key billing. Magi does not change
+subscription or usage-credit settings.
+
+Stop cancels the active turn, including a pending review. It cannot undo a
+completed action. In the offline Claude fixture, Stop also cancels generation
+or retry wait. Accepted partial reply text may stay in the transcript as
+**Partial response (not sent back)**. It is not future provider history.
+If the offline fixture detects a changed account, it refuses new sends and
+blocks any edit still awaiting approval. In the same process, `/new` leaves
+Claude unavailable. Use `/restore` to recover the unsent prompt from its
+originating session. The fixture needs a restart and an explicit fresh prompt
+to send under the new account. It does not replay the old session or switch
+billing routes. The fixture has no provider billing and does not establish
+live account or billing behavior.
+
 ### Use an OpenAI-compatible endpoint
 
 Open **Provider** settings with `/provider` in either app. Select OpenAI-compatible and enter the API base (including `/v1` when the server uses it) and the exact served model ID. There is no model discovery. Review the destination, key source, and billing notice before confirming. Saving does not contact the server. Use `/new` to switch routes; the old session stays local. A server's charges are not included in a Codex subscription.
@@ -362,6 +392,20 @@ For example, to find file reads across saved sessions:
 ```sh
 grep -F '"ToolStep"' ~/.magi-code-blood/sessions/*.jsonl | grep -F '"tool":"read"'
 ```
+
+### Claude fixture scratch files
+
+Claude fixtures use the `claude-inputs-v1/` directory under their disposable
+application state home. A forced exit can leave private host instructions,
+settings and MCP inventory there. Startup can reclaim a recognized stale slot
+only when it can lock the slot and prove that the registered process group is
+gone. It leaves uncertain entries in place. If all 32 slots are occupied, the
+fixture refuses generation without evicting a slot or changing routes. Restart
+the fixture first to reclaim stale slots it can verify. Shipped apps do not
+sweep fixture slots.
+
+If the root is still full, reboot. Before starting any Magi instance, you can remove that exact
+scratch directory. Do not remove the state home or any session files.
 
 ## Remove the gap above the blood
 

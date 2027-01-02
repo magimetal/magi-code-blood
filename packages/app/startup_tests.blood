@@ -82,6 +82,83 @@ test "launch prompt waits for each startup signal and joins early Enter once" {
     }
 }
 
+priv fn claude_startup(blocked: str = "") -> Beat {
+    .Signal { signal: .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
+        generation: 7, destination: "Claude subscription", blocked: blocked.clone() } } }
+}
+
+test "Claude startup refuses a blocked prompt and restores the exact draft" {
+    provide { Quiet } {
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let text = "  /quit 東京 🩸\n\"literal\"  "
+        let s = Stage.new(1, 0, text)
+        s.hear(opening())
+        s.hear(claude_startup(CLAUDE_SUBSCRIPTION_BLOCKED))
+        s.hear(permissions())
+        s.schedule(engine)
+        assert s.input.is_empty() && s.scene.waiting == 0
+        assert s.scene.state.blocks[0] is .Notice { text: notice } &&
+            notice == "Prompt not sent. ${CLAUDE_SUBSCRIPTION_BLOCKED} Use /restore to edit."
+        assert engine.commands.try_recv() is .Ok(.KeepOrigin { session: "fresh" })
+        while engine.commands.try_recv() is .Ok(command) { assert command is .Preview { .. } }
+        s.write("/restore ")
+        let _ = s.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert s.input.text() == text && engine.commands.try_recv().is_err()
+    }
+}
+
+test "Claude startup sends once after opening, provider and controls in any order" {
+    provide { Quiet } {
+        for order in [[opening(), claude_startup(), permissions()], [opening(), permissions(), claude_startup()],
+            [claude_startup(), opening(), permissions()], [claude_startup(), permissions(), opening()],
+            [permissions(), opening(), claude_startup()], [permissions(), claude_startup(), opening()]] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let text = "startup draft"
+            let s = Stage.new(1, 0, text)
+            for beat in order {
+                s.schedule(engine)
+                assert s.input.text() == text
+                assert s.press(engine, ui.tokens.KEY_ENTER, 0) == .Stay
+                assert engine.commands.try_recv().is_err()
+                s.hear(beat)
+                s.hear(beat)
+            }
+            assert s.destination_visibility(0, 0) is .NotNeeded
+            s.schedule(engine)
+            assert engine.commands.try_recv() is .Ok(.Send { text: "startup draft", generation: 7 })
+            assert s.input.is_empty() && s.scene.waiting == 1
+            s.hear(claude_startup())
+            s.hear(permissions())
+            s.schedule(engine)
+            assert engine.commands.try_recv().is_err()
+        }
+    }
+}
+
+test "Claude startup draft stays in the editor when the route changes before controls" {
+    provide { Quiet } {
+        for next in [login(9), Beat.Signal { signal: .Provider { view: magi.core.ProviderView { active: "codex", generation: 8 } } },
+            Beat.Signal { signal: .Provider { view: magi.core.ProviderView { active: "compatible", generation: 8,
+                destination: "https://server.example/v1" } } }] {
+            let engine = Engine.new()
+            defer Engine.release(move engine)
+            let s = Stage.new(1, 0, "startup draft")
+            s.hear(opening())
+            s.hear(claude_startup())
+            s.schedule(engine)
+            assert engine.commands.try_recv().is_err()
+            // SaveProvider may report Codex login before its Provider view.
+            s.hear(next)
+            s.hear(permissions())
+            s.schedule(engine)
+            assert s.input.text() == "startup draft" && s.scene.waiting == 0
+            while engine.commands.try_recv() is .Ok(command) { assert command is .Preview { .. } }
+        }
+    }
+}
+
 test "launch prompt hands control to the editor before readiness" {
     provide { Quiet } {
         for paste in [false, true] {

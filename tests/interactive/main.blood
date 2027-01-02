@@ -430,7 +430,7 @@ priv fn valid(c: codex.Client, origin: str) -> bool {
 
 // Never log credentials, bearer headers or the requested URL. Count actual
 // socket attempts before delegation; deny all but the configured IPv4 origin.
-priv layer Connections(allowed: std.sys.SocketAddr, second: Option<std.sys.SocketAddr>, phases: bool): std.sys.Net needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+priv layer Connections(allowed: std.sys.SocketAddr, second: Option<std.sys.SocketAddr>, phases: bool, ports: std.sync.Shared<std.sync.Mutex<Vec<u16>>>, relay: bool): std.sys.Net needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         if addr != allowed && second != .Some(addr) { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
         if phases { stamp("Dial") }
@@ -443,7 +443,23 @@ priv layer Connections(allowed: std.sys.SocketAddr, second: Option<std.sys.Socke
         std.sys.Net.connect(addr, timeout)?
     }
     fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
-    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Stdio.eprintln("blocked-connect"); fail std.sys.io(.Invalid, "fixture") }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if relay && addr == std.sys.SocketAddr.localhost(0) && !options.reuse_addr && options.backlog == 8 {
+            loop {
+                let chosen = ports.with_mutex { mut pool => (try pool.pop()).ok() }
+                let .Some(port) = chosen else { break }
+                let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options) catch {
+                    std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRINUSE => continue
+                    err => { std.sys.Stdio.eprintln("m16-listen:bind-refused"); fail err }
+                }
+                return move fd
+            }
+            std.sys.Stdio.eprintln("m16-listen:pool-exhausted")
+            fail std.sys.io(.Invalid, "fixture relay port pool")
+        }
+        std.sys.Stdio.eprintln("blocked-connect")
+        fail std.sys.io(.Invalid, "fixture")
+    }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
     fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
@@ -504,7 +520,7 @@ priv fn stamp(tag: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln("@m:$tag:0:${std.sys.Clock.now()};")
 }
 
-priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<bool>): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<bool>): magi.app.SessionTask needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.ProcSys, std.sys.Net, magi.app.Browser, codex.Secure, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     fn serve(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool {
         if setup.open_browser || !valid(setup.client, origin) { return false }
         // For the early edit case, the engine cannot publish any startup signal
@@ -522,7 +538,7 @@ priv layer Local(origin: str, ca: str, phases: bool, release: std.sync.Channel<b
 
 // Withhold one synthetic key lookup to make the worker's timeout deterministic.
 priv fn serve_key_fixture(engine: magi.app.Engine, setup: magi.app.Setup, out: std.sync.Sink<magi.core.Signal>) -> bool
-    needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, magi.app.Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    needs { std.sys.Stdio, magi.app.Observer, std.os.Libc, std.sys.ProcSys, magi.app.Browser, codex.Secure, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let signals: std.sync.Channel<magi.core.Signal> = std.sync.Channel.new(16)
     defer std.sync.Channel.release(move signals)
     let sink = signals.sink()
@@ -613,6 +629,12 @@ priv fn pump_input(host: u64, handles: std.sync.Channel<u64>) -> bool needs { st
 
 pub fn main() -> u8 {
     provide { std.os.Libc, std.os.ExitCleanup, NoBrowser, codex.Secure, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, magi.desktop.adapter.WakeSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        if m16_root() is .Some(root) {
+            if magi.app.claude_fixture_worker() is .Some(status) { return status }
+            if std.sys.Env.arg(0) == .Some("m16") { return m16_run(root) }
+            if std.sys.Env.arg(0) == .Some("m16-refuse") { return m16_refuse(root, false) }
+            if std.sys.Env.arg(0) == .Some("m16-refuse-child") { return m16_refuse(root, true) }
+        }
         if magi.app.worker() is .Some(status) { return status }
         std.sys.Process.ignore_sigpipe()
         let mode = std.sys.Env.arg(0) ?? ""
@@ -656,7 +678,9 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("@received:${result.received}:${result.first};")
             }
         }
-        provide { Events(release, trace, slow, phases, quiet, hold_destination, root, traffic), Connections(allowed, second, phases), Local(origin, "$root/fixture-ca.pem", phases, release) } {
+        let ports = std.sync.Shared.new_mutex(Vec.new<u16>())
+        defer std.sync.Shared.release_mutex(move ports)
+        provide { Events(release, trace, slow, phases, quiet, hold_destination, root, traffic), Connections(allowed, second, phases, ports, false), Local(origin, "$root/fixture-ca.pem", phases, release) } {
             if mode.starts_with("refuse-") {
                 if mode == "refuse-browser" { setup.open_browser = true }
                 else if mode == "refuse-factory" { setup.client = codex.Client { store: "$root/state/auth.json" } }

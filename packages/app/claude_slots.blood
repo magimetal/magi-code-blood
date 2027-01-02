@@ -1,0 +1,297 @@
+namespace magi.app
+
+priv const CLAUDE_SLOT_COUNT: u64 = 32
+priv const CLAUDE_INPUT_BYTES: u64 = 1024 * 1024
+priv const CLAUDE_SLOT_ROOT: str = "claude-inputs-v1"
+priv const CLAUDE_SLOT_FULL: str = "Claude private input storage is full. Restart Magi to reclaim stale slots. If it is still full, reboot and remove the Claude scratch directory described in the usage guide before reopening Magi. Nothing sent."
+priv const CLAUDE_INPUT_TOO_LARGE: str = "Claude private input exceeds 1 MiB. Nothing sent."
+priv const CLAUDE_REGISTRY_WAIT_NS: u64 = 250_000_000
+priv const CLAUDE_REGISTRY_POLL_NS: u64 = 10_000_000
+priv const CLAUDE_STOP_CLEANUP_NS: u64 = 50_000_000
+priv const SLOT_LEASE: str = "lease-v1"
+priv const SLOT_GROUP: str = "group-v1"
+priv const SLOT_PENDING: str = "group.pending"
+priv const SLOT_INPUT_NAMES: [str; 3] = ["system.md", "settings.json", "tools.json"]
+
+bundle ClaudeSlotFs = { std.sys.Fs, std.os.Libc }
+bundle ClaudeSlotHost = { ClaudeSlotFs, std.sys.ProcSys }
+bundle ClaudeSlotWait = { ClaudeSlotHost, std.sys.Clock, std.tasks.Tasks }
+
+priv fn claude_regular(st: std.sys.CStat, uid: u32) -> bool {
+    std.sys.stat_uid(st) == uid && std.sys.stat_mode(st) == 0o100600 && std.sys.stat_nlink(st) == 1
+}
+
+priv fn claude_owner(dir: std.os.DirFd, uid: u32) -> bool needs { std.os.Libc } {
+    let .Ok(st) = try dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) else { return false }
+    std.sys.stat_uid(st) == uid && std.sys.stat_mode(st) == 0o40700
+}
+
+priv fn claude_slot_fd(dir: std.os.DirFd, name: str, create: bool, exclusive: bool) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+    if create { flags = flags | std.os.O_CREAT }
+    if exclusive { flags = flags | std.os.O_EXCL }
+    dir.open_at_bytes(std.bytes.of_str(name), flags, 0o600)?
+}
+
+priv fn claude_lock_open(dir: std.os.DirFd, name: str, uid: u32, create: bool, exclusive: bool = false) -> std.os.Fd
+    needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let fd = claude_slot_fd(dir, name, create, exclusive) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() catch { _ => fail ClaudeFailure.Local }
+    if !claude_regular(st, uid) { fail ClaudeFailure.Local }
+    return move fd
+}
+
+priv fn claude_lock_fd(dir: std.os.DirFd, name: str, uid: u32, create: bool, exclusive: bool = false) -> std.os.Fd
+    needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let fd = claude_lock_open(dir, name, uid, create, exclusive)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail ClaudeFailure.Local }
+    return move fd
+}
+
+/// Only registry contention gets a retry. A stopped generation may still
+/// reclaim its own slot, but within a smaller, fixed cleanup allowance.
+priv fn claude_registry(root: std.os.DirFd, uid: u32, stop: std.tasks.CancelToken, finishing: bool) -> std.os.Fd
+    needs { ClaudeSlotWait } fails { ClaudeFailure } {
+    if stop.is_cancelled() && !finishing { fail ClaudeFailure.Cancelled }
+    let fd = claude_lock_open(root, "registry-v1", uid, !finishing)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let limit = std.sys.Clock.now().saturating_add(CLAUDE_REGISTRY_WAIT_NS)
+    let stop_limit: Option<u64> = .None
+    loop {
+        if stop.is_cancelled() && !finishing { fail ClaudeFailure.Cancelled }
+        let now = std.sys.Clock.now()
+        if stop.is_cancelled() && stop_limit.is_none() { stop_limit = .Some(now.saturating_add(CLAUDE_STOP_CLEANUP_NS)) }
+        let until = std.num.min(limit, stop_limit ?? limit)
+        if now >= until { fail ClaudeFailure.Local }
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if locked.is_ok() { return move fd }
+        if !(locked is .Err(std.sys.IoError { kind: .WouldBlock, .. })) { fail ClaudeFailure.Local }
+        let nap = std.num.min(CLAUDE_REGISTRY_POLL_NS, until.saturating_sub(now))
+        if stop.is_cancelled() { std.tasks.fiber_sleep(nap) }
+        else { let _ = stop.wait_timeout(nap) }
+    }
+}
+
+priv fn claude_input_size(bytes: u64) fails { ClaudeFailure } {
+    if bytes > CLAUDE_INPUT_BYTES { fail ClaudeFailure.InputTooLarge }
+}
+
+priv fn claude_slot_write(dir: std.os.DirFd, name: str, value: str) needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    claude_input_size(value.len())?
+    let fd = claude_slot_fd(dir, name, true, true) catch { _ => fail ClaudeFailure.Local }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, value) catch { _ => fail ClaudeFailure.Local }
+}
+
+priv fn claude_slot_pid(text: str) -> Option<i32> {
+    if !text.starts_with("pgid-v1:") || text.len() > 24 { return .None }
+    let digits = text[8..]
+    for b in std.bytes.of_str(digits) { if b < 48 || b > 57 { return .None } }
+    let p = std.num.parse_u64(digits) ?? return .None
+    if p <= 1 || p > 2_147_483_647 { return .None }
+    .Some(p.to_i32())
+}
+
+priv fn claude_read_group(dir: std.os.DirFd, uid: u32) -> Option<i32> needs { ClaudeSlotFs } {
+    let .Ok(fd) = try claude_slot_fd(dir, SLOT_GROUP, false, false) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = try fd.fstat() else { return .None }
+    if !claude_regular(st, uid) || std.sys.stat_size(st) > 24 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let .Ok(_) = try std.sys.Fs.read_at(fd, 0, 25, mut bytes) else { return .None }
+    let text = bytes.to_str() ?? return .None
+    claude_slot_pid(text)
+}
+
+priv fn claude_stale(locked: bool, pid: Option<i32>, errno: Option<i32>) -> bool {
+    locked && pid.is_some() && errno == .Some(std.os.ESRCH)
+}
+
+priv fn claude_group_gone(pid: i32) -> bool needs { std.sys.ProcSys } {
+    if pid <= 1 { return false }
+    match try std.sys.ProcSys.send_signal(0 - pid, 0) {
+        .Err(e) => claude_stale(true, .Some(pid), .Some(e.code))
+        .Ok(_) => false
+    }
+}
+
+priv fn claude_slot_entry(name: str, own: bool = false) -> bool {
+    for allowed in SLOT_INPUT_NAMES { if name == allowed { return true } }
+    name == SLOT_LEASE || name == SLOT_GROUP || (own && name == SLOT_PENDING)
+}
+
+priv enum ClaudeSlotOwner {
+    Stale,
+    NeverSpawned,
+    SpawnedUnknown,
+    Spawned { pgid: i32 },
+}
+
+priv fn claude_drop_allowed(owner: ClaudeSlotOwner, locked: bool, group: Option<i32>, gone: bool) -> bool {
+    if !locked { return false }
+    match owner {
+        .Stale => group.is_some() && gone
+        .NeverSpawned => group.is_none()
+        .SpawnedUnknown => false
+        .Spawned { pgid } => gone && (group.is_none() || group == .Some(pgid))
+    }
+}
+
+/// Caller holds the registry and slot lease. A live owner can use its captured
+/// child ID; startup can never infer one from pending metadata.
+priv fn claude_drop_slot(root: std.os.DirFd, dir: std.os.DirFd, name: str, uid: u32, owner: ClaudeSlotOwner)
+    -> bool needs { ClaudeSlotHost } {
+    let published = claude_read_group(dir, uid)
+    let gone = match owner {
+        .Stale => if published is .Some(pgid) { claude_group_gone(pgid) } else { false }
+        .Spawned { pgid } => claude_group_gone(pgid) && claude_process_gone(pgid)
+        _ => false
+    }
+    let .Ok(entries) = try dir.list_dir() else { return false }
+    if entries.len() > 6 { return false }
+    let own = !(owner is .Stale)
+    let names: Vec<str> = []
+    for entry in entries {
+        if !claude_slot_entry(entry.name, own) { return false }
+        let .Ok(st) = try dir.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW) else { return false }
+        if !claude_regular(st, uid) { return false }
+        names.push(entry.name.clone())
+    }
+    // A malformed existing group record is not the same as no publication.
+    if names.contains(SLOT_GROUP) && published.is_none() { return false }
+    if !claude_drop_allowed(owner, true, published, gone) { return false }
+    for part in SLOT_INPUT_NAMES {
+        if names.contains(part) && (try dir.unlink_at(part, 0)).is_err() { return false }
+    }
+    for part in [SLOT_PENDING, SLOT_GROUP, SLOT_LEASE] {
+        if names.contains(part) && (try dir.unlink_at(part, 0)).is_err() { return false }
+    }
+    (try root.unlink_at(name, std.os.AT_REMOVEDIR)).is_ok()
+}
+
+priv fn claude_process_gone(pid: i32) -> bool needs { std.sys.ProcSys } {
+    if pid <= 1 { return false }
+    match try std.sys.ProcSys.send_signal(pid, 0) {
+        .Err(e) => e.code == std.os.ESRCH
+        .Ok(_) => false
+    }
+}
+
+priv fn claude_sweep_one(root: std.os.DirFd, name: str, uid: u32) needs { ClaudeSlotHost } {
+    let .Ok(dir) = try root.open_dir_at_nofollow(name) else { return }
+    defer std.os.DirFd.close_quiet(move dir)
+    if !claude_owner(dir, uid) { return }
+    let .Ok(lease) = try claude_lock_fd(dir, SLOT_LEASE, uid, false) else { return }
+    defer std.sys.Fs.close_quiet(move lease)
+    let _ = claude_drop_slot(root, dir, name, uid, .Stale)
+}
+
+priv fn claude_sweep(parent: str) needs { ClaudeSlotHost } {
+    let .Some(uid) = std.os.current_euid() else { return }
+    let .Ok(home) = try std.os.DirFd.open_dir_nofollow(parent) else { return }
+    defer std.os.DirFd.close_quiet(move home)
+    let .Ok(root) = try home.open_dir_at_nofollow(CLAUDE_SLOT_ROOT) else { return }
+    defer std.os.DirFd.close_quiet(move root)
+    if !claude_owner(root, uid) { return }
+    let .Ok(lock) = try claude_lock_fd(root, "registry-v1", uid, true) else { return }
+    defer std.sys.Fs.close_quiet(move lock)
+    for i in 0..CLAUDE_SLOT_COUNT { claude_sweep_one(root, "slot-$i", uid) }
+}
+
+/// The registry serializes exposure of new leases and all sweeps.
+priv fn claude_slot_name(index: u64) -> str fails { ClaudeFailure } {
+    if index >= CLAUDE_SLOT_COUNT { fail ClaudeFailure.StorageFull }
+    "slot-$index"
+}
+
+priv fn claude_reserve(root: std.os.DirFd, uid: u32, stop: std.tasks.CancelToken) -> (str, std.os.DirFd, std.os.Fd)
+    needs { ClaudeSlotWait } fails { ClaudeFailure } {
+    let lock = claude_registry(root, uid, stop, false)?
+    defer std.sys.Fs.close_quiet(move lock)
+    for i in 0..CLAUDE_SLOT_COUNT {
+        let name = claude_slot_name(i)?
+        root.mkdir_at_bytes(std.bytes.of_str(name), 0o700) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => continue
+            _ => fail ClaudeFailure.Local
+        }
+        // Only the successful mkdir reaches rollback. AT_REMOVEDIR cannot
+        // remove an occupied directory and never follows a symlink.
+        let enrolled = try claude_prepare_slot(root, name, uid)
+        let (dir, lease) = move claude_enrollment(move enrolled, { => let _ = try root.unlink_at(name, std.os.AT_REMOVEDIR) })?
+        return (name, move dir, move lease)
+    }
+    fail ClaudeFailure.StorageFull
+}
+
+/// Finish only work whose creation was proved. Callers register rollback
+/// after successful mkdir or an O_EXCL open, never on EEXIST.
+priv fn claude_enrollment<T: ?Discard>(move result: Result<T, ClaudeFailure>, rollback: || -> ()) -> T fails { ClaudeFailure } {
+    match move result {
+        .Ok(value) => move value
+        .Err(problem) => { rollback(); fail problem }
+    }
+}
+
+priv fn claude_prepare_slot(root: std.os.DirFd, name: str, uid: u32) -> (std.os.DirFd, std.os.Fd)
+    needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let dir = root.open_dir_at_nofollow(name) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if !claude_owner(dir, uid) { fail ClaudeFailure.Local }
+    let created = claude_slot_fd(dir, SLOT_LEASE, true, true) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.sys.Fs.close_quiet(move created)
+    let validated = try claude_validate_new_lease(created, uid)
+    claude_enrollment(move validated, { => let _ = try dir.unlink_at(SLOT_LEASE, 0) })?
+    (move dir, move created)
+}
+
+priv fn claude_validate_new_lease(fd: std.os.Fd, uid: u32) needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let st = fd.fstat() catch { _ => fail ClaudeFailure.Local }
+    if !claude_regular(st, uid) { fail ClaudeFailure.Local }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail ClaudeFailure.Local }
+}
+
+/// The trusted exec wrapper writes its own group ID before the CLI can read
+/// inputs. Until the rename the slot is pending and no sweep can delete it.
+priv fn claude_register_group(path: str) -> bool needs { ClaudeSlotHost } {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    let .Ok(dir) = try std.os.DirFd.open_dir_nofollow(path) else { return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    if !claude_owner(dir, uid) { return false }
+    let .Ok(st) = try dir.fstatat(SLOT_LEASE, std.os.AT_SYMLINK_NOFOLLOW) else { return false }
+    if !claude_regular(st, uid) { return false }
+    let pid = std.os.current_pid()
+    if pid <= 1 || pid > 2_147_483_647 { return false }
+    if (try std.sys.ProcSys.send_signal(0 - pid.to_i32(), 0)).is_err() { return false }
+    if (try claude_slot_write(dir, SLOT_PENDING, "pgid-v1:$pid")).is_err() { return false }
+    (try dir.rename_at_bytes(std.bytes.of_str(SLOT_PENDING), dir, std.bytes.of_str(SLOT_GROUP))).is_ok()
+}
+
+priv fn claude_open_root(parent: str, uid: u32) -> std.os.DirFd needs { ClaudeSlotFs } fails { ClaudeFailure } {
+    let home = std.os.DirFd.open_dir_nofollow(parent) catch { _ => fail ClaudeFailure.Local }
+    defer std.os.DirFd.close_quiet(move home)
+    let created = try home.mkdir_at_bytes(std.bytes.of_str(CLAUDE_SLOT_ROOT), 0o700)
+    if created is .Err(e) && e.code != std.os.EEXIST { fail ClaudeFailure.Local }
+    let root = home.open_dir_at_nofollow(CLAUDE_SLOT_ROOT) catch { _ => fail ClaudeFailure.Local }
+    errdefer std.os.DirFd.close_quiet(move root)
+    if !claude_owner(root, uid) { fail ClaudeFailure.Local }
+    return move root
+}
+
+priv fn claude_finish_slot(root: std.os.DirFd, dir: std.os.DirFd, name: str, uid: u32, owner: ClaudeSlotOwner, stop: std.tasks.CancelToken)
+    needs { ClaudeSlotWait } {
+    // Abort has consumed the owned child and reaped its leader. Group teardown
+    // can still briefly report EPERM on macOS. Never treat it as disappearance.
+    if owner is .Spawned { pgid } {
+        let until = std.sys.Clock.now().saturating_add(CLAUDE_STOP_CLEANUP_NS)
+        while !claude_group_gone(pgid) && std.sys.Clock.now() < until {
+            if stop.is_cancelled() { std.tasks.fiber_sleep(CLAUDE_REGISTRY_POLL_NS) }
+            else { let _ = stop.wait_timeout(CLAUDE_REGISTRY_POLL_NS) }
+        }
+    }
+    let .Ok(lock) = try claude_registry(root, uid, stop, true) else { return }
+    defer std.sys.Fs.close_quiet(move lock)
+    let _ = claude_drop_slot(root, dir, name, uid, owner)
+}

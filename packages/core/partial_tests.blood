@@ -1,0 +1,60 @@
+namespace magi.core
+
+priv layer PartialFixture(stop: bool): Model needs { std.tasks.Tasks } {
+    fn reply(_history: [Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<Signal>) -> Reply fails { ModelError } {
+        let _ = out.send(.Stream { flow: .Text { delta: "safe prefix" } })
+        if stop { cancel.cancel() }
+        let message: Option<str> = if stop { .None } else { .Some("Incomplete reply.") }
+        fail ModelError.Partial { text: "safe prefix", message }
+    }
+}
+
+priv layer NoPartialTools: Tools {
+    fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, mut _meter: Meter, _step: |Trace| -> Permit) -> Outcome {
+        assert false
+        Outcome { output: "unexpected dispatch", ok: false }
+    }
+}
+
+priv fn partial_turn(stop: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Damaged, SaveError } {
+    let channel = std.sync.Channel.unbounded<Signal>()
+    defer std.sync.Channel.release(move channel)
+    let out = channel.sink()
+    defer std.sync.Sink.release(move out)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let history: Vec<Event> = []
+    let pending: Vec<Event> = []
+    let end = provide { std.sys.Clock.Fixed, PartialFixture(stop), NoPartialTools, Journal.File("/partial.jsonl") } {
+        run_turn(mut history, mut pending, "go", source.token(), out)?
+    }
+    if stop { assert end == .Cancelled }
+    else { assert end == .Failed { message: "Incomplete reply." } }
+    let saved = load_session("/partial.jsonl")?
+    assert saved.events == history
+    assert history == [.TurnStarted, .Said { role: .User, text: "go" }, .TurnEnded { end: end.clone(), partial: "safe prefix" }]
+    assert pending.is_empty()
+    let live = State {}
+    while channel.try_recv() is .Ok(signal) { live.receive(signal) }
+    assert live.live_text.is_empty() && live.calls.is_empty()
+    let replay = State {}
+    for event in saved.events { replay.receive(.Fact { event: event.clone() }) }
+    assert replay.blocks == live.blocks
+    assert replay.blocks[1] == .Notice { text: "Partial response (not sent back)." }
+    assert replay.blocks[2] == .Assistant { text: "safe prefix" }
+}
+
+test "a partial reply is recorded only as display text on failure" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } { partial_turn(false)? }
+}
+
+test "Stop keeps a partial reply without publishing a call" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } { partial_turn(true)? }
+}
+
+test "a legacy end record gains no partial reply" {
+    let end = Event.TurnEnded { end: .Cancelled }
+    let json = std.json.encode(end)
+    assert !json.contains("partial")
+    assert std.json.decode<Event>(json)? == end
+}

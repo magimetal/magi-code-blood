@@ -1,0 +1,115 @@
+namespace magi.app
+
+/// Constructed only by the fixture composition. The pinned account is desk-local;
+/// the epoch is minted by that composition, never recovered from saved history.
+priv struct ClaudeFixtureAdmission {
+    pub run: ClaudeRun,
+    pub account: ClaudeAccount
+    pub token_present: bool = false
+}
+
+priv fn claude_fixture_authority(a: ClaudeFixtureAdmission, gate: std.sync.Shared<std.sync.Mutex<Gate>>, stop: std.tasks.CancelToken) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if stop.is_cancelled() || claude_fixture_retired(gate) { return false }
+    let probe = try claude_readiness_present(a.run, a.token_present, stop)
+    if stop.is_cancelled() { return false }
+    if probe is .Ok(account) && account == a.account { return !claude_fixture_retired(gate) }
+    gate.with_mutex { mut g => g.claude_retired = true; g.grants.clear() }
+    false
+}
+
+priv fn claude_fixture_retired(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> bool {
+    gate.with_mutex { mut g => g.claude_retired }
+}
+
+priv const CLAUDE_AUTHORITY_LOST: str = "Claude account changed or could not be verified. Start a new session; nothing will be replayed."
+
+/// The same check is required at approval, not just when the model begins.
+priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, estimated_input: u64, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model
+    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
+        if !claude_fixture_authority(admitted, gate, cancel) {
+            if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+            fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
+        }
+        let projection = claude_project(history, admitted.run.scope, rules, estimated_input) catch {
+            ClaudeFailure.Oversized => fail magi.core.ModelError.Oversized
+            _ => fail magi.core.ModelError.Failed { message: "Claude history could not be projected; nothing sent." }
+        }
+        let result = claude_generate(admitted.run, projection, cancel, { text => tell(out, .Stream { flow: .Text { delta: text.clone() } }) })
+        if result.reply is .Some(reply) {
+            if claude_fixture_authority(admitted, gate, cancel) { return reply }
+            if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
+            fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
+        }
+        let stopped = cancel.is_cancelled() || result.failure == .Some(.Cancelled)
+        let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else if result.failure == .Some(.InputTooLarge) { CLAUDE_INPUT_TOO_LARGE } else { "Claude did not return a usable reply. No tool was released." }
+        if !result.partial.is_empty() {
+            fail magi.core.ModelError.Partial { text: result.partial.clone(), message: if stopped { .None } else { .Some(message) } }
+        }
+        if stopped { fail magi.core.ModelError.Cancelled }
+        fail magi.core.ModelError.Failed { message }
+    }
+}
+
+priv fn claude_fixture_choice(a: ClaudeFixtureAdmission) -> Choice {
+    Choice { model: a.run.scope.model.clone(), effort: a.run.effort.clone(), profile: "$CLAUDE_SUBSCRIPTION_ROUTE:${a.run.scope.epoch}" }
+}
+
+priv fn claude_fixture_matches(a: ClaudeFixtureAdmission, choice: Choice) -> bool {
+    let wanted = claude_fixture_choice(a)
+    choice.model == wanted.model && choice.effort == wanted.effort && choice.profile == wanted.profile
+}
+
+// Conservative fixture preflight; never claim it is a provider token count.
+priv fn claude_fixture_input(history: [magi.core.Event], text: str, rules: str) -> u64 {
+    let bytes = text.len().saturating_add(rules.len())
+    for event in history { bytes = bytes.saturating_add(std.json.encode(event).len()).saturating_add(32) }
+    bytes
+}
+
+priv layer UnavailableClaudeUpstream: ClaudeUpstream {
+    fn exchange(_request: ClaudeRequest, _deadline: u64, _cancel: std.tasks.CancelToken, _frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire {
+        .Terminal
+    }
+}
+
+/// Settings, arguments and environment cannot construct this test composition.
+/// The fixture launcher handles the two D45 child arguments; the shipped ones reject them.
+pub struct ClaudeFixtureConfig {
+    pub launcher: str,
+    pub cli: str,
+    pub model: str,
+    pub effort: str,
+    pub ca: str,
+    pub port: u16,
+}
+
+pub fn Engine.serve_claude_fixture(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal>, f: ClaudeFixtureConfig) -> bool
+    needs { Machine, std.sys.Env, std.sys.ProcSys } {
+    if !setup.client.allow_loopback || !f.cli.starts_with("/") || !f.cli.ends_with("/m16-fake-cli") ||
+        !f.launcher.starts_with("/") || f.model.is_empty() || f.effort.is_empty() || f.ca.is_empty() || f.port < 49152 {
+        tell(out, .Problem { text: CLAUDE_SUBSCRIPTION_BLOCKED })
+        return false
+    }
+    let token = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move token)
+    let .Ok(epoch) = try claude_nonce() else { return false }
+    let run = ClaudeRun { launcher: f.launcher.clone(), cli: f.cli.clone(), cwd: setup.cwd.clone(),
+        temp_parent: setup.home.clone(), scope: ClaudeScope { model: f.model.clone(), epoch }, effort: f.effort.clone() }
+    let token_present = claude_has_setup_token(std.sys.Env.vars_bytes())
+    let .Ok(account) = try claude_readiness_present(run, token_present, token.token()) else {
+        tell(out, .Problem { text: CLAUDE_AUTHORITY_LOST })
+        return false
+    }
+    let activation = ClaudeFixtureAdmission { run, account, token_present }
+    provide { ClaudeFixtureHttps(f.port, f.ca), Quiet } { serve_composed(e, setup, out, .Some(activation)) }
+}
+
+pub fn claude_fixture_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
+    if std.sys.Env.arg(0) == .Some(CLAUDE_EXEC_ARG) {
+        let cli = std.sys.Env.arg(1) ?? ""
+        if !cli.starts_with("/") || !cli.ends_with("/m16-fake-cli") { return .Some(125) }
+    }
+    claude_worker()
+}

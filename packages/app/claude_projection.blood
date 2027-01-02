@@ -1,0 +1,161 @@
+namespace magi.app
+
+priv const CLAUDE_REQUEST_BYTES: u64 = 8 * 1024 * 1024
+priv const CLAUDE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+priv const CLAUDE_LINE_BYTES: u64 = 1024 * 1024
+priv const CLAUDE_PLACEHOLDER: str = "Continue the supplied conversation."
+priv const CLAUDE_TOOL: str = "mcp__magi__code_mode"
+
+@derive(Copy, Eq, Show)
+priv enum ClaudeFailure {
+    History, Oversized, BadRequest, AdmissionUsed, NoAdmission, BadStream, Refusal, Finish, Tool,
+    MissingCli, IncompatibleCli, SignedOut, Billing, Account, Process, Local, StorageFull, InputTooLarge, Transport, Trust,
+    Http { status: u16 }, Startup, Idle, Grace, Deadline, Cancelled,
+}
+
+/// An application-issued epoch, not a credential or a saved session grant.
+@derive(Eq, std.Json)
+priv struct ClaudeScope { pub model: str, pub epoch: str }
+
+@derive(std.Json)
+priv struct ClaudeKept { pub route: str, pub scope: ClaudeScope, pub block: str }
+
+priv fn claude_json(text: str) -> std.json.Value fails { ClaudeFailure } {
+    std.json.Value.parse(text) catch { _ => fail ClaudeFailure.BadRequest }
+}
+
+/// JSON objects retain duplicate keys in Blood. Do not accept ambiguous fields.
+priv fn claude_unique(value: std.json.Value, depth: u64) -> bool {
+    if depth >= 48 { return false }
+    match value {
+        .Object { keys, values } => {
+            let seen: Map<str, bool> = Map.new()
+            if keys.len() > 128 { return false }
+            for i in 0..keys.len() {
+                if seen.get_cloned(keys[i]).is_some() || !claude_unique(values[i], depth + 1) { return false }
+                seen.insert(keys[i].clone(), true)
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() { if !claude_unique(items[i], depth + 1) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn claude_field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn claude_text(v: std.json.Value, key: str) -> str { claude_field(v, key).as_str() ?? "" }
+priv fn claude_quote(s: str) -> str { std.json.encode(s) }
+
+priv fn claude_thinking(block: std.json.Value) -> bool {
+    anthropic_messages.thinking_valid(block) &&
+        (claude_text(block, "type") != "thinking" || !claude_text(block, "thinking").contains("<redacted"))
+}
+
+priv fn claude_kept(scope: ClaudeScope, block: str) -> magi.core.Event {
+    .Kept { json: std.json.encode(ClaudeKept { route: "claude-subscription", scope: scope.clone(), block: block.clone() }) }
+}
+
+priv fn claude_replay(scope: ClaudeScope, json: str) -> Option<str> {
+    let .Ok(item) = try std.json.decode<ClaudeKept>(json) else { return .None }
+    if scope.epoch.is_empty() || item.route != "claude-subscription" || item.scope != scope { return .None }
+    let .Ok(block) = try claude_json(item.block) else { return .None }
+    if claude_thinking(block) { .Some(item.block) } else { .None }
+}
+
+priv struct ClaudeProjection {
+    pub messages: Vec<anthropic_messages.Message>,
+    pub system: str,
+    pub tools: str,
+    pub inventory: str,
+    pub wire_model: str,
+}
+
+priv fn claude_block(mut messages: Vec<anthropic_messages.Message>, role: anthropic_messages.Role, move block: str) {
+    if messages.len() == 0 || messages[messages.len() - 1].role != role {
+        messages.push(anthropic_messages.Message { role })
+    }
+    messages[messages.len() - 1].blocks.push(move block)
+}
+
+priv fn claude_args(args: std.json.Value) -> bool {
+    args.is_object() && args.len() == 1 && claude_field(args, "code").is_str()
+}
+
+/// Magi's limits, not estimates of provider entitlements.
+priv fn claude_input_ceiling(model: str) -> u64 {
+    let eligible: Vec<str> = ["claude-opus-4-6[1m]", "claude-opus-4-7[1m]", "claude-opus-4-8[1m]", "claude-opus-5-5[1m]", "claude-opus-5-6[1m]",
+        "claude-fable-5-2[1m]", "claude-sonnet-5-5[1m]", "claude-sonnet-5-6[1m]", "claude-haiku-5-5[1m]"]
+    if eligible.contains(model) { 1_000_000 } else { 202_000 }
+}
+
+priv fn claude_wire_model(model: str) -> str {
+    if model.ends_with("[1m]") { model[0..model.len() - 4].clone() } else { model.clone() }
+}
+
+/// Caller supplies the host compaction view and its input estimate.
+priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: str, estimated_input: u64) -> ClaudeProjection fails { ClaudeFailure } {
+    if estimated_input > claude_input_ceiling(scope.model) { fail ClaudeFailure.Oversized }
+    if scope.model.is_empty() || scope.epoch.is_empty() { fail ClaudeFailure.History }
+    let messages: Vec<anthropic_messages.Message> = []
+    let awaiting = ""
+    let ids: Map<str, bool> = Map.new()
+    let bytes = rules.len()
+    for i in 0..history.len() {
+        match history[i] {
+            .TurnStarted => {
+                if !awaiting.is_empty() { fail ClaudeFailure.History }
+                ids.clear()
+            }
+            .Said { role, text } => {
+                if !awaiting.is_empty() { fail ClaudeFailure.History }
+                if role == .User {
+                    let next = i + 1
+                    while next < history.len() && history[next] is .Checkpoint { .. } { next += 1 }
+                    if next < history.len() && history[next] is .TurnEnded { end } && end != .Done { continue }
+                }
+                if !text.is_empty() {
+                    bytes = bytes.saturating_add(text.len())
+                    let name: anthropic_messages.Role = if role == .User { .User } else { .Assistant }
+                    claude_block(mut messages, name, anthropic_messages.text_block(text))
+                }
+            }
+            .Kept { json } => {
+                if claude_replay(scope, json) is .Some(block) {
+                    if !awaiting.is_empty() { fail ClaudeFailure.History }
+                    bytes = bytes.saturating_add(block.len())
+                    claude_block(mut messages, .Assistant, move block)
+                }
+            }
+            .Called { id, name, args } => {
+                let .Ok(input) = try claude_json(args) else { fail ClaudeFailure.History }
+                if !awaiting.is_empty() || id.is_empty() || ids.get_cloned(id).is_some() || name != magi.tools.TOOL_NAME || !claude_args(input) {
+                    fail ClaudeFailure.History
+                }
+                awaiting = id.clone()
+                ids.insert(id.clone(), true)
+                bytes = bytes.saturating_add(id.len()).saturating_add(args.len())
+                claude_block(mut messages, .Assistant, anthropic_messages.tool_use_block(id, CLAUDE_TOOL, args))
+            }
+            .Returned { id, output, ok } => {
+                if id.is_empty() || id != awaiting { fail ClaudeFailure.History }
+                awaiting = ""
+                bytes = bytes.saturating_add(id.len()).saturating_add(output.len())
+                claude_block(mut messages, .User, anthropic_messages.tool_result_block(id, output, ok))
+            }
+            _ => {}
+        }
+        if bytes > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    }
+    if !awaiting.is_empty() || messages.len() == 0 || messages[0].role != .User || messages[messages.len() - 1].role != .User { fail ClaudeFailure.History }
+    let system = "$rules\n\n<Critical-Rules>\nYou must ONLY use tools prefixed with mcp__magi__.\n</Critical-Rules>"
+    let description = claude_quote(magi.tools.TOOL_DESCRIPTION)
+    let schema = magi.tools.TOOL_SCHEMA
+    let name = magi.tools.TOOL_NAME
+    let tools = "[{\"name\":\"$CLAUDE_TOOL\",\"description\":$description,\"input_schema\":$schema}]"
+    let inventory = "[{\"name\":\"$name\",\"description\":$description,\"inputSchema\":$schema}]"
+    if anthropic_messages.messages_body(messages).len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    ClaudeProjection { messages, system, tools, inventory, wire_model: claude_wire_model(scope.model) }
+}

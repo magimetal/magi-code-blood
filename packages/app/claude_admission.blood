@@ -1,0 +1,175 @@
+namespace magi.app
+
+priv const CLAUDE_HEAD_BYTES: u64 = 32 * 1024
+priv const CLAUDE_UPSTREAM: str = "https://api.anthropic.com/v1/messages"
+
+// Not Show/Json. A request owns these opaque values, including Authorization.
+priv struct ClaudeHeader { pub name: str, pub value: str }
+priv struct ClaudeHead { pub length: u64, pub beta: bool, pub headers: Vec<ClaudeHeader> }
+priv struct ClaudeAdmission { pub used: bool = false }
+priv struct ClaudeRequest { pub head: ClaudeHead, pub body: str }
+
+/// The caller supplies exactly one complete CRLF-delimited head and an actual local port.
+priv fn claude_claim(mut a: ClaudeAdmission, raw: str, route: str, port: u16) -> Option<ClaudeHead> fails { ClaudeFailure } {
+    if raw.len() > CLAUDE_HEAD_BYTES || !raw.ends_with("\r\n\r\n") { return .None }
+    let head = raw[0..raw.len() - 4].clone().split("\r\n")
+    let target = "POST $route/v1/messages"
+    let beta = head[0] == "$target?beta=true HTTP/1.1"
+    if !beta && head[0] != "$target HTTP/1.1" { return .None }
+    if a.used { fail ClaudeFailure.AdmissionUsed }
+    let length: Option<u64> = .None
+    let host = false
+    let authorization = false
+    let headers: Vec<ClaudeHeader> = []
+    for i in 1..head.len() {
+        let line = head[i]
+        let colon = line.find(":") ?? return .None
+        let key = line[0..colon].clone()
+        if key.is_empty() { return .None }
+        for b in std.bytes.of_str(key) {
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { return .None }
+        }
+        let name = std.text.lower(key)
+        let value = line[colon + 1..line.len()].trim()
+        for b in std.bytes.of_str(value) { if b < 32 && b != 9 || b == 127 { return .None } }
+        match name {
+            "host" => {
+                if host || value != "127.0.0.1:$port" { return .None }
+                host = true
+            }
+            "content-length" => {
+                if length.is_some() || value.is_empty() { return .None }
+                for b in std.bytes.of_str(value) { if b < 48 || b > 57 { return .None } }
+                let n = std.num.parse_u64(value) ?? return .None
+                length = .Some(n)
+            }
+            "authorization" => {
+                if authorization || value.is_empty() { return .None }
+                authorization = true
+                headers.push(ClaudeHeader { name: move name, value: value.clone() })
+            }
+            "origin" | "transfer-encoding" | "upgrade" | "expect" | "x-api-key" | "content-encoding" => return .None
+            "anthropic-version" | "anthropic-beta" | "content-type" | "accept" | "user-agent" | "x-app" => {
+                for old in headers { if old.name == name { return .None } }
+                headers.push(ClaudeHeader { name: move name, value: value.clone() })
+            }
+            _ => {}
+        }
+    }
+    let .Some(n) = length else { return .None }
+    if !host || !authorization { return .None }
+    a.used = true
+    if n > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    .Some(ClaudeHead { length: n, beta, headers })
+}
+
+priv fn claude_cache_count(value: std.json.Value) -> u64 {
+    match value {
+        .Object { keys, values } => {
+            let count = 0u64
+            for i in 0..keys.len() {
+                count += if keys[i] == "cache_control" { 1 } else { claude_cache_count(values[i]) }
+            }
+            count
+        }
+        .List { items } => {
+            let count = 0u64
+            for i in 0..items.len() { count += claude_cache_count(items[i]) }
+            count
+        }
+        _ => 0
+    }
+}
+
+priv fn claude_put(value: std.json.Value, key: str, encoded: str) -> str fails { ClaudeFailure } {
+    let .Object { keys, values } = value else { fail ClaudeFailure.BadRequest }
+    let fields: Vec<str> = []
+    let inserted = false
+    for i in 0..keys.len() {
+        let replacement = keys[i] == key
+        if replacement {
+            fields.push("${claude_quote(keys[i])}:$encoded")
+        } else {
+            let part = values[i].encode()
+            fields.push("${claude_quote(keys[i])}:$part")
+        }
+        inserted = inserted || replacement
+    }
+    if !inserted { fields.push("${claude_quote(key)}:$encoded") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn claude_reminder(block: std.json.Value) -> bool {
+    let text = claude_text(block, "text")
+    claude_text(block, "type") == "text" && text.starts_with("<system-reminder>") && text.trim().ends_with("</system-reminder>")
+}
+
+/// One literal prompt, plus the original CLI's system messages and reminders.
+priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { ClaudeFailure } {
+    if body.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    let source = claude_json(body)?
+    if !claude_unique(source, 0) || claude_text(source, "model") != projection.wire_model ||
+        claude_field(source, "stream").as_bool() != .Some(true) { fail ClaudeFailure.BadRequest }
+    let tools = claude_field(source, "tools")
+    let expected = claude_json(projection.tools)?
+    if tools.len() != 1 { fail ClaudeFailure.Tool }
+    let tool = tools.at(0) ?? fail ClaudeFailure.Tool
+    let schema = claude_field(expected.at(0) ?? fail ClaudeFailure.Tool, "input_schema")
+    let supplied_schema = claude_field(tool, "input_schema")
+    if claude_text(tool, "name") != CLAUDE_TOOL || supplied_schema != schema { fail ClaudeFailure.Tool }
+    let .List { items } = claude_field(source, "messages") else { fail ClaudeFailure.BadRequest }
+    let reminders: Vec<str> = []
+    let systems: Vec<str> = []
+    let found = false
+    for i in 0..items.len() {
+        let msg = items[i]
+        let role = claude_text(msg, "role")
+        let content = claude_field(msg, "content")
+        if role == "system" {
+            if !content.is_str() && !content.is_array() { fail ClaudeFailure.BadRequest }
+            systems.push(msg.encode())
+        } else if role == "user" {
+            if content.is_str() {
+                if found || content.as_str() != .Some(CLAUDE_PLACEHOLDER) { fail ClaudeFailure.BadRequest }
+                found = true
+            } else {
+                let .List { items: blocks } = content else { fail ClaudeFailure.BadRequest }
+                for j in 0..blocks.len() {
+                    let b = blocks[j]
+                    if claude_reminder(b) { reminders.push(b.encode()); continue }
+                    if found || claude_text(b, "type") != "text" || claude_text(b, "text") != CLAUDE_PLACEHOLDER { fail ClaudeFailure.BadRequest }
+                    found = true
+                }
+            }
+        } else { fail ClaudeFailure.BadRequest }
+    }
+    if !found { fail ClaudeFailure.BadRequest }
+    let messages = projection.messages.clone()
+    let count = claude_cache_count(claude_field(source, "system")) + claude_cache_count(tools)
+    for system in systems { count += claude_cache_count(claude_json(system)?) }
+    for reminder in reminders { count += claude_cache_count(claude_json(reminder)?) }
+    for message in messages {
+        for block in message.blocks { count += claude_cache_count(claude_json(block)?) }
+    }
+    if count > 4 { fail ClaudeFailure.BadRequest }
+    if count < 4 {
+        let row = messages.len() - 1
+        let col = messages[row].blocks.len() - 1
+        let last = claude_json(messages[row].blocks[col])?
+        if (try last.get("cache_control")) is .Err(_) {
+            messages[row].blocks[col] = claude_put(last, "cache_control", "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}")?
+        }
+    }
+    for b in messages[0].blocks { reminders.push(b.clone()) }
+    messages[0].blocks = move reminders
+    let restored = anthropic_messages.messages_body(messages)
+    if systems.len() != 0 { restored = "${restored[0..restored.len() - 1]},${std.text.join(systems, ",")}]" }
+    let result = claude_put(source, "messages", restored)?
+    if result.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    result
+}
+
+priv fn claude_admitted(head: ClaudeHead, body: str, projection: ClaudeProjection) -> ClaudeRequest fails { ClaudeFailure } {
+    if head.length != body.len() { fail ClaudeFailure.BadRequest }
+    ClaudeRequest { head: head.clone(), body: claude_restore(body, projection)? }
+}

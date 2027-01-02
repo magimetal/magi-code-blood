@@ -1,0 +1,74 @@
+namespace magi.app
+
+/// Fixture-only destination. The connector independently enforces loopback.
+/// The caller installs codex.Verified with the fixture CA, never a live client.
+priv layer ClaudeFixtureHttps(port: u16, fixture_ca: str): ClaudeUpstream needs { codex.Secure, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    fn exchange(request: ClaudeRequest, deadline: u64, cancel: std.tasks.CancelToken,
+        frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire {
+        provide { codex.Verified(fixture_ca) } { claude_fixture_exchange(port, request, deadline, cancel, frame) }
+    }
+}
+
+priv fn claude_fixture_exchange(port: u16, request: ClaudeRequest, deadline: u64, cancel: std.tasks.CancelToken,
+    frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire needs { codex.Web } {
+    if port < 49152 || cancel.is_cancelled() { return .Terminal }
+    let left = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    if left == 0 { return .Terminal }
+    let suffix = if request.head.beta { "?beta=true" } else { "" }
+    let req = http.ClientRequest.post("https://localhost:$port/v1/messages$suffix").with_json_body(request.body)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(left, 10_000), headers_ms: left, total_ms: left, idle_ms: 300_000 })
+    let tls = codex.connect_https(mut req, cancel, true) catch {
+        codex.Failure.Trust { .. } => return .Trust
+        codex.Failure.Timeout | codex.Failure.Network { .. } => return .Transient
+        error => return claude_fixture_connect_failure(error)
+    }
+    let config = http.StreamConfig { max_head_bytes: CLAUDE_HEAD_BYTES, max_body_bytes: .Some(CLAUDE_RESPONSE_BYTES) }
+    let stream = claude_open_fixture(move tls, move req, request.head.headers, config, cancel) catch {
+        err => return claude_fixture_http_failure(err, frame)
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    if status == 200 {
+        let kind = std.text.ascii_lower_str(stream.header("content-type") ?? "")
+        let end = kind.find(";") ?? kind.len()
+        if kind[..end].trim() != "text/event-stream" { return .Terminal }
+    }
+    let empty: Vec<u8> = []
+    if !frame(.Some(status), empty) { return .Terminal }
+    loop {
+        let bytes = stream.next_chunk_with_cancel(cancel) catch { err => return claude_fixture_body_failure(err) }
+        let .Some(chunk) = bytes else { break }
+        if !frame(.None, chunk) { return .Terminal }
+    }
+    .Complete
+}
+
+priv fn claude_open_fixture(move tls: http.TlsStream, move req: http.ClientRequest, headers: [ClaudeHeader], config: http.StreamConfig,
+    cancel: std.tasks.CancelToken) -> http.HttpStream needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { http.ClientError } {
+    let request = move req
+    {
+        errdefer http.Tls.close(move tls)
+        for h in headers { request = claude_fixture_header(move request, h.name, h.value)? }
+        request = claude_fixture_header(move request, "accept-encoding", "identity")?
+    }
+    http.HttpStream.open_tls_with_cancel(move tls, request, config, cancel)?
+}
+
+priv fn claude_fixture_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { http.ClientError } {
+    http.ClientRequest.with_header(move req, name, value) catch {
+        err => fail http.ClientError.Request { method: .Post, url: "", kind: .InvalidHeader { err } }
+    }
+}
+
+priv fn claude_fixture_http_failure(err: http.ClientError, frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire {
+    match err {
+        .Response { status, .. } => { let empty: Vec<u8> = []; let _ = frame(.Some(status), empty); .Terminal }
+        .Request { kind: .Timeout { .. } | .Transport { .. } | .Connect { .. } | .Dns { .. }, .. } => .Transient
+        .Request { kind: .Tls { .. }, .. } => .Trust
+        _ => .Terminal
+    }
+}
+
+// Keep provider and transport details (which may include headers) off the UI.
+priv fn claude_fixture_connect_failure(_err: codex.Failure) -> ClaudeWire { .Terminal }
+priv fn claude_fixture_body_failure(_err: http.ClientError) -> ClaudeWire { .Terminal }
