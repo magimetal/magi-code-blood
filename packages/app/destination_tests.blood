@@ -87,13 +87,13 @@ priv layer RefuseStart(header: bool): magi.core.Journal needs { magi.core.Journa
     }
 }
 
-priv layer TearFirstSelection(path: str): magi.core.Journal needs { std.sys.Fs, magi.core.Journal } {
+priv layer InterruptOpening(path: str, after_header: bool, tail: str): magi.core.Journal needs { std.sys.Fs, magi.core.Journal } {
     fn append(event: magi.core.Event) fails { magi.core.SaveError } {
-        if event is .Selected { .. } {
+        if !after_header || event is .Selected { .. } {
             try {
                 let fd = std.sys.Fs.open(path, .Append)?
                 defer std.sys.Fs.close_quiet(move fd)
-                std.sys.Fs.write_all(fd, "{")?
+                if !tail.is_empty() { std.sys.Fs.write_all(fd, tail)? }
             } catch { std.sys.IoError { .. } => { assert false } }
             fail magi.core.SaveError { message: "partial write" }
         }
@@ -117,8 +117,8 @@ test "Save recovers a torn opening from an interrupted first turn" {
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
         let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
-        provide { NoModel, NoTools, magi.core.Journal.File(path), TearFirstSelection(path) } {
-            Desk.execute(mut desk, engine, "not sent", mut meter, source.token(), out)
+        provide { NoModel, NoTools, magi.core.Journal.File(path), InterruptOpening(path, true, "{") } {
+            Desk.execute(mut desk, engine, path, "not sent", mut meter, source.token(), out)
         }
         let partial = magi.core.load_session(path)?
         assert partial.events == [events[0].clone()] && partial.torn
@@ -127,6 +127,135 @@ test "Save recovers a torn opening from an interrupted first turn" {
         let recovered = magi.core.load_session(path)?
         assert !recovered.torn && recovered.events == events
         assert desk.saved && desk.history == events && desk.pending.is_empty()
+    }
+}
+
+priv fn execute_failed_opening(mut desk: Desk, path: str, out: std.sync.Sink<magi.core.Signal>) needs { magi.core.Journal, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let engine = Engine.new()
+    defer Engine.release(move engine)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
+    provide { NoModel, NoTools } { Desk.execute(mut desk, engine, path, "not sent", mut meter, source.token(), out) }
+}
+
+priv fn check_first_append_collision(link: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("magi-first-append")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    let setup = Setup { home: root.clone(), cwd: root.clone(), client: codex.Client { store: "$root/absent" } }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    let desk = Desk.fresh(setup.cwd)
+    let path = magi.core.session_path(setup.sessions(), desk.id)
+    let events = desk.history.clone()
+    let lease = claim(setup, desk.id, true)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    provide { magi.core.Journal.File(path), RefuseStart(true) } { execute_failed_opening(mut desk, path, out) }
+    assert !desk.saved && desk.history.is_empty() && desk.pending == events
+    assert (try std.sys.Fs.lstat(path)) is .Err(error) && error.kind is .NotFound
+    assert ch.try_recv() is .Ok(.Rejected { .. }) && ch.try_recv() is .Ok(.Unsaved { .. })
+
+    let unrelated = std.bytes.of_str("unrelated bytes without a final newline")
+    let target = "$root/absent-target"
+    assert (try std.sys.Fs.lstat(target)) is .Err(error) && error.kind is .NotFound
+    if link { std.sys.Fs.symlink(target, path)? }
+    else { std.sys.Fs.write(path, unrelated)? }
+    let identity = std.sys.Fs.lstat(path)?.file_id()
+    assert identity.is_some()
+
+    let saved = Desk.change(mut desk, setup, .Save, 1, out)
+    if link {
+        assert std.sys.Fs.read_link(path)? == target
+        std.test.assert_msg((try std.sys.Fs.lstat(target)) is .Err(error) && error.kind is .NotFound, "Retry created the dangling link target")
+    } else {
+        std.test.assert_msg(std.sys.Fs.read(path)? == unrelated, "Retry overwrote the unrelated file")
+    }
+    assert std.sys.Fs.lstat(path)?.file_id() == identity
+    assert !saved && !desk.saved && desk.history.is_empty() && desk.pending == events
+    assert ch.try_recv() is .Ok(.Destination { serial: 1, error, storage_only: true, .. }) && error.contains("Journal already exists:")
+    assert Desk.change(mut desk, setup, .Abandon, 2, out)
+    assert !desk.saved && desk.pending.is_empty()
+    assert std.sys.Fs.lstat(path)?.file_id() == identity
+}
+
+test "first append retry preserves a file that appeared after failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } { check_first_append_collision(false)? }
+}
+
+test "first append retry preserves a dangling link that appeared after failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } { check_first_append_collision(true)? }
+}
+
+test "Save publishes an absent opening after the first append fails" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let desk = Desk.fresh(setup.cwd)
+        let events = desk.history.clone()
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        provide { magi.core.Journal.File(path), RefuseStart(true) } { execute_failed_opening(mut desk, path, out) }
+        assert !desk.saved && desk.pending == events && !std.sys.Fs.exists(path)?
+        provide { OpeningRenameFailure } { assert !Desk.change(mut desk, setup, .Save, 1, out) }
+        assert !desk.saved && desk.pending == events && !std.sys.Fs.exists(path)?
+        assert Desk.change(mut desk, setup, .Save, 2, out)
+        let loaded = magi.core.load_session(path)?
+        assert desk.saved && desk.pending.is_empty() && loaded.events == events && !loaded.torn
+    }
+}
+
+test "Save recovers an empty journal or torn first event after the first append fails" {
+    for (tail, torn) in [("", false), ("{", true)] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
+            let setup = isolated()
+            std.sys.Fs.make_dir_all(setup.sessions())?
+            let desk = Desk.fresh(setup.cwd)
+            let events = desk.history.clone()
+            let path = magi.core.session_path(setup.sessions(), desk.id)
+            let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move ch)
+            let out = ch.sink()
+            defer std.sync.Sink.release(move out)
+            provide { magi.core.Journal.File(path), InterruptOpening(path, false, tail) } { execute_failed_opening(mut desk, path, out) }
+            let partial = magi.core.load_session(path)?
+            assert partial.events.is_empty() && partial.torn == torn
+            assert !desk.saved && desk.history.is_empty() && desk.pending == events
+            assert Desk.change(mut desk, setup, .Save, 1, out)
+            let recovered = magi.core.load_session(path)?
+            assert !recovered.torn && recovered.events == events
+            assert desk.saved && desk.history == events && desk.pending.is_empty()
+        }
+    }
+}
+
+test "Save refuses an opening when the path could not be checked after the append failure" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let desk = Desk.fresh(setup.cwd)
+        let events = desk.history.clone()
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        provide { OpeningCheckFailure(path), magi.core.Journal.File(path), RefuseStart(true) } { execute_failed_opening(mut desk, path, out) }
+        assert ch.try_recv() is .Ok(.Rejected { .. })
+        assert ch.try_recv() is .Ok(.Unsaved { text }) && text.contains("Cannot verify journal") && text.contains("/abandon")
+        std.sys.write_text(path, "leave this alone")?
+        assert !Desk.change(mut desk, setup, .Save, 1, out)
+        assert ch.try_recv() is .Ok(.Destination { error, storage_only: true, .. }) && error.contains("Cannot verify journal")
+        assert std.sys.Fs.read_text(path)? == "leave this alone"
+        assert !desk.saved && desk.pending == events
+        assert Desk.change(mut desk, setup, .Abandon, 2, out)
+        assert desk.pending.is_empty()
     }
 }
 
@@ -155,7 +284,7 @@ test "header and turn start failures reject both sends, not newer typing or next
                 for _ in 0..2 {
                     let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
                     let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
-                    Desk.execute(mut desk, engine, text, mut meter, source.token(), out)
+                    Desk.execute(mut desk, engine, path, text, mut meter, source.token(), out)
                 }
             }
             Desk.change(mut desk, setup, .New, 1, out)
@@ -214,7 +343,7 @@ test "recovery commands preserve typing while acknowledgement waits" {
             let .Ok(.Send { text }) = engine.commands.try_recv() else { assert false; return }
             provide { NoModel, NoTools, magi.core.Journal.File(path), RefuseStart(true) } {
                 let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
-                Desk.execute(mut desk, engine, text, mut meter, source.token(), out)
+                Desk.execute(mut desk, engine, path, text, mut meter, source.token(), out)
             }
             while ch.try_recv() is .Ok(signal) { stage.hear(.Signal { signal: signal.clone() }) }
             stage.write(command)
