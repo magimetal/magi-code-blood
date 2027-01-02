@@ -54,6 +54,10 @@ def main(binary):
         fake.write_text('''#!/bin/sh
 set -eu
 : > "$M16_JOURNEY_ROOT/fake-started"
+test "${ANTHROPIC_AUTH_TOKEN+x}${CLAUDE_CODE_USE_GATEWAY+x}${CLAUDE_CODE_HOST_CREDS_FILE+x}" = ''
+test "$CLAUDE_CODE_OAUTH_TOKEN" = synthetic-setup-token
+test "$CLAUDE_CONFIG_DIR" = "$HOME/fixture-config"
+test "$CLAUDE_CODE_MANAGED_SETTINGS_PATH" = "$HOME/fixture-policy"
 case "$*" in
   'auth status --json') mode=probe; test -z "$(printenv ANTHROPIC_BASE_URL || :)" ;;
   '-p synthetic') mode=generate; test "$ANTHROPIC_BASE_URL" = "$EXPECTED_BASE" ;;
@@ -69,7 +73,12 @@ printf 'fixture ran\n'
         payload = base.encode('ascii')
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(root / 'home'),
                'MAGI_CODE_BLOOD_HOME': str(root / 'state'), 'M16_JOURNEY_ROOT': str(root),
-               'ANTHROPIC_BASE_URL': 'synthetic-parent-override', 'EXPECTED_BASE': base}
+               'ANTHROPIC_BASE_URL': 'synthetic-parent-override', 'EXPECTED_BASE': base,
+               'ANTHROPIC_AUTH_TOKEN': 'synthetic-auth-override', 'CLAUDE_CODE_USE_GATEWAY': '1',
+               'CLAUDE_CODE_HOST_CREDS_FILE': 'synthetic-host-file',
+               'CLAUDE_CODE_OAUTH_TOKEN': 'synthetic-setup-token',
+               'CLAUDE_CONFIG_DIR': str(root / 'home' / 'fixture-config'),
+               'CLAUDE_CODE_MANAGED_SETTINGS_PATH': str(root / 'home' / 'fixture-policy')}
 
         def launch(args, stdin):
             return subprocess.Popen([wrapper, '--claude-exec', fake, *args], stdin=stdin,

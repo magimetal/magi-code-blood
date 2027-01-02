@@ -117,38 +117,118 @@ test "Claude prelive restart instruction preserves a rejected draft without send
     }
 }
 
-test "Claude prelive observes both synthetic max-turns flags" {
+test "Claude prelive exit 1 requires a true max-turns error flag" {
     let s = claude_sse(claude_fixture_scope())
     let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
     let _ = claude_fixture_tool(mut s, 0, CLAUDE_TOOL, r#"{"code":"1"}"#)?
     let _ = claude_fixture_feed(mut s, r#"{"type":"content_block_stop","index":0}"#)?
     claude_fixture_finish(mut s, "tool_use")?
-    for flag in [false, true] {
-        let native = claude_fixture_records("error_max_turns", flag)?
-        let reply = claude_finish(s, native, 1)?
-        assert reply.events[0] is .Called { .. }
+    let reply = claude_finish(s, claude_fixture_records("error_max_turns", true)?, 1)?
+    assert reply.events[0] is .Called { .. }
+    assert (try claude_finish(s, claude_fixture_records("error_max_turns", false)?, 1)) is .Err(.Finish)
+    for field in ["", r#", "is_error":null"#, r#", "is_error":"true""#] {
+        let n = ClaudeNative {}
+        claude_native_record(mut n, r#"{"type":"assistant","message":{"id":"fixture"}}"#)?
+        claude_native_record(mut n, r#"{"type":"stream_event","event":{"type":"message_stop"}}"#)?
+        assert (try claude_native_record(mut n, "{\"type\":\"result\",\"subtype\":\"error_max_turns\"$field}")) is .Err(.Finish)
     }
 }
 
-test "Claude prelive refuses a second native assistant record" {
-    let n = ClaudeNative {}
-    claude_native_record(mut n, r#"{"type":"assistant","message":{"id":"fixture","content":[{"type":"thinking"}]}}"#)?
-    assert (try claude_native_record(mut n, r#"{"type":"assistant","message":{"id":"fixture","content":[{"type":"tool_use"}]}}"#)) is .Err(.Finish)
-}
-
-test "Claude prelive synthetic billing overrides are filtered in both modes" {
-    let parent = std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "synthetic"), ("ANTHROPIC_AUTH_TOKEN", "synthetic"),
-        ("ANTHROPIC_BASE_URL", "synthetic"), ("CLAUDE_CODE_USE_BEDROCK", "1"), ("CLAUDE_CODE_USE_VERTEX", "1"),
-        ("CLAUDE_CODE_USE_FOUNDRY", "1"), (CLAUDE_TOKEN_NAME, "synthetic")])?
-    for base in ["", "http://127.0.0.1:9001/admit/fixture"] {
-        let env = claude_env(move parent.entries_bytes(), base)?
-        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
-            assert env.get(name).is_none()
-            assert parent.get(name).is_some()
+test "Claude prelive accepts per-block assistant records and releases one upstream tool" {
+    for upstream_id in ["fixture", "different"] {
+        let s = claude_sse(claude_fixture_scope())
+        let n = ClaudeNative {}
+        let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START.replace("fixture", upstream_id))?
+        for (index, block) in [
+            (0u64, r#"{"type":"thinking","thinking":"synthetic thought","signature":"c2ln"}"#),
+            (1u64, r#"{"type":"text","text":"synthetic reply"}"#),
+            (2u64, r#"{"type":"tool_use","id":"tool_1","name":"mcp__magi__code_mode","input":{"code":"1"}}"#)
+        ] {
+            let _ = claude_fixture_feed(mut s, "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":$block}")?
+            claude_native_record(mut n, "{\"type\":\"assistant\",\"message\":{\"id\":\"fixture\",\"content\":[$block]}}")?
+            let stop = "{\"type\":\"content_block_stop\",\"index\":$index}"
+            let _ = claude_fixture_feed(mut s, stop)?
+            claude_native_record(mut n, "{\"type\":\"stream_event\",\"event\":$stop}")?
         }
-        assert (env.get("ANTHROPIC_BASE_URL") ?? "") == base
-        assert env.get(CLAUDE_TOKEN_NAME) == .Some("synthetic")
+        claude_native_record(mut n, r#"{"type":"system","subtype":"permission_denied"}"#)?
+        claude_native_record(mut n, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool_1","is_error":true,"content":"synthetic denial"}]}}"#)?
+        assert (try claude_finish(s, n, 1)) is .Err(.Finish)
+        claude_fixture_finish(mut s, "tool_use")?
+        claude_native_record(mut n, r#"{"type":"stream_event","event":{"type":"message_stop"}}"#)?
+        claude_native_record(mut n, r#"{"type":"rate_limit_event"}"#)?
+        assert (try claude_finish(s, n, 1)) is .Err(.Finish)
+        claude_native_record(mut n, r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#)?
+        if upstream_id != "fixture" {
+            assert (try claude_finish(s, n, 1)) is .Err(.Finish)
+        } else {
+            let reply = claude_finish(s, n, 1)?
+            assert reply.events.len() == 4
+            assert reply.events[0] is .Kept { .. }
+            assert reply.events[1] is .Said { role: .Assistant, text: "synthetic reply" }
+            assert reply.events[2] is .Called { id: "tool_1", name: "code_mode", args: r#"{"code":"1"}"# }
+            assert reply.events[3] is .Used { input: 12, cached: 4, output: 3 }
+        }
     }
+}
+
+test "Claude prelive refuses invalid or late native assistant records" {
+    for record in [
+        r#"{"type":"assistant","message":{"id":"other"}}"#,
+        r#"{"type":"assistant","message":{"id":""}}"#,
+        r#"{"type":"assistant","message":{}}"#,
+        r#"{"type":"assistant","message":{"id":"fixture"},"error":"synthetic"}"#,
+        r#"{"type":"assistant","message":{"id":"fixture","error":"synthetic"}}"#
+    ] {
+        let n = ClaudeNative {}
+        claude_native_record(mut n, r#"{"type":"assistant","message":{"id":"fixture"}}"#)?
+        assert (try claude_native_record(mut n, record)) is .Err(.Finish)
+    }
+    let finished = claude_fixture_records("success", false)?
+    assert (try claude_native_record(mut finished, r#"{"type":"assistant","message":{"id":"fixture"}}"#)) is .Err(.Finish)
+}
+
+test "Claude prelive filters child overrides and preserves sign-in and policy environment" {
+    let removed = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+        "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_ENVIRONMENT_KEY", "ANTHROPIC_PROFILE",
+        "ANTHROPIC_UNIX_SOCKET", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_SESSION_IDENTITY_TOKEN",
+        "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR", "CLAUDE_SESSION_INGRESS_TOKEN_FILE", "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+        "CLAUDE_CODE_HOST_CREDS_FILE", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_EXTRA_BODY", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    let kept = ["CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH", "CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_SIMPLE",
+        "CLAUDE_CODE_REMOTE", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "FIXTURE_OTHER"]
+    let base = "http://127.0.0.1:9001/admit/0123456789abcdef0123456789abcdef"
+    let generation = [("ANTHROPIC_BASE_URL", base.clone()), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"), ("DISABLE_AUTO_COMPACT", "1"), ("DISABLE_COMPACT", "1"),
+        ("CLAUDE_CODE_MAX_RETRIES", "0"), ("ENABLE_TOOL_SEARCH", "false"), ("CLAUDE_CODE_TOTAL_TOKENS_REMINDER", "off")]
+    let parent = std.sys.EnvMap.empty_in(.Exact)
+    for name in removed { parent = std.sys.EnvMap.set(move parent, name, "parent override")? }
+    for name in kept { parent = std.sys.EnvMap.set(move parent, name, "keep $name")? }
+    for (name, _) in generation {
+        if name != "ANTHROPIC_BASE_URL" { parent = std.sys.EnvMap.set(move parent, name, "parent generation setting")? }
+    }
+    for name in ["NO_PROXY", "no_proxy"] { parent = std.sys.EnvMap.set(move parent, name, "parent bypass")? }
+    let before = parent.entries_bytes()
+    let probe = claude_env(move parent.entries_bytes(), "")?
+    let generate = claude_env(move parent.entries_bytes(), base)?
+    assert parent == std.sys.EnvMap.from_entries_in(.Exact, move before)?
+    for name in removed {
+        assert probe.get(name).is_none()
+        if name == "ANTHROPIC_BASE_URL" { assert generate.get(name) == .Some(base.clone()) }
+        else { assert generate.get(name).is_none() }
+    }
+    for name in kept { assert probe.get(name) == .Some("keep $name") }
+    for name in ["NO_PROXY", "no_proxy"] { assert probe.get(name) == .Some("127.0.0.1,localhost") }
+    assert probe.len() == kept.len() + generation.len() - 1 + 2
+    let expected = std.sys.EnvMap.from_entries_in(.Exact, move probe.entries_bytes())?
+    for (name, value) in generation {
+        if name != "ANTHROPIC_BASE_URL" { assert probe.get(name) == .Some("parent generation setting") }
+        expected = std.sys.EnvMap.set(move expected, name, value)?
+    }
+    assert generate == expected
 }
 
 priv fn claude_test_response(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure, std.sys.IoError, std.Malformed } {
