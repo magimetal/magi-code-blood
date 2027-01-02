@@ -322,7 +322,7 @@ priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken)
         if !eof {
             let n = child.read_stdout_within(mut bytes, CLAUDE_POLL_NS) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => {
-                    if cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
+                    if done.is_some() && cancel.is_cancelled() { fail ClaudeFailure.Cancelled }
                     continue
                 }
                 _ => fail ClaudeFailure.Process
