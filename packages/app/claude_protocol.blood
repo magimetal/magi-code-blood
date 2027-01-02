@@ -116,10 +116,13 @@ priv fn claude_native_record(mut n: ClaudeNative, line: str) fails { ClaudeFailu
     if !claude_unique(v, 0) || !v.is_object() { fail ClaudeFailure.IncompatibleCli }
     match claude_text(v, "type") {
         "assistant" => {
-            if !n.assistant.is_empty() || !n.result.is_empty() || !claude_field(v, "error").is_null() { fail ClaudeFailure.Finish }
+            if !n.result.is_empty() || !claude_field(v, "error").is_null() { fail ClaudeFailure.Finish }
             let msg = claude_field(v, "message")
-            n.assistant = claude_text(msg, "id")
-            if n.assistant.is_empty() || !claude_field(msg, "error").is_null() { fail ClaudeFailure.Finish }
+            let id = claude_text(msg, "id")
+            if id.is_empty() || !claude_field(msg, "error").is_null() { fail ClaudeFailure.Finish }
+            // Stream JSON may emit one assistant record per block of the same message.
+            if !n.assistant.is_empty() && n.assistant != id { fail ClaudeFailure.Finish }
+            n.assistant = id
         }
         "stream_event" => {
             if claude_text(claude_field(v, "event"), "type") == "message_stop" {
@@ -141,7 +144,8 @@ priv fn claude_native_record(mut n: ClaudeNative, line: str) fails { ClaudeFailu
 priv fn claude_finish(s: ClaudeSse, n: ClaudeNative, exit_code: u64) -> magi.core.Reply fails { ClaudeFailure } {
     let summary = s.stream.wire.summary() catch { e => fail claude_wire_failure(e) }
     if !s.stream.stopped || s.frame_bytes != 0 || n.assistant != summary.id || !n.stopped { fail ClaudeFailure.Finish }
-    if !(exit_code == 0 && n.result == "success" && !n.error || exit_code == 1 && n.result == "error_max_turns" && s.stream.has_tool) {
+    if !(exit_code == 0 && n.result == "success" && !n.error ||
+         exit_code == 1 && n.result == "error_max_turns" && n.error && s.stream.has_tool) {
         fail ClaudeFailure.Finish
     }
     let events = s.stream.events.clone()

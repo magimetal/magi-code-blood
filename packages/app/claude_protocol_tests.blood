@@ -152,6 +152,7 @@ test "Claude fixture claims exactly one request and never uses unexpected histor
     assert (try claude_claim(mut a, raw, "/admit/fixture", 9001)) is .Err(.AdmissionUsed)
     assert (try claude_restore(body.replace(CLAUDE_PLACEHOLDER, "other history"), projection)) is .Err(.BadRequest)
     assert (try claude_restore(body.replace("\"stream\":true", "\"stream\":false"), projection)) is .Err(.BadRequest)
+    assert (try claude_restore(body.replace(projection.wire_model, "different-model"), projection)) is .Err(.BadRequest)
 }
 
 test "Claude fixture preserves managed messages and four cache breakpoints" {
