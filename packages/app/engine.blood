@@ -401,6 +401,8 @@ fn Engine.claude_startup_problem(e: Engine) -> str {
 
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
+priv const CLAUDE_SEND_SWITCHED: str = "Send did not run because the session changed. Nothing sent."
+
 priv const CLAUDE_SEND_STOPPED: str = "Send was stopped during the Claude sign-in check. Nothing sent. Use /restore to review the prompt, then send again when ready."
 
 priv const CLAUDE_HISTORY_LOCAL: str = "This history stays local. Restart the app and start a fresh session to send with Claude."
@@ -514,6 +516,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
     let previous = ""
     let warm: Option<Warm> = .None
     let monitor = false
+    let switched_send = false
     loop {
         // Only a live credential writer arms the short wake. A readiness
         // transition publishes no preview, catalog or history work by itself.
@@ -669,7 +672,9 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if !ready {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    let message = if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
+                    let startup_problem = e.claude_startup_problem()
+                    let message = if !startup_problem.is_empty() { startup_problem }
+                    else if current.is_some() && controls.identity == workspace_id(desk.cwd) && !controls.identity.is_empty() {
                         if activation.is_none() && claude_route_blocked(settings.provider, desk.choice) { claude_blocked_notice(settings.provider) }
                         else if provider_switched { "Provider settings changed in another window. Review the destination and permissions, then /restore before sending." }
                         else { "Permissions or execution changed in another window. Review /permissions and /execution, then /restore before sending." }
@@ -711,7 +716,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         } else if source.is_cancelled() {
                             match e.gate.with_mutex({ mut g => g.interrupted }) {
                                 .Cancelled => CLAUDE_SEND_STOPPED
-                                .Switched => "Send did not run because the session changed. Nothing sent."
+                                .Switched => { switched_send = true; CLAUDE_SEND_SWITCHED }
                                 .Invalidated => "Send did not run because permissions or execution changed. Nothing sent. Use /restore to review the prompt."
                                 _ => "Send did not run. Nothing sent."
                             }
@@ -778,7 +783,11 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 tell(out, .ControlsChanged { controls: controls.clone(), error, ack: true })
             }
             .New | .Open { .. } | .Branch { .. } | .Save | .Abandon => {
-                if !(command is .Save) { e.gate.with_mutex { mut g => g.destinations -= 1 } }
+                let interrupted_send = switched_send && !(command is .Save)
+                if !(command is .Save) {
+                    let more = e.gate.with_mutex { mut g => g.destinations -= 1; g.destinations != 0 }
+                    if !more { switched_send = false }
+                }
                 serial += 1
                 if command is .New || command is .Open { .. } {
                     if (try desk.ensure_origin(setup, mut lease, out)) is .Err(problem) {
@@ -839,6 +848,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if changed && !(command is .Save) && (!(command is .Open { .. }) || candidate.is_some()) {
                     release_lease(std.mem.replace(mut lease, move candidate))
                 } else { release_lease(move candidate) }
+                // The destination signal replaces the transcript. Carry only the reason.
+                if changed && interrupted_send { tell(out, .Problem { text: CLAUDE_SEND_SWITCHED }) }
             }
             .ReviewProviderKey { name } => {
                 let .Some(source) = e.begin(.Global) else { continue }
@@ -856,6 +867,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 defer std.tasks.CancelSource.close(move source)
                 defer e.rest()
                 let before = settings.provider.clone()
+                let recovered = false
                 let reviewed = std.mem.take(mut reviewed_key)
                 let error = if source.is_cancelled() { "Stopped. Route unchanged." }
                     else if !desk.pending.is_empty() { "Use /save or /abandon before changing the route." }
@@ -869,7 +881,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         if actual is .Some(saved) {
                             let next = saved.clone()
                             let problem = save_provider(setup, mut next, active, base, model, key_name, expected)
-                            if problem.is_empty() { settings = move next; refused_launch = false }
+                            if problem.is_empty() { settings = move next; refused_launch = false; recovered = true }
                             problem
                         } else { CONFLICT.clone() }
                     } else { save_provider(setup, mut settings, active, base, model, key_name, expected) }
@@ -888,6 +900,14 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     desk.included = .None
                     e.retire_provider(settings.provider.active, out)
                     if settings.provider.active == .Codex { let _ = e.sync_login(setup.client, true, out) }
+                }
+                if recovered {
+                    // The explicit route change cleared grants. Use the same disk
+                    // snapshot for runtime controls and for the visible settings.
+                    controls = resolve(setup, settings, desk.cwd, controls.revision + 1)
+                    tell(out, .ControlsChanged { controls: controls.clone(), error: "", ack: false })
+                    tell(out, .SkillDirs { dirs: settings.skill_dirs.clone(), saved: false })
+                    if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }
                 }
                 provider_changed(e, setup, settings.provider, mut desk, controls, activation, out, error, true, desk.route_retired)
             }

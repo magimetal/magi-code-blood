@@ -768,6 +768,62 @@ def signed_out_startup(root, cmd, pool, codex, claude, mode):
             ctl.step('clear asserted draft to type Quit', b'\x03', draft='empty')
 
 
+def codex_recovery_permissions(root, cmd, pool, codex, claude, mode, lane):
+    account(root, 'signed-out')
+    settings = root/'state/settings.json'
+    if lane == 'repaired':
+        settings.write_text('{unreadable')
+    with adapter(root, cmd, pool, codex, claude, mode, 'recovery-'+lane, budgeted=True) as ctl:
+        ctl.step('Claude startup refused', **({'settings_unreadable': 'true'} if lane == 'repaired' else {'signed_out': 'true'}))
+        open_provider(ctl)
+        ctl.step('review explicit Codex route', b'\r\x13', provider='true', confirm='true', propose_codex='true')
+        rules = dict(permissions=[dict(key='Read', value='Deny')])
+        skill_dir = root/'recovered-skills'
+        skill = skill_dir/'recovered-skill'
+        skill.mkdir(parents=True)
+        (skill/'SKILL.md').write_text('---\nname: recovered-skill\ndescription: Recovery fixture skill.\n---\n')
+        changed = dict(model='fixture-recovered', effort='high', skill_dirs=[str(skill_dir)],
+                       provider=dict(active='ClaudeSubscription'))
+        if lane == 'global':
+            changed['speed'] = 'Ultrafast'
+        if lane == 'workspace':
+            cwd = root/'work'
+            st = cwd.stat()
+            changed['workspaces'] = [dict(identity=f'{st.st_dev}:0:{st.st_ino}:{cwd}', overrides=rules, permission_epoch=1)]
+        else:
+            changed['global'] = rules
+            changed['permission_epoch'] = 1
+        pending = settings.with_suffix('.next')
+        pending.write_text(json.dumps(changed))
+        pending.replace(settings)
+        saved = dict(provider=None, confirm=None, picker='false')
+        if lane == 'global':
+            saved['recovered_speed'] = 'true'
+        ctl.step('saved Codex after outside settings update', b'\x19', **saved)
+        f = LEGACY['F']
+        call = f['stream'](f['call']('recovered-read', "return read('src.txt')"), f['completed']())
+        replies = []
+        if lane == 'global':
+            offer = dict(slug='fixture-recovered', visibility='list', additional_speed_tiers=['ultrafast'],
+                         supported_reasoning_levels=[dict(effort='high')])
+            replies.append((LEGACY['MODELS'], json.dumps(dict(models=[offer]))))
+        replies += [(LEGACY['REPLY'], call), (LEGACY['REPLY'], f['FINAL'])]
+        set_replies(codex, *replies)
+        ctl.step('same opening completes a Codex turn', b'M16 test recovered permissions\r',
+                 desk=1, running='false', waiting=0, done='true')
+        raw, = journals(root).values()
+        check([(e['call_id'], e['status']) for e in events(raw, 'ToolOutcome')] == [('recovered-read', 'Refused')],
+              'Codex turn did not use the recovered Read rule')
+        check([route for route, _ in codex.seen] == [route for route, _ in replies]
+              and not claude.seen and not claude.connections and not group_ids(root), 'unexpected route or process after recovery')
+        request = json.loads(next(raw for route, raw in codex.seen if route == LEGACY['REPLY']))
+        check(request['model'] == 'fixture-recovered' and request['reasoning']['effort'] == 'high', 'model or effort default not refreshed')
+        check('recovered-skill' in request['instructions'], 'skill directory not refreshed')
+        if lane == 'global':
+            check(request['service_tier'] == 'ultrafast', 'speed preference not refreshed')
+        check(len(probe_records(root)) == (0 if lane == 'repaired' else 1), 'unexpected Claude status calls')
+
+
 def codex_after_refusal(root, cmd, pool, codex, claude, mode):
     account(root, 'signed-out')
     with adapter(root, cmd, pool, codex, claude, mode, 'codex-after-refusal', budgeted=True) as ctl:
@@ -790,6 +846,9 @@ def codex_after_refusal(root, cmd, pool, codex, claude, mode):
         next_settings = settings.with_suffix('.next')
         next_settings.write_text(json.dumps(updated))
         next_settings.replace(settings)
+        ctl.step('first Send after an outside route change gives the startup reason', b'M16 before send\r',
+                 desk=1, startup_send_refused='true', signed_out='true', running='false', waiting=0)
+        check(len(codex.seen) == 1 and not claude.seen, 'outside route change dispatched the prompt')
         ctl.step('startup reason returns on Claude', b'/new \r', desk=2, signed_out='true')
         ctl.step('later Claude Send keeps its draft', b'M16 hold draft\r', draft='held',
                  startup_send_refused='true', waiting=0, running='false')
@@ -801,6 +860,9 @@ def codex_after_refusal(root, cmd, pool, codex, claude, mode):
 
 CASES = {
     'codex-after-refusal': (1, codex_after_refusal),
+    'recovery-global': (1, lambda *args: codex_recovery_permissions(*args, 'global')),
+    'recovery-workspace': (1, lambda *args: codex_recovery_permissions(*args, 'workspace')),
+    'recovery-repaired': (1, lambda *args: codex_recovery_permissions(*args, 'repaired')),
     'signed-out-startup': (1, signed_out_startup), 'stopped-status': (1, stopped_status),
     'flow': (7, flow), 'blocked': (1, blocked), 'rehearsal': (7, rehearsal),
     'budgeted-account-change': (2, budgeted_account_change),

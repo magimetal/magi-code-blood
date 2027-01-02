@@ -147,6 +147,20 @@ priv fn claude_route_work(case: str) needs { Machine, std.sys.Env } fails { std.
             assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
             assert recovery_signal(ch, mut stage, { s => s is .Provider { .. } }).is_some()
             assert stage.scene.state.id == origin && stage.scene.provider.blocked.is_empty()
+        } else if case == "provider-conflict" {
+            let generation = e.generation()
+            std.sys.write_text(setup.settings(), r#"{"provider":{"active":"Codex","version":1}}"#)?
+            e.send(.SaveProvider { active: "codex", base: "", model: "", expected: 0 })
+            let saved = recovery_signal(ch, mut stage, { s => s is .Provider { ack: true, .. } })
+            assert saved is .Some(.Provider { view, error, .. }) && error == CONFLICT && view.blocked == CONFLICT &&
+                view.billing == "Unavailable" && view.destination == "Claude subscription"
+            assert !claude_fixture_retired(e.gate) && e.generation() == generation
+            e.send(.Send { text: "stale Claude draft" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "stale Claude draft" } }).is_some()
+            let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert refusal is .Some(.Problem { text }) && text.starts_with("Provider settings changed")
+            assert std.sys.Fs.list(setup.sessions())?.all({ entry => !entry.name.ends_with(".jsonl") })
+            return
         } else if case == "permissions" {
             // Replace the authority settings as an independent writer would.
             std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"},"permission_epoch":1}"#)?
@@ -204,18 +218,30 @@ test "Claude provider view remains accurate through non-Claude slash commands" {
         std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("commands")? }
 }
 
+test "Claude provider view is unavailable after an outside provider save conflicts" {
+    provide { Quiet, std.os.Libc, codex.Secure, NoClaudeRecoveryBrowser, std.sys.ProcSys, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { claude_route_work("provider-conflict")? }
+}
+
 priv const HELD_STATUS: str = r#"if [ -f hold-status ]; then
     : > status-entered
     while [ ! -f release-status ]; do /bin/sleep .02; done
 fi
 "#
 
-priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstream } fails { std.sys.IoError, std.os.Errno } {
+priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstream } fails { std.sys.IoError, std.os.Errno, magi.core.SaveError } {
     let temp = std.test.TempDir.with_prefix("magi-claude-stop-send")?
     defer std.test.TempDir.close_quiet(move temp)
     let root = temp.path()
     let guard = "[ \"$1\" = --claude-exec ] && [ \"$3\" = probe ] || exit 125\n"
     let (setup, run) = claude_route_fixture(root, SIGNED_IN_STATUS.replace(guard, "$guard$HELD_STATUS"))?
+    if lane == "open" {
+        provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), "local")) } {
+            magi.core.Journal.append(.Opened { id: "local", cwd: setup.cwd.clone(), at_ms: 1 })?
+            magi.core.Journal.append(.Selected { model: "local", effort: "" })?
+        }
+    }
     let e = Engine.new()
     defer Engine.release(move e)
     let ch = std.sync.Channel.unbounded<magi.core.Signal>()
@@ -227,12 +253,13 @@ priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstre
         let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
         defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
         assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+        let origin = stage.scene.state.id.clone()
         std.sys.write_text("$root/hold-status", "")?
         stage.write("stop this prompt")
         let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
         assert std.test.wait_until(std.time.seconds(3)) { std.sys.Fs.exists("$root/status-entered")? }?
-        if lane == "new" { e.send(.New) }
-        else if lane == "open" { e.send(.Open { id: "local" }) }
+        if lane == "new" { let _ = stage.scene.submit("/new", e) }
+        else if lane == "open" { stage.scene.requested += 1; e.send(.Open { id: "local" }) }
         else if lane == "permissions" {
             e.send(.Configure { scope: .Session, draft: magi.core.Overrides {}, revision: 1, section: .Permissions })
         } else { let _ = stage.press(e, ui.tokens.KEY_ESCAPE, 0) }
@@ -246,6 +273,17 @@ priv fn claude_held_status(lane: str) needs { Machine, std.sys.Env, ClaudeUpstre
         }
         assert notice is .Some(.Problem { text }) && text.starts_with(expected) && !text.contains("Restart")
         assert !claude_fixture_retired(e.gate) && stage.scene.provider.blocked.is_empty()
+        if lane == "new" || lane == "open" {
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            // This response is ordered after every signal for the switch.
+            e.send(.ListSkills)
+            assert recovery_signal(ch, mut stage, { s => s is .Skills { .. } }).is_some()
+            assert stage.scene.state.id != origin && (lane != "open" || stage.scene.state.id == "local")
+            stage.scene.lay_book(150, 150)
+            assert stage.scene.book.rows.any({ row => row.text.contains(expected) })
+            assert !stage.scene.book.rows.any({ row => row.text.contains("stop this prompt") })
+            return
+        }
         if !lane.is_empty() { return }
         stage.write("send this on purpose")
         let _ = stage.press(e, ui.tokens.KEY_ENTER, 0)
