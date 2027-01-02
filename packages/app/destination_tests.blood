@@ -286,37 +286,40 @@ test "opening retry refuses an unrelated file directly replacing the partial jou
 
 priv fn check_opening_prefixes(setup: Setup) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, magi.core.Damaged, std.Malformed } {
     std.sys.Fs.make_dir_all(setup.sessions())?
-    for kind in ["empty", "first byte", "five bytes", "torn second line", "complete"] {
-        let desk = Desk.fresh(setup.cwd, Choice { model: "fixture", profile: "compatible:fixture" })
-        let events = desk.history.clone()
-        let path = magi.core.session_path(setup.sessions(), desk.id)
-        let lease = claim(setup, desk.id, true)?
-        defer std.sys.Fs.close_quiet(move lease)
-        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move ch)
-        let out = ch.sink()
-        defer std.sync.Sink.release(move out)
-        let after_header = kind == "torn second line"
-        let tail = ""
-        if kind == "complete" {
-            for event in events {
-                tail.push(std.json.encode(event))
-                tail.push("\n")
-            }
-        } else if kind == "five bytes" {
-            tail.push(std.json.encode(events[0])[..5])
-        } else if kind != "empty" { tail.push("{") }
-        provide { magi.core.Journal.File(path), InterruptOpening(path, after_header, tail) } { execute_failed_opening(mut desk, out) }
-        let partial = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
-        if kind == "complete" { assert !partial.torn && partial.events == events }
-        else { assert partial.events.len() == (if after_header { 1u64 } else { 0u64 }) && partial.torn == !tail.is_empty() }
-        assert !desk.saved && desk.history.is_empty() && desk.pending == events
+    for (choice, expected_events) in [(Choice {}, 2u64), (Choice { model: "fixture", profile: "compatible:fixture" }, 3u64)] {
+        for kind in ["empty", "first byte", "five bytes", "torn second line", "complete"] {
+            let desk = Desk.fresh(setup.cwd, choice)
+            let events = desk.history.clone()
+            assert events.len() == expected_events
+            let path = magi.core.session_path(setup.sessions(), desk.id)
+            let lease = claim(setup, desk.id, true)?
+            defer std.sys.Fs.close_quiet(move lease)
+            let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move ch)
+            let out = ch.sink()
+            defer std.sync.Sink.release(move out)
+            let after_header = kind == "torn second line"
+            let tail = ""
+            if kind == "complete" {
+                for event in events {
+                    tail.push(std.json.encode(event))
+                    tail.push("\n")
+                }
+            } else if kind == "five bytes" {
+                tail.push(std.json.encode(events[0])[..5])
+            } else if kind != "empty" { tail.push("{") }
+            provide { magi.core.Journal.File(path), InterruptOpening(path, after_header, tail) } { execute_failed_opening(mut desk, out) }
+            let partial = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
+            if kind == "complete" { assert !partial.torn && partial.events == events }
+            else { assert partial.events.len() == (if after_header { 1u64 } else { 0u64 }) && partial.torn == !tail.is_empty() }
+            assert !desk.saved && desk.history.is_empty() && desk.pending == events
 
-        assert Desk.change(mut desk, setup, .Save, 1, out)
-        let complete = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
-        assert !complete.torn && complete.events == events && desk.saved && desk.pending.is_empty() && desk.history == events
-        assert std.sys.Fs.list(setup.sessions())?.len() == 2
-        std.sys.Fs.remove(path)?
+            assert Desk.change(mut desk, setup, .Save, 1, out)
+            let complete = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
+            assert !complete.torn && complete.events == events && desk.saved && desk.pending.is_empty() && desk.history == events
+            assert std.sys.Fs.list(setup.sessions())?.len() == 2
+            std.sys.Fs.remove(path)?
+        }
     }
 }
 
