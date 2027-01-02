@@ -25,6 +25,7 @@ priv struct Gate {
     priv key_invalidated: bool = false
     priv claude_retired: bool = false
     priv claude_problem: str = ""
+    priv claude_startup_problem: str = ""
     priv key_name: str = ""
     priv key_answer: Option<std.sync.Sink<Option<str>>> = .None
     priv readiness: Option<codex.SignIn> = .None
@@ -394,6 +395,10 @@ priv fn tell(out: std.sync.Sink<magi.core.Signal>, signal: magi.core.Signal) {
     let _ = out.send(signal.clone())
 }
 
+fn Engine.claude_startup_problem(e: Engine) -> str {
+    e.gate.with_mutex { mut g => g.claude_startup_problem.clone() }
+}
+
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
 priv fn opened_history_notice(choice: Choice, provider: ProviderSettings) -> str {
@@ -604,6 +609,13 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     continue
                 }
                 defer std.tasks.CancelSource.close(move source)
+                let startup_problem = e.claude_startup_problem()
+                if !startup_problem.is_empty() {
+                    e.rest()
+                    tell(out, .Rejected { prompt: text.clone() })
+                    tell(out, .Problem { text: startup_problem })
+                    continue
+                }
                 if !desk.pending.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })

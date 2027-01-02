@@ -321,6 +321,12 @@ pub fn Scene.submit(mut s: Scene, line: str, engine: Engine, literal: bool = fal
                 return .Stay
             }
             if command is .Send { text, .. } {
+                let startup_problem = engine.claude_startup_problem()
+                if !startup_problem.is_empty() {
+                    s.held = true
+                    s.state.receive(.Problem { text: startup_problem })
+                    return .Stay
+                }
                 if s.requested != s.acknowledged || s.unsaved || s.confirm {
                     s.held = true
                     s.state.receive(.Problem { text: "Draft kept. ${s.whisper()}" })

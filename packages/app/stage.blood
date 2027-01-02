@@ -157,6 +157,7 @@ priv fn Startup.observe(mut p: Startup, signal: magi.core.Signal, scene: Scene) 
 priv fn submit_startup(mut s: Stage, engine: Engine) {
     let startup = std.mem.replace(mut s.startup, Startup {})
     if s.scene.requested != 0 || s.scene.waiting != 0 || s.scene.state.running || s.scene.picking != .Nothing { return }
+    if !engine.claude_startup_problem().is_empty() { let _ = s.submit(engine); return }
     if !startup.problem.is_empty() {
         engine.send(.KeepOrigin { session: s.scene.state.id.clone() })
         s.rejected.push((s.scene.state.id.clone(), s.input.text().clone()))

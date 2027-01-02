@@ -126,13 +126,8 @@ priv fn serve_admitted_claude(e: Engine, setup: Setup, out: std.sync.Sink<magi.c
     defer std.tasks.CancelSource.close(move token)
     let account = claude_readiness_present(run, token_present, token.token()) catch {
         err => {
-            let text = if live_labels { claude_readiness_problem(err) } else { CLAUDE_AUTHORITY_LOST }
-            if live_labels {
-                tell(out, .Provider { view: magi.core.ProviderView { active: CLAUDE_SUBSCRIPTION_ROUTE,
-                    model: run.scope.model.clone(), destination: "api.anthropic.com", billing: "Unavailable", blocked: text.clone() },
-                    error: "", ack: false })
-            } else { tell(out, .Problem { text }) }
-            return false
+            e.gate.with_mutex { mut g => g.claude_startup_problem = claude_readiness_problem(err) }
+            return serve_composed(e, setup, out, .None)
         }
     }
     let activation = ClaudeFixtureAdmission { run: run.clone(), account, token_present, live_labels }

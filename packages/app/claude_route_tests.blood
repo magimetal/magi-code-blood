@@ -1,0 +1,51 @@
+namespace magi.app
+
+priv fn claude_route_fixture(root: str, status_script: str) -> (Setup, ClaudeRun)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let setup = Setup { home: "$root/state", user_home: "$root/home", cwd: root.clone(),
+        client: codex.Client { store: "$root/state/auth.json" } }
+    std.sys.Fs.make_dir_all(setup.user_home)?
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    std.sys.write_text(setup.settings(), r#"{"provider":{"active":"ClaudeSubscription"}}"#)?
+    let script = status_script.replace("#!/bin/sh\n", r#"#!/bin/sh
+export HOME="$PWD/home" MAGI_CODE_BLOOD_HOME="$PWD/state"
+"#)
+    let launcher = claude_write_generation_shim(root, script)?
+    let run = ClaudeRun { launcher, cli: "$root/m16-fake-cli", cwd: root.clone(), temp_parent: setup.home.clone(),
+        scope: claude_fixture_scope(), effort: "high" }
+    (setup, run)
+}
+
+priv const SIGNED_OUT_STATUS: str = r#"#!/bin/sh
+[ "$1" = --claude-exec ] && [ "$3" = probe ] || exit 125
+printf '%s\n' '{"loggedIn":false}'
+exit 1
+"#
+
+test "Claude signed-out startup refuses later Send without clearing the editor or trapping Quit" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-startup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (setup, run) = claude_route_fixture(temp.path(), SIGNED_OUT_STATUS)?
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let stage = Stage.new(1, 0)
+        scope {
+            let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+            defer { e.close(); let _ = std.tasks.Task.join_ok(move worker) }
+            assert recovery_signal(ch, mut stage, { s => s is .Provider { view, .. } && view.blocked.contains("signed out") }).is_some()
+            stage.write("keep this draft")
+            assert stage.press(e, ui.tokens.KEY_ENTER, 0) == .Stay
+            assert stage.input.text() == "keep this draft" && stage.scene.waiting == 0
+            assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text.contains("signed out") })
+            assert stage.scene.quit(e) == .Quit
+            assert std.sys.Fs.list(setup.sessions())?.is_empty()
+        }
+    }
+}

@@ -116,7 +116,8 @@ priv fn provider_changed(e: Engine, setup: Setup, p: ProviderSettings, mut desk:
         view.destination = "ChatGPT subscription"
         view.billing = "ChatGPT subscription"
     }
-    view.blocked = if claude_route_blocked(p, choice) { claude_blocked_notice(p) } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
+    let startup_problem = e.claude_startup_problem()
+    view.blocked = if !startup_problem.is_empty() { move startup_problem } else if claude_route_blocked(p, choice) { claude_blocked_notice(p) } else if retired { "Route changed. Use /new; the old history stays local." } else if view.compatible_read_only { "Reopened keyed sessions are read-only. Use /new before sending." } else if !key_problem.is_empty() { move key_problem } else { compatible_problem(p, choice, controls, setup.client.allow_loopback) }
     tell(out, .Provider { view, error: error.clone(), ack })
 }
 

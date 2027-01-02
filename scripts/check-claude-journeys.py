@@ -742,7 +742,23 @@ def budgeted_failure(root, cmd, pool, codex, claude, mode):
         no_fallback(codex)
 
 
+def signed_out_startup(root, cmd, pool, codex, claude, mode):
+    account(root, 'signed-out')
+    with adapter(root, cmd, pool, codex, claude, mode, 'signed-out-startup', budgeted=True) as ctl:
+        ctl.step('signed-out startup shown', signed_out='true', waiting=0, running='false')
+        ctl.step('later Send keeps the draft and reports the reason', b'M16 hold draft\r',
+                 draft='held', startup_send_refused='true', waiting=0, running='false')
+        check(list(probe_records(root).values()) == ['signed-out'], 'unexpected readiness probes')
+        check(not journals(root) and not group_ids(root) and not claude.connections,
+              'startup refusal saved or sent a prompt')
+        no_fallback(codex)
+        # Terminal /quit is typed in the composer; clear only after asserting the draft.
+        if mode == 'terminal':
+            ctl.step('clear asserted draft to type Quit', b'\x03', draft='empty')
+
+
 CASES = {
+    'signed-out-startup': (1, signed_out_startup),
     'flow': (7, flow), 'blocked': (1, blocked), 'rehearsal': (7, rehearsal),
     'budgeted-account-change': (2, budgeted_account_change),
     'budgeted-limit': (3, budgeted_limit), 'budgeted-failure': (2, budgeted_failure),
