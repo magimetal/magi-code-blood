@@ -139,10 +139,10 @@ priv fn serve_admitted_claude(e: Engine, setup: Setup, out: std.sync.Sink<magi.c
     serve_composed(e, setup, out, .Some(activation))
 }
 
-pub fn claude_fixture_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
+pub fn claude_fixture_worker(evidence: str = "") -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
     if std.sys.Env.arg(0) == .Some(CLAUDE_EXEC_ARG) {
         let cli = std.sys.Env.arg(1) ?? ""
         if !cli.starts_with("/") || !cli.ends_with("/m16-fake-cli") { return .Some(125) }
     }
-    claude_worker()
+    claude_worker(evidence)
 }

@@ -414,7 +414,7 @@ def check_cleanup(root, pool):
     owner = witnesses(root, 'ownership')
     expected = group_ids(root)
     check({r['pgid'] for r in owner} == expected and all(r['pid'] == r['pgid'] > 1 and r['port'] in pool
-          and r['mcp_version'] == '2025-11-25' for r in owner), 'missing owned-generation witness')
+          and r['mcp_version'] == '2026-07-28' for r in owner), 'missing owned-generation witness')
     end = time.monotonic() + 3
     for group in expected:
         while not gone(group):
@@ -685,6 +685,8 @@ def rehearsal(root, cmd, pool, codex, claude, mode):
         check(set(root.rglob('*.jsonl')) == set(journals(root)), 'second transcript created')
         sent = len(list((root/'budget').glob('messages-*')))
         status = status_calls(root)
+        check(len(list((root/'budget').glob('mcp-2026-07-28-*'))) == sent,
+              'expected one MCP discovery version marker per generation')
         check(sent == len(claude.seen) and status == len(witnesses(root, 'probe')) and 0 < status <= 42,
               'run budget does not match actual attempts')
         print(f'{mode} rehearsal: {sent} synthetic Messages attempts, {status} synthetic status invocations '

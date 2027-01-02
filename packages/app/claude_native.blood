@@ -208,12 +208,38 @@ priv fn claude_inventory_session(inventory: str) -> mcp.Session fails { ClaudeFa
     mcp.Session.new(move config, move catalog) catch { _ => fail ClaudeFailure.BadRequest }
 }
 
-priv fn claude_inventory_run(mut session: mcp.Session, observed: |mcp.Version| -> ()) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { ClaudeFailure } {
+priv fn claude_inventory_version(evidence: str, version: mcp.Version) needs { std.sys.Fs } {
+    if evidence.is_empty() { return }
+    let kind = match version.to_str() {
+        "2025-11-25" => "mcp-2025-11-25"
+        "2026-07-28" => "mcp-2026-07-28"
+        _ => "mcp-other"
+    }
+    let _ = claude_reserve_counter(evidence, kind, CLAUDE_LIVE_REQUESTS)
+}
+
+// The pinned Session handles discovery internally, without yielding an Event.
+// Observe its successful discovery reply; the current modern era has one version.
+priv layer ClaudeDiscovery(evidence: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        if !evidence.is_empty() && (try std.text.from_utf8_slice(bytes)) is .Ok(text) && (try claude_json(text)) is .Ok(frame) {
+            let result = claude_field(frame, "result")
+            if claude_field(result, "supportedVersions") is .List { items } && items.len() == 1 &&
+                items[0].as_str() == .Some("2026-07-28") && mcp.Version.parse("2026-07-28") is .Some(version) {
+                claude_inventory_version(evidence, version)
+            }
+        }
+    }
+    ..
+}
+
+priv fn claude_inventory_run(mut session: mcp.Session, evidence: str = "") -> mcp.stdio.StopReason needs { std.sys.Stdio, std.sys.Fs } fails { ClaudeFailure } {
     let runner = mcp.stdio.Runner.new()
     loop {
-        let next = runner.next(mut session) catch { _ => fail ClaudeFailure.Process }
+        let next = try { provide { ClaudeDiscovery(evidence) } { runner.next(mut session)? } } catch { _ => fail ClaudeFailure.Process }
         let .Some(event) = next else { break }
-        if event is .Initialized { version, .. } { observed(version) }
+        if event is .Initialized { version, .. } { claude_inventory_version(evidence, version) }
         if event is .CallTool { call } {
             let denied = mcp.Tool.Result.error("Denied: only Magi executes tools.")
             if session.reply_tool(call.id, move denied) != .Queued { fail ClaudeFailure.Process }
@@ -226,12 +252,7 @@ priv fn claude_inventory(path: str, evidence: str) needs { std.sys.Fs, std.sys.S
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CLAUDE_LINE_BYTES) catch { _ => fail ClaudeFailure.Local }
     let inventory = bytes.to_str() ?? fail ClaudeFailure.BadRequest
     let session = claude_inventory_session(inventory)?
-    let _ = claude_inventory_run(mut session, { version =>
-        if !evidence.is_empty() {
-            let kind = if version.to_str() == "2025-11-25" { "mcp-2025-11-25" } else { "mcp-other" }
-            let _ = claude_reserve_counter(evidence, kind, CLAUDE_LIVE_REQUESTS)
-        }
-    })?
+    let _ = claude_inventory_run(mut session, evidence)?
 }
 
 /// Not called by either release entry point.

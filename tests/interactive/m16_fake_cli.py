@@ -106,20 +106,22 @@ def send_inventory(method, req_id=None, params=None):
     return record["result"]
 
 
-init = send_inventory("initialize", 1, {"protocolVersion": "2024-11-05", "capabilities": {},
-                                       "clientInfo": {"name": "m16-journey-fixture", "version": "1"}})
-assert init["protocolVersion"] == "2025-11-25"
-send_inventory("notifications/initialized")
-listed = send_inventory("tools/list", 2)
+meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}}
+discovered = send_inventory("server/discover", 1, {"_meta": {
+    **meta, "io.modelcontextprotocol/clientInfo": {"name": "m16-journey-fixture", "version": "1"}}})
+assert discovered["supportedVersions"] == ["2026-07-28"]
+listed = send_inventory("tools/list", 2, {"_meta": meta})
 assert listed["tools"] == json.loads(files[0].read_text())
-denied = send_inventory("tools/call", 3, {"name": "code_mode", "arguments": {"code": "fixture; do not execute"}})
+denied = send_inventory("tools/call", 3, {"_meta": meta, "name": "code_mode",
+                                        "arguments": {"code": "fixture; do not execute"}})
 assert denied["isError"] and denied["content"] == [{"type": "text", "text": "Denied: only Magi executes tools."}]
 holder = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(16)"],
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                           pass_fds=(inventory.stdin.fileno(),))
 assert os.getpgid(inventory.pid) == pid == os.getpgid(holder.pid)
 marker(phase / f"{pid}.ownership.json", {"pid": pid, "pgid": pid, "inventory": inventory.pid,
-                                       "holder": holder.pid, "port": base.port, "mcp_version": init["protocolVersion"]})
+                                       "holder": holder.pid, "port": base.port, "mcp_version": discovered["supportedVersions"][0]})
 
 settings = json.loads(files[2].read_text())
 body = json.dumps({"model": flag("--model"), "stream": True, "system": [],
