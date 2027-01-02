@@ -120,11 +120,11 @@ test "Save recovers a torn opening from an interrupted first turn" {
         provide { NoModel, NoTools, magi.core.Journal.File(path), InterruptOpening(path, true, "{") } {
             Desk.execute(mut desk, engine, path, "not sent", mut meter, source.token(), out)
         }
-        let partial = magi.core.load_session(path)?
+        let partial = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
         assert partial.events == [events[0].clone()] && partial.torn
         assert !desk.saved && desk.history.is_empty() && desk.pending == events
         assert Desk.change(mut desk, setup, .Save, 1, out)
-        let recovered = magi.core.load_session(path)?
+        let recovered = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
         assert !recovered.torn && recovered.events == events
         assert desk.saved && desk.history == events && desk.pending.is_empty()
     }
@@ -211,6 +211,49 @@ test "Save publishes an absent opening after the first append fails" {
     }
 }
 
+priv layer FailSecondOpeningWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        // The first event reaches disk on both the staged and direct-append paths.
+        if std.sys.Fs.size(fd)? > 0 { fail std.sys.io(.Denied, "second opening write") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "Save does not publish a partial opening when its second write fails" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let desk = Desk.fresh(setup.cwd, Choice { model: "fixture", profile: "compatible:fixture" })
+        let events = desk.history.clone()
+        assert events.len() == 3 && events[2] is .Route { .. }
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        let lease = claim(setup, desk.id, true)?
+        defer std.sys.Fs.close_quiet(move lease)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        provide { magi.core.Journal.File(path), RefuseStart(true) } { execute_failed_opening(mut desk, path, out) }
+        assert !desk.saved && desk.pending == events && !std.sys.Fs.exists(path)?
+
+        provide { FailSecondOpeningWrite } { assert !Desk.change(mut desk, setup, .Save, 1, out) }
+        let visible = try std.sys.Fs.read(path)
+        if visible is .Ok(bytes) {
+            let partial = magi.core.inspect_session(bytes, .None)?
+            assert !partial.torn && partial.events == [events[0].clone()]
+        }
+        std.test.assert_msg(visible is .Err(error) && error.kind is .NotFound, "Failed Save exposed the first opening event")
+        assert !desk.saved && desk.history.is_empty() && desk.pending == events
+        assert std.sys.Fs.list(setup.sessions())?.len() == 1
+
+        assert Desk.change(mut desk, setup, .Save, 2, out)
+        let loaded = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
+        assert !loaded.torn && loaded.events == events
+        assert desk.saved && desk.pending.is_empty() && desk.history == events
+    }
+}
+
 test "Save recovers an empty journal or torn first event after the first append fails" {
     for (tail, torn) in [("", false), ("{", true)] {
         provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
@@ -224,11 +267,11 @@ test "Save recovers an empty journal or torn first event after the first append 
             let out = ch.sink()
             defer std.sync.Sink.release(move out)
             provide { magi.core.Journal.File(path), InterruptOpening(path, false, tail) } { execute_failed_opening(mut desk, path, out) }
-            let partial = magi.core.load_session(path)?
+            let partial = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
             assert partial.events.is_empty() && partial.torn == torn
             assert !desk.saved && desk.history.is_empty() && desk.pending == events
             assert Desk.change(mut desk, setup, .Save, 1, out)
-            let recovered = magi.core.load_session(path)?
+            let recovered = magi.core.inspect_session(std.sys.Fs.read(path)?, .None)?
             assert !recovered.torn && recovered.events == events
             assert desk.saved && desk.history == events && desk.pending.is_empty()
         }

@@ -104,7 +104,9 @@ Opening a session validates the first record, identifier and absolute directory.
 
 The desk takes its starting model and effort from settings once. Its first write includes a local `Selected` event. A verified Open adds one to a legacy journal after recovery. Forks take the last pair in the selected prefix, or the current default if that prefix has none. They write one initial choice. These records never become provider items and don't count as history for consent. The worker resolves speed and sign-in separately for each turn.
 
-Outside a normal first turn, saving a new desk with no journal publishes the complete opening atomically under its lease by renaming only after rechecking that the destination is absent, as Fork does. The rename can replace a file created after that check by a program that ignores the lease; a normal first turn still appends its opening one event at a time.
+A normal first turn appends its opening one event at a time. If an opening append fails, the desk checks the journal path without following links while it holds the lease. `/save` reconciles a regular journal even if it is empty or has a torn first line. If the desk cannot establish whether publication or reconciliation is safe, `/save` refuses and `/abandon` can discard the pending events.
+
+For an unpublished opening, `/save` refuses an existing file or link. If the path is absent, it stages the complete journal. As with Fork, it renames the staged journal under the lease after a final absence check. That rename can still replace a file created after the check by a program that ignores the lease.
 
 A deliberate choice takes the settings lock, checks the previous settings and extensions, then commits the session choice under the journal lease before publishing the new default. These files aren't one atomic transaction. A failed journal write leaves the default alone. If settings publication fails after the journal commits, the worker reports the saved session choice and warns about the default.
 
