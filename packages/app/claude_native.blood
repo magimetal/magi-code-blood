@@ -92,8 +92,15 @@ priv fn claude_files(dir: std.os.DirFd, path: str, projection: ClaudeProjection)
     ClaudeFiles { root: path.clone(), system: "$path/system.md", settings: "$path/settings.json", manifest: "$path/tools.json" }
 }
 
-priv fn claude_argv(launcher: str, files: ClaudeFiles, model: str, effort: str) -> Vec<str> {
-    let mcp = "{\"mcpServers\":{\"magi\":{\"command\":${claude_quote(launcher)},\"args\":[\"$CLAUDE_INERT_ARG\",${claude_quote(files.manifest)}]}}}"
+priv fn claude_argv(launcher: str, files: ClaudeFiles, model: str, effort: str, mcp_env: [(str, str)] = []) -> Vec<str> {
+    let entries = ""
+    for pair in mcp_env {
+        let (name, value) = pair
+        if !entries.is_empty() { entries.push(",") }
+        entries.push("${claude_quote(name)}:${claude_quote(value)}")
+    }
+    let env = if entries.is_empty() { "" } else { ",\"env\":{$entries}" }
+    let mcp = "{\"mcpServers\":{\"magi\":{\"command\":${claude_quote(launcher)},\"args\":[\"$CLAUDE_INERT_ARG\",${claude_quote(files.manifest)}]$env}}}"
     let args: Vec<str> = ["-p", CLAUDE_PLACEHOLDER, "--model", model.clone(),
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--thinking-display", "summarized", "--tools", "", "--system-prompt-file", files.system.clone(),

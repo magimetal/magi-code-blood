@@ -7,7 +7,7 @@ priv const CLAUDE_BUDGET_BLOCKED: str = "Private Claude run limit reached or cou
 priv fn claude_readiness_problem(problem: ClaudeFailure) -> str {
     match problem {
         .SignedOut => "Claude CLI is signed out. Restart the app after signing in with Claude Code."
-        .Billing => "Claude CLI did not report a first-party subscription sign-in. Nothing sent."
+        .Billing => "Claude CLI did not report a first-party subscription sign-in."
         .Budget => CLAUDE_BUDGET_BLOCKED.clone()
         _ => "Claude CLI readiness could not be verified. Check the installed Claude Code and restart."
     }
@@ -47,9 +47,11 @@ pub fn Engine.serve_claude_live(e: Engine, setup: Setup, out: std.sync.Sink<magi
     }
     let notice = codex.live_notice()
     if !notice.is_empty() { tell(out, .Problem { text: notice }); return false }
+    let .Ok(root) = try std.path.parent(budget) else { return false }
     let .Ok(epoch) = try claude_nonce() else { return false }
     let run = ClaudeRun { launcher: launcher.clone(), cli: cli.clone(), cwd: setup.cwd.clone(), temp_parent: setup.home.clone(),
-        scope: ClaudeScope { model: CLAUDE_LIVE_MODEL.clone(), epoch }, effort: CLAUDE_LIVE_EFFORT.clone(), budget: budget.clone() }
+        scope: ClaudeScope { model: CLAUDE_LIVE_MODEL.clone(), epoch }, effort: CLAUDE_LIVE_EFFORT.clone(), budget: budget.clone(),
+        mcp_env: [("MAGI_CLAUDE_LIVE_ROOT", root), ("MAGI_CLAUDE_LIVE_CLI", cli.clone())] }
     // This check is for the stored sign-in on this Mac, not a setup token.
     provide { ClaudeLiveHttps(budget), Quiet } { serve_admitted_claude(e, setup, out, run, false, true) }
 }
@@ -68,21 +70,16 @@ pub fn claude_live_probe(setup: Setup, launcher: str, cli: str, budget: str) -> 
     let token = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move token)
     let .Ok((raw, ok)) = try claude_probe_status(cmd, token.token()) else { return 1 }
-    let .Ok(doc) = try claude_json(raw) else { return 1 }
-    if !doc.is_object() || !claude_unique(doc, 0) { return 1 }
-    let label = match claude_field(doc, "loggedIn").as_bool() {
-        .Some(false) => "signed out",
-        .Some(true) if ok => match claude_text(doc, "authMethod") {
-            "claude.ai" => "claude.ai",
-            "oauth_token" => "oauth_token",
-            "api_key" => "api_key",
-            "third_party" => "third_party",
-            _ => "other",
-        },
-        _ => return 1,
+    claude_report_live_probe(raw, ok)
+}
+
+priv fn claude_report_live_probe(raw: str, ok: bool) -> u8 needs { std.sys.Stdio } {
+    if ok && (try claude_account(raw, false, true)) is .Ok(.Stored { .. }) {
+        std.sys.Stdio.eprintln("Claude auth method: claude.ai")
+        return 0
     }
-    std.sys.Stdio.eprintln("Claude auth method: $label")
-    0
+    std.sys.Stdio.eprintln("Claude auth method: not a first-party stored sign-in")
+    1
 }
 
 test "private Claude readiness requires first-party stored sign-in" {
@@ -91,4 +88,20 @@ test "private Claude readiness requires first-party stored sign-in" {
     assert (try claude_account(status.replace("firstParty", "bedrock"), false, true)) is .Err(.Billing)
     assert (try claude_account(status.replace("claude.ai", "api_key"), false, true)) is .Err(.Billing)
     assert (try claude_account(status.replace("true", "false"), false, true)) is .Err(.SignedOut)
+}
+
+test "private Claude probe prints a fixed refusal for missing or other provider" {
+    let status = r#"{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.invalid"}"#
+    let other = status.replace("\"loggedIn\"", "\"apiProvider\":\"bedrock\",\"loggedIn\"")
+    for raw in [status, other.clone()] {
+        provide { std.sys.Stdio.Capture } {
+            assert claude_report_live_probe(raw, true) == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == "Claude auth method: not a first-party stored sign-in\n"
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert claude_report_live_probe(other.replace("bedrock", "firstParty"), true) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "Claude auth method: claude.ai\n"
+    }
 }

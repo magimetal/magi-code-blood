@@ -82,7 +82,11 @@ for path in files:
     assert stat.S_ISREG(status.st_mode) and status.st_nlink == 1 and stat.S_IMODE(status.st_mode) == 0o600
 
 # Keep the inventory pipe open after CLI exit to verify group cleanup.
-inventory = subprocess.Popen([mcp["command"], *mcp["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+inventory_env = {"PATH": "/usr/bin:/bin", **mcp.get("env", {})}
+assert mcp.get("env") == {"M16_JOURNEY_ROOT": str(root), "HOME": str(root / "home"),
+                          "MAGI_CODE_BLOOD_HOME": str(root / "state")}
+inventory = subprocess.Popen([mcp["command"], *mcp["args"]], env=inventory_env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 assert inventory.stdin is not None and inventory.stdout is not None
 
 

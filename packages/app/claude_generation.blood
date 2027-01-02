@@ -9,6 +9,7 @@ priv struct ClaudeRun {
     pub effort: str,
     pub deadline: u64 = 0,
     pub budget: str = "",
+    pub mcp_env: Vec<(str, str)> = [],
 }
 
 /// The parent only checks whether the setup-token name exists. Native exec's
@@ -79,7 +80,7 @@ priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection, counte
         let port = std.sys.Net.local_port(listener) catch { _ => fail ClaudeFailure.Local }
         let route = "/admit/${claude_nonce()?}"
         let base = "http://127.0.0.1:$port$route"
-        let args = claude_argv(run.launcher, files, run.scope.model, run.effort)
+        let args = claude_argv(run.launcher, files, run.scope.model, run.effort, run.mcp_env)
         let cmd = claude_command(run.launcher, run.cli, run.cwd, args, .Some(files.root.clone()))?
         claude_check(state, stop)?
         let child = claude_spawn(cmd, true)?

@@ -153,7 +153,8 @@ priv fn m16_run(root: str) -> u8 needs {
     std.sys.Process.ignore_sigpipe()
     let ca = "$root/fixture-ca.pem"
     let config = magi.app.ClaudeFixtureConfig { launcher: "$root/interactive", cli: "$root/m16-fake-cli",
-        model: "claude-m16-fixture", effort: "high", ca: ca.clone(), port: second, budget: if source == "budgeted" { "$root/budget" } else { "" } }
+        model: "claude-m16-fixture", effort: "high", ca: ca.clone(), port: second, budget: if source == "budgeted" { "$root/budget" } else { "" },
+        mcp_env: [("M16_JOURNEY_ROOT", root.clone()), ("HOME", "$root/home"), ("MAGI_CODE_BLOOD_HOME", "$root/state")] }
     let blocked = source == "blocked"
     let pool: Vec<u16> = []
     let raw = std.sys.Env.var("M16_RELAY_PORTS") ?? ""

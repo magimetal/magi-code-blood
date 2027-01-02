@@ -133,6 +133,14 @@ test "Claude fixture frames fake CLI output without an unbounded native queue" {
     assert args[0] == "-p" && args[1] == CLAUDE_PLACEHOLDER
     assert args[11].is_empty() && args[17].is_empty()
     assert args[args.len() - 2] == "--effort" && args[args.len() - 1] == "high"
+    assert args[args.len() - 3] == r#"{"mcpServers":{"magi":{"command":"/fixture/app","args":["--claude-inert-inventory","/fixture/tools.json"]}}}"#
+    let root = "/fixture/quote\" and slash\\"
+    let configured = claude_argv("/fixture/app", files, "explicit", "", [("MAGI_CLAUDE_LIVE_ROOT", root.clone()),
+        ("MAGI_CLAUDE_LIVE_CLI", "/fixture/claude")])
+    let config = claude_json(configured[configured.len() - 1])?
+    let env = claude_field(claude_field(claude_field(config, "mcpServers"), "magi"), "env")
+    assert env.is_object() && env.len() == 2 && claude_text(env, "MAGI_CLAUDE_LIVE_ROOT") == root
+    assert claude_text(env, "MAGI_CLAUDE_LIVE_CLI") == "/fixture/claude"
 }
 
 test "Claude fixture claims exactly one request and never uses unexpected history" {
