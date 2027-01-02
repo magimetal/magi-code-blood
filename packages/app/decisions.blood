@@ -48,14 +48,16 @@ priv fn interrupt(gate: std.sync.Shared<std.sync.Mutex<Gate>>, reason: magi.core
 // Reviews and final dispatch require Ready. Repeat the *whole* authority
 // check after a wait, including the gate and the earlier absolute deadline.
 priv fn host_check(gate: std.sync.Shared<std.sync.Mutex<Gate>>, setup: Setup, cwd: str, settings: Settings,
-    controls: magi.core.Controls, owner: Option<codex.Identity>, cancel: std.tasks.CancelToken, until: Option<u64>, key: Option<CompatibleKey>, fixture: Option<ClaudeFixtureAdmission>) -> Option<magi.core.Status>
+    controls: magi.core.Controls, owner: Option<codex.Identity>, cancel: std.tasks.CancelToken, until: Option<u64>, key: Option<CompatibleKey>, fixture: Option<ClaudeFixtureAdmission>, probe_claude: bool = true) -> Option<magi.core.Status>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         if cancel.is_cancelled() { return .Some(gate.with_mutex({ mut g => g.interrupted })) }
         if magi.core.due(until, std.sys.Clock.now()) { return .Some(.TimedOut) }
         let state = if settings.provider.active == .ClaudeSubscription {
-            if fixture is .Some(admitted) && claude_fixture_authority(admitted, gate, cancel) { codex.SignIn.Ready }
-            else { codex.SignIn.Missing }
+            if fixture is .Some(admitted) {
+                let ready = if probe_claude { claude_fixture_authority(admitted, gate, cancel) } else { !claude_fixture_retired(gate) }
+                if ready { codex.SignIn.Ready } else { codex.SignIn.Missing }
+            } else { codex.SignIn.Missing }
         } else if settings.provider.active == .Compatible { codex.SignIn.Ready } else { login_state(setup.client, owner) }
         if !key_current(setup, cwd, settings, key) { return .Some(invalidated_key(gate)) }
         if !authority_current(setup, cwd, settings, controls) { return .Some(interrupt(gate, .Invalidated)) }
@@ -103,20 +105,23 @@ priv layer Decisions(gate: std.sync.Shared<std.sync.Mutex<Gate>>, out: std.sync.
         Observer.mark(.Review, id)
         if out.send(.Review { proposal: move shown }).is_err() { cancel.cancel(); return .Interrupted { status: .Disconnected } }
         defer { let _ = out.send(.Dismiss { id }) }
+        // An open budgeted review checks local authority without spending a probe per poll.
+        let probe_while_open = !(fixture is .Some(admitted) && !admitted.run.budget.is_empty())
         loop {
             if cancel.is_cancelled() { return .Interrupted { status: gate.with_mutex({ mut g => g.interrupted }) } }
             Observer.mark(.Poll, 0)
-            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until, key, fixture) is .Some(status) {
+            if host_check(gate, setup, cwd, settings, controls, owner, cancel, until, key, fixture, probe_while_open) is .Some(status) {
                 if status == .Invalidated { Observer.mark(.Invalid, id) }
                 return .Interrupted { status }
             }
             Observer.mark(.Checked, id)
             let answer = gate.with_mutex { mut g => g.answer }
             if answer is .Some(choice) {
-                if choice == .Remember && !grantable { return .Deny }
-                if choice == .Deny { return choice }
-                Observer.mark(.Approved, id)
+                let denied = choice == .Deny || (choice == .Remember && !grantable)
+                if denied && probe_while_open { return .Deny }
+                if !denied { Observer.mark(.Approved, id) }
                 if host_check(gate, setup, cwd, settings, controls, owner, cancel, until, key, fixture) is .Some(status) { return .Interrupted { status } }
+                if denied { return .Deny }
                 if choice == .Remember {
                     let result: Result<(u64, Vec<str>), magi.core.Status> = gate.with_mutex { mut g =>
                         if g.destinations != 0 || g.closing || g.source.is_cancelled() || cancel.is_cancelled() { return .Err(g.interrupted) }

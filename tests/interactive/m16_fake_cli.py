@@ -130,8 +130,8 @@ try:
     wire = response.read(1_048_577)
     assert len(wire) <= 1_048_576
 except (http.client.IncompleteRead, http.client.RemoteDisconnected):
-    # Stop can close the relay before the process-group signal arrives.
-    if not (phase / f"{pid}.expect-stop").exists():
+    # The driver expects EOF only for deliberate Stop or budget refusals.
+    if not ((phase / f"{pid}.expect-close").exists() or (phase / "expect-budget-close").exists()):
         raise
     raise SystemExit(2)
 finally:

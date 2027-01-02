@@ -20,6 +20,11 @@ priv fn claude_live_root() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.s
     .Some(root)
 }
 
+priv fn claude_live_homes(root: str, state: str, app: str) -> bool needs { std.sys.Fs } {
+    state == "$root/$app-state" && (try std.sys.Fs.resolve(state)) == .Ok(state.clone()) &&
+        (try std.sys.Fs.resolve("$root/app-home")) == .Ok("$root/app-home")
+}
+
 priv fn claude_live_run(root: str, cli: str) -> u8 needs {
     std.os.Libc, std.os.ExitCleanup, magi.app.Browser, codex.Secure, std.sys.ProcSys,
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random,
@@ -33,7 +38,7 @@ priv fn claude_live_run(root: str, cli: str) -> u8 needs {
     }
     let .Ok(setup) = try magi.app.Setup.from_env() else { return 64 }
     let desired = if mode == "probe" { "terminal" } else { mode.clone() }
-    if setup.cwd != "$root/$desired-work" || setup.home != "$root/$desired-state" { return 64 }
+    if setup.cwd != "$root/$desired-work" || !claude_live_homes(root, setup.home, desired) { return 64 }
     let launcher = "$root/interactive"
     let budget = "$root/budget"
     std.sys.Process.ignore_sigpipe()
@@ -45,5 +50,24 @@ priv fn claude_live_run(root: str, cli: str) -> u8 needs {
         let runner = ui.app.Runner.open<ui.app.Main, magi.desktop.adapter.Msg>()
         defer runner.close()
         return magi.desktop.adapter.run(setup, "", mut runner, { _ => () }, { _ => () })
+    }
+}
+
+test "private Claude launch refuses linked app and state homes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("magi-claude-homes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let app_home = "$root/app-home"
+        let terminal = "$root/terminal-state"
+        let desktop = "$root/desktop-state"
+        std.sys.Fs.create_dir(app_home)?
+        std.sys.Fs.create_dir(terminal)?
+        std.sys.Fs.symlink(terminal, desktop)?
+        assert claude_live_homes(root, terminal, "terminal")
+        assert !claude_live_homes(root, desktop, "desktop")
+        std.sys.Fs.remove(app_home)?
+        std.sys.Fs.symlink(terminal, app_home)?
+        assert !claude_live_homes(root, terminal, "terminal")
     }
 }

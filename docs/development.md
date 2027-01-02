@@ -148,6 +148,13 @@ before sending. This mode does not retry an upstream failure. The fixture
 driver's `rehearsal` case checks the same accounting with a fake CLI and the
 loopback upstream. This is not evidence of live compatibility or billing.
 
+Do not change the CLI sign-in during a run. If the account changes after the
+last check and before the CLI sends, the app refuses the reply, but the
+request has already been sent. Do not start the internal worker arguments
+by hand. A manual worker start runs the status command without the counter
+and emits raw output. The apps and the probe count the call and do not emit
+that output.
+
 ### Full reproduction and diagnosis
 
 Skip the full local baseline. GitHub runs [three independent macOS jobs](../.github/workflows/ci.yml): Blood and consumers, native and release apps, and interactive verification. Report the exact PR head, what passed locally, the run link and pending results. Do not poll. Before merge, verify all three workers and **Blood checks** on the current merge candidate.
