@@ -69,6 +69,26 @@ test "Claude inert inventory records version for stateless discovery without ini
     }
 }
 
+test "Claude inert inventory records each MCP version only once per session" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.create_dir("/budget")?
+        let session = claude_inventory_session(claude_inventory_fixture())?
+        let discovery = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        for line in [discovery.clone(), discovery.replace(r#""id":1"#, r#""id":9"#), CLAUDE_MCP_INIT.replace(r#""id":1"#, r#""id":3"#),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#] { std.sys.Stdio.Capture.feed_text("$line\n") }
+        assert claude_inventory_run(mut session, "/budget")? == .Eof
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        let first = claude_field(claude_mcp_response(lines, 0, 1)?, "result")
+        assert claude_field(first, "supportedVersions") == claude_json(r#"["2026-07-28"]"#)?
+        assert claude_field(claude_mcp_response(lines, 1, 9)?, "result") == first
+        let init = claude_field(claude_mcp_response(lines, 2, 3)?, "result")
+        assert claude_text(init, "protocolVersion") == "2025-11-25"
+        assert std.sys.Fs.exists("/budget/mcp-2026-07-28-0")? && std.sys.Fs.exists("/budget/mcp-2025-11-25-0")?
+        assert std.sys.Fs.list("/budget")?.len() == 2
+    }
+}
+
 test "Claude inert inventory resyncs after malformed JSON and an oversized line" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         let session = claude_inventory_session(claude_inventory_fixture())?

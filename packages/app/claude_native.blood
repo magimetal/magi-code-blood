@@ -208,8 +208,8 @@ priv fn claude_inventory_session(inventory: str) -> mcp.Session fails { ClaudeFa
     mcp.Session.new(move config, move catalog) catch { _ => fail ClaudeFailure.BadRequest }
 }
 
-priv fn claude_inventory_version(evidence: str, version: mcp.Version) needs { std.sys.Fs } {
-    if evidence.is_empty() { return }
+priv fn claude_inventory_version(evidence: str, version: mcp.Version, seen: std.sync.Shared<std.sync.Mutex<Set<mcp.Version>>>) needs { std.sys.Fs } {
+    if evidence.is_empty() || !seen.with_mutex({ mut versions => versions.insert(version) }) { return }
     let kind = match version.to_str() {
         "2025-11-25" => "mcp-2025-11-25"
         "2026-07-28" => "mcp-2026-07-28"
@@ -219,15 +219,16 @@ priv fn claude_inventory_version(evidence: str, version: mcp.Version) needs { st
 }
 
 // The pinned Session handles discovery internally, without yielding an Event.
-// Observe its successful discovery reply; the current modern era has one version.
-priv layer ClaudeDiscovery(evidence: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+// The pinned stdio runner writes a whole reply at once. The current modern
+// era has one version, and discovery does not change the session phase.
+priv layer ClaudeDiscovery(evidence: str, seen: std.sync.Shared<std.sync.Mutex<Set<mcp.Version>>>): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
     fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
         std.sys.Stdio.write_out_no_sigpipe(bytes)?
         if !evidence.is_empty() && (try std.text.from_utf8_slice(bytes)) is .Ok(text) && (try claude_json(text)) is .Ok(frame) {
             let result = claude_field(frame, "result")
             if claude_field(result, "supportedVersions") is .List { items } && items.len() == 1 &&
                 items[0].as_str() == .Some("2026-07-28") && mcp.Version.parse("2026-07-28") is .Some(version) {
-                claude_inventory_version(evidence, version)
+                claude_inventory_version(evidence, version, seen)
             }
         }
     }
@@ -236,10 +237,12 @@ priv layer ClaudeDiscovery(evidence: str): std.sys.Stdio needs { std.sys.Stdio, 
 
 priv fn claude_inventory_run(mut session: mcp.Session, evidence: str = "") -> mcp.stdio.StopReason needs { std.sys.Stdio, std.sys.Fs } fails { ClaudeFailure } {
     let runner = mcp.stdio.Runner.new()
+    let seen = std.sync.Shared.new_mutex(Set.new<mcp.Version>())
+    defer std.sync.Shared.release_mutex(move seen)
     loop {
-        let next = try { provide { ClaudeDiscovery(evidence) } { runner.next(mut session)? } } catch { _ => fail ClaudeFailure.Process }
+        let next = try { provide { ClaudeDiscovery(evidence, seen) } { runner.next(mut session)? } } catch { _ => fail ClaudeFailure.Process }
         let .Some(event) = next else { break }
-        if event is .Initialized { version, .. } { claude_inventory_version(evidence, version) }
+        if event is .Initialized { version, .. } { claude_inventory_version(evidence, version, seen) }
         if event is .CallTool { call } {
             let denied = mcp.Tool.Result.error("Denied: only Magi executes tools.")
             if session.reply_tool(call.id, move denied) != .Queued { fail ClaudeFailure.Process }
