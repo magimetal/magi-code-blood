@@ -229,6 +229,8 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
                     assert state.with_mutex({ mut g => g.failure }) == failure
                     sequence.with_mutex { mut n => n } == 0
                 } else {
+                    let intended = std.sys.Net.connect(addr, timeout)?
+                    defer std.sys.Net.close_quiet(move intended)
                     if lane == "idle" {
                         let wrong = std.sys.Net.connect(addr, timeout)?
                         defer std.sys.Net.close_quiet(move wrong)
@@ -236,8 +238,6 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
                         assert claude_test_response(wrong)?.starts_with("HTTP/1.1 404 Not Found\r\n")
                         assert sequence.with_mutex({ mut n => n }) == 0
                     }
-                    let intended = std.sys.Net.connect(addr, timeout)?
-                    defer std.sys.Net.close_quiet(move intended)
                     if lane == "split" {
                         std.sys.Net.send(intended, std.bytes.of_str(head))?
                         // Wait for promotion into the full set before new peers connect.

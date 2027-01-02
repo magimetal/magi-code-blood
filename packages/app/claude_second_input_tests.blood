@@ -171,14 +171,21 @@ test "Claude relay counts only restored model fields and their content blocks" {
     let p = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
     let prompt = anthropic_messages.text_block(CLAUDE_PLACEHOLDER)
     let reminder = anthropic_messages.text_block("<system-reminder>fixture notice</system-reminder>")
-    let stub = "[{\"role\":\"system\",\"content\":\"fixture system row\"},{\"role\":\"user\",\"content\":[$prompt,$reminder]}]"
-    let body = claude_fixture_native(p, stub, "[${anthropic_messages.text_block("fixture system field")}]")
-    let (restored, input) = claude_restore_body(body, p)?
-    let (_, with_metadata) = claude_restore_body(body.replace("\"stream\":true", "\"stream\":true,\"metadata\":{\"test\":\"ignore me\"}"), p)?
-    let parsed = claude_json(restored)?
-    assert input.blocks == 4 && with_metadata.blocks == 4
-    assert input.segments == [claude_field(parsed, "messages").encode(), claude_field(parsed, "tools").encode(), claude_field(parsed, "system").encode()]
-    assert input.segments == with_metadata.segments
+    for system_string in [false, true] {
+        let block = anthropic_messages.text_block("fixture system field")
+        let row = anthropic_messages.text_block("fixture system row")
+        let content = if system_string { "[$row,$block]" } else { claude_quote("fixture system row") }
+        let system = if system_string { claude_quote("fixture system field") } else { "[$block]" }
+        let stub = "[{\"role\":\"system\",\"content\":$content},{\"role\":\"user\",\"content\":[$prompt,$reminder]}]"
+        let body = claude_fixture_native(p, stub, system)
+        let (restored, input) = claude_restore_body(body, p)?
+        let (_, with_metadata) = claude_restore_body(body.replace("\"stream\":true", "\"stream\":true,\"metadata\":{\"test\":\"ignore me\"}"), p)?
+        let parsed = claude_json(restored)?
+        let expected: u64 = if system_string { 5 } else { 4 }
+        assert input.blocks == expected && with_metadata.blocks == expected
+        assert input.segments == [claude_field(parsed, "messages").encode(), claude_field(parsed, "tools").encode(), claude_field(parsed, "system").encode()]
+        assert input.segments == with_metadata.segments
+    }
 }
 
 test "Claude unavailable relay estimate never exchanges and is not a size error" {

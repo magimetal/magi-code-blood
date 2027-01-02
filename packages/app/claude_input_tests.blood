@@ -136,7 +136,7 @@ test "Claude Stop during count leaves no reply for the next request" {
 }
 
 test "Claude model refuses a closed counter and a missing vocabulary before native work" {
-    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.os.Libc, std.sys.ProcSys,
+    provide { Quiet, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.os.Libc, std.sys.ProcSys,
         std.sys.Net.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
         let stop = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move stop)

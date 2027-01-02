@@ -64,8 +64,9 @@ priv fn claude_estimate_until(counter: Counter, move input: ClaudeCountInput, in
     defer answer.close()
     let signal = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move signal)
-    // The single producer deposits Claude's owned handles before notifying
-    // the actor. Codex jobs never use this slot or Claude's reply channel.
+    // Engine preflight finishes before the admitted relay worker can submit.
+    // Each sender deposits its handles before notifying the actor. Codex jobs
+    // never use this slot or Claude's reply channel.
     let submitted = counter.claude_jobs.try_send(ClaudeCountJob { input: move input, stop: signal.share(), answer: answer.sink() })
     match move submitted {
         .Ok(_) => {}

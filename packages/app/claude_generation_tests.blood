@@ -22,9 +22,9 @@ EOF
 exit "$(/bin/cat exit-code)"
 "#
 
-priv fn claude_write_generation_shim(root: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+priv fn claude_write_generation_shim(root: str, script: str = CLAUDE_GENERATION_SHIM) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     let launcher = "$root/fake-launcher"
-    std.sys.write_text(launcher, CLAUDE_GENERATION_SHIM)?
+    std.sys.write_text(launcher, script)?
     let fd = std.sys.Fs.open(launcher, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     std.os.fchmod(fd.borrow().raw_fd(), 0o700)?
@@ -32,7 +32,7 @@ priv fn claude_write_generation_shim(root: str) -> str needs { std.sys.Fs, std.o
 }
 
 test "Claude generation returns all shown text on success with or without a tool" {
-    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+    provide { Quiet, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.with_prefix("magi-claude-generation")?
         defer std.test.TempDir.close_quiet(move temp)
@@ -80,7 +80,7 @@ test "Claude generation returns all shown text on success with or without a tool
 
 
 test "Claude restored system and reminders refuse as model oversized before any upstream attempt" {
-    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+    provide { Quiet, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.with_prefix("magi-claude-count")?
         defer std.test.TempDir.close_quiet(move temp)
@@ -124,7 +124,7 @@ test "Claude restored system and reminders refuse as model oversized before any 
 
 
 test "Claude turn Stop at the first relay count chunk prevents any exchange" {
-    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+    provide { Quiet, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.with_prefix("magi-claude-count-stop")?
         defer std.test.TempDir.close_quiet(move temp)
@@ -161,5 +161,121 @@ test "Claude turn Stop at the first relay count chunk prevents any exchange" {
                 assert sequence.with_mutex({ mut n => n }) == 0
             }
         }
+    }
+}
+
+// Hold the counter until the supervisor has buffered a partial record and
+// passed its relay-failure check. Hold that read until the child closes stdout.
+priv layer ClaudeRefusedRead(root: str, reading: std.sync.Channel<bool>, closed: std.sync.Shared<std.sync.Mutex<bool>>): Observer needs { std.sys.Fs, std.sys.Clock } {
+    fn painted(_rows: [Row], _prompt: [str]) {}
+    fn mark(point: Pulse, pending: u64) {
+        if !(point is .ClaudeNativeRead) || pending == 0 { return }
+        let _ = reading.try_send(true)
+        let until = std.sys.Clock.now() + 4_000_000_000
+        while !(std.sys.Fs.exists("$root/stdout-closed") ?? false) && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let saw_close = std.sys.Fs.exists("$root/stdout-closed") ?? false
+        closed.with_mutex { mut value => value = saw_close }
+    }
+}
+
+priv fn claude_refused_shim() -> str {
+    let start = r#"printf '%s' '{"type":"result",'
+set +e
+/usr/bin/env -i HOME="#
+    let tail = r#"status=$?
+[ "$status" -ne 0 ] || exit 97
+if [ -f truncate-stdout ]; then
+    # Report the error on stderr and leave the pending stdout record incomplete.
+    printf '%s\n' '{"type":"result","subtype":"error","is_error":true}' >&2
+else
+    printf '%s\n' '"subtype":"error","is_error":true}'
+fi
+exec 1>&-
+: > stdout-closed
+exit 1
+"#
+    CLAUDE_GENERATION_SHIM.replace("/usr/bin/env -i HOME=", start).replace(r#"/bin/cat native.jsonl
+exit "$(/bin/cat exit-code)"
+"#, tail)
+}
+
+priv fn claude_test_late_cli_failure(wanted: ClaudeFailure)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ClaudeFailure, std.sys.IoError, std.os.Errno } {
+    for incomplete in [false, true] {
+        let temp = std.test.TempDir.with_prefix("magi-claude-refusal")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Fs.make_dir_all("$root/state")?
+        if incomplete { std.sys.write_text("$root/truncate-stdout", "")? }
+        let launcher = claude_write_generation_shim(root, claude_refused_shim())?
+        let model = ClaudeScope { model: "fixture", epoch: "fixture-epoch" }
+        let projection = claude_project(claude_fixture_history(), model, "rules")?
+        let system = if wanted == .ContextOversized { claude_quote(" Q7:x9!".repeat(50_000)) } else { "[]" }
+        std.sys.write_text("$root/request.json", claude_fixture_native(projection, CLAUDE_STUB, system))?
+        let run = ClaudeRun { launcher, cli: "$root/m16-fake-cli", cwd: root.clone(),
+            temp_parent: "$root/state", scope: model.clone(), effort: "", deadline: std.sys.Clock.now() + 8_000_000_000 }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let sequence = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move sequence)
+        let reading = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move reading)
+        let counter = Counter.new()
+        defer Counter.release(move counter)
+        let synchronized = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move synchronized)
+        let closed = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move closed)
+        let outcome = provide { ClaudeRefusedRead(root, reading, closed), ClaudeFixture(sequence, "generation"), ClaudeFixtureUpstream } {
+            scope {
+                let actor = fork {
+                    let vocab: Option<magi_tokenizer.Tokenizer> = if wanted == .ContextOversized { try magi_tokenizer.Tokenizer.new() } else { .None }
+                    count_with(counter, vocab, { point =>
+                        if point is .Job {
+                            let ready = reading.recv_timeout(4_000_000_000).is_ok()
+                            synchronized.with_mutex { mut value => value = ready }
+                        }
+                    })
+                }
+                let outcome = claude_generate(run, projection, counter, source.token(), { _ => () })
+                reading.close()
+                counter.close()
+                std.tasks.Task.join_ok(move actor)
+                outcome
+            }
+        }
+        assert synchronized.with_mutex({ mut value => value }) && closed.with_mutex({ mut value => value })
+        assert sequence.with_mutex({ mut n => n }) == 0
+        let result = try claude_complete(move outcome, { => false }, source.token())
+        let matched = if wanted == .ContextOversized { result is .Err(.Oversized) }
+            else { result is .Err(.Failed { message }) && message == CLAUDE_COUNT_UNAVAILABLE }
+        assert matched
+    }
+}
+
+test "Claude relay oversize survives a late CLI failure" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } { claude_test_late_cli_failure(.ContextOversized)? }
+}
+
+test "Claude relay missing estimate survives a late CLI failure" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } { claude_test_late_cli_failure(.CountUnavailable)? }
+}
+
+
+test "Claude count refusal does not replace supervisor cancellation or deadline" {
+    let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(0, 0) })
+    defer std.sync.Shared.release_mutex(move state)
+    for refusal in [ClaudeFailure.ContextOversized, ClaudeFailure.CountUnavailable] {
+        state.with_mutex { mut g => g.failure = .Some(refusal) }
+        assert claude_native_failure(state, .Cancelled) == .Cancelled
+        assert claude_native_failure(state, .Deadline) == .Deadline
+        assert claude_native_failure(state, .Process) == refusal
+        assert claude_native_failure(state, .Finish) == refusal
     }
 }

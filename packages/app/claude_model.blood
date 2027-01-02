@@ -26,7 +26,7 @@ priv const CLAUDE_AUTHORITY_LOST: str = "Claude account changed or could not be 
 
 /// The same check is required at approval, not just when the model begins.
 priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, gate: std.sync.Shared<std.sync.Mutex<Gate>>, counter: Counter): magi.core.Model
-    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    needs { ClaudeUpstream, Observer, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
         let projection = claude_preflight(counter, history, admitted.run.scope, rules, cancel) catch {
             ClaudeFailure.Cancelled => fail magi.core.ModelError.Cancelled
