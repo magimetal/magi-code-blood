@@ -401,7 +401,10 @@ fn Engine.claude_startup_problem(e: Engine) -> str {
 
 fn Engine.generation(e: Engine) -> u64 { e.gate.with_mutex({ mut g => g.generation }) }
 
-priv fn opened_history_notice(choice: Choice, provider: ProviderSettings) -> str {
+priv const CLAUDE_HISTORY_LOCAL: str = "This history stays local. Restart the app and start a fresh session to send with Claude."
+
+priv fn opened_history_notice(choice: Choice, provider: ProviderSettings, private_claude: bool = false) -> str {
+    if private_claude && provider.active == .ClaudeSubscription { return CLAUDE_HISTORY_LOCAL }
     if claude_route_blocked(provider, choice) { return claude_blocked_notice(provider) }
     if !route_matches(choice, provider) { return "History is local. Use /new to send on the current route." }
     if provider.active == .Compatible && provider.compatible is .Some(config) && !config.key_name.is_empty() {
@@ -675,7 +678,8 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if fixture.is_none() && claude_route_blocked(settings.provider, desk.choice) {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    tell(out, .Problem { text: claude_blocked_notice(settings.provider) })
+                    let notice = opened_history_notice(desk.choice, settings.provider, activation.is_some() && desk.has_history())
+                    tell(out, .Problem { text: notice })
                     continue
                 }
                 let local = settings.provider.active == .Compatible
@@ -701,7 +705,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                         }
                         CLAUDE_AUTHORITY_LOST
                     }
-                    else if desk.has_history() && desk.authorized != generation { "Use a fresh session before sending Claude history under a different authority." }
+                    else if desk.has_history() && desk.authorized != generation { CLAUDE_HISTORY_LOCAL }
                     else { "" }
                 }
                 else if local {
@@ -717,7 +721,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                 if !reason.is_empty() {
                     e.rest()
                     tell(out, .Rejected { prompt: text.clone() })
-                    let recovery = if reason == CLAUDE_AUTHORITY_LOST { "Prompt stayed here. Use /restore before quitting to recover and copy it." }
+                    let recovery = if reason == CLAUDE_AUTHORITY_LOST || reason == CLAUDE_HISTORY_LOCAL { "Prompt stayed here. Use /restore before quitting to recover and copy it." }
                         else { "Prompt stayed here. Use /restore to review or /new to start fresh." }
                     tell(out, .Problem { text: "$reason $recovery" })
                     continue
@@ -802,7 +806,7 @@ priv fn Engine.work(e: Engine, setup: Setup, out: std.sync.Sink<magi.core.Signal
                     } else { tell(out, .Problem { text: CONFLICT.clone() }) }
                 }
                 if changed && (command is .Open { .. } || command is .Branch { .. }) && desk.has_history() {
-                    tell(out, .Problem { text: opened_history_notice(desk.choice, settings.provider) })
+                    tell(out, .Problem { text: opened_history_notice(desk.choice, settings.provider, activation.is_some()) })
                 }
                 if refresh_destination {
                     if settings.provider.active == .Codex { e.speed_status(e.selection(desk.choice, settings.speed), settings.speed, out) }

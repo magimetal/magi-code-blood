@@ -16,6 +16,11 @@ export HOME="$PWD/home" MAGI_CODE_BLOOD_HOME="$PWD/state"
     (setup, run)
 }
 
+priv const SIGNED_IN_STATUS: str = r#"#!/bin/sh
+[ "$1" = --claude-exec ] && [ "$3" = probe ] || exit 125
+printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fixture@example.invalid"}'
+"#
+
 priv const SIGNED_OUT_STATUS: str = r#"#!/bin/sh
 [ "$1" = --claude-exec ] && [ "$3" = probe ] || exit 125
 printf '%s\n' '{"loggedIn":false}'
@@ -46,6 +51,46 @@ test "Claude signed-out startup refuses later Send without clearing the editor o
             assert stage.scene.state.blocks.any({ b => b is .Notice { text } && text.contains("signed out") })
             assert stage.scene.quit(e) == .Quit
             assert std.sys.Fs.list(setup.sessions())?.is_empty()
+        }
+    }
+}
+
+test "Claude reopening history requires restart rather than a same-process new session" {
+    provide { Quiet, NoClaudeRecoveryBrowser, std.os.Libc, std.sys.ProcSys, codex.Secure, codex.Verified(""),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv,
+        std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        let temp = std.test.TempDir.with_prefix("magi-claude-history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (setup, run) = claude_route_fixture(temp.path(), SIGNED_IN_STATUS)?
+        let seed = "old"
+        provide { magi.core.Journal.File(magi.core.session_path(setup.sessions(), seed)) } {
+            magi.core.Journal.append(.Opened { id: seed.clone(), cwd: setup.cwd.clone(), at_ms: 1 })?
+            magi.core.Journal.append(.Selected { model: run.scope.model.clone(), effort: run.effort.clone() })?
+            magi.core.Journal.append(.Route { profile: "$CLAUDE_SUBSCRIPTION_ROUTE:prior-epoch" })?
+            magi.core.Journal.append(.TurnStarted)?
+            magi.core.Journal.append(.Said { role: .User, text: "old prompt" })?
+            magi.core.Journal.append(.TurnEnded { end: .Done })?
+        }
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let ch = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let stage = Stage.new(1, 0)
+        scope {
+            let worker = fork { serve_admitted_claude(e, setup, out, run, false, true) }
+            defer { e.close(); assert std.tasks.Task.join_ok(move worker) }
+            assert recovery_signal(ch, mut stage, { s => s is .ControlsChanged { .. } }).is_some()
+            stage.scene.requested += 1
+            e.send(.Open { id: seed })
+            assert recovery_signal(ch, mut stage, { s => s is .Destination { error: "", .. } }).is_some()
+            let notice = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert notice is .Some(.Problem { text }) && text.contains("Restart the app") && !text.contains("/new")
+            e.send(.Send { text: "do not send" })
+            assert recovery_signal(ch, mut stage, { s => s is .Rejected { prompt: "do not send" } }).is_some()
+            let refusal = recovery_signal(ch, mut stage, { s => s is .Problem { .. } })
+            assert refusal is .Some(.Problem { text }) && text.contains("Restart the app") && !text.contains("/new")
         }
     }
 }
