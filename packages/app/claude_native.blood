@@ -219,8 +219,9 @@ priv fn claude_inventory_version(evidence: str, version: mcp.Version, seen: std.
 }
 
 // The pinned Session handles discovery internally, without yielding an Event.
-// The pinned stdio runner writes a whole reply at once. The current modern
-// era has one version, and discovery does not change the session phase.
+// The pinned stdio runner writes a whole reply at once (Blood v0.0.30,
+// pkg/mcp/stdio/runner.blood:319-339). The current modern era has one
+// version, and discovery does not change the session phase.
 priv layer ClaudeDiscovery(evidence: str, seen: std.sync.Shared<std.sync.Mutex<Set<mcp.Version>>>): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
     fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
         std.sys.Stdio.write_out_no_sigpipe(bytes)?
@@ -288,6 +289,15 @@ priv fn claude_probe(cmd: std.sys.Command, setup_token_present: bool, cancel: st
     account
 }
 
+priv fn claude_status_exit(cancel: std.tasks.CancelToken, poll: || -> Result<Option<std.sys.Exit>, std.sys.IoError>) -> Option<std.sys.Exit>
+    needs { std.tasks.Tasks } fails { ClaudeFailure } {
+    // Do not combine a pre-exit result with a Stop that arrived during the poll.
+    let stopped = cancel.is_cancelled()
+    let .Ok(done) = poll() else { fail ClaudeFailure.Process }
+    if stopped && done.is_none() { fail ClaudeFailure.Cancelled }
+    done
+}
+
 priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken) -> (str, bool)
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let child = claude_spawn(cmd)?
@@ -304,12 +314,11 @@ priv fn claude_probe_status(cmd: std.sys.Command, cancel: std.tasks.CancelToken)
             fail ClaudeFailure.Startup
         }
         if done.is_none() {
-            done = child.try_wait() catch { _ => fail ClaudeFailure.Process }
+            done = claude_status_exit(cancel, { => try child.try_wait() })?
             if done.is_some() { tail = std.num.min(deadline, now.saturating_add(250_000_000)) }
         }
         // After exit, collect bytes already in the pipe. Stop never waits on
         // a live CLI or keeps waiting on a pipe that another process holds open.
-        if cancel.is_cancelled() && done.is_none() { fail ClaudeFailure.Cancelled }
         if !eof {
             let n = child.read_stdout_within(mut bytes, CLAUDE_POLL_NS) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => {

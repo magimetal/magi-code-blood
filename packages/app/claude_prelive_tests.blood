@@ -109,6 +109,18 @@ test "Claude records complete authority loss even when Stop races the status res
     }
 }
 
+test "Claude status exit poll preserves a result when Stop lands during the preceding poll" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let first = try claude_status_exit(source.token(), { => source.cancel(); .Ok(.None) })
+        assert first is .Ok(.None)
+        let complete = std.sys.Exit.Code { code: 1 }
+        assert (try claude_status_exit(source.token(), { => .Ok(.Some(complete)) })) == .Ok(.Some(complete))
+        assert (try claude_status_exit(source.token(), { => .Ok(.None) })) == .Err(.Cancelled)
+    }
+}
+
 priv layer ClaudeFinalCheckFixture(stop: bool): magi.core.Model needs { std.tasks.Tasks } {
     fn reply(_history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
         let _ = out.send(.Stream { flow: .Text { delta: "visible 界" } })
