@@ -60,6 +60,20 @@ test "Claude prelive checks each continuation and ignores display-only partial t
     assert (try claude_project(history, claude_fixture_scope(), "rules")).is_ok()
 }
 
+test "Claude prelive enforces the eligible million-unit input ceiling" {
+    let scope = claude_fixture_scope()
+    let rules = "fixed fixture rules"
+    let seed: Vec<magi.core.Event> = [.Said { role: .User, text: "x" }]
+    let projection = claude_project(seed, scope, rules)?
+    // Measure the fixed framing with a single unescaped ASCII prompt byte.
+    let overhead = anthropic_messages.messages_body(projection.messages).len() + projection.system.len() + projection.tools.len() - 1
+    let below: Vec<magi.core.Event> = [.Said { role: .User, text: "x".repeat(999_999 - overhead) }]
+    let above: Vec<magi.core.Event> = [.Said { role: .User, text: "x".repeat(1_000_001 - overhead) }]
+    let accepted = claude_project(below, scope, rules)?
+    assert anthropic_messages.messages_body(accepted.messages).len() + accepted.system.len() + accepted.tools.len() == 999_999
+    assert (try claude_project(above, scope, rules)) is .Err(.Oversized)
+}
+
 test "Claude prelive last account check keeps only published text" {
     provide { std.tasks.Tasks.Deterministic } {
         for stop in [false, true] {
@@ -184,7 +198,7 @@ priv fn claude_test_response(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.
     fail ClaudeFailure.Oversized
 }
 
-priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure, std.sys.IoError, std.Malformed } {
+priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure, std.sys.IoError } {
     let (raw, port) = {
         let listener = claude_listen()?
         errdefer std.sys.Net.close_quiet(move listener)
@@ -299,6 +313,58 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
             assert checked.is_some()
             assert checked == .Some(true)
         }
+    }
+}
+
+test "Claude head reads resample the deadline for the next peer" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener = claude_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let until = std.sys.Clock.now() + CLAUDE_HEAD_NS
+        let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1, nsec: 0 })
+        let (first_raw, second_raw) = {
+            let first_client = std.sys.Net.connect(addr, timeout)?
+            defer std.sys.Net.close_quiet(move first_client)
+            let first_socket = std.sys.Net.accept_nonblocking(listener)?
+            errdefer std.sys.Net.close_quiet(move first_socket)
+            let second_client = std.sys.Net.connect(addr, timeout)?
+            defer std.sys.Net.close_quiet(move second_client)
+            let second_socket = std.sys.Net.accept_nonblocking(listener)?
+            errdefer std.sys.Net.close_quiet(move second_socket)
+            let head = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")
+            std.sys.Net.send(first_client, head)?
+            std.sys.Net.send(second_client, head)?
+            // Make TCP delivery independent of the injected clock and assert
+            // the second peer really has a complete head waiting to be read.
+            let poll = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let events: Vec<std.sys.PollEvent> = []
+            let key = std.sys.Token { raw: 1 }
+            let reads = std.sys.Interest.of(.Readable)
+            std.sys.Poll.register_fd(mut poll, first_socket.borrow(), key, reads)?
+            assert std.sys.Poll.wait(mut poll, mut events, .Some(2_000_000_000))? > 0
+            assert std.sys.Net.readable(first_socket)? == head.len()
+            std.sys.Poll.deregister_fd(mut poll, first_socket.borrow())?
+            std.sys.Poll.register_fd(mut poll, second_socket.borrow(), key, reads)?
+            assert std.sys.Poll.wait(mut poll, mut events, .Some(2_000_000_000))? > 0
+            assert std.sys.Net.readable(second_socket)? == head.len()
+            std.sys.Poll.deregister_fd(mut poll, second_socket.borrow())?
+            (std.os.into_raw(move first_socket), std.os.into_raw(move second_socket))
+        }
+        defer std.sys.Net.close_quiet(move std.os.from_raw(first_raw))
+        defer std.sys.Net.close_quiet(move std.os.from_raw(second_raw))
+        let first = ClaudePendingHead { raw: first_raw, until }
+        let second = ClaudePendingHead { raw: second_raw, until }
+        // The first read starts on time. By the time the pass reaches its
+        // second peer, that peer's full budget has elapsed.
+        std.sys.Clock.Test.set_step(std.time.seconds(15))
+        let first_read = claude_head_step(mut first)
+        let second_read = claude_head_step(mut second)
+        assert first_read is .Ready { .. }
+        assert second_read is .Close
+        assert second.input.is_empty()
     }
 }
 

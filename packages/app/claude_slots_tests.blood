@@ -41,7 +41,12 @@ test "Claude slot names and allowlist are closed and bounded" {
 }
 
 test "Claude large projected history never becomes private scratch input" {
-    let p = claude_project(claude_fixture_history(), claude_fixture_scope(), "fixed rules")?
+    let marker = "fixture-distinctive-history-not-a-scratch-input"
+    let text = "$marker ${"x".repeat(900_000 - marker.len() - 1)}"
+    let history: Vec<magi.core.Event> = [.TurnStarted, .Said { role: .User, text }]
+    let p = claude_project(history, claude_fixture_scope(), "fixed rules")?
+    assert anthropic_messages.messages_body(p.messages).contains(marker)
+    assert !p.system.contains(marker) && !p.inventory.contains(marker)
     assert p.system.len() < CLAUDE_INPUT_BYTES && p.inventory.len() < CLAUDE_INPUT_BYTES
     // Exercise the relay's separate wire cap beyond the preflight input ceiling.
     let stub = claude_fixture_native(p, CLAUDE_STUB)

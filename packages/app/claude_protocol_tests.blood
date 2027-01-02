@@ -48,9 +48,14 @@ priv layer ClaudeFixtureUpstream: ClaudeUpstream needs { ClaudeFixtureWire, std.
     fn exchange(request: ClaudeRequest, deadline: u64, cancel: std.tasks.CancelToken, frame: |Option<u16>, [u8]| -> bool) -> ClaudeWire {
         let n = ClaudeFixtureWire.attempt()
         let m = ClaudeFixtureWire.mode()
-        let body_ok = if m == "relay" { request.body.contains("fixture prompt") && !request.body.contains(CLAUDE_PLACEHOLDER) }
+        let generation = m == "generation" || m == "generation-tool"
+        let body_ok = if m == "relay" || generation { request.body.contains("fixture prompt") && !request.body.contains(CLAUDE_PLACEHOLDER) }
             else { request.body == "synthetic projected bytes" }
-        if !body_ok || !request.head.beta || request.head.headers.len() != 1 || request.head.headers[0].value != "fixture credential" { return .Terminal }
+        let authorized = false
+        for header in request.head.headers {
+            if header.name == "authorization" && header.value == "fixture credential" { authorized = true }
+        }
+        if !body_ok || !request.head.beta || !authorized || (!generation && request.head.headers.len() != 1) { return .Terminal }
         if m == "trust" { return .Trust }
         if m == "stop" { cancel.cancel(); return .Transient }
         if m == "retry" && n <= 2 { return .Transient }
@@ -59,9 +64,12 @@ priv layer ClaudeFixtureUpstream: ClaudeUpstream needs { ClaudeFixtureWire, std.
         if !frame(.Some(200), empty) || m == "post-head" { return .Transient }
         for data in [CLAUDE_FIXTURE_START,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"fixture answer"}}"#,
-            if m == "stream" { r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" 界"}}"# } else { "" },
+            if m == "stream" || generation { r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" 界"}}"# } else { "" },
             r#"{"type":"content_block_stop","index":0}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            if m == "generation-tool" { r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_1","name":"mcp__magi__code_mode","input":{"code":"1"}}}"# } else { "" },
+            if m == "generation-tool" { r#"{"type":"content_block_stop","index":1}"# } else { "" },
+            if m == "generation-tool" { r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"# }
+                else { r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"# },
             CLAUDE_FIXTURE_STOP] {
             if !data.is_empty() && !frame(.None, std.bytes.of_str("data: $data\n\n")) { return .Terminal }
         }

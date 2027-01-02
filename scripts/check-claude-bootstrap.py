@@ -22,10 +22,11 @@ def main(binary):
 set -eu
 : > "$M16_JOURNEY_ROOT/fake-started"
 case "$*" in
-  'auth status --json') test -z "$(printenv ANTHROPIC_BASE_URL || :)" ;;
-  '-p synthetic') test "$ANTHROPIC_BASE_URL" = "$EXPECTED_BASE" ;;
+  'auth status --json') mode=probe; test -z "$(printenv ANTHROPIC_BASE_URL || :)" ;;
+  '-p synthetic') mode=generate; test "$ANTHROPIC_BASE_URL" = "$EXPECTED_BASE" ;;
   *) exit 99 ;;
 esac
+printf '%s' "$mode" > "$M16_JOURNEY_ROOT/fake-started"
 if IFS= read -r stray || test -n "$stray"; then exit 99; fi
 printf 'fixture ran\n'
 ''')
@@ -62,26 +63,29 @@ printf 'fixture ran\n'
             assert group.read_text() == f'pgid-v1:{child.pid}'
             assert child.poll() is None and not marker.exists()
 
-        def expect(name, args, data=None, success=False):
+        def expect(name, args, data=None, mode=None):
             child = launch(args, subprocess.DEVNULL if data is None else subprocess.PIPE)
             try:
                 stdout, stderr = child.communicate(data, timeout=5)
+                success = mode is not None
                 assert child.returncode == (0 if success else 125), name
                 assert marker.exists() == success, f'{name}: unexpected exec state'
+                if success:
+                    assert marker.read_text() == mode, f'{name}: wrong exec mode'
                 assert stdout == (b'fixture ran\n' if success else b'') and not stderr, name
                 marker.unlink(missing_ok=True)
             finally:
                 kill_group(child)
             print(name, 'PASS')
 
-        expect('probe receives null stdin and no relay address', ['probe'], success=True)
+        expect('probe receives null stdin and no relay address', ['probe'], mode='probe')
         expect('probe cannot become generation', ['probe', '-p', 'synthetic'])
         expect('generation requires a nonempty slot', ['generate', '', '-p', 'synthetic'], payload)
         for name, data in [('missing stdin pipe', None), ('empty', b''), ('short', payload[:-1]),
                            ('long', payload * 2), ('invalid', payload.replace(b'127.0.0.1', b'127.0.0.2')),
-                           ('noncanonical port', payload.replace(b'49155', b'049155')),
+                           ('noncanonical port', payload.replace(b'49155', b'04915')),
                            ('valid', payload)]:
-            expect(name, ['generate', slot(name), '-p', 'synthetic'], data, name == 'valid')
+            expect(name, ['generate', slot(name), '-p', 'synthetic'], data, mode='generate' if name == 'valid' else None)
 
         for stop in (False, True):
             path = slot('stop' if stop else 'early-eof')
@@ -99,6 +103,13 @@ printf 'fixture ran\n'
             finally:
                 kill_group(child)
             print('Stop while awaiting EOF' if stop else 'parent closes after partial write', 'PASS')
+
+        slot('concurrent-child')
+        child = subprocess.run([wrapper, 'm16-bootstrap-eof'], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=8, cwd=root / 'work', env=env)
+        assert child.returncode == 0 and not child.stdout and not child.stderr, 'concurrent child EOF'
+        assert marker.read_text() == 'generate', 'concurrent child: wrong exec mode'
+        print('wrapper reaches EOF while a second Blood child is alive', 'PASS')
 
 
 if __name__ == '__main__':

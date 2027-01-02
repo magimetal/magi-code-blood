@@ -185,8 +185,9 @@ priv struct ClaudeAdmittedPeer {
 
 priv enum ClaudeHeadStep { Wait, Close, Ready { end: u64, text: str } }
 
-priv fn claude_head_step(mut peer: ClaudePendingHead, now: u64) -> ClaudeHeadStep needs { std.os.Libc, std.sys.Net } {
-    if now >= peer.until || peer.input.len() >= CLAUDE_HEAD_BYTES { return .Close }
+priv fn claude_head_step(mut peer: ClaudePendingHead) -> ClaudeHeadStep needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if peer.input.len() >= CLAUDE_HEAD_BYTES { return .Close }
+    if std.sys.Clock.now() >= peer.until { return .Close }
     let fd = std.os.from_raw(peer.raw)
     let room = std.num.min(4096, CLAUDE_HEAD_BYTES - peer.input.len())
     let read = try std.sys.Net.recv_upto(fd, mut peer.input, room)
@@ -253,10 +254,9 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
         let worker = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while (try claude_check(relay, cancel)).is_ok() && relay.with_mutex({ mut g => g.failure.is_none() }) {
             let time = relay.with_mutex { mut g => g.time.clone() }
-            let now = std.sys.Clock.now()
             let i = 0u64
             while i < pending.len() {
-                let step = claude_head_step(mut pending[i], now)
+                let step = claude_head_step(mut pending[i])
                 if step is .Wait { i += 1; continue }
                 let peer = pending.remove(i) ?? break
                 if step is .Ready { end, text } {
