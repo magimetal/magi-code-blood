@@ -60,6 +60,14 @@ Executor guidance appears once after the working directory, before project rules
 
 Backend eligibility participates in warm cache keys and compact tickets even without settings changes. A stale manual ticket cannot publish. Dispatch validates authority while retaining the turn instruction snapshot and byte-identical retries. Review text and navigation add no request bytes. Run `INTEGRITY_FIXTURE=isolated dist/integrity guidance-probe` for full serialized body deltas (wire bytes, ordinary tokens with the probe encoding, not billing).
 
+## Claude subscription fixture input
+
+This offline-only route keeps Magi's input ceilings of 202,000 tokens by default and 1,000,000 for eligible explicit `[1m]` models. Aliases use the default ceiling. These ceilings are separate from the byte limits in the [relay and launcher](development.md#claude-subscription-fixtures).
+
+No public tokenizer is verified for these Claude models. The fixture uses local ordinary `o200k_base` counts from the pinned `magi_tokenizer`. It adds 25% rounded up, 1,024 fixed tokens, and 16 per message or system content block. This is chosen headroom for encoding and framing differences, not a measured error, a provider count, or an upper bound. Independent UTF-8 slices of up to 8 KiB can change merges at their boundaries and let the worker check Stop even in one long piece.
+
+Before each generation, the fixture counts the projected messages, including new tool results, plus the system text and tool schema. Display-only text stays in the journal and does not count. The projected system text already includes the fixed `<Critical-Rules>` directive that the original Magi-Code adds through `CLAUDE_CLI_PROMPT`, without its Markdown backticks. The real CLI's built-in prompt is not known to the projection. Before contacting the upstream, the relay counts the restored JSON body, including any system text, reminders, and tool text supplied by the CLI in that body. Transport retries reuse the checked body. A missing estimate blocks the request.
+
 ## Long tasks: local references or provider summaries? (#118)
 
 **Use local references.** The two requests we most needed to rescue were already too big to submit for a summary under the same limit. The local change let both proceed without a second model, a billing decision or a new recovery path. It cannot compress conversation text, arguments, or small or failed results. A session can still fill up when no eligible results remain, even in a tool-heavy task with most bulky results already replaced. See [#160](https://github.com/magimetal/magi-code-blood/issues/160).

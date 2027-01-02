@@ -222,7 +222,8 @@ priv fn claude_reject(move fd: std.os.Fd, used: bool) needs { std.sys.Net } {
 }
 
 priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64, head: ClaudeHead,
-    projection: ClaudeProjection, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, body_deadline: u64, cancel: std.tasks.CancelToken)
+    projection: ClaudeProjection, scope: ClaudeScope, counter: Counter, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
+    body_deadline: u64, cancel: std.tasks.CancelToken)
     -> ClaudeSse needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let target = end + head.length
     if input.len() > target { fail ClaudeFailure.BadRequest }
@@ -234,6 +235,10 @@ priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64,
     let body = std.text.from_utf8_slice(input.view_of()[end..]) ?? fail ClaudeFailure.BadRequest
     input.clear()
     let request = claude_admitted(head, body, projection)?
+    // Count the restored body, including CLI additions, before any upstream
+    // exchange. Transport retries reuse this exact body and this check.
+    let cost = claude_estimate(counter, ClaudeCountInput { segments: [request.body.clone()], blocks: request.blocks }, cancel)?
+    if (try claude_fit(cost.adjusted, scope.model)).is_err() { fail ClaudeFailure.ContextOversized }
     let complete = claude_exchange(request, scope, relay, cancel, { _ =>
         claude_send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", relay, cancel)
     }, { part => claude_chunk(fd, part, relay, cancel) })?
@@ -242,7 +247,7 @@ priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64,
 }
 
 priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
-    scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope: ClaudeScope, counter: Counter, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
     let pending: Vec<ClaudePendingHead> = []
     let claim = std.sync.Channel.new<ClaudeAdmittedPeer>(1)
@@ -277,7 +282,7 @@ priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.M
                                     let state = relay.share()
                                     defer std.sync.Shared.release_mutex(move state)
                                     let body = move job.peer.input
-                                    let result = try claude_admission_io(fd, mut body, job.end, job.head, projection, scope, state, job.body_deadline, cancel)
+                                    let result = try claude_admission_io(fd, mut body, job.end, job.head, projection, scope, counter, state, job.body_deadline, cancel)
                                     state.with_mutex { mut g =>
                                         match move result {
                                             .Ok(sse) => g.result = .Some(sse)

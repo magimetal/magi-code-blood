@@ -25,18 +25,20 @@ priv fn claude_fixture_retired(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> b
 priv const CLAUDE_AUTHORITY_LOST: str = "Claude account changed or could not be verified. Restart the app and start a fresh session. Send again only when ready; nothing will be replayed."
 
 /// The same check is required at approval, not just when the model begins.
-priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model
+priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, gate: std.sync.Shared<std.sync.Mutex<Gate>>, counter: Counter): magi.core.Model
     needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
+        let projection = claude_preflight(counter, history, admitted.run.scope, rules, cancel) catch {
+            ClaudeFailure.Cancelled => fail magi.core.ModelError.Cancelled
+            ClaudeFailure.Oversized => fail magi.core.ModelError.Oversized
+            ClaudeFailure.CountUnavailable => fail magi.core.ModelError.Failed { message: CLAUDE_COUNT_UNAVAILABLE }
+            _ => fail magi.core.ModelError.Failed { message: "Claude history could not be projected; nothing sent." }
+        }
         if !claude_fixture_authority(admitted, gate, cancel) {
             if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
             fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
         }
-        let projection = claude_project(history, admitted.run.scope, rules) catch {
-            ClaudeFailure.Oversized => fail magi.core.ModelError.Oversized
-            _ => fail magi.core.ModelError.Failed { message: "Claude history could not be projected; nothing sent." }
-        }
-        let result = claude_generate(admitted.run, projection, cancel, { text => tell(out, .Stream { flow: .Text { delta: text.clone() } }) })
+        let result = claude_generate(admitted.run, projection, counter, cancel, { text => tell(out, .Stream { flow: .Text { delta: text.clone() } }) })
         claude_complete(move result, { => claude_fixture_authority(admitted, gate, cancel) }, cancel)?
     }
 }
@@ -53,11 +55,15 @@ priv fn claude_complete(move result: ClaudeOutcome, verify: || -> bool, cancel: 
         fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
     }
     let stopped = cancel.is_cancelled() || result.failure == .Some(.Cancelled)
-    let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else if result.failure == .Some(.InputTooLarge) { CLAUDE_INPUT_TOO_LARGE } else { "Claude did not return a usable reply. No tool was released." }
+    let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL }
+        else if result.failure == .Some(.InputTooLarge) { CLAUDE_INPUT_TOO_LARGE }
+        else if result.failure == .Some(.CountUnavailable) { CLAUDE_COUNT_UNAVAILABLE }
+        else { "Claude did not return a usable reply. No tool was released." }
     if !result.partial.is_empty() {
         fail magi.core.ModelError.Partial { text: move result.partial, message: if stopped { .None } else { .Some(message) } }
     }
     if stopped { fail magi.core.ModelError.Cancelled }
+    if result.failure == .Some(.ContextOversized) { fail magi.core.ModelError.Oversized }
     fail magi.core.ModelError.Failed { message }
 }
 

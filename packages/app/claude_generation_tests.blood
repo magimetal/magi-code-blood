@@ -55,7 +55,15 @@ test "Claude generation returns all shown text on success with or without a tool
             defer std.sync.Shared.release_mutex(move sequence)
             let shown = ""
             let outcome = provide { ClaudeFixture(sequence, if tool { "generation-tool" } else { "generation" }), ClaudeFixtureUpstream } {
-                claude_generate(run, projection, source.token(), { text => shown.push(text) })
+                let counter = Counter.new()
+                defer Counter.release(move counter)
+                scope {
+                    let actor = fork { counter.run() }
+                    let outcome = claude_generate(run, projection, counter, source.token(), { text => shown.push(text) })
+                    counter.close()
+                    std.tasks.Task.join_ok(move actor)
+                    outcome
+                }
             }
             assert outcome.failure.is_none() && sequence.with_mutex({ mut n => n }) == 1
             assert shown == "fixture answer 界" && outcome.partial == shown

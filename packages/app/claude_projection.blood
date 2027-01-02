@@ -8,7 +8,7 @@ priv const CLAUDE_TOOL: str = "mcp__magi__code_mode"
 
 @derive(Copy, Eq, Show)
 priv enum ClaudeFailure {
-    History, Oversized, BadRequest, AdmissionUsed, NoAdmission, BadStream, Refusal, Finish, Tool,
+    History, Oversized, ContextOversized, CountUnavailable, BadRequest, AdmissionUsed, NoAdmission, BadStream, Refusal, Finish, Tool,
     MissingCli, IncompatibleCli, SignedOut, Billing, Account, Process, Local, StorageFull, InputTooLarge, Transport, Trust,
     Http { status: u16 }, Startup, Idle, Grace, Deadline, Cancelled,
 }
@@ -95,14 +95,28 @@ priv fn claude_wire_model(model: str) -> str {
     if model.ends_with("[1m]") { model[0..model.len() - 4].clone() } else { model.clone() }
 }
 
-/// Project the current request, including any tool results recorded this turn.
+priv fn claude_blocks(messages: [anthropic_messages.Message]) -> u64 {
+    let blocks: u64 = 0
+    for message in messages { blocks += message.blocks.len() }
+    blocks
+}
+
 priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: str) -> ClaudeProjection fails { ClaudeFailure } {
+    let (projection, _) = claude_projection_wire(history, scope, rules, { => false })?
+    projection
+}
+
+/// Project the current request, including any tool results recorded this turn.
+priv fn claude_projection_wire(history: [magi.core.Event], scope: ClaudeScope, rules: str, stopped: || -> bool)
+    -> (ClaudeProjection, str) fails { ClaudeFailure } {
+    if stopped() { fail ClaudeFailure.Cancelled }
     if scope.model.is_empty() || scope.epoch.is_empty() { fail ClaudeFailure.History }
     let messages: Vec<anthropic_messages.Message> = []
     let awaiting = ""
     let ids: Map<str, bool> = Map.new()
     let bytes = rules.len()
     for i in 0..history.len() {
+        if stopped() { fail ClaudeFailure.Cancelled }
         match history[i] {
             .TurnStarted => {
                 if !awaiting.is_empty() { fail ClaudeFailure.History }
@@ -155,11 +169,8 @@ priv fn claude_project(history: [magi.core.Event], scope: ClaudeScope, rules: st
     let name = magi.tools.TOOL_NAME
     let tools = "[{\"name\":\"$CLAUDE_TOOL\",\"description\":$description,\"input_schema\":$schema}]"
     let inventory = "[{\"name\":\"$name\",\"description\":$description,\"inputSchema\":$schema}]"
-    let message_bytes = anthropic_messages.messages_body(messages).len()
-    if message_bytes > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
-    // Conservative local proxy: one unit per projected byte, not a provider
-    // token count. Journal metadata and display-only text are not projected.
-    let estimate = message_bytes.saturating_add(system.len()).saturating_add(tools.len())
-    if estimate > claude_input_ceiling(scope.model) { fail ClaudeFailure.Oversized }
-    ClaudeProjection { messages, system, tools, inventory, wire_model: claude_wire_model(scope.model) }
+    if stopped() { fail ClaudeFailure.Cancelled }
+    let wire = anthropic_messages.messages_body(messages)
+    if wire.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
+    (ClaudeProjection { messages, system, tools, inventory, wire_model: claude_wire_model(scope.model) }, wire)
 }

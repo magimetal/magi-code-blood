@@ -1192,7 +1192,7 @@ priv fn Engine.turn(e: Engine, setup: Setup, choice: Choice, settings: Settings,
                 if fixture is .Some(admitted) {
                     let current = admitted.clone()
                     current.run.deadline = deadline ?? 0
-                    provide { ClaudeFixtureModel(current, rules, e.gate) } {
+                    provide { ClaudeFixtureModel(current, rules, e.gate, counter) } {
                         desk.execute(e, text, mut meter, cancel, out)
                     }
                 } else if compatible {

@@ -249,17 +249,21 @@ priv fn measure(mut counts: Counts, t: magi_tokenizer.Tokenizer, request: codex.
     cost
 }
 
-/// Single producer (the engine), single scoped consumer. Vocabulary contains
-/// borrowed views and must never cross a fork or be cloned into model layers.
+/// One job in flight, one scoped consumer. The engine waits synchronously for
+/// every reply. While it runs Claude generation, only its single admitted relay
+/// worker can submit; generation joins the worker before the engine resumes.
+/// Vocabulary views never cross a fork or move into a model layer.
 priv enum CountJob {
     Whole { request: codex.Request, draft: str, window: Window },
     Candidate { request: codex.Request, window: Window },
     Tail { draft: str, trailer: str },
+    Claude,
 }
 
 pub struct Counter {
     priv jobs: std.sync.Channel<CountJob>
     priv results: std.sync.Channel<Cost>
+    priv claude_jobs: std.sync.Channel<ClaudeCountJob> = std.sync.Channel.new(1)
 }
 
 pub fn Counter.new() -> Counter {
@@ -283,41 +287,53 @@ priv fn count_loop(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>) {
 priv fn count_with(c: Counter, vocab: Option<magi_tokenizer.Tokenizer>, mark: |Pulse| -> ()) {
     let counts = Counts {}
     while (try c.jobs.recv()) is .Ok(job) {
-        mark(.Job)
-        let cost = match job {
-            .Whole { request, draft, window } => match vocab {
-                .Some(t) => {
-                    let cost = measure(mut counts, t, request, draft, window)
-                    cost.pressure = estimate_pressure(mut counts, t, move request, window, cost.opaque)
-                    cost
-                }
-                .None => Cost { bytes: request.body().len() }
-            }
-            .Candidate { request, window } => match vocab {
-                .Some(t) => {
-                    let cost = candidate(mut counts, t, request, window)
-                    cost.pressure = estimate_pressure(mut counts, t, move request, window, cost.opaque)
-                    cost
-                }
-                .None => Cost { bytes: request.body().len() }
-            }
-            .Tail { draft, trailer } => match vocab {
-                .Some(t) => tail_count(mut counts, t, draft, trailer)
-                .None => Cost { bytes: 0 }
-            }
-        }
-        mark(.Counted)
-        if c.results.send(cost).is_err() { break }
+        if !count_job(c, mut counts, vocab, mark, move job) { break }
     }
+    c.jobs.close()
+    c.claude_jobs.close()
+    while c.claude_jobs.try_recv() is .Ok(job) { dispose_claude_job(move job) }
     c.results.close()
+}
+
+priv fn count_job(c: Counter, mut counts: Counts, vocab: Option<magi_tokenizer.Tokenizer>, mark: |Pulse| -> (), move job: CountJob) -> bool {
+    mark(.Job)
+    let cost = match move job {
+        .Whole { request, draft, window } => match vocab {
+            .Some(t) => {
+                let cost = measure(mut counts, t, request, draft, window)
+                cost.pressure = estimate_pressure(mut counts, t, move request, window, cost.opaque)
+                cost
+            }
+            .None => Cost { bytes: request.body().len() }
+        }
+        .Candidate { request, window } => match vocab {
+            .Some(t) => {
+                let cost = candidate(mut counts, t, request, window)
+                cost.pressure = estimate_pressure(mut counts, t, move request, window, cost.opaque)
+                cost
+            }
+            .None => Cost { bytes: request.body().len() }
+        }
+        .Tail { draft, trailer } => match vocab {
+            .Some(t) => tail_count(mut counts, t, draft, trailer)
+            .None => Cost { bytes: 0 }
+        }
+        .Claude => {
+            if c.claude_jobs.try_recv() is .Ok(work) { run_claude_count(vocab, mark, move work) }
+            return true
+        }
+    }
+    mark(.Counted)
+    c.results.send(cost).is_ok()
 }
 
 pub fn Counter.close(c: Counter) { c.jobs.close() }
 
 pub fn Counter.release(move counter: Counter) {
-    let Counter { jobs, results } = move counter
+    let Counter { jobs, results, claude_jobs } = move counter
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move results)
+    std.sync.Channel.close_drain(move claude_jobs) { move job => dispose_claude_job(move job) }
 }
 
 priv fn estimate(counter: Counter, move request: codex.Request, draft: str, w: Window, search: bool = false) -> Cost {
