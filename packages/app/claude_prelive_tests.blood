@@ -247,7 +247,7 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
                     defer std.sys.Net.close_quiet(move peer)
                     if lane == "stop" { token.cancel() }
                     if lane == "oversized" {
-                        let large = head.replace("${body.len()}", "${CLAUDE_REQUEST_BYTES + 1}")
+                        let large = head.replace("Content-Length: ${body.len()}", "Content-Length: ${CLAUDE_REQUEST_BYTES + 1}")
                         std.sys.Net.send(peer, std.bytes.of_str("$large\r\n"))?
                     }
                     for j in 0..idle.len_linear() {
@@ -366,6 +366,53 @@ test "Claude head reads resample the deadline for the next peer" {
         assert second_read is .Close
         assert second.input.is_empty()
     }
+}
+
+priv fn claude_test_full_head(terminated: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ClaudeFailure } {
+    let listener = claude_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let raw = {
+        let socket = std.sys.Net.accept_nonblocking(listener)?
+        errdefer std.sys.Net.close_quiet(move socket)
+        let tail = if terminated { "\r\n\r\n" } else { "xxxx" }
+        std.sys.Net.send(client, std.bytes.of_str(tail))?
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(2_000_000_000))? > 0
+        assert std.sys.Net.readable(socket)? == 4
+        std.sys.Poll.deregister_fd(mut poll, socket.borrow())?
+        std.os.into_raw(move socket)
+    }
+    defer std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    // Seed the bytes already scanned in earlier passes. The socket supplies
+    // just the last four bytes, with or without a closing CRLF pair.
+    let prefix = "POST /admit/fixture/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: fixture\r\nContent-Length: 0\r\nX-Pad: "
+    let input = std.bytes.Bytes.with_capacity(CLAUDE_HEAD_BYTES)
+    input.push_str(prefix)
+    input.push_str("x".repeat(CLAUDE_HEAD_BYTES - 4 - prefix.len()))
+    let peer = ClaudePendingHead { raw, until: std.sys.Clock.now() + CLAUDE_HEAD_NS, scanned: input.len() - 3, input: move input }
+    let step = claude_head_step(mut peer)
+    assert peer.input.len() == CLAUDE_HEAD_BYTES
+    if terminated {
+        let .Ready { end, text } = step else { assert false; return }
+        assert end == CLAUDE_HEAD_BYTES
+        let admission = ClaudeAdmission {}
+        assert claude_claim(mut admission, text, "/admit/fixture", port)?.is_some()
+        assert admission.used
+    } else { assert step is .Close }
+}
+
+test "Claude closes a full unterminated head on the fill pass" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } { claude_test_full_head(false)? }
+}
+
+test "Claude admits a head ending exactly at the buffer limit" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } { claude_test_full_head(true)? }
 }
 
 test "Claude pending relay admits a single head and body write past eight idle peers" {

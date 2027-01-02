@@ -32,6 +32,8 @@ priv fn m16_bootstrap_eof(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     hold.env = .Some([])
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
+    // Stay in the test supervisor's group so its outer timeout can stop us.
+    opts.own_group = false
     let sibling = std.sys.spawn_io(hold, opts)?
     defer std.sys.IoChild.abort(move sibling)
     wrapper.write_all(std.bytes.of_str(base))?

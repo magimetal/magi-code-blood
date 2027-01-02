@@ -207,7 +207,7 @@ priv fn claude_head_step(mut peer: ClaudePendingHead) -> ClaudeHeadStep needs { 
         }
         peer.scanned += 1
     }
-    .Wait
+    if bytes.len() == CLAUDE_HEAD_BYTES { .Close } else { .Wait }
 }
 
 // Best effort, one nonblocking write. Unadmitted peers must not make the

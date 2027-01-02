@@ -14,8 +14,10 @@ case "$nonce" in ''|*[!0-9a-f]*) exit 125;; esac
 [ "${#nonce}" -eq 32 ] && [ "$base" = "http://127.0.0.1:$port/admit/$nonce" ] || exit 125
 /usr/bin/env -i HOME="$PWD/home" MAGI_CODE_BLOOD_HOME="$PWD/state" \
     /usr/bin/curl --disable --noproxy '*' --proto '=http' --silent --fail --max-time 5 \
-    --header 'Authorization: fixture credential' --data-binary @request.json \
-    --output /dev/null "$base/v1/messages?beta=true"
+    --header 'Authorization: fixture credential' --header 'Expect:' --data-binary @request.json \
+    --output /dev/null --config - <<EOF
+url = "$base/v1/messages?beta=true"
+EOF
 /bin/cat native.jsonl
 exit "$(/bin/cat exit-code)"
 "#

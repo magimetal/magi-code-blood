@@ -10,6 +10,39 @@ import tempfile
 import time
 
 
+def run_eof_case(wrapper, cwd, env, timeout=8):
+    args = [wrapper, 'm16-bootstrap-eof']
+    child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True, cwd=cwd, env=env)
+    observe = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    try:
+        deadline = time.monotonic() + timeout
+        while os.waitid(os.P_PID, child.pid, observe) is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(args, timeout)
+            time.sleep(.01)
+    finally:
+        # Popen made this PID the new session's group leader. Leave the
+        # leader unreaped until cleanup, so its group ID cannot be reused
+        # even if it already exited. waitid also refuses a non-child PID.
+        exited = os.waitid(os.P_PID, child.pid, observe)
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can return EPERM for a group containing only zombies.
+            # Never treat EPERM as cleanup if any group member is still live.
+            if exited is None:
+                raise
+            rows = subprocess.check_output(['/bin/ps', '-ax', '-o', 'pgid=', '-o', 'stat='], text=True)
+            if any(int(group) == child.pid and not state.startswith('Z')
+                   for group, state in map(str.split, rows.splitlines())):
+                raise
+        stdout, stderr = child.communicate(timeout=5)
+    return child.returncode, stdout, stderr
+
+
 def main(binary):
     with tempfile.TemporaryDirectory(prefix='m16-bootstrap-', dir='/private/tmp') as directory:
         root = Path(directory)
@@ -105,9 +138,8 @@ printf 'fixture ran\n'
             print('Stop while awaiting EOF' if stop else 'parent closes after partial write', 'PASS')
 
         slot('concurrent-child')
-        child = subprocess.run([wrapper, 'm16-bootstrap-eof'], stdin=subprocess.DEVNULL,
-                               capture_output=True, timeout=8, cwd=root / 'work', env=env)
-        assert child.returncode == 0 and not child.stdout and not child.stderr, 'concurrent child EOF'
+        status, stdout, stderr = run_eof_case(wrapper, root / 'work', env)
+        assert status == 0 and not stdout and not stderr, 'concurrent child EOF'
         assert marker.read_text() == 'generate', 'concurrent child: wrong exec mode'
         print('wrapper reaches EOF while a second Blood child is alive', 'PASS')
 
