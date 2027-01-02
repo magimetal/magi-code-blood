@@ -60,15 +60,22 @@ in the repository and does not implement a model.
 The protocol fake runs at a trusted absolute path in a disposable project.
 The launcher filters both child environments by name. It removes API-key
 and alternate-backend overrides, custom endpoints and headers, and proxy
-variables. The bypass list names only loopback. Generation gets the relay
-base URL. The launcher does not change the parent environment or read CLI
-settings files. The code checks setup-token presence by name, not value.
+variables. The bypass list names only loopback. The parent sends the relay
+base URL over the generation launcher's stdin pipe, then closes the pipe.
+The launcher validates that record and sets the base URL in the fake CLI
+environment, not its arguments. It does not change the parent environment
+or read CLI settings files. The code checks setup-token presence by name,
+not value.
 The journeys use synthetic stored accounts only. Authorization is
 request-scoped. Do not log it or include it in fixture receipts.
 
 The relay claims one nonce-bound IPv4 loopback request per generation. The
 nonce does not identify the calling process or protect against same-user
-inspection. The test network layer maps the relay's ephemeral bind to the
+inspection. At most eight pending request heads are read by the accept loop.
+A pending head expires one second after accept. When the pool is full, a new
+connection replaces the oldest pending head. Only the admitted request starts
+an exchange worker. This does not guarantee access under sustained local
+connection churn. The test network layer maps the relay's ephemeral bind to the
 next free port in the driver's exact pool and permits connections only to
 the two fixture upstreams. The process guard allows those upstream ports
 and the exact relay pool, never the login callback. The fixture verifies HTTPS
@@ -110,10 +117,15 @@ and app state left the old journal intact. The new account's first request
 contained only the explicit fresh prompt, with no old history, signed thinking,
 usage, consent or queued text.
 
-The account-loss message says “Start a new session.” Before #32, make that
-instruction match the recovery path. If it stays as tested here, tell the user
-to restart and start a fresh session. Do not add re-enrollment behavior as
-part of a wording change.
+The account-loss message now asks the user to restart the app and start a
+fresh session. Unsent drafts remain in memory. Use `/restore` and copy any
+text you want to keep before quitting. Restart does not send it.
+
+Before the live check, confirm the selected CLI version's exact `is_error`
+value for `error_max_turns`, whether thinking and a tool arrive in separate
+assistant records, and which environment overrides affect readiness and
+generation. Synthetic tests record the current behavior; they cannot
+settle CLI compatibility, managed policy, or billing.
 
 ### Full reproduction and diagnosis
 

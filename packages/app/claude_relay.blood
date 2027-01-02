@@ -1,6 +1,8 @@
 namespace magi.app
 
 priv const CLAUDE_HARD_NS: u64 = 1_800_000_000_000
+priv const CLAUDE_PENDING_HEADS: u64 = 8
+priv const CLAUDE_HEAD_NS: u64 = 1_000_000_000
 
 priv struct ClaudeTime {
     pub startup: u64,
@@ -46,7 +48,7 @@ priv struct ClaudeRelayState {
     pub admission: ClaudeAdmission = ClaudeAdmission {},
     pub result: Option<ClaudeSse> = .None,
     pub failure: Option<ClaudeFailure> = .None,
-    pub partial: str = "",
+    pub pending_text: str = "",
 }
 
 
@@ -89,7 +91,8 @@ priv fn claude_exchange(request: ClaudeRequest, scope: ClaudeScope, relay: std.s
             let parsed = try claude_feed(mut sse, bytes)
             let now = std.sys.Clock.now()
             relay.with_mutex { mut g =>
-                if sse.stream.partial.len() > g.partial.len() { g.partial = sse.stream.partial.clone() }
+                let delta = std.mem.take(mut sse.stream.partial)
+                g.pending_text.push(delta)
                 if sse.stream.stopped { g.time.progress(now, true) }
                 else if parsed == .Ok(true) { g.time.progress(now, false) }
             }
@@ -164,52 +167,67 @@ priv fn claude_chunk(fd: std.os.Fd, bytes: [u8], relay: std.sync.Shared<std.sync
     claude_send(fd, data, relay, cancel)
 }
 
-priv fn claude_connection(fd: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
-    scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let start = std.sys.Clock.now()
-    let time = relay.with_mutex { mut g => g.time.clone() }
-    let head_limit = std.num.min(start.saturating_add(15_000_000_000), time.overall)
-    let input = std.bytes.Bytes.new()
-    let end = 0u64
-    let scanned = 0u64
-    while input.len() < CLAUDE_HEAD_BYTES {
-        let room = std.num.min(4096, CLAUDE_HEAD_BYTES - input.len())
-        let .Ok(n) = try claude_recv(fd, mut input, room, head_limit, cancel) else { return }
-        if n == 0 { return }
-        while scanned + 3 < input.len() {
-            let b = input.view_of()
-            if b[scanned] == 13 && b[scanned+1] == 10 && b[scanned+2] == 13 && b[scanned+3] == 10 { end = scanned + 4; break }
-            scanned += 1
-        }
-        if end != 0 { break }
+// The accept loop owns these raw descriptors until it closes them or hands
+// the single admitted one off. Idle or incomplete peers never start tasks.
+priv struct ClaudePendingHead {
+    pub raw: i32,
+    pub until: u64,
+    pub input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub scanned: u64 = 0,
+}
+
+priv struct ClaudeAdmittedPeer {
+    pub peer: ClaudePendingHead,
+    pub end: u64,
+    pub head: ClaudeHead,
+    pub body_deadline: u64,
+}
+
+priv enum ClaudeHeadStep { Wait, Close, Ready { end: u64, text: str } }
+
+priv fn claude_head_step(mut peer: ClaudePendingHead, now: u64) -> ClaudeHeadStep needs { std.os.Libc, std.sys.Net } {
+    if now >= peer.until || peer.input.len() >= CLAUDE_HEAD_BYTES { return .Close }
+    let fd = std.os.from_raw(peer.raw)
+    let room = std.num.min(4096, CLAUDE_HEAD_BYTES - peer.input.len())
+    let read = try std.sys.Net.recv_upto(fd, mut peer.input, room)
+    peer.raw = std.os.into_raw(move fd)
+    match read {
+        .Ok(n) if n > 0 => {}
+        .Err(e) if e.kind is .WouldBlock => return .Wait
+        _ => return .Close
     }
-    if end == 0 { return }
-    let .Ok(raw) = try std.text.from_utf8_slice(input.view_of()[..end]) else { return }
-    let decision = relay.with_mutex { mut g => try claude_claim(mut g.admission, raw, route, port) }
-    match decision {
-        .Ok(.None) => { let _ = claude_send_text(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", relay, cancel) }
-        .Err(.AdmissionUsed) => { let _ = claude_send_text(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 24\r\nConnection: close\r\n\r\nMODEL_ADMISSION_CONSUMED", relay, cancel) }
-        .Err(err) => { relay.with_mutex { mut g => g.failure = .Some(err) } }
-        .Ok(.Some(head)) => {
-            let result = try claude_admission_io(fd, mut input, end, head, projection, scope, relay, time, cancel)
-            relay.with_mutex { mut g =>
-                match move result {
-                    .Ok(sse) => g.result = .Some(sse)
-                    .Err(err) => g.failure = .Some(err)
-                }
-            }
+    let bytes = peer.input.view_of()
+    while peer.scanned + 3 < bytes.len() {
+        let i = peer.scanned
+        if bytes[i] == 13 && bytes[i+1] == 10 && bytes[i+2] == 13 && bytes[i+3] == 10 {
+            let end = i + 4
+            let text = std.text.from_utf8_slice(bytes[..end]) ?? return .Close
+            return .Ready { end, text }
         }
+        peer.scanned += 1
     }
+    .Wait
+}
+
+// Best effort, one nonblocking write. Unadmitted peers must not make the
+// accept loop wait to deliver an error response.
+priv fn claude_reject(move fd: std.os.Fd, used: bool) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let response = if used { "HTTP/1.1 400 Bad Request\r\nContent-Length: 24\r\nConnection: close\r\n\r\nMODEL_ADMISSION_CONSUMED" }
+        else { "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+    let data = std.bytes.Bytes.new()
+    data.push_str(response)
+    let _ = try std.sys.Net.send_from(fd, data, 0)
 }
 
 priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64, head: ClaudeHead,
-    projection: ClaudeProjection, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, time: ClaudeTime, cancel: std.tasks.CancelToken)
+    projection: ClaudeProjection, scope: ClaudeScope, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, body_deadline: u64, cancel: std.tasks.CancelToken)
     -> ClaudeSse needs { ClaudeUpstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let target = end + head.length
     if input.len() > target { fail ClaudeFailure.BadRequest }
     while input.len() < target {
         let room = std.num.min(16_384, target - input.len())
-        let n = claude_recv(fd, mut input, room, std.num.min(time.startup, time.overall), cancel)?
+        let n = claude_recv(fd, mut input, room, body_deadline, cancel)?
         if n == 0 { fail ClaudeFailure.BadRequest }
     }
     let body = std.text.from_utf8_slice(input.view_of()[end..]) ?? fail ClaudeFailure.BadRequest
@@ -225,30 +243,77 @@ priv fn claude_admission_io(fd: std.os.Fd, mut input: std.bytes.Bytes, end: u64,
 priv fn claude_serve(move listener: std.os.Fd, relay: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, route: str, port: u16, projection: ClaudeProjection,
     scope: ClaudeScope, cancel: std.tasks.CancelToken) needs { ClaudeUpstream, std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
+    let pending: Vec<ClaudePendingHead> = []
+    defer {
+        for peer in pending { std.sys.Net.close_quiet(move std.os.from_raw(peer.raw)) }
+    }
+    let claim = std.sync.Channel.new<ClaudeAdmittedPeer>(1)
+    defer std.sync.Channel.close_drain(move claim) { move job =>
+        std.sys.Net.close_quiet(move std.os.from_raw(job.peer.raw))
+    }
     scope {
-        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while !cancel.is_cancelled() && (try claude_check(relay, cancel)).is_ok() {
-            while workers.len_linear() > 0 {
-                let top = workers.len_linear() - 1
-                if !workers.view_linear()[top].is_finished() { break }
-                let .Ok(task) = try workers.pop_linear() else { break }
-                std.tasks.Task.join_ok(move task)
+        // A valid claim consumes admission before queueing, so at most one task exists.
+        let worker = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try claude_check(relay, cancel)).is_ok() {
+            let time = relay.with_mutex { mut g => g.time.clone() }
+            let now = std.sys.Clock.now()
+            let i = 0u64
+            while i < pending.len() {
+                let step = claude_head_step(mut pending[i], now)
+                if step is .Wait { i += 1; continue }
+                let peer = pending.remove(i) ?? break
+                if step is .Ready { end, text } {
+                    let decision = relay.with_mutex { mut g => try claude_claim(mut g.admission, text, route, port) }
+                    match move decision {
+                        .Ok(.Some(head)) => {
+                            let raw = peer.raw
+                            let job = ClaudeAdmittedPeer { peer: move peer, end, head: move head, body_deadline: std.num.min(time.startup, time.overall) }
+                            if claim.try_send(move job).is_err() {
+                                std.sys.Net.close_quiet(move std.os.from_raw(raw))
+                                relay.with_mutex { mut g => g.failure = .Some(.Local) }
+                                continue
+                            }
+                            let task = fork {
+                                if claim.try_recv() is .Ok(job) {
+                                    let fd = std.os.from_raw(job.peer.raw)
+                                    defer std.sys.Net.close_quiet(move fd)
+                                    let state = relay.share()
+                                    defer std.sync.Shared.release_mutex(move state)
+                                    let body = move job.peer.input
+                                    let result = try claude_admission_io(fd, mut body, job.end, job.head, projection, scope, state, job.body_deadline, cancel)
+                                    state.with_mutex { mut g =>
+                                        match move result {
+                                            .Ok(sse) => g.result = .Some(sse)
+                                            .Err(err) => g.failure = .Some(err)
+                                        }
+                                    }
+                                }
+                            }
+                            worker.push_linear(move task)
+                        }
+                        .Ok(.None) => claude_reject(move std.os.from_raw(peer.raw), false)
+                        .Err(.AdmissionUsed) => claude_reject(move std.os.from_raw(peer.raw), true)
+                        .Err(err) => {
+                            std.sys.Net.close_quiet(move std.os.from_raw(peer.raw))
+                            relay.with_mutex { mut g => g.failure = .Some(err) }
+                        }
+                    }
+                } else { std.sys.Net.close_quiet(move std.os.from_raw(peer.raw)) }
             }
-            if workers.len_linear() == 8 { let _ = cancel.wait_timeout(CLAUDE_POLL_NS); continue }
-            let socket = std.sys.Net.accept_nonblocking(listener) catch {
-                std.sys.IoError { kind: .WouldBlock, .. } => { let _ = cancel.wait_timeout(CLAUDE_POLL_NS); continue }
-                std.sys.IoError { .. } => { relay.with_mutex { mut g => g.failure = .Some(.Local) }; break }
+            for _ in 0..CLAUDE_PENDING_HEADS {
+                let socket = std.sys.Net.accept_nonblocking(listener) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => break
+                    std.sys.IoError { .. } => { relay.with_mutex { mut g => g.failure = .Some(.Local) }; break }
+                }
+                if pending.len() == CLAUDE_PENDING_HEADS {
+                    let .Ok(oldest) = try pending.remove(0) else { std.sys.Net.close_quiet(move socket); break }
+                    std.sys.Net.close_quiet(move std.os.from_raw(oldest.raw))
+                }
+                let until = std.num.min(std.sys.Clock.now().saturating_add(CLAUDE_HEAD_NS), time.overall)
+                pending.push(ClaudePendingHead { raw: std.os.into_raw(move socket), until })
             }
-            let raw = std.os.into_raw(move socket)
-            let task = fork {
-                let owned = std.os.from_raw(raw)
-                let state = relay.share()
-                defer std.sync.Shared.release_mutex(move state)
-                defer std.sys.Net.close_quiet(move owned)
-                claude_connection(owned, state, route, port, projection, scope, cancel)
-            }
-            workers.push_linear(move task)
+            let _ = cancel.wait_timeout(CLAUDE_POLL_NS)
         }
-        workers.drain_with { move task => std.tasks.Task.join_ok(move task) }
+        worker.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
 }

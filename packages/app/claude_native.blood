@@ -4,6 +4,7 @@ priv const CLAUDE_EXEC_ARG: str = "--claude-exec"
 priv const CLAUDE_INERT_ARG: str = "--claude-inert-inventory"
 priv const CLAUDE_TOKEN_NAME: str = "CLAUDE_CODE_OAUTH_TOKEN"
 priv const CLAUDE_PROBE_LIMIT: u64 = 8192
+priv const CLAUDE_BOOTSTRAP_BYTES: u64 = 64
 priv const CLAUDE_POLL_NS: u64 = 25_000_000
 priv const CLAUDE_FIVE_MINUTES: u64 = 300_000_000_000
 
@@ -96,23 +97,43 @@ priv fn claude_argv(launcher: str, files: ClaudeFiles, model: str, effort: str) 
 
 /// Blood has no RawCommand spawn_io. Re-exec in the owned group so the process
 /// service can supervise and the exec can pass raw env bytes without decoding them.
-priv fn claude_command(launcher: str, cli: str, cwd: str, base: str, args: [str], slot: str = "") -> std.sys.Command fails { ClaudeFailure } {
+priv fn claude_command(launcher: str, cli: str, cwd: str, args: [str], slot: str = "") -> std.sys.Command fails { ClaudeFailure } {
     if !launcher.starts_with("/") || !cli.starts_with("/") { fail ClaudeFailure.MissingCli }
     let cmd = std.sys.command(launcher)
     cmd.cwd = cwd.clone()
-    cmd.args = [CLAUDE_EXEC_ARG, cli.clone(), base.clone(), slot.clone()]
+    cmd.args = [CLAUDE_EXEC_ARG, cli.clone(), slot.clone()]
     for a in args { cmd.args.push(a.clone()) }
     cmd
 }
 
-priv fn claude_exec_worker() -> u8 needs { std.sys.Env, std.sys.ProcSys, ClaudeSlotFs } {
+// Only generation has a slot and a pipe. The trusted launcher reads the
+// bootstrap before exec, so the CLI sees EOF and never gets the nonce in argv.
+priv fn claude_bootstrap() -> str needs { std.sys.Stdio } fails { ClaudeFailure } {
+    let bytes = std.sys.Stdio.read_all_bytes(CLAUDE_BOOTSTRAP_BYTES) catch { _ => fail ClaudeFailure.Process }
+    let base = bytes.to_str() ?? fail ClaudeFailure.Process
+    let prefix = "http://127.0.0.1:"
+    if !base.starts_with(prefix) { fail ClaudeFailure.Process }
+    let at = base.find_from("/admit/", prefix.len()) ?? fail ClaudeFailure.Process
+    let port = std.num.parse_u64(base[prefix.len()..at]) ?? fail ClaudeFailure.Process
+    if port == 0 || port > 65535 || base.len() != at + 7 + 32 { fail ClaudeFailure.Process }
+    for i in at + 7..base.len() {
+        let b = base.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { fail ClaudeFailure.Process }
+    }
+    base
+}
+
+priv fn claude_exec_worker() -> u8 needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio, ClaudeSlotFs } {
     let cli = std.sys.Env.arg(1) ?? return 125
-    let base = std.sys.Env.arg(2) ?? return 125
-    let slot = std.sys.Env.arg(3) ?? return 125
-    if !cli.starts_with("/") || (base.is_empty() && !slot.is_empty()) || (!base.is_empty() && !claude_register_group(slot)) { return 125 }
+    let slot = std.sys.Env.arg(2) ?? return 125
+    if !cli.starts_with("/") { return 125 }
+    let base = if slot.is_empty() { "" } else {
+        if !claude_register_group(slot) { return 125 }
+        claude_bootstrap() ?? return 125
+    }
     let .Ok(env) = try claude_env(std.sys.Env.vars_bytes(), base) else { return 125 }
     let args: Vec<str> = [cli.clone()]
-    loop (i: u64 = 4) {
+    loop (i: u64 = 3) {
         let .Some(arg) = std.sys.Env.arg(i) else { break }
         if i >= 64 { return 125 }
         args.push(arg)
@@ -174,9 +195,9 @@ priv fn claude_worker() -> Option<u8> needs { std.sys.Env, std.sys.ProcSys, std.
     .Some(if (try claude_inventory(path)).is_ok() { 0 } else { 125 })
 }
 
-priv fn claude_spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { ClaudeFailure } {
+priv fn claude_spawn(cmd: std.sys.Command, bootstrap: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { ClaudeFailure } {
     let opts = std.sys.SpawnOptions.piped()
-    opts.stdin = .Null
+    if !bootstrap { opts.stdin = .Null }
     opts.stderr = .Null
     std.sys.spawn_io(cmd, opts) catch { _ => fail ClaudeFailure.Process }
 }

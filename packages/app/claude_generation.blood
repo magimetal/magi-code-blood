@@ -19,7 +19,7 @@ priv fn claude_readiness(run: ClaudeRun, stop: std.tasks.CancelToken) -> ClaudeA
 
 priv fn claude_readiness_present(run: ClaudeRun, present: bool, stop: std.tasks.CancelToken) -> ClaudeAccount
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
-    let cmd = claude_command(run.launcher, run.cli, run.cwd, "", ["auth", "status", "--json"])?
+    let cmd = claude_command(run.launcher, run.cli, run.cwd, ["auth", "status", "--json"])?
     claude_probe(cmd, present, stop)?
 }
 
@@ -37,10 +37,14 @@ priv fn claude_generate(run: ClaudeRun, projection: ClaudeProjection, stop: std.
     let time = claude_time(std.sys.Clock.now(), run.deadline)
     let state = std.sync.Shared.new_mutex(ClaudeRelayState { time })
     defer std.sync.Shared.release_mutex(move state)
-    let result = try claude_run_native(run, projection, state, stop, text)
+    let shown = ""
+    let result = try claude_run_native(run, projection, state, stop, { delta =>
+        text(delta)
+        shown.push(delta)
+    })
     match move result {
-        .Ok(reply) => ClaudeOutcome { reply: .Some(reply) }
-        .Err(err) => ClaudeOutcome { failure: .Some(err), partial: state.with_mutex { mut g => g.partial.clone() } }
+        .Ok(reply) => ClaudeOutcome { reply: .Some(reply), partial: move shown }
+        .Err(err) => ClaudeOutcome { failure: .Some(err), partial: move shown }
     }
 }
 
@@ -74,11 +78,14 @@ priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection,
         let route = "/admit/${claude_nonce()?}"
         let base = "http://127.0.0.1:$port$route"
         let args = claude_argv(run.launcher, files, run.scope.model, run.effort)
-        let cmd = claude_command(run.launcher, run.cli, run.cwd, base, args, files.root)?
+        let cmd = claude_command(run.launcher, run.cli, run.cwd, args, files.root)?
         claude_check(state, stop)?
-        let child = claude_spawn(cmd)?
+        let child = claude_spawn(cmd, true)?
+        errdefer std.sys.IoChild.abort(move child)
         let pid = child.pid()
         owner = if pid > 1 && pid <= 2_147_483_647 { .Spawned { pgid: pid.to_i32() } } else { .SpawnedUnknown }
+        child.write_all(std.bytes.of_str(base)) catch { _ => fail ClaudeFailure.Process }
+        child.close_stdin()
         (std.os.into_raw(move listener), port, route, move child)
     }
     let (fd, port, route, child) = move raw
@@ -120,22 +127,19 @@ priv fn claude_native_loop(move child: std.sys.IoChild, state: std.sync.Shared<s
     stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     defer std.sys.IoChild.abort(move child)
-    let screen = 0u64
-    let result = try claude_supervise(mut child, state, stop, text, mut screen)
+    let result = try claude_supervise(mut child, state, stop, text)
     // Preserve text parsed on the last read, even when that read ended in failure.
-    claude_publish(state, text, mut screen)
+    claude_publish(state, text)
     match move result { .Ok(reply) => reply, .Err(err) => fail err }
 }
 
-priv fn claude_publish(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, text: |str| -> (), mut screen: u64) {
-    let next = state.with_mutex { mut g =>
-        if screen >= g.partial.len() { "" } else { g.partial[screen..g.partial.len()].clone() }
-    }
-    if !next.is_empty() { text(next); screen += next.len() }
+priv fn claude_publish(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, text: |str| -> ()) {
+    let next = state.with_mutex { mut g => std.mem.take(mut g.pending_text) }
+    if !next.is_empty() { text(next) }
 }
 
 priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
-    stop: std.tasks.CancelToken, text: |str| -> (), mut screen: u64) -> magi.core.Reply
+    stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
     needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let native = ClaudeNative {}
     let bytes = std.bytes.Bytes.new()
@@ -148,7 +152,7 @@ priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.
         let queue = std.sync.Channel.new<ClaudeLine>(16)
         defer std.sync.Channel.release(move queue)
         while true {
-            claude_publish(state, text, mut screen)
+            claude_publish(state, text)
             claude_check(state, stop)?
             if state.with_mutex({ mut g => g.failure }) is .Some(err) { fail err }
             let now = std.sys.Clock.now()

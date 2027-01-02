@@ -1,0 +1,226 @@
+namespace magi.app
+
+test "Claude prelive refuses an empty request head without claiming admission" {
+    let a = ClaudeAdmission {}
+    assert claude_claim(mut a, "\r\n\r\n", "/admit/fixture", 9001)?.is_none()
+    assert !a.used
+}
+
+test "Claude prelive launcher arguments carry no relay endpoint" {
+    let cmd = claude_command("/fixture/launcher", "/fixture/m16-fake-cli", "/fixture",
+        ["-p", CLAUDE_PLACEHOLDER], "/fixture/slot")?
+    assert cmd.args == [CLAUDE_EXEC_ARG, "/fixture/m16-fake-cli", "/fixture/slot", "-p", CLAUDE_PLACEHOLDER]
+    for arg in cmd.args { assert !arg.contains("127.0.0.1") && !arg.contains("synthetic-nonce") }
+}
+
+test "Claude prelive bootstrap accepts only a bounded loopback relay record" {
+    let base = "http://127.0.0.1:9001/admit/0123456789abcdef0123456789abcdef"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(base)
+        assert claude_bootstrap()? == base
+        for invalid in ["", "$base\n", base.replace("127.0.0.1", "127.0.0.2"), base.replace("9001", "65536"), "$base$base"] {
+            std.sys.Stdio.Capture.feed_text(invalid)
+            assert (try claude_bootstrap()) is .Err(.Process)
+        }
+    }
+}
+
+test "Claude prelive checks each continuation and ignores display-only partial text" {
+    let history = claude_fixture_history()
+    let scope = ClaudeScope { model: "fixture", epoch: "fixture-epoch" }
+    let filler = std.bytes.Bytes.with_capacity(203000)
+    for _ in 0..203000 { filler.push_byte(120) }
+    let large = filler.to_str()?
+    let initial = try claude_project(history, scope, "rules")
+    assert initial.is_ok()
+    history.push(.TurnEnded { end: .Cancelled, partial: large.clone() })
+    history.push(.TurnStarted)
+    history.push(.Said { role: .User, text: "new prompt" })
+    let projection = try claude_project(history, scope, "rules")
+    history.push(.Called { id: "fixture", name: "code_mode", args: r#"{"code":"1"}"# })
+    history.push(.Returned { id: "fixture", output: large, ok: true })
+    let continuation = try claude_project(history, scope, "rules")
+    assert projection.is_ok() && continuation is .Err(.Oversized)
+    assert (try claude_project(history, claude_fixture_scope(), "rules")).is_ok()
+}
+
+test "Claude prelive last account check keeps only published text" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for stop in [false, true] {
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let result = ClaudeOutcome { partial: "visible 界", reply: .Some(magi.core.Reply { events: [
+                .Said { role: .Assistant, text: "visible 界 and hidden suffix" },
+                .Called { id: "fixture", name: "code_mode", args: r#"{"code":"1"}"# }] }) }
+            let accepted = try claude_complete(move result, { => if stop { source.cancel() }; false }, source.token())
+            let expected: Option<str> = if stop { .None } else { .Some(CLAUDE_AUTHORITY_LOST) }
+            assert accepted is .Err(.Partial { text, message }) && text == "visible 界" && message == expected
+        }
+    }
+}
+
+priv layer ClaudeFinalCheckFixture(stop: bool): magi.core.Model needs { std.tasks.Tasks } {
+    fn reply(_history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
+        let _ = out.send(.Stream { flow: .Text { delta: "visible 界" } })
+        let outcome = ClaudeOutcome { partial: "visible 界", reply: .Some(magi.core.Reply { events: [
+            .Said { role: .Assistant, text: "never replay" }, .Called { id: "fixture", name: "code_mode", args: r#"{"code":"1"}"# }] }) }
+        claude_complete(move outcome, { => if stop { cancel.cancel() }; false }, cancel)?
+    }
+}
+
+priv layer ClaudeFinalCheckNoTools: magi.core.Tools {
+    fn run(_name: str, _args: str, _cancel: std.tasks.CancelToken, mut _meter: magi.core.Meter, _step: |magi.core.Trace| -> magi.core.Permit) -> magi.core.Outcome {
+        assert false
+        magi.core.Outcome { output: "unexpected dispatch", ok: false }
+    }
+}
+
+test "Claude prelive journals final-check text for display only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        for stop in [false, true] {
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let signals = std.sync.Channel.unbounded<magi.core.Signal>()
+            defer std.sync.Channel.release(move signals)
+            let out = signals.sink()
+            defer std.sync.Sink.release(move out)
+            let history: Vec<magi.core.Event> = []
+            let pending: Vec<magi.core.Event> = []
+            let path = "/final-check-$stop.jsonl"
+            let end = provide { ClaudeFinalCheckFixture(stop), ClaudeFinalCheckNoTools, magi.core.Journal.File(path) } {
+                magi.core.run_turn(mut history, mut pending, "refused turn", source.token(), out)?
+            }
+            if stop { assert end == .Cancelled }
+            else { assert end == .Failed { message: CLAUDE_AUTHORITY_LOST } }
+            let saved = magi.core.load_session(path)?
+            assert saved.events == [.TurnStarted, .Said { role: .User, text: "refused turn" }, .TurnEnded { end, partial: "visible 界" }]
+            let next = saved.events.clone()
+            next.push(.TurnStarted)
+            next.push(.Said { role: .User, text: "deliberate next prompt" })
+            let projection = claude_project(next, claude_fixture_scope(), "rules")?
+            let wire = anthropic_messages.messages_body(projection.messages)
+            assert wire.contains("deliberate next prompt") && !wire.contains("visible") && !wire.contains("refused turn")
+        }
+    }
+}
+
+test "Claude prelive restart instruction preserves a rejected draft without sending it" {
+    provide { Quiet } {
+        assert CLAUDE_AUTHORITY_LOST.contains("Restart the app")
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let stage = Stage.new(1, 0)
+        stage.scene.state.id = "fixture"
+        let draft = "  next draft 界  "
+        stage.hear(.Signal { signal: .Rejected { prompt: draft.clone() } })
+        stage.hear(.Signal { signal: .Problem { text: CLAUDE_AUTHORITY_LOST } })
+        stage.write("/restore ")
+        let _ = stage.press(engine, ui.tokens.KEY_ENTER, 0)
+        assert stage.input.text() == draft && engine.commands.try_recv().is_err()
+    }
+}
+
+test "Claude prelive observes both synthetic max-turns flags" {
+    let s = claude_sse(claude_fixture_scope())
+    let _ = claude_fixture_feed(mut s, CLAUDE_FIXTURE_START)?
+    let _ = claude_fixture_tool(mut s, 0, CLAUDE_TOOL, r#"{"code":"1"}"#)?
+    let _ = claude_fixture_feed(mut s, r#"{"type":"content_block_stop","index":0}"#)?
+    claude_fixture_finish(mut s, "tool_use")?
+    for flag in [false, true] {
+        let native = claude_fixture_records("error_max_turns", flag)?
+        let reply = claude_finish(s, native, 1)?
+        assert reply.events[0] is .Called { .. }
+    }
+}
+
+test "Claude prelive refuses a second native assistant record" {
+    let n = ClaudeNative {}
+    claude_native_record(mut n, r#"{"type":"assistant","message":{"id":"fixture","content":[{"type":"thinking"}]}}"#)?
+    assert (try claude_native_record(mut n, r#"{"type":"assistant","message":{"id":"fixture","content":[{"type":"tool_use"}]}}"#)) is .Err(.Finish)
+}
+
+test "Claude prelive synthetic billing overrides are filtered in both modes" {
+    let parent = std.sys.EnvMap.from([("ANTHROPIC_API_KEY", "synthetic"), ("ANTHROPIC_AUTH_TOKEN", "synthetic"),
+        ("ANTHROPIC_BASE_URL", "synthetic"), ("CLAUDE_CODE_USE_BEDROCK", "1"), ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"), (CLAUDE_TOKEN_NAME, "synthetic")])?
+    for base in ["", "http://127.0.0.1:9001/admit/fixture"] {
+        let env = claude_env(move parent.entries_bytes(), base)?
+        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
+            assert env.get(name).is_none()
+            assert parent.get(name).is_some()
+        }
+        assert (env.get("ANTHROPIC_BASE_URL") ?? "") == base
+        assert env.get(CLAUDE_TOKEN_NAME) == .Some("synthetic")
+    }
+}
+
+test "Claude prelive admits the fixture past eight idle sockets" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (raw, port) = {
+            let listener = claude_listen()?
+            errdefer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            (std.os.into_raw(move listener), port)
+        }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let token = source.token()
+        let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), 0) })
+        defer std.sync.Shared.release_mutex(move state)
+        let projection = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
+        let body = claude_fixture_native(projection, CLAUDE_STUB)
+        let head = "POST /admit/fixture/v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: fixture credential\r\nContent-Length: ${body.len()}\r\n"
+        let addr = std.sys.SocketAddr.localhost(port)
+        let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1, nsec: 0 })
+        let sequence = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move sequence)
+        provide { ClaudeFixture(sequence, "relay"), ClaudeFixtureUpstream } {
+            scope {
+                let task = fork {
+                    let owned = state.share()
+                    defer std.sync.Shared.release_mutex(move owned)
+                    claude_serve(std.os.from_raw(raw), owned, "/admit/fixture", port, projection, claude_fixture_scope(), token)
+                }
+                let checked = try {
+                    let idle = Vec.new_linear<std.os.Fd>()
+                    defer idle.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                    for _ in 0..8 { idle.push_linear(move std.sys.Net.connect(addr, timeout)?) }
+                    let _ = token.wait_timeout(150_000_000)
+                    let intended = std.sys.Net.connect(addr, timeout)?
+                    defer std.sys.Net.close_quiet(move intended)
+                    std.sys.Net.send(intended, std.bytes.of_str(head))?
+                    let _ = token.wait_timeout(2 * CLAUDE_POLL_NS)
+                    std.sys.Net.send(intended, std.bytes.of_str("\r\n$body"))?
+                    let end = std.sys.Clock.now() + 750_000_000
+                    while !state.with_mutex({ mut g => g.result.is_some() }) && std.sys.Clock.now() < end {
+                        let _ = token.wait_timeout(CLAUDE_POLL_NS)
+                    }
+                    state.with_mutex { mut g => g.result.is_some() } && sequence.with_mutex({ mut n => n }) == 1
+                }
+                token.cancel()
+                std.tasks.Task.join_ok(move task)
+                assert checked is .Ok(true)
+            }
+        }
+    }
+}
+
+test "Claude prelive exchange drains text updates rather than keeping a second prefix" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let seq = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move seq)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), 0) })
+        defer std.sync.Shared.release_mutex(move state)
+        let shown: Vec<str> = []
+        let sse = provide { ClaudeFixture(seq, "stream"), ClaudeFixtureUpstream } {
+            claude_exchange(claude_fixture_request(), claude_fixture_scope(), state, source.token(), { _ => true }, { _ =>
+                claude_publish(state, { text => shown.push(text.clone()) })
+                true
+            })?
+        }
+        claude_publish(state, { text => shown.push(text.clone()) })
+        assert shown == ["fixture answer", " 界"] && sse.stream.partial.is_empty()
+    }
+}

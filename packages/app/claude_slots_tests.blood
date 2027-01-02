@@ -41,13 +41,16 @@ test "Claude slot names and allowlist are closed and bounded" {
 }
 
 test "Claude large projected history never becomes private scratch input" {
-    let text = "x".repeat(CLAUDE_REQUEST_BYTES - 4096)
-    let history: Vec<magi.core.Event> = [.Said { role: .User, text }]
-    let p = claude_project(history, claude_fixture_scope(), "fixed rules", 1)?
+    let p = claude_project(claude_fixture_history(), claude_fixture_scope(), "fixed rules")?
     assert p.system.len() < CLAUDE_INPUT_BYTES && p.inventory.len() < CLAUDE_INPUT_BYTES
-    let body = claude_restore(claude_fixture_native(p, CLAUDE_STUB), p)?
+    // Exercise the relay's separate wire cap beyond the preflight input ceiling.
+    let stub = claude_fixture_native(p, CLAUDE_STUB)
+    p.messages[0].blocks[0] = anthropic_messages.text_block("x".repeat(CLAUDE_REQUEST_BYTES - 4096))
+    let body = claude_restore(stub, p)?
     assert body.len() > CLAUDE_REQUEST_BYTES - 4096 && body.len() <= CLAUDE_REQUEST_BYTES
     assert !body.contains(CLAUDE_PLACEHOLDER)
+    p.messages[0].blocks[0] = anthropic_messages.text_block("x".repeat(CLAUDE_REQUEST_BYTES))
+    assert (try claude_restore(stub, p)) is .Err(.Oversized)
 }
 
 test "Claude live owner can reclaim failed enrollment without a published group" {

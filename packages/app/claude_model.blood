@@ -22,34 +22,43 @@ priv fn claude_fixture_retired(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> b
     gate.with_mutex { mut g => g.claude_retired }
 }
 
-priv const CLAUDE_AUTHORITY_LOST: str = "Claude account changed or could not be verified. Start a new session; nothing will be replayed."
+priv const CLAUDE_AUTHORITY_LOST: str = "Claude account changed or could not be verified. Restart the app and start a fresh session. Send again only when ready; nothing will be replayed."
 
 /// The same check is required at approval, not just when the model begins.
-priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, estimated_input: u64, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model
+priv layer ClaudeFixtureModel(admitted: ClaudeFixtureAdmission, rules: str, gate: std.sync.Shared<std.sync.Mutex<Gate>>): magi.core.Model
     needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     fn reply(history: [magi.core.Event], cancel: std.tasks.CancelToken, out: std.sync.Sink<magi.core.Signal>) -> magi.core.Reply fails { magi.core.ModelError } {
         if !claude_fixture_authority(admitted, gate, cancel) {
             if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
             fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
         }
-        let projection = claude_project(history, admitted.run.scope, rules, estimated_input) catch {
+        let projection = claude_project(history, admitted.run.scope, rules) catch {
             ClaudeFailure.Oversized => fail magi.core.ModelError.Oversized
             _ => fail magi.core.ModelError.Failed { message: "Claude history could not be projected; nothing sent." }
         }
         let result = claude_generate(admitted.run, projection, cancel, { text => tell(out, .Stream { flow: .Text { delta: text.clone() } }) })
-        if result.reply is .Some(reply) {
-            if claude_fixture_authority(admitted, gate, cancel) { return reply }
-            if cancel.is_cancelled() { fail magi.core.ModelError.Cancelled }
-            fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
-        }
-        let stopped = cancel.is_cancelled() || result.failure == .Some(.Cancelled)
-        let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else if result.failure == .Some(.InputTooLarge) { CLAUDE_INPUT_TOO_LARGE } else { "Claude did not return a usable reply. No tool was released." }
+        claude_complete(move result, { => claude_fixture_authority(admitted, gate, cancel) }, cancel)?
+    }
+}
+
+priv fn claude_complete(move result: ClaudeOutcome, verify: || -> bool, cancel: std.tasks.CancelToken) -> magi.core.Reply
+    needs { std.tasks.Tasks } fails { magi.core.ModelError } {
+    if (move result.reply) is .Some(reply) {
+        if verify() && !cancel.is_cancelled() { return reply }
+        let stopped = cancel.is_cancelled()
         if !result.partial.is_empty() {
-            fail magi.core.ModelError.Partial { text: result.partial.clone(), message: if stopped { .None } else { .Some(message) } }
+            fail magi.core.ModelError.Partial { text: move result.partial, message: if stopped { .None } else { .Some(CLAUDE_AUTHORITY_LOST) } }
         }
         if stopped { fail magi.core.ModelError.Cancelled }
-        fail magi.core.ModelError.Failed { message }
+        fail magi.core.ModelError.Failed { message: CLAUDE_AUTHORITY_LOST }
     }
+    let stopped = cancel.is_cancelled() || result.failure == .Some(.Cancelled)
+    let message = if result.failure == .Some(.StorageFull) { CLAUDE_SLOT_FULL } else if result.failure == .Some(.InputTooLarge) { CLAUDE_INPUT_TOO_LARGE } else { "Claude did not return a usable reply. No tool was released." }
+    if !result.partial.is_empty() {
+        fail magi.core.ModelError.Partial { text: move result.partial, message: if stopped { .None } else { .Some(message) } }
+    }
+    if stopped { fail magi.core.ModelError.Cancelled }
+    fail magi.core.ModelError.Failed { message }
 }
 
 priv fn claude_fixture_choice(a: ClaudeFixtureAdmission) -> Choice {
@@ -59,13 +68,6 @@ priv fn claude_fixture_choice(a: ClaudeFixtureAdmission) -> Choice {
 priv fn claude_fixture_matches(a: ClaudeFixtureAdmission, choice: Choice) -> bool {
     let wanted = claude_fixture_choice(a)
     choice.model == wanted.model && choice.effort == wanted.effort && choice.profile == wanted.profile
-}
-
-// Conservative fixture preflight; never claim it is a provider token count.
-priv fn claude_fixture_input(history: [magi.core.Event], text: str, rules: str) -> u64 {
-    let bytes = text.len().saturating_add(rules.len())
-    for event in history { bytes = bytes.saturating_add(std.json.encode(event).len()).saturating_add(32) }
-    bytes
 }
 
 priv layer UnavailableClaudeUpstream: ClaudeUpstream {
