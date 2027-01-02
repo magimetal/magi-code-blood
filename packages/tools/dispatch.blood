@@ -109,7 +109,8 @@ priv fn recovery_directory(t: Target, root: std.sys.FileId, data: std.sys.FileId
     std.os.DirFd.from_raw(std.os.into_raw(move parent))
 }
 
-priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken, inspected: Option<Inspection>, mut restored: bool, mark: |ToolPhase| -> () from { mark }) -> (codemode.Reply, magi.core.Status)
+priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.CancelToken, inspected: Option<Inspection>, mut restored: bool, mark: |ToolPhase| -> () from { mark },
+    interruption: || -> Option<magi.core.Status>) -> (codemode.Reply, magi.core.Status)
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, Refused } {
     if r.action is .Shell { timeout } {
         let start = std.sys.Clock.now()
@@ -151,6 +152,16 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     // Exclusive creation already changed the workspace. Keep its marker on every early exit.
     let retain = t.file.is_none()
     defer { if !retain { let _: Option<()> = try discard(dir, name, saved) } }
+    let editing = r.action is .Edit { .. }
+    if editing {
+        mark(.Replace)
+        if interruption() is .Some(reason) {
+            cancel.cancel()
+            std.sys.Fs.close_quiet(move fd)
+            return (codemode.Reply.error("Interrupted"), reason)
+        }
+    }
+    // The authority check can wait; validate the target again after it.
     let current = std.sys.Fs.stat_fd(fd)?
     if info != current || current.nlink != 1 || (t.file.is_some() && t.file != .Some(current)) ||
         (t.file.is_none() && current.len != 0) || std.sys.Fs.lstat(r.path)? != current ||
@@ -161,7 +172,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
         if m.expired(std.sys.Clock.now()) { return (codemode.Reply.error("Timed out"), .TimedOut) }
         return stale_target()
     }
-    mark(.Replace)
+    if !editing { mark(.Replace) }
     let status = replace_contents(move fd, original.view_of(), next.body, t.file.is_some())
     if status == .Completed { mark(.Committed) }
     retain = status == .Unknown
@@ -269,7 +280,7 @@ priv fn serve(roots: Roots, name: str, args: str, cancel: std.tasks.CancelToken,
         else {
             let start = std.sys.Clock.now()
             Approval.phase(.Execute)
-            let pair = try { perform(r, cwd, mut m, cancel, inspected, mut restored, { point => Approval.phase(point) })? } catch {
+            let pair = try { perform(r, cwd, mut m, cancel, inspected, mut restored, { point => Approval.phase(point) }, { => Approval.interruption() })? } catch {
                 std.sys.IoError { .. } | std.os.Errno { .. } => io_failure(r)
                 Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
             }

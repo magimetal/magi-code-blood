@@ -135,6 +135,45 @@ test "Full Access environment file write and edit complete without reviews" {
     }
 }
 
+priv layer RevokeBeforeReplace(revoked: std.sync.Shared<std.sync.Mutex<bool>>): Approval {
+    fn ask(_p: magi.core.Proposal, _until: Option<u64>, _token: std.tasks.CancelToken, mut _committed: Option<u64>) -> magi.core.Decision { .Once }
+    fn phase(point: ToolPhase) {
+        if point is .Replace { revoked.with_mutex { mut flag => flag = true } }
+    }
+    fn compared() {}
+    fn interruption() -> Option<magi.core.Status> {
+        if revoked.with_mutex({ mut flag => flag }) { .Some(.AccountChanged) } else { .None }
+    }
+}
+
+test "Direct edit refuses authority revoked at replacement without changing the file" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("magi-edit-authority")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let home = "$cwd/app-data"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("$cwd/note", "original")?
+        let roots = Roots { cwd: cwd.clone(), home }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let meter = magi.core.Meter.start(profile_controls("full"), std.sys.Clock.now())
+        let revoked = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move revoked)
+        let status: Option<magi.core.Status> = .None
+        provide { RevokeBeforeReplace(revoked) } {
+            let reply = route(roots, "edit", r#"["note","original","changed"]"#, source.token(), mut meter, { t =>
+                if t is .Finish { status: result, .. } { status = .Some(result) }
+                magi.core.Permit.Run
+            })
+            assert std.sys.Fs.read_text("$cwd/note")? == "original"
+            assert !reply.ok && status == .Some(.AccountChanged)
+        }
+        assert revoked.with_mutex({ mut flag => flag })
+        assert std.sys.Fs.list(cwd)?.len() == 2
+    }
+}
+
 // Exercise the actual Isolated parent exchange without starting an app or
 // requiring Seatbelt in the package suite. The child reads only after Dispatch.
 test "environment file read asks before Isolated dispatch" {

@@ -79,7 +79,7 @@ priv fn exchange() needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Std
         let meter = magi.core.Meter.start(magi.core.Controls {}, std.sys.Clock.now())
         let restored = false
         let pair = if !valid_request(r, cwd, cwd) { stale_target() } else {
-            try { perform(r, cwd, mut meter, source.token(), inspected, mut restored, { _ => () })? } catch {
+            try { perform(r, cwd, mut meter, source.token(), inspected, mut restored, { _ => () }, { => .None })? } catch {
                 std.sys.IoError { .. } | std.os.Errno { .. } => io_failure(r)
                 Refused { message } => (codemode.Reply.error(message), magi.core.Status.Failed)
             }
