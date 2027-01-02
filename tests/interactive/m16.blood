@@ -104,6 +104,7 @@ priv fn m16_frame(s: magi.app.Stage, mut last: str, mut session: str, mut serial
     }
     let whisper = s.scene.whisper()
     if whisper.starts_with("Claude CLI is signed out.") { row.push(" signed-out:true") }
+    if whisper == "Claude sign-in verified" { row.push(" claude-ready:true") }
     if whisper == "Stopped" { row.push(" stopped:true") }
     if whisper.starts_with("Claude subscription is not available") { row.push(" unavailable:true") }
     if whisper == "Turn complete" { row.push(" done:true") }

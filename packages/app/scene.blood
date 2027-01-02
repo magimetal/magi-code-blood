@@ -605,6 +605,7 @@ pub fn Scene.whisper(s: Scene) -> str {
     if !t.running && !s.provider.blocked.is_empty() { return s.provider.blocked.clone() }
     if !t.running && s.provider.active != "compatible" && !s.account_hint.is_empty() { return s.account_hint.clone() }
     if !t.running && !s.finish.is_empty() { return s.finish.clone() }
+    if !t.running && s.provider.active == CLAUDE_SUBSCRIPTION_ROUTE { return "Claude sign-in verified" }
     if !t.running { return if t.signed_in { "the altar waits" } else { "no pact yet: type /login" } }
     if t.calls.len() > t.turn_start {
         let call = t.calls[t.calls.len() - 1]

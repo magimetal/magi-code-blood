@@ -640,6 +640,7 @@ def rehearsal(root, cmd, pool, codex, claude, mode):
                 Answer('allow', lambda p: last_prompt(p, 'M16 approve')),
                 Answer(CONTINUE, continued('allow', False)))
     with adapter(root, cmd, pool, codex, claude, mode, 'rehearsal', budgeted=True) as ctl:
+        ctl.step('verified Claude sign-in shown before the first prompt', claude_ready='true')
         startup = status_calls(root)
         check(startup == 1 and not claude.seen, 'unexpected startup attempts')
         ctl.send(FIRST.encode() + b'\r')
