@@ -248,6 +248,8 @@ priv struct Desk {
     /// A first submit needs a selectable origin. Only Stage tracks unsent text.
     priv needs_listing: bool = false
     priv pending: Vec<magi.core.Event> = []
+    /// An atomic opening to publish, not an interrupted append to reconcile.
+    priv opening_pending: bool = false
 }
 
 priv fn starting(s: Settings) -> Choice {
@@ -1017,6 +1019,7 @@ priv fn Desk.confirm_listing(mut d: Desk, list: [magi.core.Saved]) {
 priv fn Desk.list_origin(mut d: Desk, setup: Setup) -> Vec<magi.core.Saved> needs { std.sys.Fs } fails { magi.core.SaveError } {
     if !d.saved {
         d.pending = std.mem.take(mut d.history)
+        d.opening_pending = true
         d.save(setup)?
     }
     let list = magi.core.list_sessions(setup.sessions(), LISTED)
@@ -1043,6 +1046,7 @@ priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.F
         d.needs_listing = true
         d.pending.push(d.history[0].clone())
         d.history.clear()
+        d.opening_pending = true
     }
     d.pending.push(selection_event(wanted))
     d.save(setup)?
@@ -1050,18 +1054,15 @@ priv fn Desk.select(mut d: Desk, setup: Setup, wanted: Choice) needs { std.sys.F
 
 priv fn Desk.save(mut d: Desk, setup: Setup) needs { std.sys.Fs } fails { magi.core.SaveError } {
     let path = magi.core.session_path(setup.sessions(), d.id)
-    // A failed first turn can already have a journal prefix. Only an absent
-    // journal takes the new publication path; saved journals still reconcile.
-    let publish = if !d.saved && d.history.is_empty() && !d.pending.is_empty() {
+    if d.opening_pending {
         match (try std.sys.Fs.lstat(path)) {
-            .Ok(_) => false
-            .Err(error) if error.kind is .NotFound => true
+            .Ok(_) => fail magi.core.SaveError { message: "Journal already exists: $path" }
+            .Err(error) if error.kind is .NotFound => {}
             .Err(_) => fail magi.core.SaveError { message: "Cannot check journal destination: $path" }
         }
-    } else { false }
-    if publish {
         // A failed directory sync after publication is not an unsaved opening.
         let _ = publish_opening(path, d.pending)?
+        d.opening_pending = false
         d.history = std.mem.take(mut d.pending)
     } else {
         provide { magi.core.Journal.File(path) } { magi.core.reconcile(path, mut d.history, mut d.pending)? }
@@ -1300,6 +1301,11 @@ priv layer OpeningRenameFailure: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv layer OpeningSyncFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, dir.display_safe()) }
+    ..
+}
+
 priv layer OpeningDestinationAppears(path: str): std.sys.Fs needs { std.sys.Fs } {
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         // Inject the competing file while staging, after the initial lstat.
@@ -1322,13 +1328,13 @@ priv fn opening_save_events(cwd: str) -> Vec<magi.core.Event> {
         .Selected { model: "fixture", effort: "" }, .Route { profile: "compatible:fixture" }]
 }
 
-test "failed opening rename leaves every event pending for Save" {
+test "failed opening rename leaves events pending; failed directory sync does not" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let setup = Setup { home: "/state", cwd: "/project", client: codex.Client { store: "/state/absent" } }
         std.sys.Fs.make_dir_all(setup.sessions())?
         let events = opening_save_events(setup.cwd)
         let path = magi.core.session_path(setup.sessions(), "new")
-        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone(), opening_pending: true }
         let lease: Option<std.os.Fd> = .None
         defer release_lease(move lease)
         desk.reserve(setup, mut lease)?
@@ -1339,11 +1345,60 @@ test "failed opening rename leaves every event pending for Save" {
         defer std.sync.Channel.release(move ch)
         let out = ch.sink()
         defer std.sync.Sink.release(move out)
-        assert desk.change(setup, .Save, 1, out)
+        provide { OpeningSyncFailure } { assert desk.change(setup, .Save, 1, out) }
         let loaded = magi.core.load_session(path)?
-        assert desk.saved && desk.pending.is_empty() && loaded.events == events && !loaded.torn
+        assert desk.saved && !desk.opening_pending && desk.pending.is_empty() && loaded.events == events && !loaded.torn
         assert std.sys.Fs.list(setup.sessions())?.len() == 2
     }
+}
+
+priv fn check_opening_retry_collision(link: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("magi-opening-retry")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    let setup = Setup { home: root.clone(), cwd: root.clone(), client: codex.Client { store: "$root/absent" } }
+    std.sys.Fs.make_dir_all(setup.sessions())?
+    let events = opening_save_events(setup.cwd)
+    let path = magi.core.session_path(setup.sessions(), "new")
+    let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: events.clone(), saved: false, needs_listing: true }
+    let lease: Option<std.os.Fd> = .None
+    defer release_lease(move lease)
+    desk.reserve(setup, mut lease)?
+    provide { OpeningRenameFailure } { assert (try desk.list_origin(setup)).is_err() }
+    assert !desk.saved && desk.history.is_empty() && desk.pending == events
+    assert std.sys.Fs.list(setup.sessions())?.len() == 1 && !std.sys.Fs.exists(path)?
+
+    let missing = "$root/missing"
+    let unrelated = "unrelated bytes without a final newline"
+    if link { std.sys.Fs.symlink(missing, path)? }
+    else { std.sys.write_text(path, unrelated)? }
+    let before = std.sys.Fs.lstat(path)?.file_id()
+    assert before.is_some()
+    assert (try std.sys.Fs.lstat(missing)) is .Err(error) && error.kind is .NotFound
+
+    let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ch)
+    let out = ch.sink()
+    defer std.sync.Sink.release(move out)
+    let accepted = desk.change(setup, .Save, 1, out)
+    if link {
+        assert std.sys.Fs.read_link(path)? == missing
+        assert (try std.sys.Fs.lstat(missing)) is .Err(error) && error.kind is .NotFound
+    } else {
+        assert std.sys.Fs.read(path)? == std.bytes.of_str(unrelated)
+    }
+    assert std.sys.Fs.lstat(path)?.file_id() == before
+    assert !accepted && !desk.saved && desk.history.is_empty() && desk.pending == events
+    assert ch.try_recv() is .Ok(.Destination { serial: 1, error, storage_only: true, .. }) && error.contains("Journal already exists:")
+    assert std.sys.Fs.list(setup.sessions())?.len() == 2
+}
+
+test "opening retry preserves an unrelated file without a final newline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Fixed } { check_opening_retry_collision(false)? }
+}
+
+test "opening retry preserves a dangling link without creating its target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Fixed } { check_opening_retry_collision(true)? }
 }
 
 test "a destination that appears while staging an opening is not replaced" {
@@ -1352,7 +1407,7 @@ test "a destination that appears while staging an opening is not replaced" {
         std.sys.Fs.make_dir_all(setup.sessions())?
         let events = opening_save_events(setup.cwd)
         let path = magi.core.session_path(setup.sessions(), "new")
-        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone(), opening_pending: true }
         let lease: Option<std.os.Fd> = .None
         defer release_lease(move lease)
         desk.reserve(setup, mut lease)?
@@ -1369,7 +1424,7 @@ test "a denied opening path check does not try to append" {
         std.sys.Fs.make_dir_all(setup.sessions())?
         let events = opening_save_events(setup.cwd)
         let path = magi.core.session_path(setup.sessions(), "new")
-        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone() }
+        let desk = Desk { id: "new", cwd: setup.cwd.clone(), history: [], saved: false, pending: events.clone(), opening_pending: true }
         let lease: Option<std.os.Fd> = .None
         defer release_lease(move lease)
         desk.reserve(setup, mut lease)?

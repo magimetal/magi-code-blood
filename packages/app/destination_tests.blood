@@ -87,7 +87,50 @@ priv layer RefuseStart(header: bool): magi.core.Journal needs { magi.core.Journa
     }
 }
 
-// Both fixtures drive commands and drain signals synchronously. Use the native
+priv layer TearFirstSelection(path: str): magi.core.Journal needs { std.sys.Fs, magi.core.Journal } {
+    fn append(event: magi.core.Event) fails { magi.core.SaveError } {
+        if event is .Selected { .. } {
+            try {
+                let fd = std.sys.Fs.open(path, .Append)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, "{")?
+            } catch { std.sys.IoError { .. } => { assert false } }
+            fail magi.core.SaveError { message: "partial write" }
+        }
+        magi.core.Journal.append(event)?
+    }
+}
+
+test "Save recovers a torn opening from an interrupted first turn" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let setup = isolated()
+        std.sys.Fs.make_dir_all(setup.sessions())?
+        let desk = Desk.fresh(setup.cwd)
+        let events = desk.history.clone()
+        let path = magi.core.session_path(setup.sessions(), desk.id)
+        let engine = Engine.new()
+        defer Engine.release(move engine)
+        let ch: std.sync.Channel<magi.core.Signal> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let out = ch.sink()
+        defer std.sync.Sink.release(move out)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let meter = magi.core.Meter.start(magi.core.Controls {}, 0)
+        provide { NoModel, NoTools, magi.core.Journal.File(path), TearFirstSelection(path) } {
+            Desk.execute(mut desk, engine, "not sent", mut meter, source.token(), out)
+        }
+        let partial = magi.core.load_session(path)?
+        assert partial.events == [events[0].clone()] && partial.torn
+        assert !desk.saved && desk.history.is_empty() && desk.pending == events
+        assert Desk.change(mut desk, setup, .Save, 1, out)
+        let recovered = magi.core.load_session(path)?
+        assert !recovered.torn && recovered.events == events
+        assert desk.saved && desk.history == events && desk.pending.is_empty()
+    }
+}
+
+// These fixtures drive commands and drain signals synchronously. Use the native
 // task layer: Blood 0.0.26's simulated VM can't clear the text editor cache.
 test "header and turn start failures reject both sends, not newer typing or next project" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks } {
