@@ -152,8 +152,8 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
     // Exclusive creation already changed the workspace. Keep its marker on every early exit.
     let retain = t.file.is_none()
     defer { if !retain { let _: Option<()> = try discard(dir, name, saved) } }
-    let editing = r.action is .Edit { .. }
-    if editing {
+    let replacing = t.file.is_some()
+    if replacing {
         mark(.Replace)
         if interruption() is .Some(reason) {
             cancel.cancel()
@@ -172,7 +172,7 @@ priv fn perform(r: Request, cwd: str, mut m: magi.core.Meter, cancel: std.tasks.
         if m.expired(std.sys.Clock.now()) { return (codemode.Reply.error("Timed out"), .TimedOut) }
         return stale_target()
     }
-    if !editing { mark(.Replace) }
+    if !replacing { mark(.Replace) }
     let status = replace_contents(move fd, original.view_of(), next.body, t.file.is_some())
     if status == .Completed { mark(.Committed) }
     retain = status == .Unknown
