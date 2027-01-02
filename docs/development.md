@@ -93,7 +93,8 @@ transient failures only before response headers, at most twice with waits of
 backoff. Its control lets the identical request retry without Stop. Private
 inputs can contain instructions, not headers or credentials. The Messages
 codec and MCP core need no capabilities. MCP stdio adds only Stdio. None of
-this enables the route in a shipping app.
+this enables the route in a shipping app. See [Claude fixture input](context.md#claude-subscription-fixture-input)
+for the local token estimate and its separate ceilings.
 
 Run the driver assertion check without either adapter. To exercise the exec
 wrapper with a fake CLI and no network, build the private fixture and run
@@ -102,6 +103,7 @@ the bootstrap check:
 ~~~sh
 python3 -I -B scripts/check-claude-journeys.py --self-check
 ./dev build interactive
+# Use Python 3.13 or later on macOS (the check uses os.waitid).
 python3 -I -B scripts/check-claude-bootstrap.py
 ~~~
 

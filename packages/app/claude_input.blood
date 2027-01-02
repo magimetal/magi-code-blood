@@ -1,0 +1,116 @@
+namespace magi.app
+
+priv const CLAUDE_COUNT_UNAVAILABLE: str = "Claude input could not be estimated. Nothing sent."
+
+priv struct ClaudeCountInput {
+    pub segments: Vec<str>,
+    pub blocks: u64,
+}
+
+@derive(Copy)
+priv struct ClaudeCount { pub ordinary: u64, pub adjusted: u64 }
+
+priv struct ClaudeCountJob {
+    pub input: ClaudeCountInput,
+    pub stop: std.tasks.CancelSource,
+    pub answer: std.sync.Sink<Option<ClaudeCount>>,
+}
+
+priv fn dispose_claude_job(move job: ClaudeCountJob) {
+    let ClaudeCountJob { stop, answer, .. } = move job
+    std.tasks.CancelSource.close(move stop)
+    answer.close()
+    std.sync.Sink.release(move answer)
+}
+
+priv fn run_claude_count(vocab: Option<magi_tokenizer.Tokenizer>, mark: |Pulse| -> (), move job: ClaudeCountJob) {
+    defer dispose_claude_job(move job)
+    let count: Option<ClaudeCount> = if vocab is .Some(t) { claude_count(t, job.input, { => job.stop.is_cancelled() }, { => mark(.CountChunk) }) }
+        else { .None }
+    mark(.Counted)
+    let _ = job.answer.send(count)
+}
+
+/// Local estimate only: no public tokenizer is verified for these models.
+/// Count in bounded UTF-8 slices so even one long tokenizer piece can be stopped.
+/// A slice can change merges at its edges. The headroom is policy, not an error
+/// bound: 25% for encoding differences, plus fixed and per-block framing room.
+priv fn claude_count(t: magi_tokenizer.Tokenizer, input: ClaudeCountInput, stopped: || -> bool, chunk: || -> ()) -> Option<ClaudeCount> {
+    let ordinary: u64 = 0
+    for text in input.segments {
+        let start: u64 = 0
+        while start < text.len() {
+            if stopped() { return .None }
+            let end = text.floor_char_boundary(std.num.min(start + 8192, text.len()))
+            ordinary += t.count_ordinary(text[start..end])
+            start = end
+            chunk()
+        }
+    }
+    if stopped() { return .None }
+    .Some(ClaudeCount { ordinary, adjusted: ordinary + (ordinary + 3) / 4 + 1024 + 16 * input.blocks })
+}
+
+priv fn claude_estimate(counter: Counter, move input: ClaudeCountInput, stop: std.tasks.CancelToken) -> ClaudeCount
+    needs { std.tasks.Tasks } fails { ClaudeFailure } {
+    claude_estimate_until(counter, move input, { => if stop.is_cancelled() { .Some(ClaudeFailure.Cancelled) } else { .None } })?
+}
+
+priv fn claude_estimate_until(counter: Counter, move input: ClaudeCountInput, interrupted: || -> Option<ClaudeFailure>)
+    -> ClaudeCount fails { ClaudeFailure } {
+    if interrupted() is .Some(reason) { fail reason }
+    let answer = std.sync.Channel.new<Option<ClaudeCount>>(1)
+    defer std.sync.Channel.release(move answer)
+    defer answer.close()
+    let signal = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move signal)
+    // Engine preflight finishes before the admitted relay worker can submit.
+    // Each sender deposits its handles before notifying the actor. Codex jobs
+    // never use this slot or Claude's reply channel.
+    let submitted = counter.claude_jobs.try_send(ClaudeCountJob { input: move input, stop: signal.share(), answer: answer.sink() })
+    match move submitted {
+        .Ok(_) => {}
+        .Err(.Closed { item } | .Full { item }) => {
+            dispose_claude_job(move item)
+            fail ClaudeFailure.CountUnavailable
+        }
+    }
+    if counter.jobs.send(.Claude).is_err() {
+        if counter.claude_jobs.try_recv() is .Ok(job) { dispose_claude_job(move job) }
+        fail ClaudeFailure.CountUnavailable
+    }
+    // Claude has a private one-shot reply. On interruption, signal the worker
+    // and consume its acknowledgement. No later count can read an old result.
+    loop {
+        if interrupted() is .Some(reason) {
+            signal.cancel()
+            let _ = answer.recv() ?? .None
+            fail reason
+        }
+        match answer.recv_timeout(1_000_000) {
+            .Ok(count) => {
+                if interrupted() is .Some(reason) { fail reason }
+                return count ?? fail ClaudeFailure.CountUnavailable
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => fail (interrupted() ?? ClaudeFailure.CountUnavailable)
+        }
+    }
+}
+
+priv fn claude_fit(adjusted: u64, model: str) fails { ClaudeFailure } {
+    if adjusted > claude_input_ceiling(model) { fail ClaudeFailure.Oversized }
+}
+
+priv fn claude_fit_restored(adjusted: u64, model: str) fails { ClaudeFailure } {
+    if (try claude_fit(adjusted, model)).is_err() { fail ClaudeFailure.ContextOversized }
+}
+
+priv fn claude_preflight(counter: Counter, history: [magi.core.Event], scope: ClaudeScope, rules: str, stop: std.tasks.CancelToken)
+    -> ClaudeProjection needs { std.tasks.Tasks } fails { ClaudeFailure } {
+    let (p, wire) = claude_projection_wire(history, scope, rules, { => stop.is_cancelled() })?
+    let blocks = claude_blocks(p.messages) + 1
+    let cost = claude_estimate(counter, ClaudeCountInput { segments: [move wire, p.system.clone(), p.tools.clone()], blocks }, stop)?
+    claude_fit(cost.adjusted, scope.model)?
+    p
+}

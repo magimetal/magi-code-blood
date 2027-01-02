@@ -31,14 +31,14 @@ priv struct ClaudeOutcome {
 
 /// Fixture-only. Never install a live upstream here. The eventual caller owns
 /// epoch verification around readiness, acceptance and approval.
-priv fn claude_generate(run: ClaudeRun, projection: ClaudeProjection, stop: std.tasks.CancelToken,
+priv fn claude_generate(run: ClaudeRun, projection: ClaudeProjection, counter: Counter, stop: std.tasks.CancelToken,
     text: |str| -> ()) -> ClaudeOutcome
-    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    needs { ClaudeUpstream, Observer, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let time = claude_time(std.sys.Clock.now(), run.deadline)
     let state = std.sync.Shared.new_mutex(ClaudeRelayState { time })
     defer std.sync.Shared.release_mutex(move state)
     let shown = ""
-    let result = try claude_run_native(run, projection, state, stop, { delta =>
+    let result = try claude_run_native(run, projection, counter, state, stop, { delta =>
         text(delta)
         shown.push(delta)
     })
@@ -48,9 +48,9 @@ priv fn claude_generate(run: ClaudeRun, projection: ClaudeProjection, stop: std.
     }
 }
 
-priv fn claude_run_native(run: ClaudeRun, projection: ClaudeProjection,
+priv fn claude_run_native(run: ClaudeRun, projection: ClaudeProjection, counter: Counter,
     state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
-    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    needs { ClaudeUpstream, Observer, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     claude_check(state, stop)?
     claude_input_size(projection.system.len())?
     let uid = std.os.current_euid() ?? fail ClaudeFailure.Local
@@ -61,15 +61,15 @@ priv fn claude_run_native(run: ClaudeRun, projection: ClaudeProjection,
     defer std.sys.Fs.close_quiet(move lease)
     let owner: ClaudeSlotOwner = .NeverSpawned
     let path = std.path.join(std.path.join(run.temp_parent, CLAUDE_SLOT_ROOT), name)
-    let result = try claude_run_reserved(run, projection, state, stop, text, dir, path, mut owner)
+    let result = try claude_run_reserved(run, projection, counter, state, stop, text, dir, path, mut owner)
     claude_finish_slot(root, dir, name, uid, owner, stop)
     match move result { .Ok(reply) => reply, .Err(err) => fail err }
 }
 
-priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection,
+priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection, counter: Counter,
     state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, stop: std.tasks.CancelToken,
     text: |str| -> (), dir: std.os.DirFd, path: str, mut owner: ClaudeSlotOwner) -> magi.core.Reply
-    needs { ClaudeUpstream, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    needs { ClaudeUpstream, Observer, std.sys.Process, std.sys.Net, ClaudeSlotHost, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let files = claude_files(dir, path, projection)?
     let listener = claude_listen()?
     let raw = {
@@ -95,7 +95,7 @@ priv fn claude_run_reserved(run: ClaudeRun, projection: ClaudeProjection,
         let relay = fork {
             let shared = state.share()
             defer std.sync.Shared.release_mutex(move shared)
-            claude_serve(std.os.from_raw(fd), shared, route, port, projection, run.scope, ticket)
+            claude_serve(std.os.from_raw(fd), shared, route, port, projection, run.scope, counter, ClaudeRelayStop { ticket, turn: stop })
         }
         let result = try claude_native_loop(move child, state, stop, text)
         ticket.cancel()
@@ -124,12 +124,24 @@ priv fn claude_frame(mut bytes: std.bytes.Bytes, chunk: std.bytes.Bytes, mut lin
 
 priv fn claude_native_loop(move child: std.sys.IoChild, state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
     stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
-    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    needs { Observer, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     defer std.sys.IoChild.abort(move child)
     let result = try claude_supervise(mut child, state, stop, text)
     // Preserve text parsed on the last read, even when that read ended in failure.
     claude_publish(state, text)
-    match move result { .Ok(reply) => reply, .Err(err) => fail err }
+    match move result { .Ok(reply) => reply, .Err(err) => fail claude_native_failure(state, err) }
+}
+
+priv fn claude_native_failure(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, later: ClaudeFailure) -> ClaudeFailure {
+    if later == .Cancelled || later == .Deadline { return later }
+    // The relay records a count refusal before closing the socket. A later
+    // CLI failure may land after the supervisor's last check.
+    let refusal = state.with_mutex { mut g => g.failure }
+    match refusal {
+        .Some(.ContextOversized) => .ContextOversized
+        .Some(.CountUnavailable) => .CountUnavailable
+        _ => later
+    }
 }
 
 priv fn claude_publish(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>, text: |str| -> ()) {
@@ -139,7 +151,7 @@ priv fn claude_publish(state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
 
 priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.sync.Mutex<ClaudeRelayState>>,
     stop: std.tasks.CancelToken, text: |str| -> ()) -> magi.core.Reply
-    needs { std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
+    needs { Observer, std.sys.Clock, std.tasks.Tasks } fails { ClaudeFailure } {
     let native = ClaudeNative {}
     let bytes = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
@@ -157,7 +169,10 @@ priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.
             let now = std.sys.Clock.now()
             if done.is_none() {
                 done = child.try_wait() catch { _ => fail ClaudeFailure.Process }
-                if done.is_some() { tail = now.saturating_add(250_000_000) }
+                if done.is_some() {
+                    state.with_mutex { mut g => g.native_exited = true }
+                    tail = now.saturating_add(250_000_000)
+                }
             }
             if at < chunk.len() {
                 let lines: Vec<ClaudeLine> = []
@@ -166,6 +181,7 @@ priv fn claude_supervise(mut child: std.sys.IoChild, state: std.sync.Shared<std.
             } else if !eof {
                 chunk.clear()
                 at = 0
+                Observer.mark(.ClaudeNativeRead, bytes.len())
                 let count = child.read_stdout_within(mut chunk, CLAUDE_POLL_NS) catch {
                     std.sys.IoError { kind: .TimedOut, .. } => {
                         if tail != 0 && now >= tail { fail ClaudeFailure.Finish }

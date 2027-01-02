@@ -1,0 +1,172 @@
+namespace magi.app
+
+priv fn with_claude_counter(check: |Counter, std.tasks.CancelToken| -> bool) -> bool needs { std.tasks.Tasks } {
+    let c = Counter.new()
+    defer Counter.release(move c)
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    scope {
+        let worker = fork { c.run() }
+        let valid = check(c, source.token())
+        c.close()
+        std.tasks.Task.join_ok(move worker)
+        valid
+    }
+}
+
+test "Claude prelive counts a dense continuation but ignores display-only partial text" {
+    provide { std.tasks.PoolTasks } {
+        let valid = with_claude_counter { counter, stop =>
+            let history = claude_fixture_history()
+            let scope = ClaudeScope { model: "fixture", epoch: "fixture-epoch" }
+            let dense = " Q7:x9!".repeat(50_000)
+            if (try claude_preflight(counter, history, scope, "rules", stop)).is_err() { return false }
+            history.push(.TurnEnded { end: .Cancelled, partial: dense.clone() })
+            history.push(.TurnStarted)
+            history.push(.Said { role: .User, text: "new prompt" })
+            if (try claude_preflight(counter, history, scope, "rules", stop)).is_err() { return false }
+            history.push(.Called { id: "fixture", name: "code_mode", args: r#"{"code":"1"}"# })
+            history.push(.Returned { id: "fixture", output: dense, ok: true })
+            let standard = try claude_preflight(counter, history, scope, "rules", stop)
+            let eligible = try claude_preflight(counter, history, claude_fixture_scope(), "rules", stop)
+            standard is .Err(.Oversized) && eligible.is_ok()
+        }
+        assert valid
+    }
+}
+
+test "Claude prelive admits prose beyond the default ceiling measured in bytes" {
+    provide { std.tasks.PoolTasks } {
+        let valid = with_claude_counter { counter, stop =>
+            let scope = ClaudeScope { model: "opus[1m]", epoch: "fixture-epoch" }
+            let history: Vec<magi.core.Event> = [.Said { role: .User,
+                text: " The application keeps the draft available until the developer chooses to send it. ".repeat(4_000) }]
+            let .Ok(projection) = try claude_preflight(counter, history, scope, "rules", stop) else { return false }
+            anthropic_messages.messages_body(projection.messages).len() > 202_000
+        }
+        assert valid
+    }
+}
+
+test "Claude prelive enforces an eligible million-token ceiling rather than a million bytes" {
+    provide { std.tasks.PoolTasks } {
+        let valid = with_claude_counter { counter, stop =>
+            let scope = claude_fixture_scope()
+            let prose: Vec<magi.core.Event> = [.Said { role: .User,
+                text: " The application keeps the draft available until the developer chooses to send it. ".repeat(14_000) }]
+            let .Ok(accepted) = try claude_preflight(counter, prose, scope, "rules", stop) else { return false }
+            if anthropic_messages.messages_body(accepted.messages).len() <= 1_000_000 { return false }
+            let dense: Vec<magi.core.Event> = [.Said { role: .User, text: " Q7:x9!".repeat(180_000) }]
+            (try claude_preflight(counter, dense, scope, "rules", stop)) is .Err(.Oversized)
+        }
+        assert valid
+    }
+}
+
+test "Claude preflight refuses oversized system text even with a short prompt" {
+    provide { std.tasks.PoolTasks } {
+        let valid = with_claude_counter { counter, stop =>
+            let model = ClaudeScope { model: "fixture", epoch: "fixture-epoch" }
+            let history = claude_fixture_history()
+            let short = try claude_preflight(counter, history, model, "rules", stop)
+            let long = try claude_preflight(counter, history, model, " Q7:x9!".repeat(50_000), stop)
+            short.is_ok() && long is .Err(.Oversized)
+        }
+        assert valid
+    }
+}
+
+priv fn claude_tools_push_over(counter: Counter, stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    let model = ClaudeScope { model: "fixture", epoch: "fixture-epoch" }
+    let ceiling = claude_input_ceiling(model.model)
+    let lo = ceiling * 4 / 5 - 2000
+    let hi = ceiling * 4 / 5
+    // Find a prompt whose messages and system alone fit with a little room.
+    // The fixed code_mode schema must push the actual preflight over the cap.
+    while lo <= hi {
+        let size = (lo + hi) / 2
+        let history: Vec<magi.core.Event> = [.Said { role: .User, text: " x".repeat(size) }]
+        let .Ok((projection, wire)) = try claude_projection_wire(history, model, "rules", { => false }) else { return false }
+        let inputs = ClaudeCountInput { segments: [move wire, projection.system.clone()], blocks: claude_blocks(projection.messages) + 1 }
+        let .Ok(without_tools) = try claude_estimate(counter, move inputs, stop) else { return false }
+        if without_tools.adjusted > ceiling { hi = size - 1 }
+        else if without_tools.adjusted < ceiling - 16 { lo = size + 1 }
+        else { return (try claude_preflight(counter, history, model, "rules", stop)) is .Err(.Oversized) }
+    }
+    false
+}
+
+test "Claude preflight counts the fixed tool schema against the input ceiling" {
+    provide { std.tasks.PoolTasks } {
+        let valid = with_claude_counter { counter, stop => claude_tools_push_over(counter, stop) }
+        assert valid
+    }
+}
+
+test "Claude adjusted input at either exact ceiling passes; one extra token fails" {
+    claude_fit(202_000, "opus[1m]")?
+    assert (try claude_fit(202_001, "opus[1m]")) is .Err(.Oversized)
+    let model = claude_fixture_scope().model
+    claude_fit(1_000_000, model)?
+    assert (try claude_fit(1_000_001, model)) is .Err(.Oversized)
+}
+
+test "Claude Stop during count leaves no reply for the next request" {
+    provide { std.tasks.PoolTasks } {
+        let c = Counter.new()
+        defer Counter.release(move c)
+        let first = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move first)
+        let second = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move second)
+        scope {
+            let actor = fork {
+                let vocab: Option<magi_tokenizer.Tokenizer> = try magi_tokenizer.Tokenizer.new()
+                count_with(c, vocab, { point => if point is .CountChunk { first.cancel() } })
+            }
+            let stopped = try claude_estimate(c, ClaudeCountInput { segments: ["Synthetic history. ".repeat(30_000)], blocks: 1 }, first.token())
+            let second_result = try claude_estimate(c, ClaudeCountInput { segments: ["hello"], blocks: 1 }, second.token())
+            c.close()
+            std.tasks.Task.join_ok(move actor)
+            assert stopped is .Err(.Cancelled)
+            assert second_result is .Ok(ClaudeCount { ordinary: 1, adjusted: 1042 })
+            assert c.results.try_recv().is_err()
+        }
+    }
+}
+
+test "Claude model refuses a closed counter and a missing vocabulary before native work" {
+    provide { Quiet, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.os.Libc, std.sys.ProcSys,
+        std.sys.Net.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, UnavailableClaudeUpstream } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let signals = std.sync.Channel.unbounded<magi.core.Signal>()
+        defer std.sync.Channel.release(move signals)
+        let out = signals.sink()
+        defer std.sync.Sink.release(move out)
+        let e = Engine.new()
+        defer Engine.release(move e)
+        let admitted = ClaudeFixtureAdmission {
+            run: ClaudeRun { launcher: "/synthetic/never-start", cli: "/synthetic/m16-fake-cli",
+                cwd: "/synthetic", temp_parent: "/state", scope: claude_fixture_scope(), effort: "" },
+            account: .SetupToken,
+        }
+        for closed in [false, true] {
+            let c = Counter.new()
+            defer Counter.release(move c)
+            scope {
+                if closed { c.close() }
+                let actor = fork { if !closed { count_loop(c, .None) } }
+                let result = provide { ClaudeFixtureModel(admitted, "rules", e.gate, c) } {
+                    try magi.core.Model.reply(claude_fixture_history(), stop.token(), out)
+                }
+                c.close()
+                std.tasks.Task.join_ok(move actor)
+                // Any attempt at readiness would return CLAUDE_AUTHORITY_LOST:
+                // the Process.Test layer has no native spawn and cannot run a CLI.
+                assert result is .Err(.Failed { message }) && message == CLAUDE_COUNT_UNAVAILABLE
+                assert signals.try_recv().is_err()
+            }
+        }
+    }
+}

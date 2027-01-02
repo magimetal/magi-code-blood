@@ -41,39 +41,6 @@ test "Claude prelive bootstrap reports a closed pipe as a process failure" {
     }
 }
 
-test "Claude prelive checks each continuation and ignores display-only partial text" {
-    let history = claude_fixture_history()
-    let scope = ClaudeScope { model: "fixture", epoch: "fixture-epoch" }
-    let filler = std.bytes.Bytes.with_capacity(203000)
-    for _ in 0..203000 { filler.push_byte(120) }
-    let large = filler.to_str()?
-    let initial = try claude_project(history, scope, "rules")
-    assert initial.is_ok()
-    history.push(.TurnEnded { end: .Cancelled, partial: large.clone() })
-    history.push(.TurnStarted)
-    history.push(.Said { role: .User, text: "new prompt" })
-    let projection = try claude_project(history, scope, "rules")
-    history.push(.Called { id: "fixture", name: "code_mode", args: r#"{"code":"1"}"# })
-    history.push(.Returned { id: "fixture", output: large, ok: true })
-    let continuation = try claude_project(history, scope, "rules")
-    assert projection.is_ok() && continuation is .Err(.Oversized)
-    assert (try claude_project(history, claude_fixture_scope(), "rules")).is_ok()
-}
-
-test "Claude prelive enforces the eligible million-unit input ceiling" {
-    let scope = claude_fixture_scope()
-    let rules = "fixed fixture rules"
-    let seed: Vec<magi.core.Event> = [.Said { role: .User, text: "x" }]
-    let projection = claude_project(seed, scope, rules)?
-    // Measure the fixed framing with a single unescaped ASCII prompt byte.
-    let overhead = anthropic_messages.messages_body(projection.messages).len() + projection.system.len() + projection.tools.len() - 1
-    let below: Vec<magi.core.Event> = [.Said { role: .User, text: "x".repeat(999_999 - overhead) }]
-    let above: Vec<magi.core.Event> = [.Said { role: .User, text: "x".repeat(1_000_001 - overhead) }]
-    let accepted = claude_project(below, scope, rules)?
-    assert anthropic_messages.messages_body(accepted.messages).len() + accepted.system.len() + accepted.tools.len() == 999_999
-    assert (try claude_project(above, scope, rules)) is .Err(.Oversized)
-}
-
 test "Claude prelive last account check keeps only published text" {
     provide { std.tasks.Tasks.Deterministic } {
         for stop in [false, true] {
@@ -211,19 +178,24 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
     let deadline = if lane == "deadline" { std.sys.Clock.now() + 900_000_000 } else { 0 }
     let state = std.sync.Shared.new_mutex(ClaudeRelayState { time: claude_time(std.sys.Clock.now(), deadline) })
     defer std.sync.Shared.release_mutex(move state)
-    let projection = claude_project(claude_fixture_history(), claude_fixture_scope(), "rules")?
-    let body = claude_fixture_native(projection, CLAUDE_STUB)
+    let scope = if lane == "native-size" { ClaudeScope { model: "fixture", epoch: "fixture-epoch" } } else { claude_fixture_scope() }
+    let projection = claude_project(claude_fixture_history(), scope, "rules")?
+    let system = if lane == "native-size" { claude_quote(" Q7:x9!".repeat(50_000)) } else { "[]" }
+    let body = claude_fixture_native(projection, CLAUDE_STUB, system)
     let head = "POST /admit/fixture/v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: fixture credential\r\nContent-Length: ${body.len()}\r\n"
     let addr = std.sys.SocketAddr.localhost(port)
     let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1, nsec: 0 })
     let sequence = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move sequence)
+    let counter = Counter.new()
+    defer Counter.release(move counter)
     provide { ClaudeFixture(sequence, "relay"), ClaudeFixtureUpstream } {
         scope {
+            let actor = fork { counter.run() }
             let task = fork {
                 let owned = state.share()
                 defer std.sync.Shared.release_mutex(move owned)
-                claude_serve(std.os.from_raw(raw), owned, "/admit/fixture", port, projection, claude_fixture_scope(), token)
+                claude_serve(std.os.from_raw(raw), owned, "/admit/fixture", port, projection, scope, counter, ClaudeRelayStop { ticket: token, turn: token })
             }
             let checked: Option<bool> = try {
                 let idle = Vec.new_linear<std.os.Fd>()
@@ -259,22 +231,19 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
                 } else {
                     let intended = std.sys.Net.connect(addr, timeout)?
                     defer std.sys.Net.close_quiet(move intended)
+                    if lane == "idle" {
+                        let wrong = std.sys.Net.connect(addr, timeout)?
+                        defer std.sys.Net.close_quiet(move wrong)
+                        std.sys.Net.send(wrong, std.bytes.of_str("GET / HTTP/1.1\r\n\r\n"))?
+                        assert claude_test_response(wrong)?.starts_with("HTTP/1.1 404 Not Found\r\n")
+                        assert sequence.with_mutex({ mut n => n }) == 0
+                    }
                     if lane == "split" {
                         std.sys.Net.send(intended, std.bytes.of_str(head))?
                         // Wait for promotion into the full set before new peers connect.
                         assert claude_test_response(idle.view_linear()[0])?.is_empty()
                         for _ in 0..2 { idle.push_linear(move std.sys.Net.connect(addr, timeout)?) }
                         std.sys.Net.send(intended, std.bytes.of_str("\r\n$body"))?
-                    } else if lane == "drip" {
-                        let slow = std.sys.Net.connect(addr, timeout)?
-                        defer std.sys.Net.close_quiet(move slow)
-                        let drip = std.bytes.of_str("X\r\n\r\n")
-                        for i in 0..drip.len() {
-                            std.sys.Net.send(slow, drip.view_of()[i..i+1])?
-                            let _ = token.wait_timeout(2 * CLAUDE_POLL_NS)
-                        }
-                        assert claude_test_response(slow)?.starts_with("HTTP/1.1 404 Not Found\r\n")
-                        std.sys.Net.send(intended, std.bytes.of_str("$head\r\n$body"))?
                     } else if lane == "duplicate" {
                         std.sys.Net.send(intended, std.bytes.of_str("$head\r\n"))?
                         let end = std.sys.Clock.now() + 1_000_000_000
@@ -293,27 +262,46 @@ priv fn claude_relay_case(lane: str) needs { std.os.Libc, std.sys.Net, std.sys.C
                         // One write supplies the complete head and body.
                         std.sys.Net.send(intended, std.bytes.of_str("$head\r\n$body"))?
                     }
-                    let end = std.sys.Clock.now() + 1_000_000_000
-                    while !state.with_mutex({ mut g => g.result.is_some() }) && std.sys.Clock.now() < end {
-                        let _ = token.wait_timeout(CLAUDE_POLL_NS)
-                    }
-                    let completed = state.with_mutex { mut g => g.result.is_some() } && sequence.with_mutex({ mut n => n }) == 1
-                    if lane == "idle" && completed {
-                        // On normal completion the supervisor closes the relay ticket.
-                        token.cancel()
-                        for j in 0..idle.len_linear() {
-                            assert claude_test_response(idle.view_linear()[j])?.is_empty()
+                    if lane == "native-size" {
+                        assert claude_test_response(intended)?.is_empty()
+                        assert state.with_mutex({ mut g => g.failure }) == .Some(.ContextOversized)
+                        assert sequence.with_mutex({ mut n => n }) == 0
+                        true
+                    } else {
+                        let end = std.sys.Clock.now() + 1_000_000_000
+                        while !state.with_mutex({ mut g => g.result.is_some() }) && std.sys.Clock.now() < end {
+                            let _ = token.wait_timeout(CLAUDE_POLL_NS)
                         }
+                        let completed = state.with_mutex { mut g => g.result.is_some() } && sequence.with_mutex({ mut n => n }) == 1
+                        if lane == "idle" && completed {
+                            // On normal completion the supervisor closes the relay ticket.
+                            token.cancel()
+                            for j in 0..idle.len_linear() {
+                                assert claude_test_response(idle.view_linear()[j])?.is_empty()
+                            }
+                        }
+                        completed
                     }
-                    completed
                 }
             }
             token.cancel()
             std.tasks.Task.join_ok(move task)
+            counter.close()
+            std.tasks.Task.join_ok(move actor)
             assert checked.is_some()
             assert checked == .Some(true)
         }
     }
+}
+
+// A completed client connect can precede readiness at a nonblocking listener.
+priv fn claude_test_accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    assert std.sys.Poll.wait(mut poll, mut events, .Some(2_000_000_000))? > 0
+    std.sys.Net.accept_nonblocking(listener)?
 }
 
 test "Claude head reads resample the deadline for the next peer" {
@@ -327,11 +315,11 @@ test "Claude head reads resample the deadline for the next peer" {
         let (first_raw, second_raw) = {
             let first_client = std.sys.Net.connect(addr, timeout)?
             defer std.sys.Net.close_quiet(move first_client)
-            let first_socket = std.sys.Net.accept_nonblocking(listener)?
+            let first_socket = claude_test_accept(listener)?
             errdefer std.sys.Net.close_quiet(move first_socket)
             let second_client = std.sys.Net.connect(addr, timeout)?
             defer std.sys.Net.close_quiet(move second_client)
-            let second_socket = std.sys.Net.accept_nonblocking(listener)?
+            let second_socket = claude_test_accept(listener)?
             errdefer std.sys.Net.close_quiet(move second_socket)
             let head = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")
             std.sys.Net.send(first_client, head)?
@@ -368,14 +356,16 @@ test "Claude head reads resample the deadline for the next peer" {
     }
 }
 
-priv fn claude_test_full_head(terminated: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ClaudeFailure } {
+priv fn claude_test_full_head(terminated: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { std.sys.IoError, ClaudeFailure } {
+    std.sys.Clock.Test.reset()
     let listener = claude_listen()?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
     defer std.sys.Net.close_quiet(move client)
     let raw = {
-        let socket = std.sys.Net.accept_nonblocking(listener)?
+        let socket = claude_test_accept(listener)?
         errdefer std.sys.Net.close_quiet(move socket)
         let tail = if terminated { "\r\n\r\n" } else { "xxxx" }
         std.sys.Net.send(client, std.bytes.of_str(tail))?
@@ -415,17 +405,67 @@ test "Claude admits a head ending exactly at the buffer limit" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } { claude_test_full_head(true)? }
 }
 
-test "Claude pending relay admits a single head and body write past eight idle peers" {
+test "Claude pending relay returns 404 then completes one request past eight idle peers" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("idle")? }
 }
 test "Claude pending relay admits a valid request past a full set of incomplete peers" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("full")? }
 }
-test "Claude pending relay keeps a two-part head while new peers connect" {
+test "Claude pending relay keeps the intended peer while new peers connect" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("split")? }
 }
-test "Claude pending relay parses a head sent one byte at a time" {
-    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("drip")? }
+
+// Send the next fragment only after the previous call to claude_head_step.
+priv fn claude_test_fragmented_head(head: str, part: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { std.sys.IoError, ClaudeFailure } {
+    std.sys.Clock.Test.reset()
+    let listener = claude_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let raw = {
+        let socket = claude_test_accept(listener)?
+        errdefer std.sys.Net.close_quiet(move socket)
+        std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.os.into_raw(move socket)
+    }
+    defer std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    let peer = ClaudePendingHead { raw, until: std.sys.Clock.now() + CLAUDE_HEAD_NS }
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.of_str(head)
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.num.min(start + part, bytes.len())
+        std.sys.Net.send(client, bytes.view_of()[start..end])?
+        events.clear()
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(2_000_000_000))? > 0
+        let step = claude_head_step(mut peer)
+        assert peer.input.len() == end
+        if end == bytes.len() {
+            let .Ready { end: read_end, text } = step else { assert false; return }
+            assert read_end == end && text == head
+        } else { assert step is .Wait }
+        start = end
+    }
+}
+
+test "Claude head steps wait after the first of two separate reads" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } {
+        let head = "GET / HTTP/1.1\r\n\r\n"
+        claude_test_fragmented_head(head, head.len() - 1)?
+    }
+}
+
+test "Claude head steps wait after each separate one-byte read except the last" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } {
+        claude_test_fragmented_head("GET / HTTP/1.1\r\n\r\n", 1)?
+    }
+}
+test "Claude pending relay counts CLI system text before contacting the upstream" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("native-size")? }
 }
 test "Claude pending relay rejects a duplicate while the admitted worker waits for its body" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { claude_relay_case("duplicate")? }
@@ -450,7 +490,7 @@ test "Claude prelive exchange drains text updates rather than keeping a second p
         defer std.sync.Shared.release_mutex(move state)
         let shown: Vec<str> = []
         let sse = provide { ClaudeFixture(seq, "stream"), ClaudeFixtureUpstream } {
-            claude_exchange(claude_fixture_request(), claude_fixture_scope(), state, source.token(), { _ => true }, { _ =>
+            claude_exchange(claude_fixture_request(), claude_fixture_scope(), state, ClaudeRelayStop { ticket: source.token(), turn: source.token() }, { _ => true }, { _ =>
                 claude_publish(state, { text => shown.push(text.clone()) })
                 true
             })?

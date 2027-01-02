@@ -104,8 +104,18 @@ priv fn claude_reminder(block: std.json.Value) -> bool {
     claude_text(block, "type") == "text" && text.starts_with("<system-reminder>") && text.trim().ends_with("</system-reminder>")
 }
 
-/// One literal prompt, plus the original CLI's system messages and reminders.
+priv fn claude_system_blocks(system: std.json.Value) -> u64 {
+    if system.is_array() { return system.len() }
+    if system.is_str() { 1 } else { 0 }
+}
+
 priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { ClaudeFailure } {
+    let (restored, _) = claude_restore_body(body, projection)?
+    restored
+}
+
+/// One literal prompt, plus the original CLI's system messages and reminders.
+priv fn claude_restore_body(body: str, projection: ClaudeProjection) -> (str, ClaudeCountInput) fails { ClaudeFailure } {
     if body.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
     let source = claude_json(body)?
     if !claude_unique(source, 0) || claude_text(source, "model") != projection.wire_model ||
@@ -120,6 +130,10 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
     let .List { items } = claude_field(source, "messages") else { fail ClaudeFailure.BadRequest }
     let reminders: Vec<str> = []
     let systems: Vec<str> = []
+    let provided: Option<std.json.Value> = try source.get("system")
+    let has_system = provided.is_some()
+    let system = provided ?? .Null
+    let system_blocks = claude_system_blocks(system)
     let found = false
     for i in 0..items.len() {
         let msg = items[i]
@@ -128,6 +142,7 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
         if role == "system" {
             if !content.is_str() && !content.is_array() { fail ClaudeFailure.BadRequest }
             systems.push(msg.encode())
+            system_blocks += claude_system_blocks(content)
         } else if role == "user" {
             if content.is_str() {
                 if found || content.as_str() != .Some(CLAUDE_PLACEHOLDER) { fail ClaudeFailure.BadRequest }
@@ -145,7 +160,7 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
     }
     if !found { fail ClaudeFailure.BadRequest }
     let messages = projection.messages.clone()
-    let count = claude_cache_count(claude_field(source, "system")) + claude_cache_count(tools)
+    let count = claude_cache_count(system) + claude_cache_count(tools)
     for system in systems { count += claude_cache_count(claude_json(system)?) }
     for reminder in reminders { count += claude_cache_count(claude_json(reminder)?) }
     for message in messages {
@@ -166,10 +181,15 @@ priv fn claude_restore(body: str, projection: ClaudeProjection) -> str fails { C
     if systems.len() != 0 { restored = "${restored[0..restored.len() - 1]},${std.text.join(systems, ",")}]" }
     let result = claude_put(source, "messages", restored)?
     if result.len() > CLAUDE_REQUEST_BYTES { fail ClaudeFailure.Oversized }
-    result
+    // These are the same encoded values placed in the restored body. Count
+    // only model input fields, never headers or other top-level metadata.
+    let segments: Vec<str> = [move restored, tools.encode()]
+    if has_system { segments.push(system.encode()) }
+    (result, ClaudeCountInput { segments: move segments, blocks: claude_blocks(messages) + system_blocks })
 }
 
-priv fn claude_admitted(head: ClaudeHead, body: str, projection: ClaudeProjection) -> ClaudeRequest fails { ClaudeFailure } {
+priv fn claude_admitted(head: ClaudeHead, body: str, projection: ClaudeProjection) -> (ClaudeRequest, ClaudeCountInput) fails { ClaudeFailure } {
     if head.length != body.len() { fail ClaudeFailure.BadRequest }
-    ClaudeRequest { head: head.clone(), body: claude_restore(body, projection)? }
+    let (restored, count_input) = claude_restore_body(body, projection)?
+    (ClaudeRequest { head: head.clone(), body: move restored }, move count_input)
 }

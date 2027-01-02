@@ -95,7 +95,7 @@ test "Claude fixture retries only a pre-header transport failure" {
             let relay = std.sync.Shared.new_mutex(ClaudeRelayState { time })
             defer std.sync.Shared.release_mutex(move relay)
             let result = provide { ClaudeFixture(seq, mode), ClaudeFixtureUpstream } {
-                try claude_exchange(claude_fixture_request(), claude_fixture_scope(), relay, cancel.token(), { _ => mode != "forward" }, { _ => true })
+                try claude_exchange(claude_fixture_request(), claude_fixture_scope(), relay, ClaudeRelayStop { ticket: cancel.token(), turn: cancel.token() }, { _ => mode != "forward" }, { _ => true })
             }
             match mode {
                 "retry" => {
@@ -146,7 +146,7 @@ test "Claude fixture claims exactly one request and never uses unexpected histor
     let .Some(head) = claude_claim(mut a, raw, "/admit/fixture", 9001)? else { assert false; return }
     assert head.beta && head.headers.len() == 1
     assert head.headers[0].value == "fixture sentinel"
-    let req = claude_admitted(head, body, projection)?
+    let (req, _) = claude_admitted(head, body, projection)?
     assert req.body.contains("fixture prompt") && req.body.contains("\"ttl\":\"1h\"")
     assert !req.body.contains(CLAUDE_PLACEHOLDER)
     assert (try claude_claim(mut a, raw, "/admit/fixture", 9001)) is .Err(.AdmissionUsed)

@@ -145,4 +145,6 @@ printf 'fixture ran\n'
 
 
 if __name__ == '__main__':
+    if not hasattr(os, 'waitid'):
+        sys.exit('The Claude bootstrap check needs os.waitid (Python 3.13 or later on macOS).')
     main(Path(sys.argv[1] if len(sys.argv) == 2 else 'dist/interactive').resolve(strict=True))
